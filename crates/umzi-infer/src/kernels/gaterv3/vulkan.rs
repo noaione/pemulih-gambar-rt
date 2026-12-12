@@ -5,7 +5,9 @@ use std::time::Instant;
 
 use half::f16;
 use umzi_common::model::{Dtype, IoDesc, TensorDesc};
-use umzi_common::{ModelInfo, ModelPackage, Precision, Shape, TilingConstraints, TilingOptions};
+use umzi_common::{
+    ModelInfo, ModelPackage, Precision, Shape, TileLayout, TilingConstraints, TilingOptions,
+};
 use umzi_cuda::sys::cuda::CUstream;
 use umzi_vulkan::ash::vk;
 use umzi_vulkan::{Buffer, Check, Context, NVIDIA_VENDOR, VulkanError, shaders};
@@ -1834,12 +1836,14 @@ impl KernelSession for Gaterv3VulkanSession {
             input.len(),
             output.len(),
             options,
-            false,
+            // The even layout plans its own tile shape; it runs when that is a single shape.
+            options.layout != TileLayout::Default,
         )?;
         let shape = Self::checked_shape(page.plan.groups[0].shape)?;
         if page.plan.groups.len() != 1 || self.model.padded(shape) != shape {
             return Err(InferError::Unimplemented(
-                "Vulkan page tiling needs one tile shape that the model takes unpadded",
+                "Vulkan page tiling needs one tile shape that the model takes unpadded \
+                 (an even layout whose tile count is a multiple of the batch)",
             ));
         }
         self.prepare(shape)?;

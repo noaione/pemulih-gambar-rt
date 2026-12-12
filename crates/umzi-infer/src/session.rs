@@ -159,9 +159,9 @@ impl InferenceSession {
     ) -> Result<()> {
         let needs_edge = variable || options.layout != TileLayout::Default;
         if self.options.backend == Backend::Vulkan {
-            if needs_edge {
+            if variable {
                 return Err(InferError::Unimplemented(
-                    "variable or even page layouts on the Vulkan backend",
+                    "variable page layouts on the Vulkan backend",
                 ));
             }
             let page = PageBuffers {

@@ -369,6 +369,26 @@ slower (1.77 vs 2.30 MPx/s). It was faster on Apple, so it stays opt-in. The 264
 VRAM in the `fp16_accumulation` host-tiler row is one sample; the GPU-tiler row of the same
 configuration measured 260.
 
+### Even GPU tiling layout, overlap 0 (RTX 3050 Laptop)
+
+The Vulkan page tiler accepts `tiling="even"` when the plan has a single tile shape. A tail
+batch smaller than the batch size remains unsupported. For these 1404 × 2000 pages, even
+tiling at overlap 0 gives 11 × 16 tiles of 128 × 128 (11 full batches), the same grid as
+the fixed layout, but it replicates page edges itself. Its output equals fixed tiling of
+the edge-padded page bit for bit, on both CUDA and Vulkan.
+`scripts/benchmark_vulkan.py --gpu-tiling even` applies it only to the native GPU-tiler
+runs; ORT and host-tiled runs are unchanged (output in `output/vulkan/compare9/`):
+
+| Runner | Options | Tiler | Batch-16 MPx/s | Batch-1 ms/tile | Raw PSNR (dB) | SSIMULACRA2 | VRAM b16 / b1 (MiB) |
+|---|---|---|---:|---:|---:|---:|---:|
+| ORT WebGPU FP16 | | host | 1.076 | 30.23 | 72.43 | 91.96 | 819 / 157 |
+| CUDA FP16 | | host | 4.723 | 4.75 | 71.59 | 91.93 | 242 / 152 |
+| CUDA FP16 | | GPU, even | 4.822 | 4.76 | 71.59 | 91.93 | 242 / 150 |
+| Vulkan FP16 | default | host | 3.567 | 6.68 | 80.55 | 92.23 | 218 / 92 |
+| Vulkan FP16 | default | GPU, even | 3.569 | 6.81 | 80.55 | 92.23 | 269 / 96 |
+| Vulkan FP16 | `fp16_accumulation=1` | host | 4.260 | 5.99 | 80.41 | 92.22 | 219 / 93 |
+| Vulkan FP16 | `fp16_accumulation=1` | GPU, even | 4.270 | 5.97 | 80.41 | 92.22 | 259 / 94 |
+
 ### Intel UHD (iGPU, IDC, first port)
 
 | Runner | Batch-16 MPx/s | Batch-1 tile latency (ms) | Raw PSNR (dB) | SSIMULACRA2 |

@@ -96,12 +96,14 @@ def digest(path: Path) -> str:
         return hashlib.file_digest(file, "sha256").hexdigest()
 
 
-def load_page(path: Path) -> Page:
+def load_page(path: Path, edge_pad: bool = True) -> Page:
     with Image.open(path) as image:
         pixels = np.ascontiguousarray(np.asarray(image.convert("RGB")))
         sample = tensor_image(image)
     height, width = pixels.shape[:2]
-    pixels = np.pad(pixels, ((0, -height % TILE), (0, -width % TILE), (0, 0)), mode="edge")
+    if edge_pad:
+        # The fixed GPU layout fills past the page with white; the even layout replicates edges itself.
+        pixels = np.pad(pixels, ((0, -height % TILE), (0, -width % TILE), (0, 0)), mode="edge")
     return Page(path.name, sample.shape[2], sample.shape[3], patches(sample, TILE), pixels)
 
 
@@ -111,11 +113,11 @@ def tile_pixels(tile: torch.Tensor) -> np.ndarray:
     return np.ascontiguousarray(np.rint(values).astype(np.uint8))
 
 
-def load_pages(directory: Path) -> list[Page]:
+def load_pages(directory: Path, edge_pad: bool = True) -> list[Page]:
     pages = []
     for path in sorted(directory.iterdir()):
         if path.is_file() and path.suffix.lower() in IMAGE_EXTS:
-            pages.append(load_page(path))
+            pages.append(load_page(path, edge_pad))
     if not pages:
         raise ValueError(f"No benchmark images found in {directory}")
     return pages
@@ -276,11 +278,16 @@ def open_runner(args: argparse.Namespace, case: Case, batch: int) -> Generator[t
                 # Takes a uint8 HWC page; tiling, normalization and blending run on the GPU.
                 def run_page(page: np.ndarray) -> torch.Tensor:
                     output = run_tiled(
-                        page, tile_size=TILE, batch_size=batch, overlap=0, tiling="fixed", output_dtype=np.float32
+                        page,
+                        tile_size=TILE,
+                        batch_size=batch,
+                        overlap=0,
+                        tiling=args.gpu_tiling,
+                        output_dtype=np.float32,
                     )
                     return torch.from_numpy(output).permute(2, 0, 1).unsqueeze(0)
 
-                yield run_page, {"tiler": "gpu run_tiled, fixed layout, overlap 0"}
+                yield run_page, {"tiler": f"gpu run_tiled, {args.gpu_tiling} layout, overlap 0"}
                 return
             session.prepare((batch, 3, TILE, TILE))
             dtype = np.float32 if vulkan else np.float16
@@ -320,7 +327,7 @@ def open_runner(args: argparse.Namespace, case: Case, batch: int) -> Generator[t
 def memory_worker(connection: Connection, args: argparse.Namespace, case: Case, image: Path, batch: int) -> None:
     try:
         torch.set_num_threads(4)
-        page = load_page(image)
+        page = load_page(image, args.gpu_tiling == "fixed")
         tiles = page.tiles
         stride = batch
         inputs = [
@@ -606,6 +613,12 @@ def parse_args() -> argparse.Namespace:
         help="Tile native Vulkan and CUDA runs on the host, with the GPU page tiler, or both",
     )
     parser.add_argument(
+        "--gpu-tiling",
+        choices=("fixed", "even"),
+        default="fixed",
+        help="Tile layout of the native GPU page tiler; ORT and host-tiled runs are unaffected",
+    )
+    parser.add_argument(
         "--reference",
         type=Path,
         help="Directory of cached Torch FP32 reference outputs (<image>.npy and .png); filled when missing",
@@ -656,7 +669,7 @@ def main() -> int:
         payload = peek_model(args.model).payload
         if not isinstance(payload, GateRV3Model) or payload.checkpoint != checkpoint_hash:
             raise ValueError("The GateRV3 .ummodel checkpoint digest does not match --checkpoint")
-    pages = load_pages(args.images)
+    pages = load_pages(args.images, args.gpu_tiling == "fixed")
     args.output.mkdir(parents=True, exist_ok=True)
     report = {
         "tile": TILE,
