@@ -7,7 +7,9 @@ extensions. On NVIDIA the CUDA backend stays the faster choice; NVIDIA-only exte
 `VK_NV_cooperative_matrix2` are deliberately not used.
 
 Select it with `SessionOptions(backend="vulkan")` in Python (`vulkan_devices()` lists adapters)
-or `Backend::Vulkan` in Rust. Only GateRV3 is implemented on Vulkan, through `run` and
+or `Backend::Vulkan` in Rust. `backend="auto"` (`Backend::Auto`) tries CUDA first when the
+session opens and falls back to Vulkan when CUDA cannot open the model; on macOS it opens
+Vulkan directly. `get_backend()` (`InferenceSession::backend` in Rust) tells which one opened. Only GateRV3 is implemented on Vulkan, through `run` and
 `run_tiled` with every tiling layout (see [Page tiling](#page-tiling)); other families return
 `Unimplemented`.
 
@@ -17,6 +19,12 @@ or `Backend::Vulkan` in Rust. Only GateRV3 is implemented on Vulkan, through `ru
 `spirv-val`. Both come from the LunarG Vulkan SDK; the build looks in `$VULKAN_SDK/Bin`
 (`bin` on Linux) and then `PATH`. ash is pinned to a git revision that has the Vulkan 1.4
 headers.
+
+The backend is the `vulkan` Cargo feature of `umzi-infer`, `umzi-py` and `umzi-cli`, on by
+default. Build with `--no-default-features` (for maturin, `maturin build
+--no-default-features`) to leave it out along with the SDK requirement. Then
+`backend="vulkan"` raises an error, `"auto"` uses only CUDA, and `vulkan_devices()` returns an
+empty list. macOS has no CUDA, so disabling the feature there is a compile error.
 
 The CI workflow does not install the SDK yet, so CI builds of this branch fail until a step
 provides `glslc` and `spirv-val`.

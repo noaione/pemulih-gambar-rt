@@ -15,7 +15,11 @@ path = "src/main.rs"
 clap.workspace = true
 umzi-common.workspace = true
 umzi-export.workspace = true
-umzi-infer.workspace = true
+umzi-infer = { workspace = true, default-features = false }
+
+[features]
+default = ["vulkan"]
+vulkan = ["umzi-infer/vulkan"]
 
 [lints]
 workspace = true

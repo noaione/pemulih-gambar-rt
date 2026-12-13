@@ -503,6 +503,7 @@ impl ModelFile {
         self.resolve_with(shape, 2, true)
     }
 
+    #[cfg(feature = "vulkan")]
     pub(super) fn channels(&self, tensor: i32) -> i32 {
         self.specs[tensor as usize].channels
     }

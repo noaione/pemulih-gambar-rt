@@ -11,7 +11,7 @@ use umzi_cuda::load_cuda_libraries;
 
 use crate::error::{InferError, Result};
 use crate::kernel::KernelSession;
-use crate::kernels::open_kernel;
+use crate::kernels::{open_kernel, vulkan_supports};
 use crate::tiler::{PageBuffers, PageTiler, run_tiled as tiler_run};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -42,12 +42,19 @@ pub struct MemoryInfo {
     pub device_total: u64,
 }
 
-/// Which GPU API runs the kernels. Vulkan supports GateRV3 with host input only.
+/// Which GPU API runs the kernels. Vulkan supports GateRV3 with host input only, and
+/// only in builds with the `vulkan` feature.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Backend {
     #[default]
     Cuda,
     Vulkan,
+    /// Tries CUDA first when the session opens, then Vulkan when CUDA cannot open the
+    /// model (no NVIDIA driver, device or CUDA libraries, or an option CUDA lacks such as
+    /// GateRV3 FP32) and the build has a Vulkan kernel
+    /// for it; `device_id` then indexes the Vulkan adapters. macOS goes straight to Vulkan.
+    /// [`InferenceSession::backend`] tells which one opened.
+    Auto,
 }
 
 #[derive(Debug, Clone)]
@@ -85,6 +92,40 @@ pub struct InferenceSession {
     edge_package: Option<Arc<ModelPackage>>,
 }
 
+fn open_cuda(package: &ModelPackage, options: &SessionOptions) -> Result<Box<dyn KernelSession>> {
+    if !options.dll_dirs.is_empty() {
+        let dirs: Vec<&Path> = options.dll_dirs.iter().map(PathBuf::as_path).collect();
+        load_cuda_libraries(&dirs, package.family.requires_cufft())?;
+    }
+    open_kernel(package, options)
+}
+
+/// Opens CUDA, else Vulkan, and sets `options.backend` to the one that opened.
+/// macOS has no CUDA, so it opens Vulkan directly.
+fn open_auto(
+    package: &ModelPackage,
+    options: &mut SessionOptions,
+) -> Result<Box<dyn KernelSession>> {
+    if cfg!(target_os = "macos") {
+        options.backend = Backend::Vulkan;
+        return open_kernel(package, options);
+    }
+    options.backend = Backend::Cuda;
+    let cuda_err = match open_cuda(package, options) {
+        Ok(kernel) => return Ok(kernel),
+        Err(err) => err,
+    };
+    if !vulkan_supports(package.family) {
+        return Err(cuda_err);
+    }
+    options.backend = Backend::Vulkan;
+    open_kernel(package, options).map_err(|vulkan_err| {
+        InferError::InvalidArgument(format!(
+            "No backend could open the model. CUDA: {cuda_err}. Vulkan: {vulkan_err}"
+        ))
+    })
+}
+
 impl InferenceSession {
     pub fn open(model_path: impl AsRef<Path>, options: SessionOptions) -> Result<Self> {
         if options.device_id < 0 {
@@ -95,12 +136,13 @@ impl InferenceSession {
         let model_path = std::path::absolute(model_path)?;
         let start = Instant::now();
         let package = ModelPackage::open(&model_path)?;
-        if options.backend == Backend::Cuda && !options.dll_dirs.is_empty() {
-            let dirs: Vec<&Path> = options.dll_dirs.iter().map(PathBuf::as_path).collect();
-            load_cuda_libraries(&dirs, package.family.requires_cufft())?;
-        }
         let digest = package.digest;
-        let kernel = open_kernel(&package, &options)?;
+        let mut options = options;
+        let kernel = match options.backend {
+            Backend::Auto => open_auto(&package, &mut options)?,
+            Backend::Cuda => open_cuda(&package, &options)?,
+            Backend::Vulkan => open_kernel(&package, &options)?,
+        };
         let model_load_ms = start.elapsed().as_secs_f64() * 1000.0;
         Ok(Self {
             kernel,
@@ -111,6 +153,11 @@ impl InferenceSession {
             options,
             edge_package: None,
         })
+    }
+
+    /// The backend that runs the session; never [`Backend::Auto`].
+    pub fn backend(&self) -> Backend {
+        self.options.backend
     }
 
     pub fn model_info(&self) -> ModelInfo {

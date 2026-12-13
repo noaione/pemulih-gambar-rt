@@ -104,7 +104,8 @@ Pass a `umzi.SessionOptions(...)` instance to `InferenceSession` to configure pr
 | Field | Default | What it does |
 | --- | --- | --- |
 | `precision` | `"mixed"` | `"mixed"` (FP32 NumPy I/O, half-precision weights/ops where supported), `"fp16"` (FP16 NumPy I/O), or `"fp32"` (GFISRv2, SMoSR, and FiGSR only). |
-| `device_id` | `0` | CUDA GPU index to use (respects `CUDA_VISIBLE_DEVICES`). |
+| `backend` | `"cuda"` | `"cuda"`, `"vulkan"` (GateRV3 only; see [GateRV3 Vulkan backend](gaterv3-vulkan.md)), or `"auto"`. `"auto"` tries CUDA when the session opens and falls back to Vulkan if CUDA cannot open the model (no NVIDIA driver, device or CUDA libraries, or an option CUDA lacks such as GateRV3 `"fp32"`) and the model has a Vulkan kernel. On macOS it opens Vulkan directly. `session.get_backend()` returns the backend that opened. `kernel_options` go to whichever backend opens, so options for the other one raise an error. |
+| `device_id` | `0` | GPU index: a CUDA device (respects `CUDA_VISIBLE_DEVICES`), or a `vulkan_devices()` index on Vulkan, including after an `"auto"` fallback. |
 | `cache_dir` | `None` | Writable directory for saving tuned GPU algorithm choices (`.umplan` files) so subsequent runs skip tuning. Used by GateRV3, GateRV2, MoESR, MoSR, GFISRv2 (`mixed`/`fp16`), SMoSR (`fuse_silu=1` or `tune_convolutions=1`), and FiGSR (`tune_convolutions=1`). CUDA Graphs are still captured per process. |
 | `enable_cuda_graph` | `True` | Captures the forward pass into a CUDA Graph and replays it to reduce CPU launch overhead. Set `False` to submit kernels directly. |
 | `kernel_options` | `{}` | Dictionary of `name: int` switches specific to the model family (see below). Unknown names or invalid values raise `RuntimeError`. |

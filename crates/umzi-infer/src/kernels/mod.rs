@@ -20,14 +20,7 @@ pub fn open_kernel(
     options: &SessionOptions,
 ) -> Result<Box<dyn KernelSession>> {
     if options.backend == Backend::Vulkan {
-        return match package.family {
-            ModelFamily::GateRV3 => Ok(Box::new(gaterv3::Gaterv3VulkanSession::open(
-                package, options,
-            )?)),
-            _ => Err(InferError::InvalidArgument(
-                "The Vulkan backend supports GateRV3 models only".into(),
-            )),
-        };
+        return open_vulkan(package, options);
     }
     match package.family {
         ModelFamily::SMoSR => Ok(Box::new(smosr::SmosrSession::open(package, options)?)),
@@ -38,6 +31,30 @@ pub fn open_kernel(
         ModelFamily::GateRV2 => Ok(Box::new(gaterv2::Gaterv2Session::open(package, options)?)),
         ModelFamily::GateRV3 => Ok(Box::new(gaterv3::Gaterv3Session::open(package, options)?)),
     }
+}
+
+#[cfg(feature = "vulkan")]
+fn open_vulkan(package: &ModelPackage, options: &SessionOptions) -> Result<Box<dyn KernelSession>> {
+    match package.family {
+        ModelFamily::GateRV3 => Ok(Box::new(gaterv3::Gaterv3VulkanSession::open(
+            package, options,
+        )?)),
+        _ => Err(InferError::InvalidArgument(
+            "The Vulkan backend supports GateRV3 models only".into(),
+        )),
+    }
+}
+
+#[cfg(not(feature = "vulkan"))]
+fn open_vulkan(_: &ModelPackage, _: &SessionOptions) -> Result<Box<dyn KernelSession>> {
+    Err(InferError::InvalidArgument(
+        "This build of Umzi has no Vulkan backend; rebuild with the `vulkan` feature".into(),
+    ))
+}
+
+/// Whether [`open_kernel`] has a Vulkan kernel for `family` in this build.
+pub fn vulkan_supports(family: ModelFamily) -> bool {
+    cfg!(feature = "vulkan") && family == ModelFamily::GateRV3
 }
 
 /// Spatial size and channel counts of one convolution in a kernel's forward pass.

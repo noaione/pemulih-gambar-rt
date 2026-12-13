@@ -25,7 +25,7 @@ class SessionOptions:
     enable_cuda_graph: bool
     dll_dirs: Sequence[PathArg]
     kernel_options: Mapping[str, int]
-    backend: Literal["cuda", "vulkan"]
+    backend: Literal["cuda", "vulkan", "auto"]
 
     def __init__(
         self,
@@ -35,7 +35,7 @@ class SessionOptions:
         enable_cuda_graph: bool = True,
         dll_dirs: Sequence[PathArg] = (),
         kernel_options: Mapping[str, int] = {},
-        backend: Literal["cuda", "vulkan"] = "cuda",
+        backend: Literal["cuda", "vulkan", "auto"] = "cuda",
     ) -> None: ...
 
 class InferenceSession:
@@ -55,6 +55,7 @@ class InferenceSession:
     def get_outputs(self) -> list[TensorInfo]: ...
     def prepare(self, shape: Sequence[int]) -> None: ...
     def estimate_memory(self, shape: Sequence[int]) -> dict[str, Any]: ...
+    def get_backend(self) -> Literal["cuda", "vulkan"]: ...
     def get_session_info(self) -> dict[str, Any]: ...
     def run(
         self,

@@ -28,8 +28,10 @@ mod network;
 mod options;
 mod plan;
 mod runner;
+#[cfg(feature = "vulkan")]
 mod vulkan;
 
+#[cfg(feature = "vulkan")]
 pub use self::vulkan::Gaterv3VulkanSession;
 
 const TILE: i32 = 128;

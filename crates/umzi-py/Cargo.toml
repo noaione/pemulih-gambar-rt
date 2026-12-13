@@ -16,7 +16,11 @@ half.workspace = true
 numpy.workspace = true
 pyo3 = { workspace = true, features = ["extension-module"] }
 umzi-common.workspace = true
-umzi-infer.workspace = true
+umzi-infer = { workspace = true, default-features = false }
+
+[features]
+default = ["vulkan"]
+vulkan = ["umzi-infer/vulkan"]
 
 [lints]
 workspace = true

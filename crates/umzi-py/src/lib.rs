@@ -272,7 +272,12 @@ impl InferenceSession {
         let backend = match opts.backend.as_str() {
             "cuda" => Backend::Cuda,
             "vulkan" => Backend::Vulkan,
-            _ => return Err(PyValueError::new_err("backend must be 'cuda' or 'vulkan'")),
+            "auto" => Backend::Auto,
+            _ => {
+                return Err(PyValueError::new_err(
+                    "backend must be 'cuda', 'vulkan', or 'auto'",
+                ));
+            }
         };
         let precision = match opts.precision.as_str() {
             "mixed" => Precision::Mixed,
@@ -395,6 +400,15 @@ impl InferenceSession {
         dict.set_item("device_free_bytes", mem.device_free)?;
         dict.set_item("device_total_bytes", mem.device_total)?;
         Ok(dict)
+    }
+
+    /// The backend that runs the session: "cuda" or "vulkan", also when opened with "auto".
+    fn get_backend(&self) -> PyResult<&'static str> {
+        let guard = self.lock_session()?;
+        Ok(match open_ref(&guard)?.backend() {
+            Backend::Vulkan => "vulkan",
+            Backend::Cuda | Backend::Auto => "cuda",
+        })
     }
 
     fn get_session_info<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
@@ -960,7 +974,16 @@ fn load_cuda_libraries<'py>(
     Ok(loaded)
 }
 
+/// Lists Vulkan GPUs in `device_id` order for `backend="vulkan"` sessions; empty in a
+/// build without the Vulkan backend.
+#[cfg(not(feature = "vulkan"))]
+#[pyfunction]
+fn vulkan_devices(_py: Python<'_>) -> PyResult<Vec<Bound<'_, PyDict>>> {
+    Ok(Vec::new())
+}
+
 /// Lists Vulkan GPUs in `device_id` order for `backend="vulkan"` sessions.
+#[cfg(feature = "vulkan")]
 #[pyfunction]
 fn vulkan_devices(py: Python<'_>) -> PyResult<Vec<Bound<'_, PyDict>>> {
     let adapters =
