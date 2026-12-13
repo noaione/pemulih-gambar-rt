@@ -7,7 +7,7 @@ build-backend = "maturin"
 [project]
 name = "umzi-native"
 version = "0.0.10"
-description = "Native CUDA inference runtime for Umzi image restoration and upscaling models"
+description = "Native CUDA and Vulkan inference runtime for Umzi image restoration and upscaling models"
 readme = "README.md"
 license = "MPL-2.0"
 license-files = ["LICENSE"]
@@ -31,6 +31,7 @@ classifiers = [
     "Environment :: GPU :: NVIDIA CUDA",
     "Intended Audience :: Developers",
     "Operating System :: Microsoft :: Windows",
+    "Operating System :: MacOS :: MacOS X",
     "Operating System :: POSIX :: Linux",
     "Programming Language :: Rust",
     "Programming Language :: Python :: 3",

@@ -12,13 +12,18 @@ The [Vulkan backend](vulkan.md) needs none of the CUDA libraries below, only a V
 
 ### Prebuilt wheels
 
-Wheels are built for Windows x64 and Linux `manylinux_2_34_x86_64` (glibc 2.34+, OpenSSL 3) and published to the private package index:
+Wheels are built for Windows x64, Linux `manylinux_2_34_x86_64` (glibc 2.34+, OpenSSL 3), and macOS 11+ arm64, and published to the private package index:
 
 ```powershell
 python -m pip install --extra-index-url https://pypi.serik.at/simple/ umzi-native
 ```
 
 The base Python package only depends on NumPy. To export `.safetensors` / `.pth` / `.pt` / `.ckpt` checkpoints or run quick CLI tests, download the standalone `umzi-cli` binary from [GitHub Releases](https://github.com/noaione/umzi-native/releases) or [GitHub Actions](../.github/workflows/build.yml). You can also download development wheels directly from GitHub Actions and install them with `python -m pip install PATH_TO_WHEEL`.
+
+The macOS arm64 wheel uses Vulkan and does not include CUDA kernels, the Vulkan loader, or
+MoltenVK. Install the loader and MoltenVK separately; the full Vulkan SDK is optional. See
+[Vulkan requirements](vulkan.md#requirements) for a Homebrew example.
+The standalone CLI downloads currently cover Windows and Linux; build it from source on macOS.
 
 ## CUDA library loading
 
@@ -68,6 +73,9 @@ The package is a [maturin](https://www.maturin.rs/) mixed project: `crates/umzi-
 
 - A Rust toolchain (stable).
 - CUDA 13.2+ headers and CUDA 13 NVRTC, from a CUDA toolkit (`CUDA_PATH`, `CUDA_HOME`, or `CUDA_ROOT`) or from the NVIDIA wheels (`UMZI_CUDA_ROOT`). cuBLASLt, cuDNN, and cuFFT are loaded at run time and are not needed to build.
+
+On macOS, set `UMZI_SKIP_NVRTC=1` when building a Vulkan-only wheel or CLI; CUDA headers and
+NVRTC are not needed. A Vulkan loader and MoltenVK are still required at runtime.
 
 ```powershell
 # CUDA from the NVIDIA wheels instead of a toolkit

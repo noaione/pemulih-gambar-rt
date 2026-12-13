@@ -9,11 +9,25 @@ MoltenVK. On NVIDIA GPUs with the CUDA libraries, the CUDA backend is usually fa
 
 - A Vulkan 1.2 driver. `"fp16"` also needs `shaderFloat16` and 16-bit storage buffers; without
   16-bit storage, `"mixed"` keeps FP32 activations.
+- On macOS, install a Vulkan loader and MoltenVK; they are not bundled in the wheel. The full
+  [LunarG Vulkan SDK](https://vulkan.lunarg.com/sdk/home) is optional.
 - GPUs with `VK_KHR_cooperative_matrix` (for example NVIDIA RTX and recent AMD and Intel drivers)
   run the convolutions on matrix cores; others use a portable path.
 - The backend is the `vulkan` Cargo feature, on by default in the wheels and `umzi-cli`. A build
   with `--no-default-features` leaves it out: `backend="vulkan"` then raises an error and
   `vulkan_devices()` returns an empty list.
+
+For example, install Homebrew's [Vulkan loader](https://formulae.brew.sh/formula/vulkan-loader)
+and [MoltenVK](https://formulae.brew.sh/formula/molten-vk) on Apple Silicon:
+
+```sh
+brew install vulkan-loader molten-vk
+export DYLD_LIBRARY_PATH="$(brew --prefix vulkan-loader)/lib${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}"
+export VK_DRIVER_FILES="$(brew --prefix molten-vk)/etc/vulkan/icd.d/MoltenVK_icd.json"
+```
+
+Set these variables before launching Python. If using a non-system-wide Vulkan SDK instead,
+source its `setup-env.sh` to configure the loader and ICD manifest.
 
 ## Choosing the backend
 
@@ -34,7 +48,7 @@ backend that opened, and `get_session_info()["backend_fallback"]` the CUDA error
 fell back.
 
 `run()` and `run_tiled()` work as on CUDA, with every tiling layout. Vulkan sessions take FP32
-NumPy input in `"fp32"` and `"mixed"`, and FP16 input in `"fp16"`.
+NumPy input for all precisions, including `"fp16"`.
 
 ## Precision
 

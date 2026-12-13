@@ -29,15 +29,15 @@ The simplest way to load the CUDA runtime libraries is to `import torch` from a 
 
 ## Install
 
-### Prebuilt wheels (Windows & Linux x64)
+### Prebuilt wheels
 
-Install a release from the private package index (Windows x64 and Linux `manylinux_2_34_x86_64`, glibc 2.34+ / OpenSSL 3):
+Install a release from the private package index (Windows x64, Linux `manylinux_2_34_x86_64` with glibc 2.34+ / OpenSSL 3, and macOS 11+ arm64):
 
 ```powershell
 python -m pip install --extra-index-url https://pypi.serik.at/simple/ umzi-native
 ```
 
-To export `.safetensors` / `.pth` checkpoints into `.ummodel` files or run quick CLI tests, download the standalone `umzi-cli` binary from [GitHub Releases](https://github.com/noaione/umzi-native/releases) or build it from source (`cargo build --release -p umzi-cli`).
+The macOS wheel needs a separately installed Vulkan loader and MoltenVK; see [Vulkan requirements](docs/vulkan.md#requirements). To export `.safetensors` / `.pth` checkpoints into `.ummodel` files or run quick CLI tests, download the standalone Windows or Linux `umzi-cli` binary from [GitHub Releases](https://github.com/noaione/umzi-native/releases) or build it from source.
 
 ### Building from source
 
