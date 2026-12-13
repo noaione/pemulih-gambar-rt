@@ -42,9 +42,9 @@ is device usage above the pre-session baseline. GateRV3 still keeps one
 active shape. Linux validation remains pending. The GFISRv2 adapter is
 tracked in the [architecture expansion](umzi-native-architecture-expansion.md#gfisrv2-native-fp32-package-and-session).
 Ruff and Pyrefly passed.
-[Shape validation](../output/umzi-multi-kernel/validation/shapes.json) ·
-[Manga timings](../output/umzi-multi-kernel/manga/report.json) ·
-[VRAM](../output/umzi-multi-kernel/memory/report.json)
+[Shape validation](../../output/umzi-multi-kernel/validation/shapes.json) ·
+[Manga timings](../../output/umzi-multi-kernel/manga/report.json) ·
+[VRAM](../../output/umzi-multi-kernel/memory/report.json)
 
 ### Local pickup
 

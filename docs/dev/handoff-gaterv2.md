@@ -21,7 +21,7 @@ GateRV2 reuses tuned algorithms across sessions when
   traced input. The CUDA kernels handle the shared GateRV3 RGB padding and crop,
   GateRV2 Q/K normalization, and the final attention update. Torch CUDA still
   supplies the convolutions, contractions, and remaining primitives. The
-  packaged C++ session below replaces it for shipping. [Private runner](../scripts/reference/gaterv2_native.py) · [CUDA kernels](../native/kernels/gaterv2/kernels.cu)
+  packaged C++ session below replaces it for shipping. [Private runner](../../scripts/reference/gaterv2_native.py) · [CUDA kernels](../../native/kernels/gaterv2/kernels.cu)
 - The default Inductor FP16 graph produced non-finite values in the twelfth
   latent block. On a black 128×128 tile, its attention contraction returned
   −64 at all 64 latent tokens, making the denominator zero. The corrected
@@ -29,7 +29,7 @@ GateRV2 reuses tuned algorithms across sessions when
   contractions, and division, then casts the attention result back to FP16.
   The projection convolutions and the rest of the network stay FP16. All four
   static graphs compiled with `fullgraph=True`, and both pages and all 12 stress
-  cases returned finite outputs. [Mixed-precision attention](../scripts/reference/gaterv2.py) · [Failure analysis and measurements](umzi-native-architecture-baselines.md#gaterv2-inductor-numerical-failure)
+  cases returned finite outputs. [Mixed-precision attention](../../scripts/reference/gaterv2.py) · [Failure analysis and measurements](umzi-native-architecture-baselines.md#gaterv2-inductor-numerical-failure)
 
 ## Measured controls
 
@@ -96,14 +96,14 @@ checkpoint, image hashes, and tiling before running a candidate.
   architecture values. Section 2: 644 FP32 parameter offsets and counts.
   Section 3: FP32 parameters in execution order, Q/K/V concatenated per latent
   block. Section 4: checkpoint digest. The
-  [packer](../src/umzi_native/exporter/_gaterv2.py), the
-  [reader](../src/umzi_native/_model.py), and the
-  [session](../native/kernels/gaterv2/runner.cpp) derive the same list.
+  [packer](../../src/umzi_native/exporter/_gaterv2.py), the
+  [reader](../../src/umzi_native/_model.py), and the
+  [session](../../native/kernels/gaterv2/runner.cpp) derive the same list.
 - **Precision.** Mixed (FP32 RGB I/O, FP32 accumulation) and FP16 only, like
   GateRV3. Features are NHWC FP16 in both. Q/K/V projection output,
   normalization, contractions, key sum and denominator stay FP32 in both
   modes; all-FP16 attention failed on flat tiles. The FP32 parity reference
-  stays in [the private runner](../scripts/reference/gaterv2_native.py).
+  stays in [the private runner](../../scripts/reference/gaterv2_native.py).
 - **Kernel options:**
   - `tune_plans` (0/1, default 1): time cuBLASLt and cuDNN candidates at
     prepare, or take the first heuristic plan.
@@ -169,7 +169,7 @@ graphs were profiled with exclusive TensorRT-RTX placement.
 
 Native mixed cut median inference time by 8.7% at batch 16 and 8.1% at
 batch 1. Native FP16 cut it by 14.3% and 12.1%. Both were faster on both
-measures in all three rounds. [Paired benchmark script](../scripts/benchmark_gaterv2_backends.py) · [Local report](../output/gaterv2-session/step7-paired/report.json)
+measures in all three rounds. [Paired benchmark script](../../scripts/benchmark_gaterv2_backends.py) · [Local report](../../output/gaterv2-session/step7-paired/report.json)
 
 VRAM (device-wide free-memory delta, excluding context and caller I/O):
 
@@ -237,7 +237,7 @@ preserves the FMA order, zero padding, and FP32 Mish. The runner uses the
 generic kernel for other channel widths and padded spatial shapes. Noise
 and checkerboard outputs matched the control bit for bit in direct
 execution at both batch sizes and precisions.
-[Local profile](../output/gaterv2-session/inception-fixed32-profile.json)
+[Local profile](../../output/gaterv2-session/inception-fixed32-profile.json)
 
 ### Paired page results
 
@@ -269,7 +269,7 @@ eager CUDA FP32, pooled raw PSNR was 77.920 dB for mixed and 73.845 dB for
 FP16. SSIMULACRA2 mean / minimum was 90.541 / 90.285 and 90.411 / 90.164,
 respectively. The report includes DLL and input hashes plus every timed
 tile's image, index, coordinates, and elapsed time.
-[Local paired report](../output/gaterv2-session/inception-fixed32-paired/report.json)
+[Local paired report](../../output/gaterv2-session/inception-fixed32-paired/report.json)
 
 The packaged validator passed all 14 stress inputs in both precisions,
 including flat, tiny, and rectangular inputs. It also passed export,
@@ -282,7 +282,7 @@ default tuned plans.
 | Checkerboard | 35.460 / 95.338 | 34.542 / 95.050 |
 | Noise | 74.895 / 97.741 | 73.193 / 97.620 |
 
-[Local validator report](../output/gaterv2-session/inception-fixed32-validation/report.json)
+[Local validator report](../../output/gaterv2-session/inception-fixed32-validation/report.json)
 
 The two GateRV3 fixtures passed aligned and odd-rectangle session checks,
 including cache reopening and bitwise CLI equality. A separate three-round
@@ -290,7 +290,7 @@ comparison with default tuned plans confirmed exclusive TensorRT-RTX node
 placement for both batch sizes. Median batch-16 totals were 1.936 s for
 native mixed, 1.772 s for native FP16, and 2.264 s for TensorRT-RTX FP16.
 Median mean batch-1 tile latencies were 4.170, 4.242, and 4.801 ms.
-[Local TensorRT-RTX comparison](../output/gaterv2-session/inception-fixed32-rtx/report.json)
+[Local TensorRT-RTX comparison](../../output/gaterv2-session/inception-fixed32-rtx/report.json)
 
 ```powershell
 $py = 'C:\Python314\python.exe'
@@ -324,8 +324,8 @@ identity, square, row, and column work in separate blocks. The FP32
 attention path and accumulation order are preserved. Grouping the
 32-channel inception work by branch raised its mixed batch-16 kernel time
 from 2.658 to 5.237 ms, so that stage keeps its interleaved mapping.
-[Packed-kernel profile](../output/gaterv2-session/full-opt-packed-profile.json)
-· [32-channel grouping probe](../output/gaterv2-session/full-opt-grouped-profile.json)
+[Packed-kernel profile](../../output/gaterv2-session/full-opt-packed-profile.json)
+· [32-channel grouping probe](../../output/gaterv2-session/full-opt-grouped-profile.json)
 
 ### VRAM and workspace
 
@@ -346,8 +346,8 @@ Activation storage fell by 32.3% at both batch sizes. The control reserved
 These workspace peaks cover the explicit plan allocation. The resident
 delta includes driver and graph overhead. Each optimized cache hit reused
 its cold session's plans with bitwise-identical output.
-[Memory probe](../output/gaterv2-session/optimization-probes/memory.py)
-· [Local results](../output/gaterv2-session/full-opt-memory.json)
+[Memory probe](../../output/gaterv2-session/optimization-probes/memory.py)
+· [Local results](../../output/gaterv2-session/full-opt-memory.json)
 
 ### Paired inference timing and fidelity
 
@@ -375,7 +375,7 @@ precision. Pooled raw PSNR against eager FP32 was 77.920 dB for mixed and
 73.845 dB for FP16. SSIMULACRA2 mean / minimum was 90.541 / 90.285 and
 90.411 / 90.164, respectively. The report records every batch-1 tile's
 elapsed time, image name, index, and coordinates.
-[Local paired report](../output/gaterv2-session/optimized-paired/report.json)
+[Local paired report](../../output/gaterv2-session/optimized-paired/report.json)
 
 The default-tuned build returned finite outputs on all 14 stress inputs
 in both precisions. Graph and direct execution matched with shared plans.
@@ -390,8 +390,8 @@ below compare with eager CUDA FP32.
 | Checkerboard | 35.420 / 95.555 | 34.561 / 94.884 |
 | Noise | 75.000 / 97.820 | 73.200 / 97.625 |
 
-[Local validation report](../output/gaterv2-session/optimized-validation/report.json)
-· [Synthetic layout checks](../output/gaterv2-session/optimized-other-shapes.json)
+[Local validation report](../../output/gaterv2-session/optimized-validation/report.json)
+· [Synthetic layout checks](../../output/gaterv2-session/optimized-other-shapes.json)
 
 ```powershell
 $py = 'C:\Python314\python.exe'

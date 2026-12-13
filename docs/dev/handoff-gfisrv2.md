@@ -13,7 +13,7 @@ Beat **4.8052 s/page median** from the captured portable ONNX Runtime TensorRT
 range was 4.7665–4.9099 s/page, with 292.49 MiB steady peak above idle,
 60.4422 dB raw page PSNR against eager FP32, and 87.2950 grayscale
 SSIMULACRA2. Record the memory and fidelity tradeoffs next to speed.
-[Source matrix](../../umzi-bench/docs/gfisrv2-trt-experiments.md#four-round-matrix-results)
+[Source matrix](../../../umzi-bench/docs/gfisrv2-trt-experiments.md#four-round-matrix-results)
 
 ## Test modes
 
@@ -275,7 +275,7 @@ Final CUPTI profiles (`output/gfisrv2-session/opt-final-profile-{128,256}.json`)
   [Gray diagnostics](umzi-native-architecture-expansion.md#flat-gray-padding-diagnostic)
 
 [Per-page results and validation details](umzi-native-architecture-expansion.md#native-fp16-and-mixed-precision)
-· [Raw FP16 tile parity](../output/gfisrv2-session/precision-final-fp16/eager-fp16-page-tiles.json)
+· [Raw FP16 tile parity](../../output/gfisrv2-session/precision-final-fp16/eager-fp16-page-tiles.json)
 
 ## 1. Run a short correctness check
 
@@ -312,8 +312,8 @@ verify the overlap in the reference report before scoring. The existing
 Add a small page benchmark that adapts the native host session to
 `umzi-bench`'s `infer_tensor` contract. Use the sibling harness as the
 reference for the grid and feather weights.
-[Original page harness](../../umzi-bench/scripts/evaluate_umzi_unified_matrix.py)
-· [Grid and stitcher](../../umzi-bench/src/janai/inference.py)
+[Original page harness](../../../umzi-bench/scripts/evaluate_umzi_unified_matrix.py)
+· [Grid and stitcher](../../../umzi-bench/src/janai/inference.py)
 
 1. Use `samples/mscale/lb-page-003.png` (900×1350), batch 1, 128×128 tiles,
    32 input pixels overlap, and 4× output. Use two CPU threads and disable
@@ -339,8 +339,8 @@ reference for the grid and feather weights.
    error. Use the sibling scorer's grayscale rendering for SSIMULACRA2.
    If reporting batch-1 tile latency, measure each synchronized call
    separately and save image, index and coordinates.
-   [Memory sampler](../../umzi-bench/scripts/umzi_vram.py)
-   · [Quality scorer](../../umzi-bench/scripts/umzi_quality.py)
+   [Memory sampler](../../../umzi-bench/scripts/umzi_vram.py)
+   · [Quality scorer](../../../umzi-bench/scripts/umzi_quality.py)
 
 Record the Git revision, DLL and package hashes, input hash, precision,
 kernel options, GPU and CUDA/cuDNN/cuFFT versions with the reports. The
@@ -365,12 +365,12 @@ Python edits run `ruff format scripts src`, `ruff check scripts src` and
 
 | Path | Use |
 | --- | --- |
-| [Native runner](../native/kernels/gfisrv2/runner.cpp) | Precision policies, cuDNN plans, cuFFT and CUDA Graph replay |
-| [CUDA kernels](../native/kernels/gfisrv2/kernels.cu) | Norms, depthwise, Fourier packing, GELU, gates and casts |
-| [Package exporter](../src/umzi_native/exporter/_gfisrv2.py) | Deterministic FP32 weights for all three modes |
-| [Session validator](../scripts/validate_gfisrv2_session.py) | Stress tests, host/device/CLI checks and 256×256 page reports |
-| [Device adapter](../scripts/reference/native_session.py) | Resident native buffers for profiling or tile checks |
-| [Prior TRT handoff](../../umzi-bench/docs/handoff-gfisrv2-trt-performance.md) | Earlier arithmetic and layout experiments |
+| [Native runner](../../native/kernels/gfisrv2/runner.cpp) | Precision policies, cuDNN plans, cuFFT and CUDA Graph replay |
+| [CUDA kernels](../../native/kernels/gfisrv2/kernels.cu) | Norms, depthwise, Fourier packing, GELU, gates and casts |
+| [Package exporter](../../src/umzi_native/exporter/_gfisrv2.py) | Deterministic FP32 weights for all three modes |
+| [Session validator](../../scripts/validate_gfisrv2_session.py) | Stress tests, host/device/CLI checks and 256×256 page reports |
+| [Device adapter](../../scripts/reference/native_session.py) | Resident native buffers for profiling or tile checks |
+| [Prior TRT handoff](../../../umzi-bench/docs/handoff-gfisrv2-trt-performance.md) | Earlier arithmetic and layout experiments |
 
 Local builds and reports are ignored by Git. The current Windows DLL is in
 `output/gfisrv2-session/precision-final-win/`. Results are in the sibling

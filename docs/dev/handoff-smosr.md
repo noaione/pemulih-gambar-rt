@@ -164,8 +164,8 @@ The forward packs and reflects input to NHWC, runs two shortcut convolutions
 and six three-convolution blocks, runs the end projection and tail
 convolution, then shuffles and crops. Each tile runs 22 cuDNN convolutions,
 12 bias-plus-SiLU kernels, six gated residual kernels, and one middle skip
-copy. See [session code](../native/kernels/smosr/runner.cpp) and
-[call adapter](../scripts/reference/native_session.py).
+copy. See [session code](../../native/kernels/smosr/runner.cpp) and
+[call adapter](../../scripts/reference/native_session.py).
 
 ### VRAM attribution
 
@@ -248,8 +248,8 @@ account for roughly 0.1 ms combined on this GPU.
 Cold plan setup for the captured sessions took 1.73 s in FP16 and 2.36 s
 in mixed precision. The shared planner gathers and deduplicates every
 supported candidate even though SMoSR selects the first one. An early exit
-after finding that plan is the first cold-start experiment. See [plan selection](../native/kernels/smosr/runner.cpp#L117)
-and [candidate enumeration](../native/common/cudnn_conv_plan.h#L130).
+after finding that plan is the first cold-start experiment. See [plan selection](../../native/kernels/smosr/runner.cpp#L117)
+and [candidate enumeration](../../native/common/cudnn_conv_plan.h#L130).
 
 ## Optimization runs
 

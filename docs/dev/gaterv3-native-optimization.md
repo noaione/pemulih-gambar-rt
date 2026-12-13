@@ -555,7 +555,7 @@ the RTX 3050 Laptop GPU with Torch 2.15.0+cu132. The original 18 reports matched
 the DLL, packed model and checkpoint hashes. Every timed runner used
 the same 528 tiles across three pages. The host tables use end-to-end
 inputs and outputs. The repeated device medians include the packed
-session's device-buffer copies. [Raw benchmark reports](../output/session-bench-20261121-135646/)
+session's device-buffer copies. [Raw benchmark reports](../../output/session-bench-20261121-135646/)
 
 Bold highlights the best aggregate results within native mixed,
 native full FP16, and the external FP16 baselines. Values are ranked
@@ -570,7 +570,7 @@ mean SSIMULACRA2 averages their three perceptual scores. The ten native
 quality reports and the follow-up for Torch eager, TorchInductor, and
 TensorRT-RTX used byte-identical FP32 reference PNGs. The follow-up used
 the same checkpoint and fixed batch-16 RTX graph and verified provider
-placement. [Baseline fidelity report](../output/session-bench-20261121-135646/baseline-fidelity-b16/report.json)
+placement. [Baseline fidelity report](../../output/session-bench-20261121-135646/baseline-fidelity-b16/report.json)
 
 | Runner | Aggregate PSNR (dB) | Mean SSIMULACRA2 | page-001 | page-005 | page-009 | Max page error |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -689,7 +689,7 @@ batch size and pass. The device-wide deltas include retained allocator
 and runtime memory. Torch eager shows two independent starts. TorchInductor
 and TensorRT-RTX started with empty caches for each graph or shape and
 reused them on the second pass. The RTX provider was verified for both
-fixed graphs. [Baseline VRAM and startup report](../output/session-bench-20261121-135646/baseline-memory/report.json)
+fixed graphs. [Baseline VRAM and startup report](../../output/session-bench-20261121-135646/baseline-memory/report.json)
 
 | Runner | Batch 1 warmed MiB | Batch 1 first output (ms) | Batch 16 warmed MiB | Batch 16 first output (ms) |
 | --- | ---: | ---: | ---: | ---: |
@@ -738,7 +738,7 @@ of the time difference to convolutions, including when the four fused
 gate/pool sites themselves took less time. The cache key now shares the
 standalone convolution and projection choices across the two fusion
 switches. The cuDNN fusion plan and gate/pool dispatch are still prepared
-for each session shape. [Independent-cache profile](../output/gaterv3-dynamic-fusions/paired-profiles.json)
+for each session shape. [Independent-cache profile](../../output/gaterv3-dynamic-fusions/paired-profiles.json)
 
 The native A/B test used 4×4 tile crops from `page-001.jpg` and
 `page-005.jpg`, with the corresponding Torch CUDA FP32 model as the
@@ -749,7 +749,7 @@ timed, synchronized calls. Batch-16 uses the median of seven synchronized
 calls per crop. Throughput divides total original tile pixels by the sum of
 those medians. The session used CUDA Graph replay and the timed paths
 excluded shape preparation. Both fusion configurations reused the split
-configuration's cached library algorithms. [Raw data and per-tile timings](../output/gaterv3-dynamic-fusions/paired-comparison.json)
+configuration's cached library algorithms. [Raw data and per-tile timings](../../output/gaterv3-dynamic-fusions/paired-comparison.json)
 
 Each cell lists split, gate/pool fusion, and Conv/SiLU in that order.
 FP16 Conv/SiLU timings show the split fallback.
@@ -781,7 +781,7 @@ rose from 4.77 to 5.10 MPx/s and its mean SSIMULACRA2 from 96.39 to 96.42.
   get initialized inputs. Account for fused cuDNN and gate/pool scratch in
   the retained workspace. Measure explicit workspace, device-wide startup
   VRAM, and warm VRAM separately on misses and hits.
-  [GateRV3 runner](../native/kernels/gaterv3/runner.cpp)
+  [GateRV3 runner](../../native/kernels/gaterv3/runner.cpp)
   · [GateRV2 measurements](handoff-gaterv2.md#vram-and-workspace)
 - **Warmed activations.** The digital and IDC package schedules at batch 16
   with 128×128 tiles both have a 128 MiB arena and a 128 MiB lower bound from
@@ -791,4 +791,4 @@ rose from 4.77 to 5.10 MPx/s and its mean SSIMULACRA2 from 96.39 to 96.42.
   Prototype avoiding that temporary and measure the resulting peak across
   the whole graph. Check raw PSNR and SSIMULACRA2 against eager FP32, along
   with batch-16 throughput and measured batch-1 latency in both precisions.
-  [Lifetime planner](../native/kernels/gaterv3/model_file.h)
+  [Lifetime planner](../../native/kernels/gaterv3/model_file.h)

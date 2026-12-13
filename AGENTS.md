@@ -1,6 +1,6 @@
 # Repository instructions
 
-Follow [Adding new model kernels](docs/adding-new-kernels.md) for new model
+Follow [Adding new model kernels](docs/dev/adding-new-kernels.md) for new model
 support and benchmarks. The GateRV3 settings below apply to that model.
 
 ## Environment and GateRV3 baseline
@@ -35,7 +35,7 @@ support and benchmarks. The GateRV3 settings below apply to that model.
   for this latency measurement.
 - Keep output names clear about whether a value is batch-16 throughput or
   individual batch-1 tile latency. Do not label latency as tiles per second.
-- Keep the detailed baseline instructions and measured results in `docs/`.
+- Keep the detailed baseline instructions and measured results in `docs/dev/`; `docs/` itself holds the user guides.
 
 ## Python formatting and checking
 

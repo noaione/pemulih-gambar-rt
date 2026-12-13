@@ -258,9 +258,9 @@ Unused levels are zero. Section 2 is a table of 644 entries, each a 64-bit
 byte offset and FP32 element count. Section 3 holds the FP32 parameters at
 256-byte offsets in execution order. The Q, K and V projections of each
 latent block are concatenated into one projection. Section 4 holds the
-checkpoint SHA-256. The [packer](../src/umzi_native/exporter/_gaterv2.py),
-the [package reader](../src/umzi_native/_model.py), and the
-[session](../native/kernels/gaterv2/runner.cpp) derive the same parameter
+checkpoint SHA-256. The [packer](../../src/umzi_native/exporter/_gaterv2.py),
+the [package reader](../../src/umzi_native/_model.py), and the
+[session](../../native/kernels/gaterv2/runner.cpp) derive the same parameter
 list from the architecture and reject any other count, order, or layout.
 
 The session stores NHWC FP16 feature maps. Mixed precision keeps FP32 RGB
@@ -269,7 +269,7 @@ cuBLASLt projections. FP16 uses FP16 RGB input and output and FP16
 accumulation in those paths. In both modes the Q/K/V projections output
 FP32 and the linear attention normalization, contractions and denominator
 run in FP32. This protects the flat-tile denominator. The RGB residual uses
-the original input at its I/O precision. The [private FP32 runner](../scripts/reference/gaterv2_native.py)
+the original input at its I/O precision. The [private FP32 runner](../../scripts/reference/gaterv2_native.py)
 remains available as the network parity control.
 
 The native session supports CUDA Graph and direct execution through host and
@@ -277,7 +277,7 @@ device buffers. It accepts batches and rectangular inputs when the required
 reflection padding is smaller than the corresponding input axis. The
 session uses `SessionOptions.kernel_options` for `tune_plans` and
 `workspace_mib`, and `cache_dir` to reuse selected cuBLASLt and cuDNN
-algorithms. [GateRV2 session options](quickstart.md#gaterv2-kernel-options)
+algorithms. [GateRV2 session options](../quickstart.md#gaterv2-kernel-options)
 
 | Step | Change | Observed effect on RTX 3050 Laptop |
 | --- | --- | --- |
@@ -325,7 +325,7 @@ matching plans. Separately prepared batch-1 runs were within the validator's
 3 dB consistency margin against eager FP32. The cleanup run returned free
 GPU memory to its starting value after switching shapes. The Windows build
 also passed the two GateRV3 package and session regressions, including
-deterministic re-export, CLI equality, and cache reuse. [Session validator](../scripts/validate_gaterv2_session.py)
+deterministic re-export, CLI equality, and cache reuse. [Session validator](../../scripts/validate_gaterv2_session.py)
 
 The full WSL build passed with cubins for sm_86, sm_89 and sm_120 and
 compute_86 PTX. On a shared 2×3×65×79 input, Windows and Linux output
@@ -344,7 +344,7 @@ reuse. Invalid plans are selected again. Cache read and write failures
 remain visible through `cache_status` and `cache_message`.
 On a validated cache hit, prepare allocates only the largest workspace
 requested by a selected plan. [Workspace measurements](handoff-gaterv2.md#gate-and-memory-optimization)
-[Shared cache implementation](../native/common/cuda_plan_cache.h)
+[Shared cache implementation](../../native/common/cuda_plan_cache.h)
 
 Windows measurements cover `session.prepare()` for 128×128 tiles,
 including shape allocation, plan selection or reuse, warm-up, and graph
@@ -365,11 +365,11 @@ unavailable. The 9×9 FP16 output is sensitive to independently timed
 plans on its one latent token. Graph and direct dispatch now share the
 same plan file in the stress test, and their outputs matched bitwise for
 all fourteen cases. The 9×9 shared-plan check scored 69.643 dB against
-eager FP32. [Windows validation report](../output/gaterv2-session/cache-final-verified/report.json)
+eager FP32. [Windows validation report](../../output/gaterv2-session/cache-final-verified/report.json)
 
 The rebuilt WSL library also reported a miss followed by a hit for both
 precisions on a 2×3×65×79 input. Reopened outputs were bitwise identical
-and no plans were timed on a hit. [WSL cache validation](../output/gaterv2-session/cache-final-linux-session.json)
+and no plans were timed on a hit. [WSL cache validation](../../output/gaterv2-session/cache-final-linux-session.json)
 
 Run the validator with a rebuilt library to reproduce the cache checks.
 
@@ -447,15 +447,15 @@ inside the square root. The multiscale branch adds to the output of its
 four full-resolution blocks. The outer feature residual is applied before
 the final convolution and 4× RGB shuffle.
 
-The [private runner](../scripts/reference/moesr_native.py) uses CUDA
+The [private runner](../../scripts/reference/moesr_native.py) uses CUDA
 kernels for padding, LayerNorm, the Mish gate and residual, 2× unshuffle
 and shuffle, and 4× shuffle with crop. Torch CUDA still supplies the
 checkpoint convolutions. NVRTC compiles the
-[private kernels](../native/kernels/moesr/kernels.cu) with fast math
+[private kernels](../../native/kernels/moesr/kernels.cu) with fast math
 disabled. The untouched Resselt model remains the FP32 reference.
 
 Channel-distinct layout primitives matched exactly. The
-[validator](../scripts/validate_moesr.py) compared 149 stages each for
+[validator](../../scripts/validate_moesr.py) compared 149 stages each for
 `1×3×32×48` and `2×3×33×47`. It also checked 16 finite stress inputs,
 including individual-versus-batched tiles. The `1×1`, `1×2`, and `2×1`
 shapes hit the same reflection-padding limit as eager FP32. Valid tiny
@@ -489,7 +489,7 @@ The maximum raw page error was `4.888e-6`. The compared PNGs differed
 in 304, 471, and 205 of 58,320,000 channel values per page, each by one
 8-bit code value. The report stores all 72 individual tile latencies with
 page name, tile index, and coordinates.
-[Local validation report](../output/moesr-native-validation/report.json)
+[Local validation report](../../output/moesr-native-validation/report.json)
 
 ```powershell
 $py = 'C:\Python314\python.exe'
@@ -510,8 +510,8 @@ counts, and both hidden widths. Section 3 stores parameters in execution
 order with 256-byte alignment. The dense 3×3 filters are FP16 KRSC.
 Biases, LayerNorm parameters, depthwise filters, and residual scales stay
 FP32. Section 4 stores the source checkpoint SHA-256.
-[Packer](../src/umzi_native/exporter/_moesr.py)
-· [Runner](../native/kernels/moesr/runner.cpp)
+[Packer](../../src/umzi_native/exporter/_moesr.py)
+· [Runner](../../native/kernels/moesr/runner.cpp)
 
 Both modes use FP16 NHWC features. Mixed uses FP32 RGB input and output
 and FP32 convolution accumulation. FP16 uses FP16 RGB input and output
@@ -664,8 +664,8 @@ $build = 'output/moesr-session/tuned-win'
 & $py scripts/validate_moesr_session.py --library "$build/umzi_native.dll" --cli "$build/umzi_native.exe" --pages --output output/moesr-session/validated-tuned
 ```
 
-[Timed-plan report and per-tile timings](../output/moesr-session/validated-tuned/report.json)
-· [Heuristic-build report](../output/moesr-session/validated/report.json)
+[Timed-plan report and per-tile timings](../../output/moesr-session/validated-tuned/report.json)
+· [Heuristic-build report](../../output/moesr-session/validated/report.json)
 
 ### GFISRv2 implementation plan
 
@@ -708,12 +708,12 @@ with a trace that identifies the first diverging stage.
 
 ### GFISRv2 private FP32 parity
 
-The [staged runner](../scripts/reference/gfisrv2_native.py) reconstructs
+The [staged runner](../../scripts/reference/gfisrv2_native.py) reconstructs
 the Fourier unit, the 24 gated blocks with their rotated inception
 branches, and the feature residual and 4× output. It calls
-[cuFFT directly](../scripts/reference/cufft.py) for the FP32 transforms,
+[cuFFT directly](../../scripts/reference/cufft.py) for the FP32 transforms,
 and uses Torch CUDA for convolutions and tensor operations. The
-[validator](../scripts/validate_gfisrv2.py) traces the untouched Resselt
+[validator](../../scripts/validate_gfisrv2.py) traces the untouched Resselt
 forward and compares it with the replica using both Torch FFTs and
 direct cuFFT.
 
@@ -752,7 +752,7 @@ $env:PYTHONPATH = 'src;scripts'
 & 'C:\Python314\python.exe' scripts/validate_gfisrv2.py --pages
 ```
 
-[Local validation report](../output/gfisrv2-native-validation/report.json)
+[Local validation report](../../output/gfisrv2-native-validation/report.json)
 
 ### GFISRv2 native FP32 package and session
 
@@ -780,8 +780,8 @@ Both flat-gray renders scored 100 SSIMULACRA2. Each 256×256 gray input
 produces a visibly textured 1024×1024 result in both implementations. The raw
 output range was −2.6953 to 3.4432 for 0.5 gray and −1.5791 to 2.5717 for
 128/255 gray before clipping for PNG.
-[Flat-gray PNGs](../output/gfisrv2-session/erf-off/stress-renders/)
-· [Raw arrays and inputs](../output/gfisrv2-session/erf-off/stress-raw/)
+[Flat-gray PNGs](../../output/gfisrv2-session/erf-off/stress-renders/)
+· [Raw arrays and inputs](../../output/gfisrv2-session/erf-off/stress-raw/)
 
 All three pages matched the saved eager FP32 outputs bit for bit, with zero raw
 error, infinite PSNR, and 100 SSIMULACRA2 per page. The run used 256×256 tiles
@@ -803,7 +803,7 @@ $build = 'output/gfisrv2-session/validated-win'
 & $py scripts/validate_gfisrv2_session.py --library "$build/umzi_native.dll" --cli "$build/umzi_native.exe" --pages
 ```
 
-[Native validation report](../output/gfisrv2-session/validated/report.json)
+[Native validation report](../../output/gfisrv2-session/validated/report.json)
 
 GateRV2, both GateRV3 packages, and MoESR passed the mixed and FP16 Windows
 session checks, including CLI parity and plan-cache reopen. Those processes
@@ -811,7 +811,7 @@ ran without PyTorch and loaded no cuFFT module. The GFISRv2 smoke check
 verified both erf settings with standalone CUDA libraries. Before the mixed
 path was implemented, the default mixed selector used the same path as
 explicit FP32 and matched it bit for bit on flat gray.
-[Session regression reports](../output/gfisrv2-session/regression/)
+[Session regression reports](../../output/gfisrv2-session/regression/)
 
 #### Optional CUDA erf
 
@@ -827,10 +827,10 @@ level. PSNR and SSIMULACRA2 compare with untouched PyTorch FP32.
 | 0.5 | 0.36706 → 0.36516 | 18.71% → 18.33% | 8.194 | −124.823 |
 | 128/255 | 0.36614 → 0.36515 | 18.73% → 18.50% | 8.120 | −125.217 |
 
-[Renders with the option off](../output/gfisrv2-session/erf-off/stress-renders/)
-· [Renders with the option on](../output/gfisrv2-session/erf-on/stress-renders/)
-· [Enabled raw arrays](../output/gfisrv2-session/erf-on/stress-raw/)
-· [Gray comparison archive](../output/gfisrv2-session/flat-gray-erf-comparison.zip)
+[Renders with the option off](../../output/gfisrv2-session/erf-off/stress-renders/)
+· [Renders with the option on](../../output/gfisrv2-session/erf-on/stress-renders/)
+· [Enabled raw arrays](../../output/gfisrv2-session/erf-on/stress-raw/)
+· [Gray comparison archive](../../output/gfisrv2-session/flat-gray-erf-comparison.zip)
 
 The enabled mode stayed finite on all 18 stress inputs. The graph, direct,
 host and device, and CLI checks passed. It also stayed finite on all three
@@ -853,8 +853,8 @@ $build = 'output/gfisrv2-session/erf-option-win'
 & $py scripts/validate_gfisrv2_session.py --library "$build/umzi_native.dll" --cli "$build/umzi_native.exe" --output output/gfisrv2-session/erf-on --unexact-erf --pages
 ```
 
-[Disabled report](../output/gfisrv2-session/erf-off/report.json)
-· [Enabled report and per-tile timings](../output/gfisrv2-session/erf-on/report.json)
+[Disabled report](../../output/gfisrv2-session/erf-off/report.json)
+· [Enabled report and per-tile timings](../../output/gfisrv2-session/erf-on/report.json)
 
 #### Flat-gray padding diagnostic
 
@@ -878,10 +878,10 @@ patches. Per-pixel deviation from flat gray increased, so these measurements
 describe different properties of the output. The native runtime uses the
 checkpoint's original zero padding. The replicate test covered one uniform
 tile. Effects at page seams, text edges and halftone regions are unmeasured.
-[Original FP32](../output/gfisrv2-session/diagnose-gray/eager_fp32.png)
-· [All spatial convolutions](../output/gfisrv2-session/diagnose-gray/replicate_spatial_convs.png)
-· [First convolution only](../output/gfisrv2-session/diagnose-gray/replicate_first_conv.png)
-· [Eager FP16](../output/gfisrv2-session/diagnose-gray/eager_fp16.png)
+[Original FP32](../../output/gfisrv2-session/diagnose-gray/eager_fp32.png)
+· [All spatial convolutions](../../output/gfisrv2-session/diagnose-gray/replicate_spatial_convs.png)
+· [First convolution only](../../output/gfisrv2-session/diagnose-gray/replicate_first_conv.png)
+· [Eager FP16](../../output/gfisrv2-session/diagnose-gray/eager_fp16.png)
 
 A constant-per-channel input to the first Fourier unit had zero non-DC
 coefficients at the forward FFT. The learned spectral layers populated
@@ -890,8 +890,8 @@ non-DC coefficients before the inverse FFT. In a separate test, using CUDA
 4.77e-7 and the final RGB output by 2.45 on flat gray. In block 3 the
 maximum difference grew from 4.16e-4 to 0.201 across spectral RMSNorm.
 The same first-GELU change moved the final output by at most 2.21e-5 on
-random input. [Probe source](../output/gfisrv2-session/diagnose-gray/diagnose.py)
-· [Diagnostic report](../output/gfisrv2-session/diagnose-gray/report.json)
+random input. [Probe source](../../output/gfisrv2-session/diagnose-gray/diagnose.py)
+· [Diagnostic report](../../output/gfisrv2-session/diagnose-gray/report.json)
 
 #### Native FP16 and mixed precision
 
@@ -917,7 +917,7 @@ batch-2 page tiles matched eager FP16 bit for bit before stitching. All
 three page PNGs also matched the archived eager FP16 renders pixel for
 pixel. The graph/direct, host/device, alternate stream, and CLI checks
 passed for all three precision modes.
-[Raw FP16 tile parity](../output/gfisrv2-session/precision-final-fp16/eager-fp16-page-tiles.json)
+[Raw FP16 tile parity](../../output/gfisrv2-session/precision-final-fp16/eager-fp16-page-tiles.json)
 
 Page timing used 256×256 input tiles, 32 px overlap and 24 real tiles per
 page on the RTX 3050 Laptop GPU. PSNR and SSIMULACRA2 compare with the saved
@@ -952,8 +952,8 @@ PSNR by 3.50 dB at similar throughput, while peak raw page error fell from
 0.07545 to 0.03987. Both gray renders retained a strong pattern and lacked
 the two large blobs visible in FP32 at 0.5. Flat-gray PSNR against FP32 was
 5.556 dB for FP16 and 5.913 dB for mixed.
-[FP16 gray](../output/gfisrv2-session/precision-final-fp16/stress-renders/gray-candidate.png)
-· [Mixed gray](../output/gfisrv2-session/precision-final-mixed/stress-renders/gray-candidate.png)
+[FP16 gray](../../output/gfisrv2-session/precision-final-fp16/stress-renders/gray-candidate.png)
+· [Mixed gray](../../output/gfisrv2-session/precision-final-mixed/stress-renders/gray-candidate.png)
 
 ```powershell
 $py = 'C:\Python314\python.exe'
@@ -964,9 +964,9 @@ foreach ($mode in 'fp16', 'mixed', 'fp32') {
 }
 ```
 
-[FP16 report](../output/gfisrv2-session/precision-final-fp16/report.json)
-· [Mixed report](../output/gfisrv2-session/precision-final-mixed/report.json)
-· [FP32 regression report](../output/gfisrv2-session/precision-final-fp32/report.json)
+[FP16 report](../../output/gfisrv2-session/precision-final-fp16/report.json)
+· [Mixed report](../../output/gfisrv2-session/precision-final-mixed/report.json)
+· [FP32 regression report](../../output/gfisrv2-session/precision-final-fp32/report.json)
 
 #### GFISRv2 performance target
 
@@ -989,8 +989,8 @@ transfers, inference, and CPU stitching. The four rounds reverse runner
 order on alternating rounds, with setup and one full-page warmup per
 worker excluded. Steady peak VRAM uses isolated NVML sampling. Keep the
 same timing scope, tiling, and grayscale scoring when judging the target.
-[Source matrix](../../umzi-bench/docs/gfisrv2-trt-experiments.md#four-round-matrix-results)
-· [Timing harness](../../umzi-bench/scripts/evaluate_umzi_unified_matrix.py)
+[Source matrix](../../../umzi-bench/docs/gfisrv2-trt-experiments.md#four-round-matrix-results)
+· [Timing harness](../../../umzi-bench/scripts/evaluate_umzi_unified_matrix.py)
 
 The 256×256 batch-2 MangaScale results above report synchronized model
 calls with 32 px overlap. Fresh optimization baselines at both the matched

@@ -2,7 +2,22 @@
 
 ## Unreleased
 
-Nothing yet!
+### Added
+
+- **Vulkan backend** (`SessionOptions(backend="vulkan")`) for every model family: GateRV3, GateRV2, MoESR, GFISRv2, SMoSR, FiGSR and MoSR, in `fp32`, `mixed` and `fp16`.
+  - Runs on any Vulkan 1.2+ GPU with FP16 storage (NVIDIA, AMD, Intel, and macOS through MoltenVK) using only cross-vendor extensions.
+  - Uses cooperative-matrix (tensor core) convolutions where the GPU supports them, with a portable fallback elsewhere.
+  - `run_tiled()` works on Vulkan with every tiling layout.
+  - `vulkan_devices()` lists the available adapters.
+  - The `vulkan` Cargo feature (on by default) can be turned off to build without it.
+- `backend="auto"` tries CUDA first and falls back to Vulkan when CUDA cannot open the model; on macOS it uses Vulkan directly.
+- `InferenceSession.get_backend()`, plus `backend`, `requested_backend` and `backend_fallback` in `get_session_info()` and a `repr()` for sessions, to see which backend opened and why `auto` fell back.
+- Vulkan sessions keep compiled pipelines in `cache_dir` (`vulkan_*.umpipeline`), so later sessions skip shader compilation.
+- **GateRV3** `fp32` precision on CUDA and Vulkan.
+
+### Changed
+
+- GateRV3 packages are now schema 2 and store FP32 weights. Schema 1 packages still load in every precision, but re-export the checkpoint for exact `fp32` output.
 
 ## [0.0.10] - 2026-12-10
 
@@ -10,6 +25,7 @@ Nothing yet!
 
 - RIIR, replace the host code, exporter, and some other code with Rust code.
   - The python bridge is now implemented in Rust using PyO3.
+- Lower the minimum GPU requirement to `sm_75` (Turing/RTX-20 series) for all models
 
 ### Removed
 
@@ -29,7 +45,7 @@ Nothing yet!
 - Eliminated cold and warm cuDNN tuning bottlenecks across **MoSR**, **GFISRv2**, **MoESR**, **SMoSR**, and **FiGSR** (`native/common/cuda_plan_cache.h`, `native/common/cudnn_conv_plan.h`):
   - Stored serialized cuDNN execution plan JSON in `CudaPlanCache` (`StoreJson=true`) so warm `cache_dir` hits finalize and verify the cached plan directly instead of enumerating/finalizing up to 128 heuristic candidates (`mosr` `2491.5 → 18.4 ms`, `gfisrv2` `2198.1 → 145.8 ms`, `moesr` `1614.8 → 11.8 ms`, `figsr` `2645.8 → 155.2 ms`, `smosr` `1600×2176` `34.5s → 92–107 ms` warm `plans`).
   - Stopped before `CUDNN_HEUR_MODE_FALLBACK` when heuristic A yields valid plans (plus `48→96` top-4 cap in **SMoSR**), cutting cold setup by `2.2×–8.5×` with full warm throughput intact.
-- Optimized **MoSR** (`native/kernels/mosr/`): Tensor Core fused gating (`dim=64/hidden=96` and `dim=48/hidden=72`), `16×32` planar depthwise gating with packed `half2` math (`dw_fp16=1`), and shrunken activation scratch—running `1.8×–2.6×` faster than TensorRT-RTX FP16 across `mosr`, `mosr-l`, and `mosr-t` with higher PSNR and `137–296 MiB` lower peak VRAM (`docs/handoff-mosr.md`).
+- Optimized **MoSR** (`native/kernels/mosr/`): Tensor Core fused gating (`dim=64/hidden=96` and `dim=48/hidden=72`), `16×32` planar depthwise gating with packed `half2` math (`dw_fp16=1`), and shrunken activation scratch—running `1.8×–2.6×` faster than TensorRT-RTX FP16 across `mosr`, `mosr-l`, and `mosr-t` with higher PSNR and `137–296 MiB` lower peak VRAM (`docs/dev/handoff-mosr.md`).
 - Consistent pre-allocation free-VRAM checks (`require_device_memory` / `allocate_device_checked`) across all kernel families, `PageTiler` arena allocations, and `ensure_device_scratch()` during cuDNN plan tuning, raising `AllocationError` (`MemoryError`) cleanly instead of spilling into shared system RAM.
 - NVML-aware device free-VRAM reporting (`device_vram_info` dynamically loading `nvml.dll` / `libnvidia-ml.so.1` and matching the CUDA device by UUID) so Windows WDDM cross-process VRAM usage is accounted for when available, falling back to `cuMemGetInfo` otherwise.
 

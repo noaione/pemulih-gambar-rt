@@ -22,9 +22,9 @@ tiler as the compatibility reference and validate seam quality on real pages.
   before GPU work. Obtain concrete batch shapes, dtypes and bytes from the
   existing session `describe` API and read scale and context from model metadata.
 - Build the tiling kernels once as shared runtime CUDA code through
-  [`hatch_build.py`](../hatch_build.py), using the existing cubin and PTX loader.
+  [`hatch_build.py`](../../hatch_build.py), using the existing cubin and PTX loader.
   Use `KernelSession::enqueue_device`, the implementation behind
-  [`umzi_session_enqueue`](../native/include/umzi_native.h), for model work.
+  [`umzi_session_enqueue`](../../native/include/umzi_native.h), for model work.
   Keep tiling outside the model's CUDA Graph so changing page dimensions
   does not require recapturing a fixed model tile shape.
 - Reuse one input batch and one output batch throughout the page. Prepare one
@@ -206,8 +206,8 @@ report zero external tile context.
 
 The reports contain the per-image timings, fidelity, and individual tile
 samples. Rendered pages and overlap crops are saved alongside them.
-[GateRV3 report](../output/gpu-tiling/gaterv3/report.json)
-[SMoSR report](../output/gpu-tiling/smosr/report.json)
+[GateRV3 report](../../output/gpu-tiling/gaterv3/report.json)
+[SMoSR report](../../output/gpu-tiling/smosr/report.json)
 
 ## CUDA tiler optimization
 
@@ -236,8 +236,8 @@ for SMoSR in these traces. Model kernels alone took about 570–655 ms per
 zero-overlap page, leaving comparatively little page time to recover in
 the tiler. The optimized DLL matched the original DLL bit for bit in raw
 float output and rendered bytes on all 12 page cases.
-[Paired page timings](../output/gpu-tiling/ab-tiler.json)
-[GPU profile summary](../output/gpu-tiling/ab-tiler-profile-summary.json)
+[Paired page timings](../../output/gpu-tiling/ab-tiler.json)
+[GPU profile summary](../../output/gpu-tiling/ab-tiler-profile-summary.json)
 
 ## Variable edge tiling
 
@@ -295,8 +295,8 @@ per page. The first overlapping variable page took 4.30 s with preparation.
 The next two first passes reused the edge runner and took 736 ms each. Without
 overlap every GateRV3 batch was already full.
 
-[GateRV3 variable page results](../output/gpu-tiling/variable-gaterv3.json)
-[SMoSR variable page results](../output/gpu-tiling/variable-smosr.json)
+[GateRV3 variable page results](../../output/gpu-tiling/variable-gaterv3.json)
+[SMoSR variable page results](../../output/gpu-tiling/variable-smosr.json)
 
 | Model | Overlap | Raw PSNR vs. matched Torch FP32 | Mean SSIMULACRA2 |
 | --- | ---: | ---: | ---: |
@@ -305,8 +305,8 @@ overlap every GateRV3 batch was already full.
 | SMoSR | 0 px | 61.798 dB | 88.711 |
 | SMoSR | 32 px | 61.831 dB | 88.717 |
 
-[GateRV3 variable fidelity](../output/gpu-tiling/variable-gaterv3-quality.json)
-[SMoSR variable fidelity](../output/gpu-tiling/variable-smosr-quality.json)
+[GateRV3 variable fidelity](../../output/gpu-tiling/variable-gaterv3-quality.json)
+[SMoSR variable fidelity](../../output/gpu-tiling/variable-smosr-quality.json)
 
 The independent model-only run synchronizes each device-resident call.
 GateRV3 batch-1 calls use a separate prepared session. SMoSR already runs
@@ -320,8 +320,8 @@ elapsed time.
 | SMoSR | 0 px | 1.539 s | 150.1 | 6.663 ms |
 | SMoSR | 32 px | 1.930 s | 149.3 | 6.700 ms |
 
-[GateRV3 model call timings](../output/gpu-tiling/variable-gaterv3-calls.json)
-[SMoSR model call timings](../output/gpu-tiling/variable-smosr-calls.json)
+[GateRV3 model call timings](../../output/gpu-tiling/variable-gaterv3-calls.json)
+[SMoSR model call timings](../../output/gpu-tiling/variable-smosr-calls.json)
 
 ## GateRV3 Original tile and batch sweep
 
@@ -365,9 +365,9 @@ runs per configuration. The times sum the three page medians.
 Batch 44 covers each page in four full batches. Batch 16 needs eleven full
 batches. Both tiling modes submit exactly 176 tiles at either batch size.
 
-[Screening data](../output/gpu-tiling/gaterv3-zero-overlap-sweep/screen.json)
-[Confirmation data](../output/gpu-tiling/gaterv3-zero-overlap-sweep/confirm.json)
-[Paired batch 16 and batch 44 results](../output/gpu-tiling/gaterv3-zero-overlap-sweep/paired.json)
+[Screening data](../../output/gpu-tiling/gaterv3-zero-overlap-sweep/screen.json)
+[Confirmation data](../../output/gpu-tiling/gaterv3-zero-overlap-sweep/confirm.json)
+[Paired batch 16 and batch 44 results](../../output/gpu-tiling/gaterv3-zero-overlap-sweep/paired.json)
 
 The matching Torch CUDA FP32 reference gave 71.573 dB raw PSNR at both batch
 sizes. Mean SSIMULACRA2 changed from 91.985 to 91.915 with batch 44. A separate
@@ -383,7 +383,7 @@ with the disk plan cache available and includes in-memory preparation.
 | Variable | 16 | 618 ms | 2703 MiB | 1.669 s | 316.3 |
 | Variable | 44 | 706 ms | 2958 MiB | 1.661 s | 317.9 |
 
-[Fidelity, VRAM, and individual tile timings](../output/gpu-tiling/gaterv3-zero-overlap-sweep/validation.json)
+[Fidelity, VRAM, and individual tile timings](../../output/gpu-tiling/gaterv3-zero-overlap-sweep/validation.json)
 
 ### Larger square tile compatibility before dynamic attention
 
@@ -402,7 +402,7 @@ The check counts positions per tile regardless of batch count. That blocks
 batches 4, 8, 16, and 32 for the same three shapes. No page timing was
 produced for this matrix.
 
-[Larger tile compatibility probes](../output/gpu-tiling/gaterv3-zero-overlap-sweep/large-tile-compatibility.json)
+[Larger tile compatibility probes](../../output/gpu-tiling/gaterv3-zero-overlap-sweep/large-tile-compatibility.json)
 
 ## VRAM added by GPU tiling
 
@@ -429,7 +429,7 @@ overlap buffers add about 275–288 MiB for FP32 RGB sums and per-pixel weights.
 Variable tiling retains an additional 24–66 MiB for the edge runners on the
 tested layouts. Pinned host staging uses system RAM.
 
-[VRAM samples and calculated page arenas](../output/gpu-tiling/tiler-vram-comparison.json)
+[VRAM samples and calculated page arenas](../../output/gpu-tiling/tiler-vram-comparison.json)
 
 ## Larger GateRV3 Original tiles
 
@@ -471,7 +471,7 @@ batch limits can submit smaller batches. On the test page, the 1024 grid has
 four distinct rectangular shapes, each submitted individually. The fixed
 1024 batch-4 first page took about 100 seconds including cold preparation.
 
-[Larger tile screening matrix](../output/gpu-tiling/gaterv3-large-tiles/screen.json)
+[Larger tile screening matrix](../../output/gpu-tiling/gaterv3-large-tiles/screen.json)
 
 The fastest screened profiles were run on all three pages with two warmed
 calls per page. Timings sum the per-image medians and include the page tiler,
@@ -484,7 +484,7 @@ model inference, transfers, and stitched `uint8` output.
 | 512 | 1, 1.924 s | 16, 1.666 s |
 | 1024 | 4, 2.509 s | 1, 1.708 s |
 
-[Three-page measurements and sampled VRAM](../output/gpu-tiling/gaterv3-large-tiles/confirm.json)
+[Three-page measurements and sampled VRAM](../../output/gpu-tiling/gaterv3-large-tiles/confirm.json)
 
 Raw float output at 128 pixels matched the previous DLL bit for bit on all
 three pages in both modes. The new tile sizes were compared against the
@@ -507,9 +507,9 @@ the three pages were 1.795 s at 256 and 2.385 s at 512, equivalent to 80.23
 and 15.10 useful tiles/s. The reports record the individual latencies,
 tile indices, coordinates, and per-image fidelity.
 
-[Matched FP32 fidelity and 128-pixel regression](../output/gpu-tiling/gaterv3-large-tiles/fidelity.json)
-[Mixed-precision direct check](../output/gpu-tiling/gaterv3-large-tiles/mixed-direct.json)
-[Independent batch and per-tile timings](../output/gpu-tiling/gaterv3-large-tiles/model-calls.json)
+[Matched FP32 fidelity and 128-pixel regression](../../output/gpu-tiling/gaterv3-large-tiles/fidelity.json)
+[Mixed-precision direct check](../../output/gpu-tiling/gaterv3-large-tiles/mixed-direct.json)
+[Independent batch and per-tile timings](../../output/gpu-tiling/gaterv3-large-tiles/model-calls.json)
 
 ## SMoSR zero-overlap layout comparison at a 512 px limit
 
@@ -566,7 +566,7 @@ output files at 2× dimensions. It did not measure visual fidelity.
 
 Run the local benchmark with
 `& C:/Python314/python.exe -u output/even-tiling-check/bench_smosr_512.py`.
-The [report](../output/even-tiling-check/smosr-512/report.json) records the
+The [report](../../output/even-tiling-check/smosr-512/report.json) records the
 model and image hashes, per-shape diagnostics, all timing samples, and batch-1
 tile coordinates. The nine rendered PNGs are alongside the report.
 
@@ -593,6 +593,6 @@ to 21,992 pixels across the same 54 tiles. Source throughput rose from
 
 Run the local comparison with
 `& C:/Python314/python.exe -u output/fewest-even-check/bench_smosr_512.py`.
-The [raw report](../output/fewest-even-check/smosr-512/report.json) includes
+The [raw report](../../output/fewest-even-check/smosr-512/report.json) includes
 the individual round times, model-call samples and tile coordinates. All six
 2× RGB PNGs are alongside the report.

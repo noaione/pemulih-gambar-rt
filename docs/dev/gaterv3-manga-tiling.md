@@ -75,7 +75,7 @@ before clipping and quantization. SSIMULACRA2 uses the rendered PNGs.
 | Native mixed | **85.563** | **92.362** |
 | TRT-RTX FP16 | 72.107 | 91.898 |
 
-[Timing, individual tiles and per-page fidelity](../output/manga-tiling/default/report.json)
+[Timing, individual tiles and per-page fidelity](../../output/manga-tiling/default/report.json)
 
 ## Batch 64 with no overlap
 
@@ -99,7 +99,7 @@ by 28% in this run. During the first pass, an uncached FP16 batch-48 tail
 spent 17.2 s in shape setup on the first page. Batch 16 was slightly
 faster than padded batch 64 on these pages because 176 divides evenly
 by 16.
-[Warmed batch-64 run](../output/manga-tiling/batch64-warm/report.json)
+[Warmed batch-64 run](../../output/manga-tiling/batch64-warm/report.json)
 
 ## Batch 16 with 16-pixel overlap
 
@@ -120,7 +120,7 @@ forward pass inside the native runtime and rebuilds the captured CUDA graph.
 The median FP16 shape transition spent 37.2 ms on workspace allocation and
 warmup, 3.6 ms on graph capture, 2.6 ms on plans, and 1.0 ms on shape
 allocation. Repeat padding keeps those setup stages outside page processing.
-[Overlap timing, shape switches and fidelity](../output/manga-tiling/overlap/report.json)
+[Overlap timing, shape switches and fidelity](../../output/manga-tiling/overlap/report.json)
 
 ## Host transfer and packing check
 
@@ -133,4 +133,4 @@ host arrays, and 69.23 ms with prebound CUDA input and output buffers.
 The bound output matched the host output bit for bit and the profile
 recorded only the TensorRT-RTX node provider. Packing and host transfers
 accounted for a small share of the batch execution time on this GPU.
-[Batch-16 transfer probe](../output/manga-tiling/batch16-transfer-probe.json)
+[Batch-16 transfer probe](../../output/manga-tiling/batch16-transfer-probe.json)

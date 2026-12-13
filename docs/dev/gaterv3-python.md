@@ -26,7 +26,7 @@ Both export as `gaterv3` model packages. IDC uses three encoder levels and
 Inception depthwise convolutions in its latent blocks. The package records
 its required padding alignment.
 
-The [export guide](export.md) covers every supported family, including
+The [export guide](../export.md) covers every supported family, including
 GateRV2 and MoESR. Use the `exporter` extra to turn a checkpoint into a `.ummodel`. It installs
 Resselt and its dependencies, including Torch. Export runs on the CPU and
 accepts `.safetensors`, `.pth`, `.pt`, and `.ckpt` tensor state dictionaries.
@@ -58,19 +58,19 @@ and cache recovery. A batch of seven 65×79 tiles padded to 72×80 and
 scored 71.22 dB in mixed precision and 65.86 dB in FP16. The original
 checkpoint passed the same checks with its own padding, and its export
 was byte-identical to the previous package.
-[IDC shape report](../output/gaterv3-idc-support/idc-shapes/shapes.json) ·
-[Original checkpoint regression report](../output/gaterv3-idc-support/baseline-shapes/shapes.json)
+[IDC shape report](../../output/gaterv3-idc-support/idc-shapes/shapes.json) ·
+[Original checkpoint regression report](../../output/gaterv3-idc-support/baseline-shapes/shapes.json)
 
 The installed Windows wheel improved the original single-tile 65×79
 probe from 35.44 to 71.49 dB in mixed precision and from 35.47 to 65.56 dB
 in FP16. Both models kept their own alignment when open simultaneously,
 and the installed IDC session matched the CLI bit for bit in both
 precisions.
-[Same-input comparison](../output/gaterv3-idc-support/same-input-probe.json) ·
-[Installed wheel check](../output/gaterv3-idc-support/wheel-check.json)
+[Same-input comparison](../../output/gaterv3-idc-support/same-input-probe.json) ·
+[Installed wheel check](../../output/gaterv3-idc-support/wheel-check.json)
 
 Building from source compiles the Rust extension and its CUDA kernels; see
-[Building from source](setup.md#building-from-source).
+[Building from source](../setup.md#building-from-source).
 
 ### Library loading
 
@@ -141,12 +141,12 @@ session opens the model.
 ## Run your first inference
 
 The quickstart shows how to restore a tile from an image, save it as a PNG,
-and run batches of equal-size tiles. [Inference tutorial](quickstart.md#run-your-first-inference)
+and run batches of equal-size tiles. [Inference tutorial](../quickstart.md#run-your-first-inference)
 
 ## Session options
 
 The quickstart lists the defaults, describes each GateRV3 switch, and
-shows how to read diagnostics. [Session and kernel options](quickstart.md#session-options)
+shows how to read diagnostics. [Session and kernel options](../quickstart.md#session-options)
 
 ## Historical verification
 
@@ -183,7 +183,7 @@ install any NVIDIA wheels. The session check passed there with `dll_dirs`.
 Both precisions padded the odd batch to 3×3×80×80. All runs loaded the
 library from the installed package directory. The WSL run used Python
 3.12 without PyTorch.
-[Loader check reports](../output/python-loader-check/)
+[Loader check reports](../../output/python-loader-check/)
 
 The session uses the best cubin for the device's compute capability.
 It falls back to `compute_86` PTX on GPUs with compute capability 8.6 or
@@ -199,20 +199,20 @@ PTX ISA 9.0 and passed mixed and FP16 inference through the fallback on
 the RTX 3050 Laptop. Both precisions matched the CLI bit for bit for
 128×128 input and a batch of three odd tiles, and hit the disk cache on
 reopen. The default wheel passed the same checks with its `sm_86` cubin.
-[Forced PTX report](../output/windows-ptx-fix/forced-ptx.json)
-· [Default wheel report](../output/windows-ptx-fix/default-wheel.json)
+[Forced PTX report](../../output/windows-ptx-fix/forced-ptx.json)
+· [Default wheel report](../../output/windows-ptx-fix/default-wheel.json)
 
 An alternating batch-16 smoke test on the same GPU compared cubins built
 with NVRTC 13.4 and 13.0 on a single synthetic 128×128 batch. Median CUDA
 Graph replay time was 61.32 ms and 60.98 ms in mixed precision and 58.72 ms
 and 56.23 ms in FP16, respectively.
-[Batch-16 smoke timings](../output/windows-ptx-fix/batch16-smoke.json)
+[Batch-16 smoke timings](../../output/windows-ptx-fix/batch16-smoke.json)
 
 An earlier pass of the previous Windows wrapper also checked strided input
 views, independent output arrays, concurrent calls on one session, and
 recovery after a rejected oversized allocation. The session code for those
 paths is unchanged.
-[Previous Python session check](../output/python-runtime-validation/python-session-check.json)
+[Previous Python session check](../../output/python-runtime-validation/python-session-check.json)
 
 Build and check the Linux wheel from WSL. pip downloads the CUDA build
 wheels into its isolated environment. The OpenSSL headers come from the

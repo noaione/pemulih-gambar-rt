@@ -25,7 +25,7 @@ Keep it at `1` as the layout evolves before the first public release.
 
 Both benchmark scripts use the TensorRT-RTX workspace, CUDA Graph,
 build-logging, and runtime-cache options from the sibling runtime.
-[nao-manga-rls session setup](../../nao-manga-rls/nmanga/ml/onnx_session.py)
+[nao-manga-rls session setup](../../../nao-manga-rls/nmanga/ml/onnx_session.py)
 The fixed ONNX artifacts use matching minimum, optimum and maximum
 profiles for batch 1 and batch 16 in separate sessions. Set
 `--rtx-cache-dir` to choose the TensorRT-RTX cache directory.
@@ -67,7 +67,7 @@ Graph capture, and `--device` to select a CUDA device.
 
 Build the C session example with the MSVC developer shell and place the
 DLL beside the resulting EXE or on the DLL search path.
-[C session example](../examples/run_gaterv3.c)
+[C session example](../../examples/run_gaterv3.c)
 
 ```powershell
 cl /std:c17 /O2 /MD /I native/gaterv3 examples/run_gaterv3.c output/native-refactor/gaterv3.lib /Fe:output/native-refactor/run_gaterv3.exe
@@ -85,7 +85,7 @@ structure and one inference entry point for both precisions:
 | Inspect | Report status and a readable diagnostic, including allocation size for memory failures, and expose buffer sizes and cache status for the active shape. |
 | Close | Release the session and its owned GPU resources. |
 
-Initialize `struct_size` in the [C declarations](../native/gaterv3/runner.h).
+Initialize `struct_size` in the [C declarations](../../native/gaterv3/runner.h).
 `gt_session_describe` reports the required byte lengths, and run and
 enqueue validate them before dispatch. `gt_session_info` reports active
 shape, setup times, cache state, and memory. A shape allocation failure
@@ -134,14 +134,14 @@ After preparing a shape, `gt_session_info` reports the active fusion
 and QKV counts. `GT_OPT_REPLAY_TUNED_SHAPES` counts only shapes tuned
 during that preparation, so a disk-plan hit can report zero.
 `gt_session_fusion_message` describes a convolution/SiLU fallback.
-[C API declarations](../native/gaterv3/runner.h)
+[C API declarations](../../native/gaterv3/runner.h)
 
 The combined flag check at 128×128 replay-tuned 13 projection shapes
 and fused four gate–pool sites in each precision. Mixed precision fused
 12 convolution/SiLU sites and selected FP16 accumulation for 12 QKV
 projections. Full FP16 reported a cuDNN convolution/SiLU fallback.
 The CLI and DLL produced identical outputs in both precisions.
-[Session options check](../output/native-session-options/session-options-check.json)
+[Session options check](../../output/native-session-options/session-options-check.json)
 
 ## Single model file
 
@@ -379,7 +379,7 @@ Cold peak is the highest sampled startup value above that same baseline.
 | Full FP16 | 1 | 84 | 150 | 674 / 198 |
 | Full FP16 | 16 | 204 | 268 | 5,710 / 243 |
 
-The [verified report](../output/native-refactor-validation/verified-report.json)
+The [verified report](../../output/native-refactor-validation/verified-report.json)
 links the source measurements, including all 528 per-tile timings
 per runner, per-page throughput, raw quality, shape transitions,
 deployment checks, and profiled RTX placement.

@@ -95,7 +95,7 @@ Image.fromarray(restored).save("output/restored-page.png")
 - **Native library requirements:** `"even"` and `"fewest-even"` require the ABI 3 runtime. Model runners prepare the actual rectangular shape and final batch shape, with plan reuse where the model backend supports it.
 - **Overlap memory:** With `overlap > 0` and `output_dtype=np.uint8`, the tiler keeps only a rolling strip of rows in FP32 instead of allocating a full-page FP32 accumulation buffer. Setting `output_dtype=np.float32` uses a full-page FP32 output buffer instead.
 
-See the [GPU tiling plan and measurements](gpu-tiling-plan.md) and [manga tiling benchmark](gaterv3-manga-tiling.md) for workload results.
+See the [GPU tiling plan and measurements](dev/gpu-tiling-plan.md) and [manga tiling benchmark](dev/gaterv3-manga-tiling.md) for workload results.
 
 ## 3. Session options (`SessionOptions`)
 
@@ -104,7 +104,7 @@ Pass a `umzi.SessionOptions(...)` instance to `InferenceSession` to configure pr
 | Field | Default | What it does |
 | --- | --- | --- |
 | `precision` | `"mixed"` | `"mixed"` (FP32 NumPy I/O, half-precision weights/ops where supported), `"fp16"` (FP16 NumPy I/O), or `"fp32"` (GateRV3, GFISRv2, SMoSR, and FiGSR only). |
-| `backend` | `"cuda"` | `"cuda"`, `"vulkan"` (see [GateRV3](gaterv3-vulkan.md) and [other Vulkan kernels](vulkan-first-pass.md)), or `"auto"`. `"auto"` tries CUDA when the session opens and falls back to Vulkan if CUDA cannot open the model (no NVIDIA driver, device or CUDA libraries, or an option CUDA lacks) and the model has a Vulkan kernel. On macOS it opens Vulkan directly. `session.get_backend()` returns the backend that opened; `get_session_info()` and `repr(session)` also report it (see below). `kernel_options` go to whichever backend opens, so options for the other one raise an error. |
+| `backend` | `"cuda"` | `"cuda"`, `"vulkan"` (see [Vulkan backend](vulkan.md)), or `"auto"`. `"auto"` tries CUDA when the session opens and falls back to Vulkan if CUDA cannot open the model (no NVIDIA driver, device or CUDA libraries, or an option CUDA lacks) and the model has a Vulkan kernel. On macOS it opens Vulkan directly. `session.get_backend()` returns the backend that opened; `get_session_info()` and `repr(session)` also report it (see below). `kernel_options` go to whichever backend opens, so options for the other one raise an error. |
 | `device_id` | `0` | GPU index: a CUDA device (respects `CUDA_VISIBLE_DEVICES`), or a `vulkan_devices()` index on Vulkan, including after an `"auto"` fallback. |
 | `cache_dir` | `None` | Writable directory for saving tuned GPU algorithm choices (`.umplan` files) so subsequent runs skip tuning. Used by GateRV3, GateRV2, MoESR, MoSR, GFISRv2 (`mixed`/`fp16`), SMoSR (`fuse_silu=1` or `tune_convolutions=1`), and FiGSR (`tune_convolutions=1`). CUDA Graphs are still captured per process. Vulkan sessions of every family also keep their compiled pipelines there (`vulkan_<driver cache UUID>_<shader hash>.umpipeline`), so later sessions skip SPIR-V compilation; GPU drivers keep their own shader caches as well. |
 | `enable_cuda_graph` | `True` | Captures the forward pass into a CUDA Graph and replays it to reduce CPU launch overhead. Set `False` to submit kernels directly. |
@@ -170,7 +170,7 @@ options = umzi.SessionOptions(
 )
 ```
 
-More detail: [GateRV3 refactor & tuning notes](gaterv3-native-refactor.md#session-optimization-options).
+More detail: [GateRV3 refactor & tuning notes](dev/gaterv3-native-refactor.md#session-optimization-options).
 
 ### GateRV2
 
@@ -194,7 +194,7 @@ options = umzi.SessionOptions(
 )
 ```
 
-More detail: [GateRV2 measurements](handoff-gaterv2.md).
+More detail: [GateRV2 measurements](dev/handoff-gaterv2.md).
 
 ### MoESR
 
@@ -225,7 +225,7 @@ low_vram = umzi.SessionOptions(
 )
 ```
 
-More detail: [MoESR measurements](handoff-moesr.md).
+More detail: [MoESR measurements](dev/handoff-moesr.md).
 
 ### GFISRv2
 
@@ -262,7 +262,7 @@ fp16_proj32 = umzi.SessionOptions(
 )
 ```
 
-More detail: [GFISRv2 measurements](handoff-gfisrv2.md).
+More detail: [GFISRv2 measurements](dev/handoff-gfisrv2.md).
 
 ### SMoSR
 
@@ -285,7 +285,7 @@ options = umzi.SessionOptions(
 )
 ```
 
-More detail: [SMoSR measurements](handoff-smosr.md).
+More detail: [SMoSR measurements](dev/handoff-smosr.md).
 
 ### FiGSR
 
@@ -311,7 +311,7 @@ tuned_mixed = umzi.SessionOptions(
 )
 ```
 
-More detail: [FiGSR measurements](handoff-figsr.md).
+More detail: [FiGSR measurements](dev/handoff-figsr.md).
 
 ### MoSR
 
@@ -329,7 +329,7 @@ More detail: [FiGSR measurements](handoff-figsr.md).
 
 - **Diagnostics (`get_session_info()["diagnostics"]`):** `timed_plans`, `plan_workspace_bytes`, `peak_plan_workspace_bytes`, `fp16_fallback_plans`.
 
-More detail: [MoSR measurements](handoff-mosr.md).
+More detail: [MoSR measurements](dev/handoff-mosr.md).
 
 ## 5. Inspecting models and sessions
 
@@ -362,4 +362,4 @@ print(info.family_name, info.supported, info.problems)
   - `startup_device_used_bytes`: GPU memory in use across setup stages (`context`, `tuning_workspace`, `tuned`, `captured`).
   - `diagnostics`: family-specific integer counters listed in the tables above.
 
-For the binary `.ummodel` format and C ABI specification, see the [runtime and format spec](umzi-native-runtime-plan.md).
+For the binary `.ummodel` format and C ABI specification, see the [runtime and format spec](dev/umzi-native-runtime-plan.md).

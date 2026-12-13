@@ -4,7 +4,7 @@ Checkpoints are exported through the standalone `umzi-cli` binary (`read`, `expo
 
 ## Get `umzi-cli`
 
-Download `umzi-cli-windows-x64.exe` or `umzi-cli-linux-x64` from [GitHub Releases](https://github.com/noaione/umzi-native/releases) (or [GitHub Actions](.github/workflows/build.yml)), or build it from source:
+Download `umzi-cli-windows-x64.exe` or `umzi-cli-linux-x64` from [GitHub Releases](https://github.com/noaione/umzi-native/releases) (or [GitHub Actions](../.github/workflows/build.yml)), or build it from source:
 
 ```powershell
 cargo build --release -p umzi-cli
@@ -83,4 +83,4 @@ print(info.family_name, info.supported, info.problems)
 - If the file is well-formed but unsupported by this build, `info.supported` is `False` and `info.problems` explains why (the CLI `read` command exits non-zero in both cases).
 - Shape-dependent validation still runs when `InferenceSession` opens or prepares the model.
 
-For the binary `.ummodel` layout and C ABI details, see the [runtime and format spec](umzi-native-runtime-plan.md).
+For the binary `.ummodel` layout and C ABI details, see the [runtime and format spec](dev/umzi-native-runtime-plan.md).

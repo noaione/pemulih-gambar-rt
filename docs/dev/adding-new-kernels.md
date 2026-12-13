@@ -24,7 +24,7 @@ keep the checkpoint, images, and tiling identical across backends.
 3. Reproduce the network in the native runtime and measure mixed precision and
    FP16. Document which operations and input/output tensors use each precision.
    Native FP32 is optional for reference and parity checks.
-4. Record the first working measurements in `docs/` before tuning. For each
+4. Record the first working measurements in `docs/dev/` before tuning. For each
    later optimization, use the same workload to check speed and fidelity.
    Consider a kernel option if the change introduces a precision, memory, or
    hardware tradeoff that warrants keeping both paths available.
@@ -54,6 +54,6 @@ keep the checkpoint, images, and tiling identical across backends.
 ## Keep a model handoff
 
 Put each model's workload, architecture, package layout, precision choices,
-verification commands, and results in a separate document under `docs/`.
+verification commands, and results in a separate document under `docs/dev/`.
 Update it as decisions land and record failures, remaining checks, and where
 to pick up the next optimization.

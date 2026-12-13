@@ -101,7 +101,7 @@ With cooperative matrices (the default on this GPU) the current host time is 78.
 
 ## Benchmark
 
-Protocol: `docs/gaterv3-baseline.md` settings (128×128 tiles, batch 16, all three
+Protocol: `docs/dev/gaterv3-baseline.md` settings (128×128 tiles, batch 16, all three
 `samples/input` pages) via `scripts/benchmark_vulkan.py`. The Torch CUDA FP32 model is the
 reference. PSNR is raw-float against the FP32 output with peak 1, before PNG quantization.
 SSIMULACRA2 compares the rendered PNGs with the FP32 renders. Batch-16 throughput and
