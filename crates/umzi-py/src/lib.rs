@@ -204,6 +204,22 @@ impl InferenceSession {
     }
 }
 
+const fn precision_str(precision: Precision) -> &'static str {
+    match precision {
+        Precision::Fp32 => "fp32",
+        Precision::Mixed => "mixed",
+        Precision::Fp16 => "fp16",
+    }
+}
+
+const fn backend_str(backend: Backend) -> &'static str {
+    match backend {
+        Backend::Cuda => "cuda",
+        Backend::Vulkan => "vulkan",
+        Backend::Auto => "auto",
+    }
+}
+
 fn open_ref(guard: &Option<RustSession>) -> PyResult<&RustSession> {
     guard
         .as_ref()
@@ -405,10 +421,25 @@ impl InferenceSession {
     /// The backend that runs the session: "cuda" or "vulkan", also when opened with "auto".
     fn get_backend(&self) -> PyResult<&'static str> {
         let guard = self.lock_session()?;
-        Ok(match open_ref(&guard)?.backend() {
-            Backend::Vulkan => "vulkan",
-            Backend::Cuda | Backend::Auto => "cuda",
-        })
+        Ok(backend_str(open_ref(&guard)?.backend()))
+    }
+
+    fn __repr__(&self) -> PyResult<String> {
+        let guard = self.lock_session()?;
+        let Some(sess) = guard.as_ref() else {
+            return Ok("InferenceSession(closed)".into());
+        };
+        let mut backend = format!("backend='{}'", backend_str(sess.backend()));
+        if sess.requested_backend() == Backend::Auto {
+            backend.push_str(", requested_backend='auto'");
+        }
+        Ok(format!(
+            "InferenceSession(model='{}', kernel='{}', {backend}, precision='{}', device_id={})",
+            sess.model_path().display(),
+            sess.model_info().kernel,
+            precision_str(sess.precision()),
+            sess.device_id(),
+        ))
     }
 
     fn get_session_info<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
@@ -434,6 +465,9 @@ impl InferenceSession {
         buffers.set_item("rgb_io", info.buffer_bytes[3])?;
 
         let dict = PyDict::new(py);
+        dict.set_item("backend", backend_str(sess.backend()))?;
+        dict.set_item("requested_backend", backend_str(sess.requested_backend()))?;
+        dict.set_item("backend_fallback", sess.backend_fallback())?;
         dict.set_item("stages_ms", stages)?;
         dict.set_item("cache_status", cache_status_str(info.cache_status))?;
         dict.set_item("cache_message", sess.cache_message())?;

@@ -104,9 +104,9 @@ Pass a `umzi.SessionOptions(...)` instance to `InferenceSession` to configure pr
 | Field | Default | What it does |
 | --- | --- | --- |
 | `precision` | `"mixed"` | `"mixed"` (FP32 NumPy I/O, half-precision weights/ops where supported), `"fp16"` (FP16 NumPy I/O), or `"fp32"` (GateRV3, GFISRv2, SMoSR, and FiGSR only). |
-| `backend` | `"cuda"` | `"cuda"`, `"vulkan"` (see [GateRV3](gaterv3-vulkan.md) and [other Vulkan kernels](vulkan-first-pass.md)), or `"auto"`. `"auto"` tries CUDA when the session opens and falls back to Vulkan if CUDA cannot open the model (no NVIDIA driver, device or CUDA libraries, or an option CUDA lacks) and the model has a Vulkan kernel. On macOS it opens Vulkan directly. `session.get_backend()` returns the backend that opened. `kernel_options` go to whichever backend opens, so options for the other one raise an error. |
+| `backend` | `"cuda"` | `"cuda"`, `"vulkan"` (see [GateRV3](gaterv3-vulkan.md) and [other Vulkan kernels](vulkan-first-pass.md)), or `"auto"`. `"auto"` tries CUDA when the session opens and falls back to Vulkan if CUDA cannot open the model (no NVIDIA driver, device or CUDA libraries, or an option CUDA lacks) and the model has a Vulkan kernel. On macOS it opens Vulkan directly. `session.get_backend()` returns the backend that opened; `get_session_info()` and `repr(session)` also report it (see below). `kernel_options` go to whichever backend opens, so options for the other one raise an error. |
 | `device_id` | `0` | GPU index: a CUDA device (respects `CUDA_VISIBLE_DEVICES`), or a `vulkan_devices()` index on Vulkan, including after an `"auto"` fallback. |
-| `cache_dir` | `None` | Writable directory for saving tuned GPU algorithm choices (`.umplan` files) so subsequent runs skip tuning. Used by GateRV3, GateRV2, MoESR, MoSR, GFISRv2 (`mixed`/`fp16`), SMoSR (`fuse_silu=1` or `tune_convolutions=1`), and FiGSR (`tune_convolutions=1`). CUDA Graphs are still captured per process. |
+| `cache_dir` | `None` | Writable directory for saving tuned GPU algorithm choices (`.umplan` files) so subsequent runs skip tuning. Used by GateRV3, GateRV2, MoESR, MoSR, GFISRv2 (`mixed`/`fp16`), SMoSR (`fuse_silu=1` or `tune_convolutions=1`), and FiGSR (`tune_convolutions=1`). CUDA Graphs are still captured per process. Vulkan sessions of every family also keep their compiled pipelines there (`vulkan_<driver cache UUID>_<shader hash>.umpipeline`), so later sessions skip SPIR-V compilation; GPU drivers keep their own shader caches as well. |
 | `enable_cuda_graph` | `True` | Captures the forward pass into a CUDA Graph and replays it to reduce CPU launch overhead. Set `False` to submit kernels directly. |
 | `kernel_options` | `{}` | Dictionary of `name: int` switches specific to the model family (see below). Unknown names or invalid values raise `RuntimeError`. |
 | `dll_dirs` | `()` | Directories searched in order to load CUDA dependencies (`cublasLt`, `cudnn`, and `cufft` for GFISRv2/FiGSR) before opening the session. Leave empty if PyTorch or `PATH` already loaded them. |
@@ -344,11 +344,14 @@ print(info.family_name, info.supported, info.problems)
 
 ### On an open session
 
+- **`repr(session)`:** model path, kernel, backend (with `requested_backend='auto'` when it was chosen automatically), precision and device, e.g. `InferenceSession(model='…/gaterv3.ummodel', kernel='gaterv3', backend='vulkan', requested_backend='auto', precision='mixed', device_id=0)`.
 - **Properties:** `session.kernel` (`"gaterv3"`, `"gaterv2"`, `"moesr"`, `"gfisrv2"`, `"smosr"`, `"figsr"`, or `"mosr"`), `session.scale_factor`, `session.context`, `session.library_path`, `session.closed`.
 - **Runtime diagnostics (`session.get_session_info()`):** Call after `prepare()` or `run()` to inspect:
+  - `backend`: `"cuda"` or `"vulkan"`, the backend that opened. `requested_backend` is the one asked for (`"cuda"`, `"vulkan"` or `"auto"`), and `backend_fallback` is the CUDA error that made `"auto"` fall back to Vulkan (`None` otherwise).
   - `padded_shape`: actual padded `(N, 3, H, W)` shape running on the GPU (`None` before first prepare).
   - `cache_status`:
     - `"disabled"` — `cache_dir` was not set, or the active mode/family does not use disk plan caching.
+    - On Vulkan the status describes the pipeline cache: `"rebuilt"` also means new pipelines were added to a saved file.
     - `"miss"` — no saved plan file existed; algorithms were tuned and saved.
     - `"hit"` — reused saved plans from disk (`timed_plans == 0`).
     - `"rebuilt"` — saved file was corrupt or incompatible and was re-tuned and overwritten.

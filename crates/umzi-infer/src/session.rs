@@ -89,6 +89,8 @@ pub struct InferenceSession {
     model_path: PathBuf,
     digest: Digest,
     options: SessionOptions,
+    requested_backend: Backend,
+    fallback: Option<String>,
     edge_package: Option<Arc<ModelPackage>>,
 }
 
@@ -100,11 +102,13 @@ fn open_cuda(package: &ModelPackage, options: &SessionOptions) -> Result<Box<dyn
     open_kernel(package, options)
 }
 
-/// Opens CUDA, else Vulkan, and sets `options.backend` to the one that opened.
+/// Opens CUDA, else Vulkan, and sets `options.backend` to the one that opened. On a
+/// fallback to Vulkan it also returns why CUDA did not open.
 /// macOS has no CUDA, so it opens Vulkan directly.
 fn open_auto(
     package: &ModelPackage,
     options: &mut SessionOptions,
+    fallback: &mut Option<String>,
 ) -> Result<Box<dyn KernelSession>> {
     if cfg!(target_os = "macos") {
         options.backend = Backend::Vulkan;
@@ -115,6 +119,7 @@ fn open_auto(
         Ok(kernel) => return Ok(kernel),
         Err(err) => err,
     };
+    *fallback = Some(cuda_err.to_string());
     if !vulkan_supports(package.family) {
         return Err(cuda_err);
     }
@@ -138,8 +143,10 @@ impl InferenceSession {
         let package = ModelPackage::open(&model_path)?;
         let digest = package.digest;
         let mut options = options;
+        let requested_backend = options.backend;
+        let mut fallback = None;
         let kernel = match options.backend {
-            Backend::Auto => open_auto(&package, &mut options)?,
+            Backend::Auto => open_auto(&package, &mut options, &mut fallback)?,
             Backend::Cuda => open_cuda(&package, &options)?,
             Backend::Vulkan => open_kernel(&package, &options)?,
         };
@@ -151,6 +158,8 @@ impl InferenceSession {
             model_path,
             digest,
             options,
+            requested_backend,
+            fallback,
             edge_package: None,
         })
     }
@@ -158,6 +167,28 @@ impl InferenceSession {
     /// The backend that runs the session; never [`Backend::Auto`].
     pub fn backend(&self) -> Backend {
         self.options.backend
+    }
+
+    /// The backend the session was opened with, possibly [`Backend::Auto`].
+    pub const fn requested_backend(&self) -> Backend {
+        self.requested_backend
+    }
+
+    /// Why CUDA did not open when [`Backend::Auto`] fell back to Vulkan.
+    pub fn backend_fallback(&self) -> Option<&str> {
+        self.fallback.as_deref()
+    }
+
+    pub const fn precision(&self) -> Precision {
+        self.options.precision
+    }
+
+    pub const fn device_id(&self) -> i32 {
+        self.options.device_id
+    }
+
+    pub fn model_path(&self) -> &Path {
+        &self.model_path
     }
 
     pub fn model_info(&self) -> ModelInfo {
