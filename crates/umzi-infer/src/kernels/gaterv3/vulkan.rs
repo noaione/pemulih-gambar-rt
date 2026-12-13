@@ -5,9 +5,7 @@ use std::time::Instant;
 
 use half::f16;
 use umzi_common::model::{Dtype, IoDesc, TensorDesc};
-use umzi_common::{
-    ModelInfo, ModelPackage, Precision, Shape, TileLayout, TilingConstraints, TilingOptions,
-};
+use umzi_common::{ModelInfo, ModelPackage, Precision, Shape, TilingConstraints, TilingOptions};
 use umzi_cuda::sys::cuda::CUstream;
 use umzi_vulkan::ash::vk;
 use umzi_vulkan::{Buffer, Check, Context, NVIDIA_VENDOR, VulkanError, shaders};
@@ -386,6 +384,8 @@ pub struct Gaterv3VulkanSession {
     // Field order is drop order: per-shape state and buffers before the device.
     tiler: Option<VulkanTiler>,
     prepared: Option<Prepared>,
+    /// Recorded tile shapes of the last tiled page other than `prepared`'s.
+    tile_models: Vec<Prepared>,
     weights: Buffer,
     descriptor_layout: vk::DescriptorSetLayout,
     pipeline_layout: vk::PipelineLayout,
@@ -404,6 +404,7 @@ impl Drop for Gaterv3VulkanSession {
     fn drop(&mut self) {
         self.tiler = None;
         self.prepared = None;
+        self.tile_models.clear();
         let device = self.context.device();
         unsafe {
             let _ = device.device_wait_idle();
@@ -646,6 +647,7 @@ impl Gaterv3VulkanSession {
         let mut session = Self {
             tiler: None,
             prepared: None,
+            tile_models: Vec::new(),
             weights,
             descriptor_layout,
             pipeline_layout: vk::PipelineLayout::null(),
@@ -939,15 +941,18 @@ impl Gaterv3VulkanSession {
             return Ok(());
         }
         self.prepared = None;
-        let prepared = self.record(padded).map_err(|e| match e {
-            Recorded::Vulkan(e) => vk_err(e),
-            Recorded::Infer(e) => e,
-        })?;
-        self.prepared = Some(prepared);
+        self.prepared = Some(self.record_shape(padded, self.options.profile())?);
         Ok(())
     }
 
-    fn record(&self, padded: GateShape) -> std::result::Result<Prepared, Recorded> {
+    fn record_shape(&self, padded: GateShape, profile: bool) -> Result<Prepared> {
+        self.record(padded, profile).map_err(|e| match e {
+            Recorded::Vulkan(e) => vk_err(e),
+            Recorded::Infer(e) => e,
+        })
+    }
+
+    fn record(&self, padded: GateShape, profile: bool) -> std::result::Result<Prepared, Recorded> {
         let started = Instant::now();
         let context = &self.context;
         let device = context.device();
@@ -1068,7 +1073,7 @@ impl Gaterv3VulkanSession {
         let command = context.allocate_command()?;
         plan.command = command;
         context.begin(command, vk::CommandBufferUsageFlags::empty())?;
-        if o.profile() {
+        if profile {
             let count = (self.model.ops.len() * 2 + 1) as u32;
             plan.queries = unsafe {
                 device.create_query_pool(
@@ -1817,12 +1822,12 @@ impl KernelSession for Gaterv3VulkanSession {
         self.run(Self::checked_shape(shape)?, input, output)
     }
 
-    fn run_tiled_native(&mut self, page: PageBuffers<'_>, options: TilingOptions) -> Result<()> {
-        if self.options.profile() {
-            return Err(InferError::Unimplemented(
-                "page tiling with the Vulkan profile option",
-            ));
-        }
+    fn run_tiled_native(
+        &mut self,
+        page: PageBuffers<'_>,
+        options: TilingOptions,
+        variable: bool,
+    ) -> Result<()> {
         let PageBuffers {
             height,
             width,
@@ -1836,30 +1841,57 @@ impl KernelSession for Gaterv3VulkanSession {
             input.len(),
             output.len(),
             options,
-            // The even layout plans its own tile shape; it runs when that is a single shape.
-            options.layout != TileLayout::Default,
+            variable,
         )?;
-        let shape = Self::checked_shape(page.plan.groups[0].shape)?;
-        if page.plan.groups.len() != 1 || self.model.padded(shape) != shape {
-            return Err(InferError::Unimplemented(
-                "Vulkan page tiling needs one tile shape that the model takes unpadded \
-                 (an even layout whose tile count is a multiple of the batch)",
-            ));
+        // Each group shape runs on a model recorded at its padded shape; the first
+        // group's is the session's own plan, the rest are kept for the next page.
+        let mut shapes = Vec::new();
+        for group in &page.plan.groups {
+            if !shapes.iter().any(|&(s, _)| s == group.shape) {
+                let padded = self.model.padded(Self::checked_shape(group.shape)?);
+                shapes.push((group.shape, padded));
+            }
         }
-        self.prepare(shape)?;
-        let prepared = self.prepared.as_ref().expect("prepare() records a plan");
-        let batch = ModelBatch {
-            command: prepared.core,
-            arena: prepared.arena.handle,
-            arena_bytes: prepared.arena_bytes,
-            input_offset: 0,
-            output_offset: prepared.output_offset,
-        };
+        // Profiled plans write timestamps once per submit, so tiling records its own.
+        let profile = self.options.profile();
+        if !profile {
+            self.prepare(shapes[0].1)?;
+        }
+        let base_shape = self.prepared.as_ref().filter(|_| !profile).map(|p| p.shape);
+        self.tile_models
+            .retain(|p| Some(p.shape) != base_shape && shapes.iter().any(|&(_, s)| s == p.shape));
+        for &(_, padded) in &shapes {
+            if Some(padded) != base_shape && !self.tile_models.iter().any(|p| p.shape == padded) {
+                let recorded = self.record_shape(padded, false)?;
+                self.tile_models.push(recorded);
+            }
+        }
+        let base = self.prepared.as_ref().filter(|_| !profile);
+        let models: Vec<ModelBatch> = shapes
+            .iter()
+            .map(|&(shape, padded)| {
+                let p = base
+                    .into_iter()
+                    .chain(&self.tile_models)
+                    .find(|p| p.shape == padded)
+                    .expect("recorded above");
+                ModelBatch {
+                    shape,
+                    command: p.core,
+                    arena: p.arena.handle,
+                    arena_bytes: p.arena_bytes,
+                    input_offset: 0,
+                    output_offset: p.output_offset,
+                    tile_h: padded.h,
+                    tile_w: padded.w,
+                }
+            })
+            .collect();
         let tiler = match &mut self.tiler {
             Some(tiler) => tiler,
             None => self.tiler.insert(VulkanTiler::new(&self.context)?),
         };
-        tiler.run(&self.context, &page, &batch, input, output)
+        tiler.run(&self.context, &page, &models, input, output)
     }
 
     fn enqueue_device(&mut self, _: Shape, _: u64, _: u64, _: CUstream) -> Result<()> {

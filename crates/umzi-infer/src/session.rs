@@ -159,18 +159,13 @@ impl InferenceSession {
     ) -> Result<()> {
         let needs_edge = variable || options.layout != TileLayout::Default;
         if self.options.backend == Backend::Vulkan {
-            if variable {
-                return Err(InferError::Unimplemented(
-                    "variable page layouts on the Vulkan backend",
-                ));
-            }
             let page = PageBuffers {
                 height,
                 width,
                 input,
                 output,
             };
-            return self.kernel.run_tiled_native(page, options);
+            return self.kernel.run_tiled_native(page, options, needs_edge);
         }
         if needs_edge {
             let kernel = &mut *self.kernel;

@@ -614,7 +614,7 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--gpu-tiling",
-        choices=("fixed", "even"),
+        choices=("fixed", "even", "fewest-even", "variable"),
         default="fixed",
         help="Tile layout of the native GPU page tiler; ORT and host-tiled runs are unaffected",
     )

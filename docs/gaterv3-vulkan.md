@@ -7,8 +7,8 @@ extensions. On NVIDIA the CUDA backend stays the faster choice; NVIDIA-only exte
 `VK_NV_cooperative_matrix2` are deliberately not used.
 
 Select it with `SessionOptions(backend="vulkan")` in Python (`vulkan_devices()` lists adapters)
-or `Backend::Vulkan` in Rust. Only GateRV3 is implemented on Vulkan, through `run` and the
-fixed-layout `run_tiled` (see [Page tiling](#page-tiling)); other families return
+or `Backend::Vulkan` in Rust. Only GateRV3 is implemented on Vulkan, through `run` and
+`run_tiled` with every tiling layout (see [Page tiling](#page-tiling)); other families return
 `Unimplemented`.
 
 ## Building
@@ -371,8 +371,9 @@ configuration measured 260.
 
 ### Even GPU tiling layout, overlap 0 (RTX 3050 Laptop)
 
-The Vulkan page tiler accepts `tiling="even"` when the plan has a single tile shape. A tail
-batch smaller than the batch size remains unsupported. For these 1404 × 2000 pages, even
+At the time of this run the Vulkan page tiler accepted `tiling="even"` only when the plan had
+a single tile shape; [all layouts](#all-tiling-layouts-on-the-gpu-tiler-rtx-3050-laptop) run
+now. For these 1404 × 2000 pages, even
 tiling at overlap 0 gives 11 × 16 tiles of 128 × 128 (11 full batches), the same grid as
 the fixed layout, but it replicates page edges itself. Its output equals fixed tiling of
 the edge-padded page bit for bit, on both CUDA and Vulkan.
@@ -388,6 +389,31 @@ runs; ORT and host-tiled runs are unchanged (output in `output/vulkan/compare9/`
 | Vulkan FP16 | default | GPU, even | 3.569 | 6.81 | 80.55 | 92.23 | 269 / 96 |
 | Vulkan FP16 | `fp16_accumulation=1` | host | 4.260 | 5.99 | 80.41 | 92.22 | 219 / 93 |
 | Vulkan FP16 | `fp16_accumulation=1` | GPU, even | 4.270 | 5.97 | 80.41 | 92.22 | 259 / 94 |
+
+### All tiling layouts on the GPU tiler (RTX 3050 Laptop)
+
+The Vulkan page tiler now runs every layout: fixed, even, fewest-even and variable, at any
+overlap, with tail batches and edge tile shapes. Page time of `run_tiled` on one 1404 × 2000
+sample page (Original checkpoint, FP16, tile 128, batch 16, best of 5, 8-bit output):
+
+| Backend | Options | Layout | Overlap 0 (MPx/s) | Overlap 16 (MPx/s) |
+|---|---|---|---:|---:|
+| Vulkan | default | fixed | 3.657 | 2.678 |
+| Vulkan | default | even | 3.647 | 2.738 |
+| Vulkan | default | fewest-even | 3.624 | 2.724 |
+| Vulkan | default | variable | 3.644 | 2.719 |
+| Vulkan | `fp16_accumulation=1` | fixed | 4.089 | 2.988 |
+| Vulkan | `fp16_accumulation=1` | even | 4.084 | 3.065 |
+| Vulkan | `fp16_accumulation=1` | fewest-even | 4.089 | 3.058 |
+| Vulkan | `fp16_accumulation=1` | variable | 4.078 | 3.044 |
+| CUDA | | fixed | 5.119 | 3.769 |
+| CUDA | | even | 5.154 | 3.838 |
+| CUDA | | fewest-even | 5.126 | 3.842 |
+| CUDA | | variable | 5.107 | 3.804 |
+
+The layout does not change the speed. Overlap 16 needs 234 tiles instead of 176, which
+accounts for most of its cost. These are single-page timings from a script, not the
+benchmark protocol; `scripts/benchmark_vulkan.py --gpu-tiling` takes every layout.
 
 ### Intel UHD (iGPU, IDC, first port)
 
@@ -407,24 +433,31 @@ command buffer per page:
 
 1. Upload the 8-bit page once.
 2. For each batch, extract the tiles into the model input, then run the model's dispatches.
-   They are recorded once per tile shape as a secondary command buffer. Then copy or blend
-   the model output.
+   They are recorded once per tile shape as a secondary command buffer, each with its own
+   arena and descriptor set. Then copy or blend the model output.
 3. Normalize the page (or ring strip) and download the result once.
 
 The kernels in `crates/umzi-vulkan/shaders/tiling.comp` port
 `crates/umzi-cuda/cuda/tiling/kernels.cu`. The 8-bit page and result buffers need
 `storageBuffer8BitAccess`; the device enables it when the adapter supports it.
 
-Limits:
+Every layout runs: fixed, even, fewest-even and variable. Plans with several tile shapes
+(edge tiles, tail batches) record one model per shape; models for shapes other than the
+session's own are kept for the next page with the same shapes. A tile shape the model does
+not take as is (not a multiple of its alignment, as fewest-even often plans) runs on the
+model at the aligned shape: extraction pads the tile the way `run` pads host input
+(reflect, then replicate), and copy and blend read the output with the aligned stride.
 
-- Only the fixed layout runs on Vulkan. Even, fewest-even and variable layouts need several
-  tile shapes (edge sessions) and return `Unimplemented`.
-- The tile size must be a size the model takes unpadded.
-- The profile option is not supported with `run_tiled`.
+With the profile option, `run_tiled` records its models without timestamps, since a
+profiled plan writes them once per submit; profiling still applies to `run`.
 
 Checks (IDC checkpoint, FP16):
 
 - With overlap 0, `run_tiled` output equals `run` on host-extracted tiles bit for bit.
+- Every layout at overlap 0 and 16 (centered and linear), 8-bit and FP32 output, on crops of
+  361 × 333, 300 × 256 and 37 × 53 pixels, agrees with CUDA `run_tiled` as closely as the
+  fixed layout does: 73.7–78.2 dB raw against CUDA mixed with a Vulkan FP32 session, at most
+  0.0014 apart. A wrong tile origin, feather or padding would show as a far larger error.
 - Against CUDA `run_tiled` at mixed precision, overlap 0 and 16 agree to within one 8-bit
   level (about 63 dB). Overlap 16 is no worse than overlap 0, so blending adds no error
   beyond the two backends' model differences.

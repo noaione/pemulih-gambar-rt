@@ -38,7 +38,13 @@ pub trait KernelSession: Send {
     }
     /// Tiles a whole page on the session's own device; Vulkan sessions implement it,
     /// CUDA sessions run through [`crate::tiler::run_tiled`].
-    fn run_tiled_native(&mut self, _page: PageBuffers<'_>, _options: TilingOptions) -> Result<()> {
+    /// `variable` allows several tile shapes, as for the CUDA tiler's edge sessions.
+    fn run_tiled_native(
+        &mut self,
+        _page: PageBuffers<'_>,
+        _options: TilingOptions,
+        _variable: bool,
+    ) -> Result<()> {
         Err(InferError::Unimplemented("page tiling on this backend"))
     }
 }

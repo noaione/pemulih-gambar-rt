@@ -2,7 +2,9 @@
 //! which one command buffer per page records: upload the 8-bit page, then per batch
 //! extract tiles into the model input, run the model's recorded commands, and copy
 //! or blend its output; normalize the page, then download it. One submit per page.
+//! Each tile shape of the plan runs its own recorded model with its own descriptor set.
 
+use umzi_common::Shape;
 use umzi_common::tiling::TileGroup;
 use umzi_vulkan::ash::vk;
 use umzi_vulkan::{Buffer, Check, Context, shaders};
@@ -21,18 +23,25 @@ const GRID_INTS: usize = 27;
 const _: () = assert!(size_of::<TileGrid>() == GRID_INTS * 4);
 /// Ints per dispatch record in `tiling.comp`: the grid, then the step's arguments.
 const RECORD_INTS: usize = GRID_INTS + 13;
+/// Record ints 9..13 (after the grid): the model's input and output offsets and tile size.
+const MODEL_ARGS: usize = GRID_INTS + 9;
 /// `tiling.comp` args: the 256-entry /255 table, then 8 header ints, then records.
 const HEADER_INTS: usize = 256 + 8;
 const WORKGROUP: usize = 256;
 
-/// The model's recorded batch: a secondary command buffer that reads planar FP32
-/// input at `input_offset` of `arena` and writes planar FP32 output at `output_offset`.
+/// A model's recorded batch for the plan groups of `shape`: a secondary command buffer
+/// that reads planar FP32 input at `input_offset` of `arena` and writes planar FP32
+/// output at `output_offset`. Its tiles are `tile_h` × `tile_w`, which may be larger
+/// (aligned) than the group's.
 pub(crate) struct ModelBatch {
+    pub shape: Shape,
     pub command: vk::CommandBuffer,
     pub arena: vk::Buffer,
     pub arena_bytes: u64,
     pub input_offset: u64,
     pub output_offset: u64,
+    pub tile_h: i32,
+    pub tile_w: i32,
 }
 
 enum Step {
@@ -40,18 +49,21 @@ enum Step {
         mode: usize,
         groups: [u32; 2],
         record: u32,
+        model: usize,
     },
-    Model,
+    Model(usize),
 }
 
 /// [`TileOps`] that lists the page's steps and writes their dispatch records.
-struct Steps {
+struct Steps<'m> {
     args: Vec<i32>,
     steps: Vec<Step>,
     pixels: usize,
+    models: &'m [ModelBatch],
+    model: usize,
 }
 
-impl Steps {
+impl Steps<'_> {
     fn dispatch(
         &mut self,
         mode: usize,
@@ -69,8 +81,15 @@ impl Steps {
         };
         self.args.extend_from_slice(ints);
         self.args.extend_from_slice(extra);
-        self.args
-            .resize(HEADER_INTS + (record as usize + 1) * RECORD_INTS, 0);
+        let start = HEADER_INTS + record as usize * RECORD_INTS;
+        self.args.resize(start + RECORD_INTS, 0);
+        let model = &self.models[self.model];
+        self.args[start + MODEL_ARGS..start + RECORD_INTS].copy_from_slice(&[
+            narrow(model.input_offset / 4, "Vulkan model input offset")?,
+            narrow(model.output_offset / 4, "Vulkan model output offset")?,
+            model.tile_w,
+            model.tile_h,
+        ]);
         // Grid-stride loops in the shader cover work past the guaranteed 65535 groups.
         let x = work[0].div_ceil(WORKGROUP).clamp(1, 65535) as u32;
         let y = work[1].clamp(1, 65535) as u32;
@@ -78,12 +97,13 @@ impl Steps {
             mode,
             groups: [x, y],
             record,
+            model: self.model,
         });
         Ok(())
     }
 }
 
-impl TileOps for Steps {
+impl TileOps for Steps<'_> {
     fn extract(
         &mut self,
         grid: &TileGrid,
@@ -95,18 +115,19 @@ impl TileOps for Steps {
         self.dispatch(EXTRACT, grid, &[first_column, first_row, real], work)
     }
 
-    fn begin_group(&mut self, base: bool, _: &TileGroup) -> Result<()> {
-        if base {
-            Ok(())
-        } else {
-            Err(InferError::Unimplemented(
-                "several tile shapes on the Vulkan page tiler",
-            ))
-        }
+    fn begin_group(&mut self, _: bool, group: &TileGroup) -> Result<()> {
+        self.model = self
+            .models
+            .iter()
+            .position(|m| m.shape == group.shape)
+            .ok_or_else(|| {
+                InferError::InvalidArgument("No recorded Vulkan model for a tile shape".into())
+            })?;
+        Ok(())
     }
 
     fn model(&mut self, _: &TileGroup) -> Result<()> {
-        self.steps.push(Step::Model);
+        self.steps.push(Step::Model(self.model));
         Ok(())
     }
 
@@ -152,8 +173,9 @@ pub(crate) struct VulkanTiler {
     descriptor_layout: vk::DescriptorSetLayout,
     pipeline_layout: vk::PipelineLayout,
     pipelines: [vk::Pipeline; MODES],
+    /// One set per model of the page; the pool grows with the page's tile shapes.
     descriptor_pool: vk::DescriptorPool,
-    set: vk::DescriptorSet,
+    sets: Vec<vk::DescriptorSet>,
     arena: Option<Buffer>,
     staging: Option<Buffer>,
     args: Option<Buffer>,
@@ -222,7 +244,7 @@ impl VulkanTiler {
             pipeline_layout: vk::PipelineLayout::null(),
             pipelines: [vk::Pipeline::null(); MODES],
             descriptor_pool: vk::DescriptorPool::null(),
-            set: vk::DescriptorSet::null(),
+            sets: Vec::new(),
             arena: None,
             staging: None,
             args: None,
@@ -262,44 +284,62 @@ impl VulkanTiler {
                     false,
                 )?;
             }
-            let sizes = [vk::DescriptorPoolSize::default()
-                .ty(vk::DescriptorType::STORAGE_BUFFER)
-                .descriptor_count(4)];
-            tiler.descriptor_pool = unsafe {
-                device.create_descriptor_pool(
-                    &vk::DescriptorPoolCreateInfo::default()
-                        .max_sets(1)
-                        .pool_sizes(&sizes),
-                    None,
-                )
-            }
-            .check("Create Vulkan tiling descriptor pool")?;
-            tiler.set = unsafe {
-                device.allocate_descriptor_sets(
-                    &vk::DescriptorSetAllocateInfo::default()
-                        .descriptor_pool(tiler.descriptor_pool)
-                        .set_layouts(&layouts),
-                )
-            }
-            .check("Allocate Vulkan tiling descriptor set")?[0];
             Ok(())
         };
         build(&mut tiler).map_err(vk_err)?;
+        tiler.ensure_sets(1).map_err(vk_err)?;
         Ok(tiler)
     }
 
-    /// Runs one planned page; `input` and `output` are interleaved HWC.
+    /// Makes at least `count` descriptor sets available, replacing the pool if needed.
+    fn ensure_sets(&mut self, count: usize) -> umzi_vulkan::Result<()> {
+        if self.sets.len() >= count {
+            return Ok(());
+        }
+        // Not in use: every page waits for its submit before returning.
+        unsafe {
+            self.device
+                .destroy_descriptor_pool(self.descriptor_pool, None)
+        };
+        self.descriptor_pool = vk::DescriptorPool::null();
+        self.sets.clear();
+        let sizes = [vk::DescriptorPoolSize::default()
+            .ty(vk::DescriptorType::STORAGE_BUFFER)
+            .descriptor_count(4 * count as u32)];
+        self.descriptor_pool = unsafe {
+            self.device.create_descriptor_pool(
+                &vk::DescriptorPoolCreateInfo::default()
+                    .max_sets(count as u32)
+                    .pool_sizes(&sizes),
+                None,
+            )
+        }
+        .check("Create Vulkan tiling descriptor pool")?;
+        let layouts = vec![self.descriptor_layout; count];
+        self.sets = unsafe {
+            self.device.allocate_descriptor_sets(
+                &vk::DescriptorSetAllocateInfo::default()
+                    .descriptor_pool(self.descriptor_pool)
+                    .set_layouts(&layouts),
+            )
+        }
+        .check("Allocate Vulkan tiling descriptor sets")?;
+        Ok(())
+    }
+
+    /// Runs one planned page with a model for each of its tile shapes; `input` and
+    /// `output` are interleaved HWC.
     pub fn run(
         &mut self,
         context: &Context,
         page: &PagePlan,
-        model: &ModelBatch,
+        models: &[ModelBatch],
         input: &[u8],
         output: &mut [u8],
     ) -> Result<()> {
-        if page.grid.input_half != 0 || page.grid.output_half != 0 || page.grid.even != 0 {
+        if page.grid.input_half != 0 || page.grid.output_half != 0 {
             return Err(InferError::Unimplemented(
-                "FP16 model I/O or even layouts on the Vulkan page tiler",
+                "FP16 model I/O on the Vulkan page tiler",
             ));
         }
         // Tiler arena: page bytes, sums, weights, then the result (or over the sums).
@@ -329,8 +369,8 @@ impl VulkanTiler {
             (sums_offset / 4) as i32,
             (weights_offset / 4) as i32,
             result_index as i32,
-            narrow(model.input_offset / 4, "Vulkan model input offset")?,
-            narrow(model.output_offset / 4, "Vulkan model output offset")?,
+            0,
+            0,
             0,
             0,
         ]);
@@ -338,6 +378,8 @@ impl VulkanTiler {
             args,
             steps: Vec::new(),
             pixels: page.num_pixels,
+            models,
+            model: 0,
         };
         PageWalk::new(page).run(&mut steps)?;
 
@@ -377,29 +419,37 @@ impl VulkanTiler {
         args_buffer.flush().map_err(vk_err)?;
         let args_buffer = args_buffer.handle;
 
-        let infos = [
-            [vk::DescriptorBufferInfo::default()
-                .buffer(args_buffer)
-                .range(args_bytes)],
-            [vk::DescriptorBufferInfo::default()
-                .buffer(arena)
-                .range(arena_bytes as u64)],
-            [vk::DescriptorBufferInfo::default()
-                .buffer(arena)
-                .range(arena_bytes as u64)],
-            [vk::DescriptorBufferInfo::default()
-                .buffer(model.arena)
-                .range(model.arena_bytes)],
-        ];
+        self.ensure_sets(models.len()).map_err(vk_err)?;
+        let infos: Vec<_> = models
+            .iter()
+            .map(|model| {
+                [
+                    [vk::DescriptorBufferInfo::default()
+                        .buffer(args_buffer)
+                        .range(args_bytes)],
+                    [vk::DescriptorBufferInfo::default()
+                        .buffer(arena)
+                        .range(arena_bytes as u64)],
+                    [vk::DescriptorBufferInfo::default()
+                        .buffer(arena)
+                        .range(arena_bytes as u64)],
+                    [vk::DescriptorBufferInfo::default()
+                        .buffer(model.arena)
+                        .range(model.arena_bytes)],
+                ]
+            })
+            .collect();
         let writes: Vec<_> = infos
             .iter()
-            .enumerate()
-            .map(|(i, info)| {
-                vk::WriteDescriptorSet::default()
-                    .dst_set(self.set)
-                    .dst_binding(i as u32)
-                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                    .buffer_info(info)
+            .zip(&self.sets)
+            .flat_map(|(model_infos, &set)| {
+                model_infos.iter().enumerate().map(move |(i, info)| {
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(set)
+                        .dst_binding(i as u32)
+                        .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                        .buffer_info(info)
+                })
             })
             .collect();
         unsafe { self.device.update_descriptor_sets(&writes, &[]) };
@@ -409,7 +459,7 @@ impl VulkanTiler {
             context,
             command,
             page,
-            model,
+            models,
             &steps.steps,
             [arena, staging],
             result_offset,
@@ -430,7 +480,7 @@ impl VulkanTiler {
         context: &Context,
         command: vk::CommandBuffer,
         page: &PagePlan,
-        model: &ModelBatch,
+        models: &[ModelBatch],
         steps: &[Step],
         [arena, staging]: [vk::Buffer; 2],
         result_offset: usize,
@@ -461,24 +511,27 @@ impl VulkanTiler {
             vk::AccessFlags::TRANSFER_WRITE,
             rw,
         );
-        let bind = || unsafe {
-            device.cmd_bind_descriptor_sets(
-                command,
-                vk::PipelineBindPoint::COMPUTE,
-                self.pipeline_layout,
-                0,
-                &[self.set],
-                &[],
-            );
-        };
-        bind();
+        // The set bound now, if any; executed commands leave it undefined.
+        let mut bound = None;
         for step in steps {
             match *step {
                 Step::Dispatch {
                     mode,
                     groups,
                     record,
+                    model,
                 } => unsafe {
+                    if bound != Some(model) {
+                        device.cmd_bind_descriptor_sets(
+                            command,
+                            vk::PipelineBindPoint::COMPUTE,
+                            self.pipeline_layout,
+                            0,
+                            &[self.sets[model]],
+                            &[],
+                        );
+                        bound = Some(model);
+                    }
                     device.cmd_bind_pipeline(
                         command,
                         vk::PipelineBindPoint::COMPUTE,
@@ -493,10 +546,9 @@ impl VulkanTiler {
                     );
                     device.cmd_dispatch(command, groups[0], groups[1], 1);
                 },
-                Step::Model => {
-                    unsafe { device.cmd_execute_commands(command, &[model.command]) };
-                    // Executed commands leave the bound pipeline and sets undefined.
-                    bind();
+                Step::Model(model) => {
+                    unsafe { device.cmd_execute_commands(command, &[models[model].command]) };
+                    bound = None;
                 }
             }
             context.barrier(command, compute, compute, rw, rw);
