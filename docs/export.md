@@ -4,7 +4,7 @@ Checkpoints are exported through the standalone `umzi-cli` binary (`read`, `expo
 
 ## Get `umzi-cli`
 
-Download `umzi-cli-windows-x64.exe` or `umzi-cli-linux-x64` from [GitHub Releases](https://github.com/noaione/umzi-native/releases) (or [GitHub Actions](../.github/workflows/build.yml)), or build it from source:
+Download `umzi-cli-windows-x64.exe`, `umzi-cli-linux-x64`, or `umzi-cli-macos-arm64` from [GitHub Releases](https://github.com/noaione/umzi-native/releases) (or [GitHub Actions](../.github/workflows/build.yml)), or build it from source:
 
 ```powershell
 cargo build --release -p umzi-cli
