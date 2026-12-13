@@ -443,3 +443,132 @@ On `900x1350` at `tile=512, overlap=64`, all three layouts produce 6 tiles per p
 | `fewest-even` (`493x482`) | `final-mixed` | 6.133 s (2043.7 ms) | 6.203 s (2074.4 ms) | 340.73 ms | 339.44 ms | 67.125 dB | 0.04009 | 86.683 (85.785) | +214.0 MiB |
 
 Key finding for tiling choice on GFISRv2 (`900x1350`, `tile=512`, `overlap=64`): **`even` (`496x496`) is faster and higher PSNR than both `fixed` (`512x512`) and `fewest-even` (`493x482`)**, because all three use 6 tiles/page while `fewest-even`'s `493x482` (`482 = 2 * 241`, `493 = 17 * 29`) pushes cuFFT onto Bluestein FFTs (`~+30 ms/tile` slower than `496 = 16 * 31` mixed-radix FFTs). Using `final-fp16-proj32` (`fp32_project_accum=1`) with `even` tiling hits `60.025 dB` PSNR (exceeding `eager-fp16`'s `59.671 dB`) at `224.52 ms` per batch-1 tile (`3.27x` faster than `eager-fp16`).
+
+---
+
+## NHWC Vulkan Porting Handoff (`NhwcSession` + Precompiled SPIR-V)
+
+Pickup at `deaad64` (`vulkanic-rust`). Families `SMoSR` (`a120b69`), `GateRV2` (`56a6739`), `FiGSR` (`c7f1d4e`), `MoESR` (`c3df3df`), and `MoSR` (`be438c5`) are already ported to `NhwcSession` (`crates/umzi-infer/src/kernels/vulkan/nhwc.rs`). **GFISRv2 is the last remaining family on the legacy scalar NCHW Vulkan path** (`crates/umzi-infer/src/kernels/gfisrv2/vulkan.rs` via `crates/umzi-infer/src/kernels/vulkan/legacy.rs`).
+
+### 1. Precompiled SPIR-V Workflow (`scripts/compile_shaders.py`)
+
+Commit `deaad64` removed `crates/umzi-vulkan/build.rs`. `crates/umzi-vulkan/src/lib.rs` now embeds precompiled SPIR-V via `include!("../spv/shaders.rs")`.
+
+1. Write GLSL compute shaders under `crates/umzi-vulkan/shaders/gfisrv2/` (e.g., `common.glsl`, `ops.comp`, `norm.comp`, `spatial_conv.comp`, `fft_stockham.comp`, `fft_rows.comp`, `fft_cols.comp`, `spectral.comp`).
+2. Register every variant in `VARIANTS` inside `scripts/compile_shaders.py`:
+   - Format: `"GFISRV2_NAME": ("gfisrv2/<file>", V12, "<DEFINES>")` (maps to `crates/umzi-vulkan/spv/gfisrv2/<name>.spv` and `umzi_vulkan::shaders::GFISRV2_NAME`).
+   - Add both FP32 and `HALF_STORAGE` variants (e.g., `GFISRV2_OPS` / `GFISRV2_OPS_HALF`).
+3. Compile and validate (requires `glslc` and `spirv-val` from `$VULKAN_SDK` or `PATH`):
+   ```powershell
+   C:\Python314\python.exe scripts/compile_shaders.py
+   ```
+4. Verify committed SPIR-V matches shader sources (no SDK required):
+   ```powershell
+   C:\Python314\python.exe scripts/compile_shaders.py --check
+   ```
+5. Check both the updated `.comp`/`.glsl` sources, `scripts/compile_shaders.py`, `crates/umzi-vulkan/spv/shaders.rs`, and `crates/umzi-vulkan/spv/gfisrv2/*.spv` into Git.
+
+### 2. Environment, GPU Rules, and Export
+
+- **Python**: Always use `C:\Python314\python.exe`.
+- **Never run on Intel UHD (`device_id=1`)**: Always target RTX 3050 (`device_id=0`, `--vulkan-device 0`, and `--webgpu-backend Vulkan --webgpu-vendor-id 0x10DE` if running WebGPU).
+- **Windows sandbox env vars** for Cargo tests (`umzi-common` temp tests) and `vulkan`:
+  ```powershell
+  $env:VK_LOADER_LAYERS_DISABLE = '~implicit~'
+  $env:TEMP = "$PWD\target\tmp"
+  $env:TMP = "$PWD\target\tmp"
+  New-Item -ItemType Directory -Force -Path "$PWD\target\tmp" | Out-Null
+  ```
+- **Build & sync Python extension**:
+  ```powershell
+  & C:\Python314\Scripts\maturin.exe build --release --manifest-path crates/umzi-py/Cargo.toml --interpreter C:\Python314\python.exe -o target/wheels
+  $whl = (Get-ChildItem target/wheels/umzi_native-*.whl | Sort-Object LastWriteTime -Descending | Select-Object -First 1).FullName
+  C:\Python314\python.exe -m pip install --force-reinstall --no-deps $whl
+  Copy-Item -Force "C:\Python314\Lib\site-packages\umzi_native\_native.pyd" "I:\Work\GitHub\umzi-native\src\umzi_native\_native.pyd"
+  ```
+- **Export model package** (`models/4x_wtp_MangaScale_GfisrV2.pth`):
+  ```powershell
+  .\target\release\umzi-cli.exe export --kernel gfisrv2 -o target/gfisrv2.ummodel models/4x_wtp_MangaScale_GfisrV2.pth
+  ```
+
+### 3. Architecture & Porting Guide (`GFISRv2` vs `FiGSR`)
+
+Reference implementation patterns: `crates/umzi-infer/src/kernels/figsr/vulkan.rs` (FFT/Stockham, spectral norms, `rgb[]` FP32 staging) and `crates/umzi-infer/src/kernels/moesr/vulkan.rs` (`dispatch_pair` residual + norm fusion).
+
+#### Model constants & weight layout (`crates/umzi-infer/src/kernels/gfisrv2/{mod.rs,network.rs,weights.rs,vulkan.rs}`)
+- Config header (`CONFIGURATION`): `[3, 3, 4, 48, 24, 128, 30]` (`scale=4`, `CHANNELS=48`, `BLOCKS=24`, `HIDDEN=128`, `FOURIER=30`, `BAND=6`, `FREQ_LANES=64`).
+- `Network::host()` (`package.section(3)`) stores **FP32 `OIHW`** weights (`conv`), FP32 `RMSNorm` (`scale[c]`, `offset[c]`), depthwise `bands` (`[BAND, taps]` = `[6, 9]` / `[6, 11]` / `[6, 11]`), `fft.position` (`[60, 9]` depthwise), and `gamma[48]`.
+- Validate `package.family == ModelFamily::GFISRv2`, `package.schema == 1`, `CONFIGURATION`, `section(2).is_empty()`, `section(3).len() == net.bytes`, and `section(4).len() == 32`.
+- Keep `TilingConstraints { alignment: 1, minimum: 1, internal_border: 0, fixed_spatial_through: 0 }` and shape checks from `gfisrv2/memory.rs::checked_shape`.
+
+#### Graph & kernel design checklist
+
+1. **Input stem & Block-0 norm (`OP_INPUT_CONV_NORM` / `dispatch_pair`)**:
+   - `first`: `3 -> 48` (`3×3`, **zero-padded** — verify against legacy `OP_CONV` in `baseline.glsl`, unlike MoESR's reflection pad!).
+   - Output `init` (`[N, H, W, 48]`, kept alive until the final tail skip `add(tail_project, init)`) AND block 0 `RMSNorm` (`norm0`) in one pass.
+   - Note on `RMSNorm`: legacy `baseline.glsl` computes `den = sqrt(sum(u^2)) * rsqrt(float(C)) + 1e-6` (`fma(v / den, scale, offset)`). Match that exact denominator for all `C ∈ {48, 60, 30}`!
+
+2. **Canonical channel reordering (`block_canon` from `gfisrv2/weights.rs:7-29`)**:
+   - In the checkpoint, the 48 branch channels rotate across slots by `(slot + block_idx) % 4`: `kind=0` (Fourier `30`), `kind=1` (`3×3` DW `6`), `kind=2` (`1×11` DW `6`), `kind=3` (`11×1` DW `6`).
+   - Permute `b.expand` output channels (`208..256`) and `b.project` input columns (`80..128`) during `pack_weights` into canonical order so every block executes identical offsets:
+     - `exp[0..160)`: plain gate pairs (`80` channels = `HIDDEN - CHANNELS`, `% 16 == 0`; interleave `(gate[4], val[4])` or read `exp[0..80)` and `exp[128..208)`).
+     - `exp[208..238)`: `30` Fourier channels.
+     - `exp[238..244)`: `6` ch `3×3` DW (`bands[0]`).
+     - `exp[244..250)`: `6` ch `1×11` DW (`bands[1]`).
+     - `exp[250..256)`: `6` ch `11×1` DW (`bands[2]`).
+   - **Coopmat alignment**: `CHANNELS = 48`, `HIDDEN = 128`, `2*HIDDEN = 256`, `2*CHANNELS = 96`, `last = 48` (`3*4*4`) are ALL multiples of `16` and `4` (`Halo16_48` / `Halo16_64` work with zero channel padding on all dense `3×3` convolutions!).
+
+3. **Spectral branch (`FOURIER = 30`, critical difference vs `FiGSR`)**:
+   - **Why `FiGSR`'s `fft_stockham.comp` cannot be used unchanged**: `FiGSR` had `FOURIER = 8` (`4` complex pairs = `2` `vec4` slots/px -> `264 * 2 = 528` fits in `s_fft[2][528]`). `GFISRv2` has **`FOURIER = 30`** (`15` complex pairs = `8` `vec4` slots/px). Staging all `30` channels at once for `W=256` would need `256 * 8 = 2,048` `vec4`s (`65.5 KB` ping-pong > `48 KB` SMEM).
+   - **Recommended fix**: Shard `fft_stockham.comp` over **channel slices** (`4` or `8` real channels = `1` or `2` `vec4` complex slots per workgroup; e.g., `cols = 2` -> `ceil_div(30, 8) = 4` slices for R2C/C2R rows, `ceil_div(30, 4) = 8` slices for C2C cols, covering `N <= 264` in `16.9 KB` SMEM, or `cols = 1` covering `N <= 528`!). Factorize `W` and `H` cleanly via `factor_stockham` and keep chunked direct DFT (`fft_rows.comp` / `fft_cols.comp`) for unfactored/edge dimensions (`rect-65x79`, odd page edges).
+   - **Spectral ops (FP32 `rgb[]` staging via `fp32_out = true`)**:
+     - `fft.pre`: `RMSNorm` with **`C = 60`** (`rsqrt(60.0)`, not padded `64`!).
+     - `fft.position` + residual + `fft.project` + `SpectralGelu`:
+       - `fft.position` is a **`60`-ch `3×3` depthwise conv** + residual add (`z + freq`), followed by `fft.project` (`60 -> 60` `1×1` dense conv) and `SpectralGelu`.
+       - Note on `fft.project`: `nhwc::Graph::conv` expects NHWC tensors (`data[]`/`quartets[]`), not `rgb[]`. Either pad `60 -> 64` (`FREQ_LANES = 64`) in a `spectral_dw_to_nhwc` op and run `Conv(64 -> 64, 1x1)` (just verify zeroed tail channels `[60..64)`), OR evaluate the `60 -> 60` `1×1` + `SpectralGelu` directly on `rgb[]` in a tiled SMEM/register spectral kernel (`3,600` floats weight fits cleanly in SMEM; test both speed and PSNR against FP32).
+     - `irfft2`: zero DC/Nyquist imaginary parts in Hermitian unpacking (see `figsr/fft_stockham.comp`), inverse scaling by `1 / sqrt(H * W)` (`rfft2` ortho normalization = `1 / (H * W)` across forward+inverse), then `fft.post` **`RMSNorm` with `C = 30`**.
+
+4. **Depthwise spatial branches (`bands[0..2]`, `18` channels total)**:
+   - Unlike `FiGSR` (dense `4 -> 4` convs), GFISRv2's `bands[0]` (`3×3`), `bands[1]` (`1×11`), and `bands[2]` (`11×1`) are **depthwise `6`-channel convs**.
+   - Option: Keep `exp` readable directly or copy `[238..256)` (`18` ch, padded to `24` or packed as three `8`-ch slices) into a tight buffer, run one specialized SMEM-tiled depthwise shader (all `3` kernel shapes or `3` kinds, `16×16` or `32×16` tile) outputting `[N, H, W, 24]` (first `18` valid) or feeding directly into `SiluGate`. Keep branch DW math in FP32 (`load4` -> `fma`) or test `f16vec4` impact on PSNR.
+
+5. **Gate, projection, residual + norm (`SiluGate`, `project`, `ScaledResidual`)**:
+   - `SiluGate`: `gate[0..80) = silu(exp[0..80)) * exp[128..208)`, `gate[80..110) = silu(exp[80..110)) * fft_post[0..30)`, `gate[110..128) = silu(exp[110..128)) * dw_branches[0..18)`. All `128` output channels (`HIDDEN`) align cleanly for `project` (`128 -> 48`, `3×3`).
+   - `z = Conv(gate, 48, 3x3)`: Note `project` is followed by **`silu(z)`**, then **`ScaledResidual` (`state + z * gamma`)**, then next block's `RMSNorm`!
+   - Either reuse `nhwc::Graph::conv_silu` (`silu_kind` on `Graph::new(n, Some(OP_SILU), STAGE_CONV)` if `OP_SILU` is placed in `ops.comp`, saving a separate `silu` pass!) OR compute `silu(z)` inside `norm.comp`'s `NORM_SCALED_RESIDUAL_PAIR` (`dispatch_pair`) alongside `state + silu(z) * gamma` and next block `RMSNorm` (**saves both activation traffic and fusion changes to `nhwc.rs`**!).
+
+6. **Tail & Shuffle (`tail_expand`, `tail_project + init`, `last`, `PixelShuffle`)**:
+   - `tail_expand` (`48 -> 96`, `3×3`) -> `OP_SILU` -> `tail_project` (`96 -> 48`, `3×3`) -> `OP_ADD` (`tail_project + init`) -> `last` (`48 -> 48`, `3×3`) -> `OP_SHUFFLE_RGB` (`[N, H, W, 48]` -> planar FP32 `rgb[N, 3, 4*H, 4*W]`).
+   - Route `ModelFamily::GFISRv2 => gfisrv2::vulkan::open(package, options)` in `crates/umzi-infer/src/kernels/mod.rs` and remove `GFISRv2` from `crates/umzi-infer/src/kernels/vulkan/legacy.rs` (cleanup `legacy.rs` only after verifying nothing else uses it).
+
+### 4. Verification & Benchmark Commands
+
+1. **Shader + Rust checks**:
+   ```powershell
+   C:\Python314\python.exe scripts/compile_shaders.py --check
+   cargo fmt --check
+   cargo clippy --workspace --all-targets -- -D warnings
+   cargo test --workspace
+   ```
+2. **`run` vs `run_tiled` parity** (`tile_size=256, batch_size=2, overlap=32`, plus odd shape like `65x79`) across `vulkan-fp32`, `vulkan-mixed`, `vulkan-fp16`, and `vulkan-fp16` (`fp16_accumulation=1`).
+3. **Stage profiling (`tile=256, batch=2`)**:
+   ```powershell
+   $env:PYTHONPATH = 'src;scripts'; $env:VK_LOADER_LAYERS_DISABLE = '~implicit~'
+   C:\Python314\python.exe scripts/profile_vulkan.py --model target/gfisrv2.ummodel --image samples/mscale/lb-page-003.png --device 0 --precision fp16 --tile 256 --batch 2
+   ```
+4. **Full baseline & comparison matrix (`samples/mscale`, `tile=256`, `batch=2`, `overlap=32`)**:
+   ```powershell
+   $env:PYTHONPATH = 'src;scripts'; $env:VK_LOADER_LAYERS_DISABLE = '~implicit~'
+   foreach ($b in 'fp32','native-fp16','native-mixed','inductor','vulkan-fp16','vulkan-mixed','vulkan-fp32') {
+       if ($b -like 'vulkan*') {
+           C:\Python314\python.exe scripts/benchmark_architectures.py gfisrv2 $b --native-model target/gfisrv2.ummodel --vulkan-device 0
+       } elseif ($b -like 'native*') {
+           C:\Python314\python.exe scripts/benchmark_architectures.py gfisrv2 $b --native-model target/gfisrv2.ummodel
+       } else {
+           C:\Python314\python.exe scripts/benchmark_architectures.py gfisrv2 $b
+       }
+   }
+   C:\Python314\python.exe scripts/benchmark_architectures.py gfisrv2 vulkan-fp16 --native-model target/gfisrv2.ummodel --vulkan-device 0 --vulkan-option fp16_accumulation=1 --tag acc16
+   C:\Python314\python.exe scripts/benchmark_architectures.py gfisrv2 webgpu-fp16 --webgpu-backend Vulkan --webgpu-vendor-id 0x10DE
+   ```
+   (For `inductor` on Windows if C++ compile needs OpenMP headers, invoke from VS `vcvars64.bat`; clean up large `output/architecture-baselines/gfisrv2/batch-2/fp32/*.npy` only after comparisons finish.)
