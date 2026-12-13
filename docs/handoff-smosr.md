@@ -1226,3 +1226,36 @@ follow-up tuning, and variable-tiling output directories. This included
 generated packages, DLLs, per-image and per-tile JSON, profiles, images,
 NumPy references, and plan caches. The checkpoint and input samples are
 available for a fresh run.
+
+## Vulkan NHWC backend
+
+SMoSR now runs on the shared NHWC Vulkan runtime
+(`crates/umzi-infer/src/kernels/vulkan/nhwc.rs`,
+`crates/umzi-infer/src/kernels/smosr/vulkan.rs`,
+`crates/umzi-vulkan/shaders/common/`, `crates/umzi-vulkan/shaders/smosr/ops.comp`)
+supporting `fp16`, `mixed`, and `fp32` precisions, `run` and `run_tiled`,
+GPU timestamp profiling (`profile=1`), and cross-vendor `VK_KHR_cooperative_matrix`
+with portable `conv_gemm` fallback (`cooperative_matrix=0`) and opt-in
+`fp16_accumulation=1`.
+
+Measured on NVIDIA GeForce RTX 3050 Laptop GPU (driver 610.62, Vulkan SDK
+1.4.363.1, Python 3.14, Torch 2.15.0+cu132, ORT 1.31.1 with
+`onnxruntime-ep-webgpu` over Dawn Vulkan) on `samples/2x-test` (256×256 tiles,
+batch 1, overlap 0, 242 tiles total) via `scripts/benchmark_architectures.py`:
+
+| Backend | Total s | ms/tile | MPx/s | Pooled PSNR (dB) | Mean SSIMULACRA2 | Peak VRAM (MiB) | Peak above bg (MiB) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Torch CUDA FP32 (ref) | 6.894 | 28.49 | 1.990 | — | — | 1499.8 | 150.0 |
+| TorchInductor FP16 | 2.960 | 12.23 | 4.636 | 70.41 | 88.969 | 1431.2 | 144.8 |
+| CUDA Native FP16 | 1.988 | 8.21 | 6.903 | 61.85 | 88.723 | 1391.7 | 42.0 |
+| ORT WebGPU FP16 (Dawn Vulkan) | 12.590 | 52.02 | 1.090 | 69.00 | 88.974 | 1475.2 | 192.0 |
+| Vulkan FP16 (default, FP32 accum) | 2.368 | 9.79 | 5.795 | 72.27 | 89.009 | 1412.4 | 57.6 |
+| Vulkan FP16 (`fp16_accumulation=1`) | 1.929 | 7.97 | 7.114 | 59.91 | 88.505 | 1407.2 | 47.3 |
+| Vulkan FP16 (`cooperative_matrix=0`) | 5.918 | 24.45 | 2.319 | 69.78 | 89.000 | 1335.2 | 52.0 |
+| Vulkan Mixed (FP16 storage, FP32 math) | 7.297 | 30.15 | 1.881 | 72.91 | 89.064 | 1421.7 | 51.3 |
+| Vulkan FP32 | 29.889 | 123.51 | 0.459 | 130.57 | 90.169 | 1375.4 | 92.2 |
+
+Portable GEMM fallback (`conv_gemm`) was also verified on Intel(R) UHD Graphics
+(`device_id=1`, `FP16`, finite output, max diff 0.0059 vs NVIDIA Vulkan FP16 on
+a 64×64 crop) and `run_tiled` matched `run` bit-for-bit (`max diff: 0.0`) on a
+256×256 crop.

@@ -1548,3 +1548,65 @@ impl KernelSession for NhwcSession {
         out
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn options_validate_public_and_opt_in() {
+        let mut config = SessionOptions::default();
+        let defaults = Options::read(&config).unwrap();
+        assert!(!defaults.reference());
+        assert!(!defaults.fp16_accumulation());
+        assert!(defaults.cooperative_matrix());
+        assert!(defaults.coopmat_halo());
+
+        config.kernel_options.insert("fp16_accumulation".into(), 1);
+        assert!(Options::read(&config).unwrap().fp16_accumulation());
+
+        config.kernel_options.clear();
+        config.kernel_options.insert("gemm_convolution".into(), 0);
+        assert!(Options::read(&config).is_err());
+    }
+
+    #[test]
+    fn gemm_dispatch_selects_widest_aligned_tile() {
+        assert_eq!(gemm_dispatch(128, 96, false), (Pipe::Gemm32, 3));
+        assert_eq!(gemm_dispatch(64, 48, true), (Pipe::Gemm16Silu, 3));
+        assert_eq!(gemm_dispatch(256, 16, false), (Pipe::Gemm16, 1));
+        assert_eq!(gemm_dispatch(512, 8, false), (Pipe::Gemm8, 1));
+    }
+
+    #[test]
+    fn graph_fuses_conv_silu_and_reuses_dead_arena_ranges() {
+        let mut g = Graph::new(1, Some(2), 1);
+        let inp = Tensor {
+            id: 0,
+            c: 3,
+            h: 4,
+            w: 4,
+        };
+        let a = g.conv(inp, 16, 3, 0, Some(64), 0);
+        let b = g.silu(a);
+        let c = g.conv(b, 16, 3, 128, Some(192), 0);
+        let out = g.custom(5, &[c], 3, 8, 8, WorkSize::PlanarRgbElements, 2, |_| {});
+        let compiled = g.finish(inp, out, 2, true, true).unwrap();
+        // Fused Conv+Silu removes one step: 3 steps remain instead of 4.
+        assert_eq!(compiled.steps.len(), 3);
+        assert!(matches!(
+            compiled.steps[0].kind,
+            StepKind::Conv { silu: true }
+        ));
+        assert_ne!(
+            compiled.steps[0].push.output_offset,
+            compiled.steps[1].push.output_offset
+        );
+        // Planar output is placed after the NHWC arena, 16-byte aligned.
+        assert_eq!(compiled.output_offset % 16, 0);
+        assert_eq!(
+            compiled.steps[2].push.output_offset,
+            (compiled.output_offset / 4) as i32
+        );
+    }
+}
