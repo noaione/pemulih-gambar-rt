@@ -88,6 +88,8 @@ struct Step {
     inputs: Vec<Tensor>,
     out: Tensor,
     extra_out: Option<Tensor>,
+    /// `out` is an existing tensor updated in place (no new allocation).
+    in_place: bool,
     push: Push,
     stage: usize,
 }
@@ -98,11 +100,17 @@ pub(in crate::kernels) struct Graph {
     silu_stage: usize,
     steps: Vec<Step>,
     next_id: usize,
+    cooperative_matrix: bool,
 }
 
 impl Graph {
     pub fn batch(&self) -> i32 {
         self.n
+    }
+
+    /// Whether `coopmat` extra pipelines exist (FP16 halo cooperative-matrix convolutions).
+    pub fn cooperative_matrix(&self) -> bool {
+        self.cooperative_matrix
     }
 
     pub fn new(n: i32, silu_kind: Option<i32>, silu_stage: usize) -> Self {
@@ -112,7 +120,42 @@ impl Graph {
             silu_stage,
             steps: Vec::new(),
             next_id: 1,
+            cooperative_matrix: false,
         }
+    }
+
+    /// Dispatches a custom shader that updates `target` in place; returns `target`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dispatch_in_place(
+        &mut self,
+        pipe: Option<usize>,
+        kind: i32,
+        inputs: &[Tensor],
+        target: Tensor,
+        work: WorkSize,
+        stage: usize,
+        configure: impl FnOnce(&mut Push),
+    ) -> Tensor {
+        let out = self.dispatch(
+            pipe,
+            kind,
+            inputs,
+            target.c,
+            target.h,
+            target.w,
+            target.fp32,
+            work,
+            stage,
+            configure,
+        );
+        self.next_id -= 1;
+        let step = self.steps.last_mut().expect("dispatch pushed a step");
+        step.out = Tensor {
+            id: target.id,
+            ..out
+        };
+        step.in_place = true;
+        target
     }
 
     pub fn conv(
@@ -188,6 +231,7 @@ impl Graph {
             inputs: vec![x],
             out,
             extra_out: None,
+            in_place: false,
             push,
             stage,
         });
@@ -251,6 +295,7 @@ impl Graph {
             inputs: inputs.to_vec(),
             out,
             extra_out: None,
+            in_place: false,
             push,
             stage,
         });
@@ -304,6 +349,7 @@ impl Graph {
             inputs: inputs.to_vec(),
             out,
             extra_out: Some(extra_out),
+            in_place: false,
             push,
             stage,
         });
@@ -400,7 +446,8 @@ impl Graph {
         let n = self.n as usize;
         for (i, step) in self.steps.iter().enumerate() {
             live.retain(|&(id, _, _)| last[id] > i);
-            for tensor in [Some(step.out), step.extra_out].into_iter().flatten() {
+            let out = (!step.in_place).then_some(step.out);
+            for tensor in [out, step.extra_out].into_iter().flatten() {
                 if tensor.id == output.id {
                     continue;
                 }
@@ -514,7 +561,10 @@ pub(in crate::kernels) struct ExtraPipeline {
     pub fp32: &'static [u8],
     pub mixed: &'static [u8],
     pub fp16: &'static [u8],
-    pub subgroup32: bool,
+    /// `Some(fp16-accumulation code)` marks a cooperative-matrix shader (32-wide subgroups)
+    /// whose `fp16` code accumulates in FP32. Built only for FP16 halo cooperative-matrix
+    /// sessions; check [`Graph::cooperative_matrix`] before dispatching it.
+    pub coopmat: Option<&'static [u8]>,
 }
 
 pub(in crate::kernels) struct NhwcModel {
@@ -1329,19 +1379,22 @@ impl NhwcSession {
 
         self.extra_pipelines.clear();
         for extra in &self.model.extra_pipelines {
-            let code = if o.fp16_math() {
-                extra.fp16
-            } else if o.fp16_storage() {
-                extra.mixed
-            } else {
-                extra.fp32
+            let code = match extra.coopmat {
+                Some(_) if !o.coopmat_halo() => {
+                    self.extra_pipelines.push(vk::Pipeline::null());
+                    continue;
+                }
+                Some(half) if o.coopmat_fp16_accumulation() => half,
+                _ if o.fp16_math() => extra.fp16,
+                _ if o.fp16_storage() => extra.mixed,
+                _ => extra.fp32,
             };
             let handle = context.create_pipeline(
                 self.pipeline_layout,
                 self.pipeline_cache,
                 code,
                 None,
-                extra.subgroup32,
+                extra.coopmat.is_some(),
             )?;
             self.extra_pipelines.push(handle);
         }
@@ -1356,6 +1409,7 @@ impl NhwcSession {
         (self.model.check_shape)(shape)?;
         let [n, _, h, w] = shape.dimensions.map(|v| v as i32);
         let mut g = Graph::new(n, self.model.silu_kind, self.model.silu_stage);
+        g.cooperative_matrix = self.options.coopmat_halo();
         let input = Tensor {
             id: 0,
             c: 3,

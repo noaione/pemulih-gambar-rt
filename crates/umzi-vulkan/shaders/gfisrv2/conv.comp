@@ -1,0 +1,202 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_control_flow_attributes : require
+#pragma use_vulkan_memory_model
+#include "../common/schedule.glsl"
+
+// GFISRv2 3x3 FP16 cooperative-matrix convolutions on 16 x 16-pixel halo tiles (the
+// common HALO_16X16 main loop) with fused epilogues:
+//   EXPAND:  48 -> 256 into the 176-channel block tensor
+//            [branch inputs 48 | silu(g) * v plain 80 | branch gates 48]. Output channels arrive
+//            as interleaved (g, v) quads for the plain part, then branch gates, then branch inputs.
+//   PROJECT: block tensor [48..176) -> 48, then state + silu(z) * gamma and (kind 0) the next
+//            block's RMSNorm. Writes the norm to outputOffset and the state to offsets.w; kind 1
+//            writes only the state to outputOffset.
+#ifdef FULL_HALF_ACCUMULATION
+#define ACCUMULATOR float16_t
+#else
+#define ACCUMULATOR float
+#endif
+#ifdef EXPAND
+const int COUT = 256;
+#else
+const int COUT = 48;
+#endif
+layout(local_size_x = 128) in;
+layout(set = 0, binding = 0, std430) buffer ActivationQuartets { f16vec4 activations[]; };
+layout(set = 0, binding = 1, std430) readonly buffer WeightQuartets { f16vec4 filters[]; };
+layout(set = 0, binding = 1, std430) readonly buffer ParamQuads { vec4 params[]; };
+
+const int M = 16;
+const int COLS = BN / M;
+const int TW = 16;
+const int TH = 16;
+const int ROWS = 4;
+const int BK = 16;
+const int HW = TW + 2;
+const int HALO = (TH + 2) * HW;
+const int STRIDE = BK / 4 + 2;
+const int KSTRIDE = 3 * BK / 4 + 2;
+const int RESULT_STRIDE = BN / 4 + 2;
+const int HALO_TILE_LEN =
+    (HALO * STRIDE) > (8 * TW * RESULT_STRIDE) ? (HALO * STRIDE) : (8 * TW * RESULT_STRIDE);
+
+shared f16vec4 haloTile[HALO_TILE_LEN];
+shared f16vec4 weightTile[BN * KSTRIDE];
+
+vec4 silu4(vec4 v) { return v / (vec4(1.0) + exp(-v)); }
+
+vec4 result(int pixel, int column, int channel) {
+    vec4 v = vec4(haloTile[pixel * RESULT_STRIDE + column]);
+#ifdef FULL_HALF_ACCUMULATION
+    v = vec4(f16vec4(v + vec4(filters[op.weights.y / 8 + channel / 4])));
+#endif
+    return v;
+}
+
+vec4 param4(int byteOffset, int c) { return params[(byteOffset >> 4) + (c >> 2)]; }
+
+void main() {
+    int tilesX = (op.w + TW - 1) / TW;
+    int tilesY = (op.h + TH - 1) / TH;
+    const int channelGroups = COUT / BN;
+    int group = groupIndex();
+    int channelBase = group % channelGroups * BN;
+    group /= channelGroups;
+    int b = group / (tilesX * tilesY);
+    if (b >= op.batch) return;
+    int y0 = group / tilesX % tilesY * TH;
+    int x0 = group % tilesX * TW;
+
+    int lane = int(gl_LocalInvocationIndex);
+    int subgroup = int(gl_SubgroupID);
+    int cin = op.channels.x - op.channelOffset;
+
+#ifdef FULL_HALF_ACCUMULATION
+    coopmat<ACCUMULATOR, gl_ScopeSubgroup, M, M, gl_MatrixUseAccumulator> sum[ROWS][COLS];
+    [[unroll]] for (int i = 0; i < ROWS; ++i) [[unroll]]
+        for (int j = 0; j < COLS; ++j)
+            sum[i][j] = coopmat<ACCUMULATOR, gl_ScopeSubgroup, M, M, gl_MatrixUseAccumulator>(0.0);
+#else
+    for (int i = lane; i < M * BN / 4; i += 128)
+        weightTile[i] = filters[op.weights.y / 8 + (channelBase + 4 * (i % (BN / 4))) / 4];
+    barrier();
+    coopmat<ACCUMULATOR, gl_ScopeSubgroup, M, M, gl_MatrixUseAccumulator> sum[ROWS][COLS];
+    [[unroll]] for (int j = 0; j < COLS; ++j) {
+        coopmat<float16_t, gl_ScopeSubgroup, M, M, gl_MatrixUseAccumulator> bias;
+        coopMatLoad(bias, weightTile, uint(M * j / 4), uint(BN / 4), gl_CooperativeMatrixLayoutRowMajor);
+        [[unroll]] for (int i = 0; i < ROWS; ++i)
+            sum[i][j] = coopmat<ACCUMULATOR, gl_ScopeSubgroup, M, M, gl_MatrixUseAccumulator>(bias);
+    }
+    barrier();
+#endif
+
+    int weightBase = op.weights.x / 8;
+    for (int k = 0; k < cin; k += BK) {
+        for (int i = lane; i < HALO * 4; i += 128) {
+            int pixel = i / 4;
+            int quartet = i % 4;
+            int y = y0 + pixel / HW - 1;
+            int x = x0 + pixel % HW - 1;
+            bool inside = x >= 0 && x < op.w && y >= 0 && y < op.h;
+            int channel = op.offsets.x + op.channelOffset + k + 4 * quartet;
+            haloTile[pixel * STRIDE + quartet] =
+                inside ? activations[(((b * op.h + y) * op.w + x) * op.channels.x + channel) / 4] : f16vec4(0);
+        }
+        for (int dy = 0; dy < 3; ++dy) {
+            if (dy > 0) barrier();
+            for (int i = lane; i < BN * 3 * 4; i += 128) {
+                int n = i / 12;
+                int tap = i / 4 % 3;
+                int quartet = i % 4;
+                weightTile[n * KSTRIDE + tap * (BK / 4) + quartet] =
+                    filters[weightBase + (channelBase + n) * 9 * (cin / 4) + ((3 * dy + tap) * cin + k) / 4 + quartet];
+            }
+            barrier();
+            [[unroll]] for (int dx = 0; dx < 3; ++dx) {
+                coopmat<float16_t, gl_ScopeSubgroup, M, M, gl_MatrixUseA> a[ROWS];
+                coopmat<float16_t, gl_ScopeSubgroup, M, M, gl_MatrixUseB> w[COLS];
+                [[unroll]] for (int i = 0; i < ROWS; ++i)
+                    coopMatLoad(a[i], haloTile, uint(((ROWS * subgroup + i + dy) * HW + dx) * STRIDE), uint(STRIDE),
+                                gl_CooperativeMatrixLayoutRowMajor);
+                [[unroll]] for (int j = 0; j < COLS; ++j)
+                    coopMatLoad(w[j], weightTile, uint(M * j * KSTRIDE + dx * (BK / 4)), uint(KSTRIDE),
+                                gl_CooperativeMatrixLayoutColumnMajor);
+                [[unroll]] for (int i = 0; i < ROWS; ++i) [[unroll]]
+                    for (int j = 0; j < COLS; ++j) sum[i][j] = coopMatMulAdd(a[i], w[j], sum[i][j]);
+            }
+        }
+        barrier();
+    }
+
+    for (int phase = 0; phase < 2; ++phase) {
+        if (subgroup / 2 == phase) {
+            [[unroll]] for (int i = 0; i < ROWS; ++i) [[unroll]]
+                for (int j = 0; j < COLS; ++j) {
+                    coopmat<float16_t, gl_ScopeSubgroup, M, M, gl_MatrixUseAccumulator> rounded =
+                        coopmat<float16_t, gl_ScopeSubgroup, M, M, gl_MatrixUseAccumulator>(sum[i][j]);
+                    coopMatStore(rounded, haloTile, uint((ROWS * (subgroup % 2) + i) * TW * RESULT_STRIDE + M * j / 4),
+                                 uint(RESULT_STRIDE), gl_CooperativeMatrixLayoutRowMajor);
+                }
+        }
+        barrier();
+
+#ifdef EXPAND
+        int ts = op.outputChannels;
+        for (int i = lane; i < 8 * TW * (BN / 4); i += 128) {
+            int pixel = i / (BN / 4);
+            int column = i % (BN / 4);
+            int y = y0 + phase * 8 + pixel / TW;
+            int x = x0 + pixel % TW;
+            int channel = channelBase + 4 * column;
+            if (x >= op.w || y >= op.h || (channel < 160 && (column & 1) != 0)) continue;
+            int p = op.outputOffset + ((b * op.h + y) * op.w + x) * ts;
+            if (channel < 160) {
+                vec4 g = result(pixel, column, channel);
+                vec4 v = result(pixel, column + 1, channel + 4);
+                activations[(p + 48 + channel / 2) / 4] = f16vec4(silu4(g) * v);
+            } else {
+                int dst = channel < 208 ? 128 + channel - 160 : channel - 208;
+                activations[(p + dst) / 4] = f16vec4(result(pixel, column, channel));
+            }
+        }
+#else
+        // Four lanes per pixel, lane j owning quads j, j + 4, j + 8 (coalesced rows).
+        int j = lane & 3;
+        for (int pixel = lane >> 2; pixel < 8 * TW; pixel += 32) {
+            int y = y0 + phase * 8 + pixel / TW;
+            int x = x0 + pixel % TW;
+            bool inside = x < op.w && y < op.h;
+            int p = ((b * op.h + min(y, op.h - 1)) * op.w + min(x, op.w - 1)) * 48;
+            vec4 s[3];
+            float total = 0.0;
+            [[unroll]] for (int r = 0; r < 3; ++r) {
+                int q = j + 4 * r;
+                vec4 z = result(pixel, q, 4 * q);
+                s[r] = vec4(f16vec4(fma(silu4(z), param4(op.weights.z, 4 * q),
+                                        vec4(activations[(op.offsets.y + p) / 4 + q]))));
+                total += dot(s[r], s[r]);
+            }
+            total += subgroupShuffleXor(total, 1);
+            total += subgroupShuffleXor(total, 2);
+            if (!inside) continue;
+            if (op.kind == 1) {
+                [[unroll]] for (int r = 0; r < 3; ++r) activations[(op.outputOffset + p) / 4 + j + 4 * r] = f16vec4(s[r]);
+            } else {
+                float inv = 1.0 / (sqrt(total) * inversesqrt(48.0) + 1e-6);
+                [[unroll]] for (int r = 0; r < 3; ++r) {
+                    int q = j + 4 * r;
+                    activations[(op.offsets.w + p) / 4 + q] = f16vec4(s[r]);
+                    activations[(op.outputOffset + p) / 4 + q] =
+                        f16vec4(fma(s[r] * inv, param4(op.weights.w, 4 * q), param4(op.scratch, 4 * q)));
+                }
+            }
+        }
+#endif
+        if (phase == 0) barrier();
+    }
+}

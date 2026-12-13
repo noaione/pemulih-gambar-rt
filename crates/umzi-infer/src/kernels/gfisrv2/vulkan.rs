@@ -14,7 +14,7 @@ use super::{BAND, BLOCKS, CHANNELS, CONFIGURATION, FOURIER, HIDDEN, SCALE};
 use crate::error::{InferError, Result};
 use crate::kernel::KernelSession;
 use crate::kernels::vulkan::nhwc::{
-    ExtraPipeline, Graph, NhwcModel, NhwcSession, Tensor, WeightPrecision, WorkSize,
+    ExtraPipeline, Graph, NhwcModel, NhwcSession, Push, Tensor, WeightPrecision, WorkSize,
 };
 use crate::session::SessionOptions;
 
@@ -39,6 +39,11 @@ const PIPE_NORM: usize = 0;
 const PIPE_FFT: usize = 1;
 const PIPE_SPECTRAL: usize = 2;
 const PIPE_GATE: usize = 3;
+const PIPE_EXPAND: usize = 4;
+const PIPE_PROJECT: usize = 5;
+
+const GATE_SPLIT: i32 = 0;
+const GATE_IN_PLACE: i32 = 1;
 
 const STAGE_IO: usize = 0;
 const STAGE_NORM: usize = 1;
@@ -58,8 +63,13 @@ const STAGE_NAMES: [&str; 7] = [
     "gpu_fft_cols_ns",
 ];
 
-/// Channel of the inverse-FFT input in `exp` (canonical order).
+/// Expand output layout (both paths): plain (g, v) quad pairs [0, 160), branch gates
+/// [160, 208), branch inputs [208, 256) with the Fourier input first.
+const PLAIN_PAIRS: usize = 160;
 const FOURIER_INPUT: i32 = 2 * HIDDEN as i32 - CHANNELS as i32;
+/// Fused cooperative-matrix block tensor: branch inputs [0, 48), gate [48, 176).
+const FUSED_CHANNELS: i32 = (CHANNELS + HIDDEN) as i32;
+const TILE: i32 = 16;
 /// Spectrum lanes per bin: 32 real + 32 imaginary (30 of each used).
 const SPECTRUM: i32 = 64;
 /// Shared-memory capacity of one Stockham pass, in vec4 slots.
@@ -224,6 +234,17 @@ fn spectrum_lane(r: usize, imag: bool) -> usize {
     2 * r + usize::from(imag)
 }
 
+/// Expand output channel of canonical `exp` channel `e` (see [`PLAIN_PAIRS`]).
+fn expand_channel(e: usize) -> usize {
+    let plain = HIDDEN - 3 * BAND - FOURIER;
+    match e {
+        _ if e < plain => 8 * (e / 4) + e % 4,
+        _ if e < HIDDEN => e + PLAIN_PAIRS - plain,
+        _ if e < HIDDEN + plain => 8 * ((e - HIDDEN) / 4) + 4 + e % 4,
+        _ => e,
+    }
+}
+
 fn pack_block(
     out: &mut Vec<u8>,
     raw: &[u8],
@@ -242,7 +263,7 @@ fn pack_block(
         raw,
         b.expand,
         (CHANNELS, 2 * HIDDEN),
-        |o| canon[o % HIDDEN] + HIDDEN * (o / HIDDEN),
+        |o| expand_channel(canon[o % HIDDEN] + HIDDEN * (o / HIDDEN)),
         |i| i,
         precision,
     )?;
@@ -385,8 +406,8 @@ fn pack_weights(net: &Network, raw: &[u8], precision: WeightPrecision) -> Result
     })
 }
 
-/// `irfft2(gelu(project(dw(norm(rfft2(exp[208..238)))))))` as raw FP32 `[N, H, W, 32]`.
-fn fourier(g: &mut Graph, b: &BlockOffsets, exp: Tensor) -> Tensor {
+/// `irfft2(gelu(project(dw(norm(rfft2(exp[input..input + 30)))))))` as raw FP32 `[N, H, W, 32]`.
+fn fourier(g: &mut Graph, b: &BlockOffsets, exp: Tensor, input: i32) -> Tensor {
     let n = g.batch();
     let (h, w) = (exp.h, exp.w);
     let bins = w / 2 + 1;
@@ -426,7 +447,7 @@ fn fourier(g: &mut Graph, b: &BlockOffsets, exp: Tensor) -> Tensor {
             n * h * (8 / row_cols),
             &|p| {
                 p.input_w = w;
-                p.channel_offset = FOURIER_INPUT;
+                p.channel_offset = input;
                 p.kernel_size = row_cols;
                 p.scratch = f;
             },
@@ -440,7 +461,7 @@ fn fourier(g: &mut Graph, b: &BlockOffsets, exp: Tensor) -> Tensor {
             ceil_div(n * h * bins * 8, 128),
             &|p| {
                 p.input_w = w;
-                p.channel_offset = FOURIER_INPUT;
+                p.channel_offset = input;
             },
         ),
     };
@@ -546,6 +567,77 @@ fn build_graph(g: &mut Graph, p: &PackedWeights, input: Tensor) -> Tensor {
     );
     let mut state = init;
     for (i, b) in p.blocks.iter().enumerate() {
+        let next = p.blocks.get(i + 1);
+        if g.cooperative_matrix() {
+            // Expand, plain gate, residual and next norm fused into the convolutions.
+            let tiles = n * ceil_div(h, TILE) * ceil_div(w, TILE);
+            let block = g.dispatch(
+                Some(PIPE_EXPAND),
+                0,
+                &[x],
+                FUSED_CHANNELS,
+                h,
+                w,
+                false,
+                WorkSize::Groups(tiles * 2 * HIDDEN as i32 / 32),
+                STAGE_CONV,
+                |push| push.weights = [b.expand_w as i32, b.expand_b as i32, 0, 0],
+            );
+            let fourier = fourier(g, b, block, 0);
+            let block = g.dispatch_in_place(
+                Some(PIPE_GATE),
+                GATE_IN_PLACE,
+                &[block, fourier],
+                block,
+                WorkSize::Groups(n * ceil_div(h, 8) * ceil_div(w, 16)),
+                STAGE_GATE,
+                |push| {
+                    push.weights[0] = b.bands as i32;
+                    push.weights[1] = b.post as i32;
+                    push.channel_offset = FOURIER as i32;
+                    push.scratch = c + (HIDDEN - 3 * BAND - FOURIER) as i32;
+                },
+            );
+            let project = |push: &mut Push, next: Option<&BlockOffsets>| {
+                push.channel_offset = c;
+                push.weights = [
+                    b.project_w as i32,
+                    b.project_b as i32,
+                    b.gamma as i32,
+                    next.map_or(0, |n| n.norm_scale as i32),
+                ];
+                push.scratch = next.map_or(0, |n| n.norm_offset as i32);
+            };
+            match next {
+                Some(next) => {
+                    (x, state) = g.dispatch_pair(
+                        Some(PIPE_PROJECT),
+                        NORM_RESIDUAL_PAIR,
+                        &[block, state],
+                        (c, h, w, false),
+                        (c, h, w, false),
+                        WorkSize::Groups(tiles),
+                        STAGE_CONV,
+                        |push| project(push, Some(next)),
+                    );
+                }
+                None => {
+                    state = g.dispatch(
+                        Some(PIPE_PROJECT),
+                        NORM_RESIDUAL_ONLY,
+                        &[block, state],
+                        c,
+                        h,
+                        w,
+                        false,
+                        WorkSize::Groups(tiles),
+                        STAGE_CONV,
+                        |push| project(push, None),
+                    );
+                }
+            }
+            continue;
+        }
         let exp = g.conv(
             x,
             2 * HIDDEN as i32,
@@ -554,10 +646,10 @@ fn build_graph(g: &mut Graph, p: &PackedWeights, input: Tensor) -> Tensor {
             Some(b.expand_b),
             STAGE_CONV,
         );
-        let fourier = fourier(g, b, exp);
+        let fourier = fourier(g, b, exp, FOURIER_INPUT);
         let gate = g.dispatch(
             Some(PIPE_GATE),
-            0,
+            GATE_SPLIT,
             &[exp, fourier],
             HIDDEN as i32,
             h,
@@ -568,10 +660,12 @@ fn build_graph(g: &mut Graph, p: &PackedWeights, input: Tensor) -> Tensor {
             |push| {
                 push.weights[0] = b.bands as i32;
                 push.weights[1] = b.post as i32;
+                push.channel_offset = FOURIER_INPUT + FOURIER as i32;
+                push.scratch = PLAIN_PAIRS as i32;
             },
         );
         let z = g.conv(gate, c, 3, b.project_w, Some(b.project_b), STAGE_CONV);
-        if let Some(next) = p.blocks.get(i + 1) {
+        if let Some(next) = next {
             (x, state) = g.dispatch_pair(
                 Some(PIPE_NORM),
                 NORM_RESIDUAL_PAIR,
@@ -647,7 +741,13 @@ pub(in crate::kernels) fn open(
         fp32,
         mixed: half,
         fp16: half,
-        subgroup32: false,
+        coopmat: None,
+    };
+    let coopmat = |acc32, acc16| ExtraPipeline {
+        fp32: acc32,
+        mixed: acc32,
+        fp16: acc32,
+        coopmat: Some(acc16),
     };
 
     let session = NhwcSession::open(options, |precision| {
@@ -672,6 +772,14 @@ pub(in crate::kernels) fn open(
                 pipe(shaders::GFISRV2_FFT, shaders::GFISRV2_FFT_HALF),
                 pipe(shaders::GFISRV2_SPECTRAL, shaders::GFISRV2_SPECTRAL_HALF),
                 pipe(shaders::GFISRV2_GATE, shaders::GFISRV2_GATE_HALF),
+                coopmat(
+                    shaders::GFISRV2_CONV_EXPAND,
+                    shaders::GFISRV2_CONV_EXPAND_FULL_HALF,
+                ),
+                coopmat(
+                    shaders::GFISRV2_CONV_PROJECT,
+                    shaders::GFISRV2_CONV_PROJECT_FULL_HALF,
+                ),
             ],
             needs_fp32_conv_out: false,
             min_workgroup_size: 256,
@@ -696,6 +804,11 @@ fn stockham_factors_cover_tile_sizes() {
     assert!(factor_stockham(79).is_none());
     assert!(factor_stockham(1024).is_none());
     assert_eq!(spectrum_lane(29, true), 59);
+    // Plain g/v interleave in quads; branch gates and inputs keep their order.
+    assert_eq!(
+        [0, 5, 79, 80, 127, 128, 133, 207, 208, 255].map(expand_channel),
+        [0, 9, 155, 160, 207, 4, 13, 159, 208, 255]
+    );
 }
 
 #[test]
