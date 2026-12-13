@@ -10,8 +10,8 @@
 // Implicit-GEMM convolution (1×1 or 3×3, stride 1, NHWC FP16) on KHR cooperative
 // matrices. A workgroup of four 32-wide subgroups (the host requires subgroup size 32)
 // computes BM pixels × BN output channels (BN = 64 or 32, BM = 2048 · TM / BN); each
-// subgroup owns a 16·TM × 32 block as TM × 2 accumulators of 16 × 16. The reduction runs per tap in 32-channel steps staged
-// in shared memory, zero-filling image borders, partial depth and missing channels.
+// subgroup owns a 16·TM × 32 block as TM × 2 accumulators of 16 × 16. The reduction runs per tap in
+// 32-channel steps staged in shared memory, zero-filling image borders, partial depth and missing channels.
 // Accumulation is FP32 over the whole reduction, or FP16 with FULL_HALF_ACCUMULATION.
 #ifdef FULL_HALF_ACCUMULATION
 #define ACCUMULATOR float16_t
@@ -30,13 +30,13 @@ const int IMAGE_ROWS = BM / 16; // rows staged per invocation
 const int WEIGHT_ROWS = BN / 16;
 const int BK = 32;
 const int M = 16;
-const int STRIDE = BK / 4 + 2; // quartets per staged row: 80 bytes keeps 16-byte alignment
+const int STRIDE = BK / 4 + 2;        // quartets per staged row: 80 bytes keeps 16-byte alignment
 const int RESULT_STRIDE = BN / 4 + 2; // quartets per FP16 result row
 
 // The image tile also holds the FP16 results, which keeps shared memory (and so
 // occupancy) small: no FP32 result tile.
 shared f16vec4 imageTile[BM * RESULT_STRIDE]; // row-major pixels × k; RESULT_STRIDE >= STRIDE for BN >= 32
-shared f16vec4 weightTile[BN * STRIDE];                    // column-major k × channels
+shared f16vec4 weightTile[BN * STRIDE];       // column-major k × channels
 
 void main() {
     int pixels = op.batch * op.h * op.w;
@@ -76,14 +76,15 @@ void main() {
     for (int i = lane; i < M * BN / 4; i += 128) {
         int channel = channelBase + 4 * (i % (BN / 4));
         weightTile[i] = op.weights.y >= 0 && channel < op.outputChannels
-            ? filters[op.weights.y / 8 + channel / 4]
-            : f16vec4(0);
+                            ? filters[op.weights.y / 8 + channel / 4]
+                            : f16vec4(0);
     }
     barrier();
     coopmat<ACCUMULATOR, gl_ScopeSubgroup, M, M, gl_MatrixUseAccumulator> sum[TM][2];
     [[unroll]] for (int j = 0; j < 2; ++j) {
         coopmat<float16_t, gl_ScopeSubgroup, M, M, gl_MatrixUseAccumulator> bias;
-        coopMatLoad(bias, weightTile, uint((columnOffset + M * j) / 4), uint(BN / 4), gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(bias, weightTile, uint((columnOffset + M * j) / 4), uint(BN / 4),
+                    gl_CooperativeMatrixLayoutRowMajor);
         [[unroll]] for (int i = 0; i < TM; ++i)
             sum[i][j] = coopmat<ACCUMULATOR, gl_ScopeSubgroup, M, M, gl_MatrixUseAccumulator>(bias);
     }
@@ -102,14 +103,13 @@ void main() {
                 int x = rowX[r] + dx;
                 int y = rowY[r] + dy;
                 bool inside = depthInside && rowPixel[r] >= 0 && x >= 0 && x < op.w && y >= 0 && y < op.h;
-                imageTile[row * STRIDE + quartet] = inside
-                    ? activations[(rowPixel[r] * op.channels.x + shift + channel) / 4]
-                    : f16vec4(0);
+                imageTile[row * STRIDE + quartet] =
+                    inside ? activations[(rowPixel[r] * op.channels.x + shift + channel) / 4] : f16vec4(0);
             }
             [[unroll]] for (int r = 0; r < WEIGHT_ROWS; ++r) {
-                weightTile[(lane / 8 + 16 * r) * STRIDE + quartet] = depthInside && weightRow[r] >= 0
-                    ? filters[weightRow[r] + (tap * cin + depth) / 4]
-                    : f16vec4(0);
+                weightTile[(lane / 8 + 16 * r) * STRIDE + quartet] =
+                    depthInside && weightRow[r] >= 0 ? filters[weightRow[r] + (tap * cin + depth) / 4]
+                                                     : f16vec4(0);
             }
             barrier();
             [[unroll]] for (int kk = 0; kk < BK / 4; kk += M / 4) {
@@ -121,20 +121,20 @@ void main() {
                 [[unroll]] for (int j = 0; j < 2; ++j)
                     coopMatLoad(b[j], weightTile, uint((columnOffset + M * j) * STRIDE + kk), uint(STRIDE),
                                 gl_CooperativeMatrixLayoutColumnMajor);
-                [[unroll]] for (int i = 0; i < TM; ++i)
-                    [[unroll]] for (int j = 0; j < 2; ++j)
-                        sum[i][j] = coopMatMulAdd(a[i], b[j], sum[i][j]);
+                [[unroll]] for (int i = 0; i < TM; ++i) [[unroll]]
+                    for (int j = 0; j < 2; ++j) sum[i][j] = coopMatMulAdd(a[i], b[j], sum[i][j]);
             }
             barrier();
         }
     }
 
     // The loop's last barrier freed the image tile.
-    [[unroll]] for (int i = 0; i < TM; ++i)
-        [[unroll]] for (int j = 0; j < 2; ++j) {
+    [[unroll]] for (int i = 0; i < TM; ++i) [[unroll]]
+        for (int j = 0; j < 2; ++j) {
             coopmat<float16_t, gl_ScopeSubgroup, M, M, gl_MatrixUseAccumulator> rounded =
                 coopmat<float16_t, gl_ScopeSubgroup, M, M, gl_MatrixUseAccumulator>(sum[i][j]);
-            coopMatStore(rounded, imageTile, uint((rowOffset + M * i) * RESULT_STRIDE + (columnOffset + M * j) / 4),
+            coopMatStore(rounded, imageTile,
+                         uint((rowOffset + M * i) * RESULT_STRIDE + (columnOffset + M * j) / 4),
                          uint(RESULT_STRIDE), gl_CooperativeMatrixLayoutRowMajor);
         }
     barrier();

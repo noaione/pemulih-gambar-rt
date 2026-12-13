@@ -12,9 +12,7 @@ layout(set = 0, binding = 2, std430) buffer PlanarRgb { float rgb[]; };
 layout(set = 0, binding = 0, std430) buffer Activations { Activation data[]; };
 layout(set = 0, binding = 1, std430) readonly buffer Weights { uint packed[]; };
 
-int groupIndex() {
-    return int(gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.y);
-}
+int groupIndex() { return int(gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.y); }
 
 float weight(int offset, int index) {
     if (offset < 0) return 0.0;
@@ -22,10 +20,6 @@ float weight(int offset, int index) {
     return values[index & 1];
 }
 
-vec2 weightPair(int offset, int index) {
-    return unpackHalf2x16(packed[(offset >> 2) + (index >> 1)]);
-}
+vec2 weightPair(int offset, int index) { return unpackHalf2x16(packed[(offset >> 2) + (index >> 1)]); }
 
-float loadActivation(int index) {
-    return float(data[index]);
-}
+float loadActivation(int index) { return float(data[index]); }

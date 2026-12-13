@@ -45,7 +45,8 @@ void main() {
         for (int k = 0; k < cin; k += tile) {
             coopmat<float16_t, gl_ScopeSubgroup, tile, tile, gl_MatrixUseA> a;
             if (direct) {
-                coopMatLoad(a, data, uint(tapBase + k), uint(op.channels.x), gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(a, data, uint(tapBase + k), uint(op.channels.x),
+                            gl_CooperativeMatrixLayoutRowMajor);
             } else {
                 for (int i = lane; i < tile * tile; i += 64) {
                     int pixel = firstPixel + i / tile;

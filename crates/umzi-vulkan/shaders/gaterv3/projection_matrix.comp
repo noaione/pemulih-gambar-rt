@@ -44,12 +44,14 @@ void main() {
         coopmat<float16_t, gl_ScopeSubgroup, block, block, gl_MatrixUseA> a;
         coopmat<float16_t, gl_ScopeSubgroup, block, block, gl_MatrixUseB> b;
         coopMatLoad(a, inputTile, uint(subgroupRow * quartets), quartets, gl_CooperativeMatrixLayoutRowMajor);
-        coopMatLoad(b, weightTile, uint(subgroupColumn * quartets), quartets, gl_CooperativeMatrixLayoutColumnMajor);
+        coopMatLoad(b, weightTile, uint(subgroupColumn * quartets), quartets,
+                    gl_CooperativeMatrixLayoutColumnMajor);
         sum = coopMatMulAdd(a, b, sum);
         barrier();
     }
 
-    coopMatStore(sum, resultTile, uint(subgroupRow * tile + subgroupColumn), tile, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatStore(sum, resultTile, uint(subgroupRow * tile + subgroupColumn), tile,
+                 gl_CooperativeMatrixLayoutRowMajor);
     barrier();
     for (int i = 4 * lane; i < tile * tile; i += 4 * 128) {
         int channel = firstChannel + i % tile;

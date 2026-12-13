@@ -65,8 +65,8 @@ void main() {
                 int y = pixel / op.w % op.h + dy;
                 valid = valid && x >= 0 && x < op.w && y >= 0 && y < op.h;
             }
-            inputBase[i] = valid
-                ? op.offsets.x + (pixel + dy * op.w + dx) * op.channels.x + op.channelOffset : -1;
+            inputBase[i] =
+                valid ? op.offsets.x + (pixel + dy * op.w + dx) * op.channels.x + op.channelOffset : -1;
             filterBase[i] = channel < op.outputChannels ? channel * weightStride + tap * cin : -1;
         }
         for (int start = 0; start < cin; start += depth) {
@@ -91,7 +91,8 @@ void main() {
                     b = filterPairs[op.weights.x / 4 + (filterBase[i] + coordinate) / 2];
 #else
                 vec2 b = filterBase[i] >= 0 && coordinate < cin
-                    ? weightPair(op.weights.x, filterBase[i] + coordinate) : vec2(0);
+                             ? weightPair(op.weights.x, filterBase[i] + coordinate)
+                             : vec2(0);
 #endif
                 imageTile[k][row] = Operand(a.x);
                 imageTile[k + 1][row] = Operand(a.y);
@@ -108,7 +109,7 @@ void main() {
 #endif
             for (int inner = 0; inner < depth; ++inner) {
                 Operand4 b = Operand4(weightTile[inner][lx], weightTile[inner][lx + 8],
-                                     weightTile[inner][lx + 16], weightTile[inner][lx + 24]);
+                                      weightTile[inner][lx + 16], weightTile[inner][lx + 24]);
                 for (int r = 0; r < 4; ++r) {
                     Operand4 a = Operand4(imageTile[inner][ly + r * 8]);
 #ifdef HALF_MATH

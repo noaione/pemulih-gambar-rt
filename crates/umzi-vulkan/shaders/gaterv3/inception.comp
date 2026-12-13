@@ -57,9 +57,12 @@ void main() {
     int x = p % op.w;
     int y = p / op.w % op.h;
     float value;
-    if (part == 0) value = bandConv(p, x, y, c, band, 0, 3, 3, 0);
-    else if (part == 1) value = bandConv(p, x, y, c, band, 1, 11, 1, 9);
-    else value = bandConv(p, x, y, c, band, 2, 1, 11, 20);
+    if (part == 0)
+        value = bandConv(p, x, y, c, band, 0, 3, 3, 0);
+    else if (part == 1)
+        value = bandConv(p, x, y, c, band, 1, 11, 1, 9);
+    else
+        value = bandConv(p, x, y, c, band, 2, 1, 11, 20);
     float gate = loadActivation(op.offsets.x + p * op.channels.x + c);
     storeActivation(op.outputOffset + p * hidden + c, mish(gate) * value);
 }

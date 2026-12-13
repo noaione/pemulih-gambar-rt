@@ -7,18 +7,14 @@
 layout(local_size_x = 64) in;
 layout(set = 0, binding = 0, std430) buffer ActivationQuartets { f16vec4 quartets[]; };
 
-vec4 load4(int index) {
-    return vec4(quartets[index / 4]);
-}
+vec4 load4(int index) { return vec4(quartets[index / 4]); }
 
 vec4 weight4(int offset, int c) {
     int base = (offset >> 2) + (c >> 1);
     return vec4(unpackHalf2x16(packed[base]), unpackHalf2x16(packed[base + 1]));
 }
 
-vec4 mish4(vec4 v) {
-    return vec4(mish(v.x), mish(v.y), mish(v.z), mish(v.w));
-}
+vec4 mish4(vec4 v) { return vec4(mish(v.x), mish(v.y), mish(v.z), mish(v.w)); }
 
 vec4 bandConv(int pixel, int x, int y, int c, int band, int part, int kw, int kh, int offset) {
     vec4 result = weight4(op.weights.y, part * band + c % band);
@@ -66,9 +62,12 @@ void main() {
     int x = p % op.w;
     int y = p / op.w % op.h;
     vec4 value;
-    if (part == 0) value = bandConv(p, x, y, c, band, 0, 3, 3, 0);
-    else if (part == 1) value = bandConv(p, x, y, c, band, 1, 11, 1, 9);
-    else value = bandConv(p, x, y, c, band, 2, 1, 11, 20);
+    if (part == 0)
+        value = bandConv(p, x, y, c, band, 0, 3, 3, 0);
+    else if (part == 1)
+        value = bandConv(p, x, y, c, band, 1, 11, 1, 9);
+    else
+        value = bandConv(p, x, y, c, band, 2, 1, 11, 20);
     vec4 gate = load4(op.offsets.x + p * op.channels.x + c);
     quartets[(op.outputOffset + p * hidden + c) / 4] = f16vec4(mish4(gate) * value);
 }

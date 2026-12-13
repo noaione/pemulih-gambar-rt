@@ -17,11 +17,10 @@ layout(push_constant, std430) uniform Schedule {
     int channelOffset;
     int mixed;
     int scratch;
-} op;
-
-float rounded(float value) {
-    return op.mixed == 0 ? value : roundBinary16(value);
 }
+op;
+
+float rounded(float value) { return op.mixed == 0 ? value : roundBinary16(value); }
 
 void storeActivation(int index, float value) {
 #ifdef HALF_STORAGE

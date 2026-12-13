@@ -39,8 +39,7 @@ void main() {
     int scratch = op.scratch + group * chunks * channels;
     for (int c = lane; c < channels; c += 64) {
         float sum = 0.0;
-        for (int j = 0; j < chunks; ++j)
-            sum += rgb[scratch + j * channels + c];
+        for (int j = 0; j < chunks; ++j) sum += rgb[scratch + j * channels + c];
         average[c] = rounded(sum / float(pixels));
     }
     barrier();

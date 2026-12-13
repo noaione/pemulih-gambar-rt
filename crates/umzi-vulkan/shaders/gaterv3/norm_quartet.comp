@@ -13,9 +13,7 @@ const int MAX_QUARTETS = 8; // per invocation, so at most 2048 channels
 
 shared float partial[64];
 
-vec4 load4(int index) {
-    return vec4(quartets[index / 4]);
-}
+vec4 load4(int index) { return vec4(quartets[index / 4]); }
 
 vec4 weight4(int offset, int c) {
     if (offset < 0) return vec4(0);
@@ -23,9 +21,7 @@ vec4 weight4(int offset, int c) {
     return vec4(unpackHalf2x16(packed[base]), unpackHalf2x16(packed[base + 1]));
 }
 
-vec4 rounded4(vec4 v) {
-    return vec4(rounded(v.x), rounded(v.y), rounded(v.z), rounded(v.w));
-}
+vec4 rounded4(vec4 v) { return vec4(rounded(v.x), rounded(v.y), rounded(v.z), rounded(v.w)); }
 
 vec4 residual(int p, int c) {
     int index = p * op.outputChannels + c;

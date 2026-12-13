@@ -14,18 +14,14 @@ const int TILE = 16;
 const int HALO = 5;
 shared f16vec4 staged[(TILE + 2 * HALO) * TILE]; // 26 × 16 covers all three shapes
 
-vec4 load4(int index) {
-    return vec4(quartets[index / 4]);
-}
+vec4 load4(int index) { return vec4(quartets[index / 4]); }
 
 vec4 weight4(int offset, int c) {
     int base = (offset >> 2) + (c >> 1);
     return vec4(unpackHalf2x16(packed[base]), unpackHalf2x16(packed[base + 1]));
 }
 
-vec4 mish4(vec4 v) {
-    return vec4(mish(v.x), mish(v.y), mish(v.z), mish(v.w));
-}
+vec4 mish4(vec4 v) { return vec4(mish(v.x), mish(v.y), mish(v.z), mish(v.w)); }
 
 void main() {
     int pixels = op.batch * op.h * op.w;

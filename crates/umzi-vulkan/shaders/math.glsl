@@ -14,9 +14,7 @@ float roundBinary16(float value) {
     return uintBitsToFloat(signBit | (magnitude >= 0x47800000u ? 0x7f800000u : magnitude));
 }
 
-float sigmoid(float x) {
-    return 1.0 / (1.0 + exp(-x));
-}
+float sigmoid(float x) { return 1.0 / (1.0 + exp(-x)); }
 
 float mish(float x) {
     float e = exp(-abs(x));

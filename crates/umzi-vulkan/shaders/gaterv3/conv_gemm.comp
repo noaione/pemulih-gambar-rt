@@ -56,7 +56,8 @@ void main() {
     vec4 sum[8];
 #endif
     [[unroll]]
-    for (int i = 0; i < 8; ++i) sum[i] = f16vec4(0);
+    for (int i = 0; i < 8; ++i)
+        sum[i] = f16vec4(0);
     for (int tap = 0; tap < taps; ++tap) {
         int dy = tap / op.kernelSize - pad;
         int dx = tap % op.kernelSize - pad;
@@ -70,29 +71,31 @@ void main() {
                 int x = loadX[r] + dx;
                 int y = loadY[r] + dy;
                 bool inside = depthInside && loadPixel[r] >= 0 && x >= 0 && x < op.w && y >= 0 && y < op.h;
-                f16vec4 a = inside
-                    ? activations[(loadPixel[r] * op.channels.x + shift + channel) / 4]
-                    : f16vec4(0);
+                f16vec4 a =
+                    inside ? activations[(loadPixel[r] * op.channels.x + shift + channel) / 4] : f16vec4(0);
                 int row = r * 32 + lane / 4;
                 [[unroll]]
-                for (int j = 0; j < 4; ++j) imageTile[4 * quartet + j][row / 4][row % 4] = a[j];
+                for (int j = 0; j < 4; ++j)
+                    imageTile[4 * quartet + j][row / 4][row % 4] = a[j];
             }
             [[unroll]]
             for (int column = lane / 4; column < BN; column += 32) {
                 int weightChannel = channelBase + column;
                 int weightRow = op.weights.x / 8 + weightChannel * taps * (cin / 4);
                 f16vec4 b = weightChannel < op.outputChannels && depthInside
-                    ? filters[weightRow + (tap * cin + k) / 4 + quartet]
-                    : f16vec4(0);
+                                ? filters[weightRow + (tap * cin + k) / 4 + quartet]
+                                : f16vec4(0);
                 [[unroll]]
-                for (int j = 0; j < 4; ++j) weightTile[4 * quartet + j][column / 4][column % 4] = b[j];
+                for (int j = 0; j < 4; ++j)
+                    weightTile[4 * quartet + j][column / 4][column % 4] = b[j];
             }
             barrier();
 
 #ifndef FULL_HALF_ACCUMULATION
             f16vec4 partial[8];
             [[unroll]]
-            for (int i = 0; i < 8; ++i) partial[i] = f16vec4(0);
+            for (int i = 0; i < 8; ++i)
+                partial[i] = f16vec4(0);
 #endif
             [[unroll]]
             for (int kk = 0; kk < BK; ++kk) {
@@ -112,7 +115,8 @@ void main() {
             }
 #ifndef FULL_HALF_ACCUMULATION
             [[unroll]]
-            for (int i = 0; i < 8; ++i) sum[i] += vec4(partial[i]);
+            for (int i = 0; i < 8; ++i)
+                sum[i] += vec4(partial[i]);
 #endif
             barrier();
         }

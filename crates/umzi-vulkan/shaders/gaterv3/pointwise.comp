@@ -8,18 +8,14 @@
 layout(local_size_x = 64) in;
 layout(set = 0, binding = 0, std430) buffer ActivationQuartets { f16vec4 quartets[]; };
 
-vec4 load4(int index) {
-    return vec4(quartets[index / 4]);
-}
+vec4 load4(int index) { return vec4(quartets[index / 4]); }
 
 vec4 weight4(int offset, int c) {
     int base = (offset >> 2) + (c >> 1);
     return vec4(unpackHalf2x16(packed[base]), unpackHalf2x16(packed[base + 1]));
 }
 
-vec4 sigmoid4(vec4 x) {
-    return vec4(sigmoid(x.x), sigmoid(x.y), sigmoid(x.z), sigmoid(x.w));
-}
+vec4 sigmoid4(vec4 x) { return vec4(sigmoid(x.x), sigmoid(x.y), sigmoid(x.z), sigmoid(x.w)); }
 
 void main() {
     int quartet = 64 * groupIndex() + int(gl_LocalInvocationIndex);
@@ -31,77 +27,78 @@ void main() {
     int b = op.offsets.y + p * op.channels.y + c;
     vec4 value = vec4(0);
     switch (op.kind) {
-    case 5: { // LocalSkip
-        int n = p / (op.h * op.w);
-        value = fma(load4(a) * load4(op.offsets.y + n * op.channels.y + c), weight4(op.weights.x, c),
-                    load4(op.offsets.z + p * op.channels.z + c));
-        break;
-    }
-    case 7: { // GlobalSkip
-        vec4 x = load4(a);
-        value = vec4(mish(x.x), mish(x.y), mish(x.z), mish(x.w));
-        if (op.offsets.y >= 0) value = fma(value, weight4(op.weights.x, c), load4(b));
-        break;
-    }
-    case 8: { // Space to depth
-        int src = (p / op.w * 2 * op.inputW + (p % op.w) * 2) * op.channels.x;
-        int index = op.offsets.x + src + c / 4;
-        int stride = op.inputW * op.channels.x;
-        value = vec4(data[index], data[index + op.channels.x], data[index + stride],
-                     data[index + stride + op.channels.x]);
-        break;
-    }
-    case 17: { // Depth to space followed by a skip
-        int skip = op.channels.y;
-        if (c >= skip) value = load4(b - skip);
-        else {
-            int row = p / op.w;
-            int src = (row / 2 * op.inputW + (p % op.w) / 2) * op.channels.x;
-            int index = op.offsets.x + src + 4 * c + 2 * (row % 2) + p % 2;
-            value = vec4(data[index], data[index + 4], data[index + 8], data[index + 12]);
+        case 5: { // LocalSkip
+            int n = p / (op.h * op.w);
+            value = fma(load4(a) * load4(op.offsets.y + n * op.channels.y + c), weight4(op.weights.x, c),
+                        load4(op.offsets.z + p * op.channels.z + c));
+            break;
         }
-        break;
-    }
-    case 9: { // Concat
-        int channel = c;
-        for (int j = 0; j < 4 && op.offsets[j] >= 0; ++j) {
-            if (channel < op.channels[j]) {
-                value = load4(op.offsets[j] + p * op.channels[j] + channel);
-                break;
+        case 7: { // GlobalSkip
+            vec4 x = load4(a);
+            value = vec4(mish(x.x), mish(x.y), mish(x.z), mish(x.w));
+            if (op.offsets.y >= 0) value = fma(value, weight4(op.weights.x, c), load4(b));
+            break;
+        }
+        case 8: { // Space to depth
+            int src = (p / op.w * 2 * op.inputW + (p % op.w) * 2) * op.channels.x;
+            int index = op.offsets.x + src + c / 4;
+            int stride = op.inputW * op.channels.x;
+            value = vec4(data[index], data[index + op.channels.x], data[index + stride],
+                         data[index + stride + op.channels.x]);
+            break;
+        }
+        case 17: { // Depth to space followed by a skip
+            int skip = op.channels.y;
+            if (c >= skip)
+                value = load4(b - skip);
+            else {
+                int row = p / op.w;
+                int src = (row / 2 * op.inputW + (p % op.w) / 2) * op.channels.x;
+                int index = op.offsets.x + src + 4 * c + 2 * (row % 2) + p % 2;
+                value = vec4(data[index], data[index + 4], data[index + 8], data[index + 12]);
             }
-            channel -= op.channels[j];
+            break;
         }
-        break;
-    }
-    case 10: { // Silu
-        vec4 x = load4(a);
-        value = x * sigmoid4(x);
-        break;
-    }
-    case 11: { // Span
-        vec4 x = load4(a);
-        value = (x + load4(b)) * (sigmoid4(x) - 0.5);
-        break;
-    }
-    case 12: { // Depthwise 3×3 on the last outputChannels input channels
-        int x = p % op.w;
-        int y = p / op.w % op.h;
-        int channel = op.channels.x - op.outputChannels + c;
-        value = weight4(op.weights.y, c);
-        for (int dy = -1; dy <= 1; ++dy) {
-            for (int dx = -1; dx <= 1; ++dx) {
-                if (x + dx < 0 || x + dx >= op.w || y + dy < 0 || y + dy >= op.h) continue;
-                int src = p + dy * op.w + dx;
-                int tap = (dy + 1) * 3 + dx + 1;
-                value = fma(load4(op.offsets.x + src * op.channels.x + channel),
-                            weight4(op.weights.x, c + tap * op.outputChannels), value);
+        case 9: { // Concat
+            int channel = c;
+            for (int j = 0; j < 4 && op.offsets[j] >= 0; ++j) {
+                if (channel < op.channels[j]) {
+                    value = load4(op.offsets[j] + p * op.channels[j] + channel);
+                    break;
+                }
+                channel -= op.channels[j];
             }
+            break;
         }
-        break;
-    }
-    case 15: // Add
-        value = load4(a) + load4(b);
-        break;
+        case 10: { // Silu
+            vec4 x = load4(a);
+            value = x * sigmoid4(x);
+            break;
+        }
+        case 11: { // Span
+            vec4 x = load4(a);
+            value = (x + load4(b)) * (sigmoid4(x) - 0.5);
+            break;
+        }
+        case 12: { // Depthwise 3×3 on the last outputChannels input channels
+            int x = p % op.w;
+            int y = p / op.w % op.h;
+            int channel = op.channels.x - op.outputChannels + c;
+            value = weight4(op.weights.y, c);
+            for (int dy = -1; dy <= 1; ++dy) {
+                for (int dx = -1; dx <= 1; ++dx) {
+                    if (x + dx < 0 || x + dx >= op.w || y + dy < 0 || y + dy >= op.h) continue;
+                    int src = p + dy * op.w + dx;
+                    int tap = (dy + 1) * 3 + dx + 1;
+                    value = fma(load4(op.offsets.x + src * op.channels.x + channel),
+                                weight4(op.weights.x, c + tap * op.outputChannels), value);
+                }
+            }
+            break;
+        }
+        case 15: // Add
+            value = load4(a) + load4(b);
+            break;
     }
     quartets[(op.outputOffset + p * op.outputChannels + c) / 4] = f16vec4(value);
 }

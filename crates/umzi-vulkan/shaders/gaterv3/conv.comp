@@ -39,9 +39,11 @@ void main() {
             int coordinate = start + k;
             int pixel = basePixel + spatial;
             int channel = baseChannel + spatial;
-            inputs[spatial][k] = pixel < totalPixels && coordinate < length ? sampleInput(pixel, coordinate, cin) : 0.0;
+            inputs[spatial][k] =
+                pixel < totalPixels && coordinate < length ? sampleInput(pixel, coordinate, cin) : 0.0;
             filters[k][spatial] = channel < op.outputChannels && coordinate < length
-                ? weight(op.weights.x, channel * length + coordinate) : 0.0;
+                                      ? weight(op.weights.x, channel * length + coordinate)
+                                      : 0.0;
         }
         barrier();
         for (int k = 0; k < depth; ++k) {

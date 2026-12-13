@@ -4,9 +4,7 @@
 
 layout(local_size_x = 64) in;
 
-vec2 loadPair(int offset) {
-    return vec2(loadActivation(offset), loadActivation(offset + 1));
-}
+vec2 loadPair(int offset) { return vec2(loadActivation(offset), loadActivation(offset + 1)); }
 
 vec2 localGate(int pixel, int x, int y, int c) {
     int channels = op.outputChannels;

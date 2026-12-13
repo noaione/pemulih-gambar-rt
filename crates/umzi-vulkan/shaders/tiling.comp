@@ -42,10 +42,12 @@ layout(std430, binding = 1) buffer Bytes { uint8_t bytes[]; };
 layout(std430, binding = 2) buffer Floats { float floats[]; };
 layout(std430, binding = 3) buffer Model { float model[]; };
 
-layout(push_constant) uniform Push { int record; } pc;
+layout(push_constant) uniform Push { int record; }
+pc;
 
 int tile_origin(int index, int count, int length, int core, int step, bool flush_edges, int even_scale) {
-    if (even_scale != 0 && count > 1) return index * ((length - core) / even_scale) / (count - 1) * even_scale;
+    if (even_scale != 0 && count > 1)
+        return index * ((length - core) / even_scale) / (count - 1) * even_scale;
     if (flush_edges && index == count - 1) return length > core ? length - core : 0;
     return index * step;
 }
@@ -95,7 +97,8 @@ float even_ramp(int offset, int overlap, int scale, bool centered) {
     return min(1.0, value);
 }
 
-float even_feather(int position, int origin, int tile, int count, int length, int core, int scale, bool centered) {
+float even_feather(int position, int origin, int tile, int count, int length, int core, int scale,
+                   bool centered) {
     float before = 1.0, after = 1.0;
     if (tile > 0) {
         const int previous = tile_origin(tile - 1, count, length, core, 0, false, scale);
@@ -113,7 +116,8 @@ float centered_feather(int offset, int core, int overlap, int last_overlap, int 
     float weight = 1.0;
     if (tile > 0) weight = centered_ramp(offset, tile == count - 1 ? last_overlap : overlap, scale);
     if (tile + 1 < count)
-        weight = min(weight, centered_ramp(core - 1 - offset, tile == count - 2 ? last_overlap : overlap, scale));
+        weight =
+            min(weight, centered_ramp(core - 1 - offset, tile == count - 2 ? last_overlap : overlap, scale));
     return weight;
 }
 
@@ -127,18 +131,21 @@ void store_pixel(uint index, float value, bool raw) {
     }
 }
 
-void extract_tiles(TileGrid grid, int first_column, int first_row, int real, int input_offset, int model_w, int model_h) {
+void extract_tiles(TileGrid grid, int first_column, int first_row, int real, int input_offset, int model_w,
+                   int model_h) {
     const uint plane = uint(model_h * model_w);
     const bool edge_padding = grid.overlap != 0 || grid.context != 0 || grid.replicate != 0;
     const uint channels = uint(grid.input_channels);
     for (uint slot = gl_WorkGroupID.y; slot < uint(grid.batch); slot += gl_NumWorkGroups.y) {
         const uint tile = uint(first_column) + uint(min(int(slot), real - 1));
-        const int left = tile_origin(grid.column + int(tile % uint(grid.columns)), grid.page_columns,
-                                     grid.width, grid.tile_w - 2 * grid.context, grid.step_x,
-                                     grid.flush_edges != 0, grid.even) - grid.context;
-        const int top = tile_origin(grid.row + first_row + int(tile / uint(grid.columns)), grid.page_rows,
-                                    grid.height, grid.tile_h - 2 * grid.context, grid.step_y,
-                                    grid.flush_edges != 0, grid.even) - grid.context;
+        const int left =
+            tile_origin(grid.column + int(tile % uint(grid.columns)), grid.page_columns, grid.width,
+                        grid.tile_w - 2 * grid.context, grid.step_x, grid.flush_edges != 0, grid.even) -
+            grid.context;
+        const int top =
+            tile_origin(grid.row + first_row + int(tile / uint(grid.columns)), grid.page_rows, grid.height,
+                        grid.tile_h - 2 * grid.context, grid.step_y, grid.flush_edges != 0, grid.even) -
+            grid.context;
         for (uint pixel = gl_GlobalInvocationID.x; pixel < plane; pixel += gl_NumWorkGroups.x * 256u) {
             const int x = left + padding_index(int(pixel % uint(model_w)), grid.tile_w, model_w);
             const int y = top + padding_index(int(pixel / uint(model_w)), grid.tile_h, model_h);
@@ -155,7 +162,8 @@ void extract_tiles(TileGrid grid, int first_column, int first_row, int real, int
     }
 }
 
-void copy_tiles(TileGrid grid, int first_column, int first_row, int real, int tiles, int model_w, int model_h) {
+void copy_tiles(TileGrid grid, int first_column, int first_row, int real, int tiles, int model_w,
+                int model_h) {
     const int width = grid.width * grid.scale, height = grid.height * grid.scale;
     const int core_w = (grid.tile_w - 2 * grid.context) * grid.scale;
     const int core_h = (grid.tile_h - 2 * grid.context) * grid.scale;
@@ -168,8 +176,8 @@ void copy_tiles(TileGrid grid, int first_column, int first_row, int real, int ti
         const uint tile = uint(first_column) + slot;
         const int left = tile_origin(grid.column + int(tile % uint(grid.columns)), grid.page_columns, width,
                                      core_w, grid.step_x * grid.scale, flush, even_scale);
-        const int top = tile_origin(grid.row + first_row + int(tile / uint(grid.columns)), grid.page_rows, height,
-                                    core_h, grid.step_y * grid.scale, flush, even_scale);
+        const int top = tile_origin(grid.row + first_row + int(tile / uint(grid.columns)), grid.page_rows,
+                                    height, core_h, grid.step_y * grid.scale, flush, even_scale);
         const int valid_width = min(core_w, width - left), valid_height = min(core_h, height - top);
         const uint core_pixels = uint(core_w * core_h);
         for (uint pixel = gl_GlobalInvocationID.x; pixel < core_pixels; pixel += gl_NumWorkGroups.x * 256u) {
@@ -194,12 +202,13 @@ void blend_tiles(TileGrid grid, int first, int real, int left, int top, int regi
     const bool even = grid.even != 0;
     const int even_scale = even ? grid.scale : 0;
     const int stride = (model_w - 2 * grid.context) * grid.scale;
-    const int last_left = tile_origin(grid.page_columns - 1, grid.page_columns, width, core_w, step_x, flush, 0);
+    const int last_left =
+        tile_origin(grid.page_columns - 1, grid.page_columns, width, core_w, step_x, flush, 0);
     const int last_top = tile_origin(grid.page_rows - 1, grid.page_rows, height, core_h, step_y, flush, 0);
-    const int last_overlap_x = flush && grid.page_columns > 1
-        ? core_w - (last_left - (grid.page_columns - 2) * step_x) : overlap;
-    const int last_overlap_y = flush && grid.page_rows > 1
-        ? core_h - (last_top - (grid.page_rows - 2) * step_y) : overlap;
+    const int last_overlap_x =
+        flush && grid.page_columns > 1 ? core_w - (last_left - (grid.page_columns - 2) * step_x) : overlap;
+    const int last_overlap_y =
+        flush && grid.page_rows > 1 ? core_h - (last_top - (grid.page_rows - 2) * step_y) : overlap;
     const uint plane = uint(stride * (model_h - 2 * grid.context) * grid.scale);
     const uint channels = uint(grid.output_channels);
     const int last = first + real - 1;
@@ -211,43 +220,49 @@ void blend_tiles(TileGrid grid, int first, int real, int left, int top, int regi
         const int y = top + dy_reg;
         const int local_y = y - grid.row * step_y;
         const int first_row = even ? even_last_tile(y - core_h, grid.rows, height, core_h, grid.scale) + 1
-            : (local_y < core_h ? 0 : (local_y - core_h) / step_y + 1);
-        const int last_row = even ? even_last_tile(y, grid.rows, height, core_h, grid.scale)
-            : (flush && y >= last_top ? grid.rows - 1 : min(local_y / step_y, grid.rows - 1));
+                                   : (local_y < core_h ? 0 : (local_y - core_h) / step_y + 1);
+        const int last_row =
+            even ? even_last_tile(y, grid.rows, height, core_h, grid.scale)
+                 : (flush && y >= last_top ? grid.rows - 1 : min(local_y / step_y, grid.rows - 1));
         const int y_min = max(first_row, first / grid.columns), y_max = min(last_row, last / grid.columns);
         const int ring_y = grid.strip_height != 0 ? y % grid.strip_height : y;
         const uint ring_row = uint(ring_y) * uint(width);
         for (int x = x0; x < x_end; x += x_stride) {
             const int local_x = x - grid.column * step_x;
             const int x_min = even ? even_last_tile(x - core_w, grid.columns, width, core_w, grid.scale) + 1
-                : (local_x < core_w ? 0 : (local_x - core_w) / step_x + 1);
-            const int x_max = even ? even_last_tile(x, grid.columns, width, core_w, grid.scale)
-                : (flush && x >= last_left ? grid.columns - 1 : min(local_x / step_x, grid.columns - 1));
+                                   : (local_x < core_w ? 0 : (local_x - core_w) / step_x + 1);
+            const int x_max =
+                even ? even_last_tile(x, grid.columns, width, core_w, grid.scale)
+                     : (flush && x >= last_left ? grid.columns - 1 : min(local_x / step_x, grid.columns - 1));
             const uint pixel = ring_row + uint(x);
             for (int row = y_min; row <= y_max; ++row) {
                 const int row_start = row * grid.columns;
                 const int start = row_start < first ? max(x_min, first - row_start) : x_min;
                 const int end = min(x_max, min(last - row_start, grid.columns - 1));
                 const int page_row = grid.row + row;
-                const int tile_top = tile_origin(page_row, grid.page_rows, height, core_h, step_y, flush, even_scale);
+                const int tile_top =
+                    tile_origin(page_row, grid.page_rows, height, core_h, step_y, flush, even_scale);
                 const int dy = y - tile_top;
-                const float wy = even
-                    ? even_feather(y, tile_top, page_row, grid.page_rows, height, core_h, grid.scale, grid.centered != 0)
-                    : grid.centered != 0
-                    ? centered_feather(dy, core_h, overlap, last_overlap_y, grid.scale, page_row, grid.page_rows)
-                    : feather(dy, min(core_h, height - tile_top), overlap, page_row > 0, page_row + 1 < grid.page_rows);
+                const float wy = even ? even_feather(y, tile_top, page_row, grid.page_rows, height, core_h,
+                                                     grid.scale, grid.centered != 0)
+                                 : grid.centered != 0 ? centered_feather(dy, core_h, overlap, last_overlap_y,
+                                                                         grid.scale, page_row, grid.page_rows)
+                                                      : feather(dy, min(core_h, height - tile_top), overlap,
+                                                                page_row > 0, page_row + 1 < grid.page_rows);
                 for (int column = start; column <= end; ++column) {
                     const int page_column = grid.column + column;
-                    const int tile_left = tile_origin(page_column, grid.page_columns, width, core_w, step_x, flush, even_scale);
+                    const int tile_left =
+                        tile_origin(page_column, grid.page_columns, width, core_w, step_x, flush, even_scale);
                     const int dx = x - tile_left;
                     const uint slot = uint(row_start + column - first);
                     const uint source = tiles + slot * channels * plane + uint(dy * stride + dx);
-                    const float wx = even
-                        ? even_feather(x, tile_left, page_column, grid.page_columns, width, core_w, grid.scale, grid.centered != 0)
-                        : grid.centered != 0
-                        ? centered_feather(dx, core_w, overlap, last_overlap_x, grid.scale, page_column, grid.page_columns)
-                        : feather(dx, min(core_w, width - tile_left), overlap,
-                                  page_column > 0, page_column + 1 < grid.page_columns);
+                    const float wx = even ? even_feather(x, tile_left, page_column, grid.page_columns, width,
+                                                         core_w, grid.scale, grid.centered != 0)
+                                     : grid.centered != 0
+                                         ? centered_feather(dx, core_w, overlap, last_overlap_x, grid.scale,
+                                                            page_column, grid.page_columns)
+                                         : feather(dx, min(core_w, width - tile_left), overlap,
+                                                   page_column > 0, page_column + 1 < grid.page_columns);
                     precise float weight = wy * wx;
                     if (weight == 0.0) continue;
                     for (uint channel = 0; channel < channels; ++channel) {
@@ -295,7 +310,8 @@ void finish_strip(TileGrid grid, int y_start, int rows) {
             floats[weights + ring_pixel] = 0.0;
             for (uint channel = 0; channel < channels; ++channel) {
                 const uint from = sums + ring_pixel * channels + channel;
-                store_pixel(out_pixel * channels + channel, weight > 0.0 ? floats[from] / weight : 0.0, grid.raw != 0);
+                store_pixel(out_pixel * channels + channel, weight > 0.0 ? floats[from] / weight : 0.0,
+                            grid.raw != 0);
                 floats[from] = 0.0;
             }
         }
@@ -311,8 +327,8 @@ void main() {
     } else if (MODE == COPY) {
         copy_tiles(grid, a0, a1, a2, records[pc.record].a[10], model_w, model_h);
     } else if (MODE == BLEND) {
-        blend_tiles(grid, a0, a1, a2, records[pc.record].a[3], records[pc.record].a[4], records[pc.record].a[5],
-                    records[pc.record].a[10], model_w, model_h);
+        blend_tiles(grid, a0, a1, a2, records[pc.record].a[3], records[pc.record].a[4],
+                    records[pc.record].a[5], records[pc.record].a[10], model_w, model_h);
     } else if (MODE == FINISH) {
         finish_page(grid);
     } else {

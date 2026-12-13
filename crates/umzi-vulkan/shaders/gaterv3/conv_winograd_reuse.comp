@@ -12,9 +12,7 @@ const int tiles = 4;
 shared f16vec4 imageTile[tiles][4][channels];
 
 // B^T d B, applied in one dimension at a time.
-vec4 transformInputRow(vec4 v) {
-    return vec4(v.x - v.z, v.y + v.z, v.z - v.y, v.y - v.w);
-}
+vec4 transformInputRow(vec4 v) { return vec4(v.x - v.z, v.y + v.z, v.z - v.y, v.y - v.w); }
 
 float readImage(int image, int y, int x, int c) {
     if (y < 0 || y >= op.h || x < 0 || x >= op.w) return 0.0;
@@ -41,13 +39,16 @@ void transformSingleTile(int image, int py, int px, int c, int slot) {
                                         loadActivation(r + 2 * channels), loadActivation(r + 3 * channels)));
         } else {
             d0 = transformInputRow(vec4(readImage(image, py - 1, px - 1, c), readImage(image, py - 1, px, c),
-                                        readImage(image, py - 1, px + 1, c), readImage(image, py - 1, px + 2, c)));
+                                        readImage(image, py - 1, px + 1, c),
+                                        readImage(image, py - 1, px + 2, c)));
             d1 = transformInputRow(vec4(readImage(image, py, px - 1, c), readImage(image, py, px, c),
                                         readImage(image, py, px + 1, c), readImage(image, py, px + 2, c)));
             d2 = transformInputRow(vec4(readImage(image, py + 1, px - 1, c), readImage(image, py + 1, px, c),
-                                        readImage(image, py + 1, px + 1, c), readImage(image, py + 1, px + 2, c)));
+                                        readImage(image, py + 1, px + 1, c),
+                                        readImage(image, py + 1, px + 2, c)));
             d3 = transformInputRow(vec4(readImage(image, py + 2, px - 1, c), readImage(image, py + 2, px, c),
-                                        readImage(image, py + 2, px + 1, c), readImage(image, py + 2, px + 2, c)));
+                                        readImage(image, py + 2, px + 1, c),
+                                        readImage(image, py + 2, px + 2, c)));
         }
     }
     imageTile[slot][0][c] = f16vec4(d0 - d2);
@@ -80,9 +81,11 @@ void writeOut(int image, int py, int px, int ch, vec4 first, vec4 second, float 
         int base0 = op.outputOffset + ((image * op.h + py) * op.w + px) * channels + ch;
         int base1 = base0 + op.w * channels;
         storeActivation(base0, FINISH((first.x + first.y + first.z) + bias, base0 - op.outputOffset));
-        storeActivation(base0 + channels, FINISH((first.y - first.z - first.w) + bias, base0 - op.outputOffset + channels));
+        storeActivation(base0 + channels,
+                        FINISH((first.y - first.z - first.w) + bias, base0 - op.outputOffset + channels));
         storeActivation(base1, FINISH((second.x + second.y + second.z) + bias, base1 - op.outputOffset));
-        storeActivation(base1 + channels, FINISH((second.y - second.z - second.w) + bias, base1 - op.outputOffset + channels));
+        storeActivation(base1 + channels,
+                        FINISH((second.y - second.z - second.w) + bias, base1 - op.outputOffset + channels));
     } else {
         for (int dy = 0; dy < 2 && py + dy < op.h; ++dy) {
             vec4 row = dy == 0 ? first : second;

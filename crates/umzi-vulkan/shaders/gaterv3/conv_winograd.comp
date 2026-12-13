@@ -13,9 +13,7 @@ shared f16vec4 imageTile[kDepth][4][tiles + 1];
 shared f16vec4 weightTile[kDepth][4][outBlock + 1];
 
 // B^T d B, applied in one dimension at a time.
-vec4 transformInputRow(vec4 v) {
-    return vec4(v.x - v.z, v.y + v.z, v.z - v.y, v.y - v.w);
-}
+vec4 transformInputRow(vec4 v) { return vec4(v.x - v.z, v.y + v.z, v.z - v.y, v.y - v.w); }
 
 float readImage(int image, int y, int x, int c) {
     if (y < 0 || y >= op.h || x < 0 || x >= op.w) return 0.0;
@@ -43,9 +41,11 @@ void main() {
         for (int row = 0; row < 4; ++row) {
             int y = py + row - 1;
             int c = start + laneX;
-            d[row] = image < op.batch ? transformInputRow(vec4(
-                readImage(image, y, px - 1, c), readImage(image, y, px, c),
-                readImage(image, y, px + 1, c), readImage(image, y, px + 2, c))) : vec4(0);
+            d[row] =
+                image < op.batch
+                    ? transformInputRow(vec4(readImage(image, y, px - 1, c), readImage(image, y, px, c),
+                                             readImage(image, y, px + 1, c), readImage(image, y, px + 2, c)))
+                    : vec4(0);
         }
         imageTile[laneX][0][laneY] = f16vec4(d[0] - d[2]);
         imageTile[laneX][1][laneY] = f16vec4(d[1] + d[2]);
@@ -55,7 +55,7 @@ void main() {
             int base = ((channelBase + co) * channels + start + laneX) * 16;
             for (int row = 0; row < 4; ++row)
                 weightTile[laneX][row][co] = f16vec4(weightPair(op.weights.x, base + row * 4),
-                                                      weightPair(op.weights.x, base + row * 4 + 2));
+                                                     weightPair(op.weights.x, base + row * 4 + 2));
         }
         barrier();
         f16vec4 partial[4] = f16vec4[4](f16vec4(0), f16vec4(0), f16vec4(0), f16vec4(0));

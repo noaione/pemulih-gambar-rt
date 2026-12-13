@@ -62,7 +62,8 @@ void main() {
             }
         }
         [[unroll]]
-        for (int row = 0; row < rows; ++row) sum[row] += vec4(partial[row]);
+        for (int row = 0; row < rows; ++row)
+            sum[row] += vec4(partial[row]);
         barrier();
     }
 
@@ -71,6 +72,7 @@ void main() {
     [[unroll]]
     for (int row = 0; row < rows; ++row) {
         int p = pixelBase + pixel + 8 * row;
-        activations[op.outputOffset / 4 + p * (op.outputChannels / 4) + outputQuartet] = f16vec4(sum[row] + bias);
+        activations[op.outputOffset / 4 + p * (op.outputChannels / 4) + outputQuartet] =
+            f16vec4(sum[row] + bias);
     }
 }
