@@ -38,8 +38,10 @@ const int HALO = (TH + 2) * HW;
 const int STRIDE = BK / 4 + 2;
 const int KSTRIDE = 3 * BK / 4 + 2;
 const int RESULT_STRIDE = BN / 4 + 2;
+const int HALO_TILE_LEN =
+    (HALO * STRIDE) > (8 * TW * RESULT_STRIDE) ? (HALO * STRIDE) : (8 * TW * RESULT_STRIDE);
 
-shared f16vec4 haloTile[HALO * STRIDE];
+shared f16vec4 haloTile[HALO_TILE_LEN];
 shared f16vec4 weightTile[BN * KSTRIDE];
 
 void main() {

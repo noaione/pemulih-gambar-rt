@@ -672,8 +672,16 @@ enum Pipe {
     Halo16_48Acc32 = 46,
     Halo16_32SiluAcc32 = 47,
     Halo16_48SiluAcc32 = 48,
+    Halo64 = 49,
+    Halo64Silu = 50,
+    Halo64Acc32 = 51,
+    Halo64SiluAcc32 = 52,
+    Halo16_64 = 53,
+    Halo16_64Silu = 54,
+    Halo16_64Acc32 = 55,
+    Halo16_64SiluAcc32 = 56,
 }
-const PIPELINE_COUNT: usize = Pipe::Halo16_48SiluAcc32 as usize + 1;
+const PIPELINE_COUNT: usize = Pipe::Halo16_64SiluAcc32 as usize + 1;
 
 const GEMM_PIPES: [Pipe; 8] = [
     Pipe::Gemm8,
@@ -1169,8 +1177,10 @@ impl NhwcSession {
             for (pipe, silu, bn) in [
                 (Pipe::Halo32, 0u32, 32u32),
                 (Pipe::Halo48, 0, 48),
+                (Pipe::Halo64, 0, 64),
                 (Pipe::Halo32Silu, 1, 32),
                 (Pipe::Halo48Silu, 1, 48),
+                (Pipe::Halo64Silu, 1, 64),
             ] {
                 if silu == 1 && !o.fuse_silu() {
                     continue;
@@ -1185,8 +1195,10 @@ impl NhwcSession {
                 for (pipe, silu, bn) in [
                     (Pipe::Halo32Acc32, 0u32, 32u32),
                     (Pipe::Halo48Acc32, 0, 48),
+                    (Pipe::Halo64Acc32, 0, 64),
                     (Pipe::Halo32SiluAcc32, 1, 32),
                     (Pipe::Halo48SiluAcc32, 1, 48),
+                    (Pipe::Halo64SiluAcc32, 1, 64),
                 ] {
                     if silu == 1 && !o.fuse_silu() {
                         continue;
@@ -1206,8 +1218,10 @@ impl NhwcSession {
             for (pipe, silu, bn) in [
                 (Pipe::Halo16_32, 0u32, 32u32),
                 (Pipe::Halo16_48, 0, 48),
+                (Pipe::Halo16_64, 0, 64),
                 (Pipe::Halo16_32Silu, 1, 32),
                 (Pipe::Halo16_48Silu, 1, 48),
+                (Pipe::Halo16_64Silu, 1, 64),
             ] {
                 if silu == 1 && !o.fuse_silu() {
                     continue;
@@ -1222,8 +1236,10 @@ impl NhwcSession {
                 for (pipe, silu, bn) in [
                     (Pipe::Halo16_32Acc32, 0u32, 32u32),
                     (Pipe::Halo16_48Acc32, 0, 48),
+                    (Pipe::Halo16_64Acc32, 0, 64),
                     (Pipe::Halo16_32SiluAcc32, 1, 32),
                     (Pipe::Halo16_48SiluAcc32, 1, 48),
+                    (Pipe::Halo16_64SiluAcc32, 1, 64),
                 ] {
                     if silu == 1 && !o.fuse_silu() {
                         continue;
@@ -1398,16 +1414,31 @@ impl NhwcSession {
                 // even when fp16_accumulation=1 to preserve PSNR at minimal FLOP cost.
                 let force_acc32 = o.coopmat_fp16_accumulation() && (cin < 32 || cout < 32);
                 if push.kernel_size == 3 && o.coopmat_halo() && push.h >= 8 && push.w >= 16 {
+                    // BN=64 cuts halo tile reloads in half under FP16 accumulation without spilling,
+                    // whereas FP32 accumulation stays faster on BN=32/48.
+                    let fp16_acc = o.coopmat_fp16_accumulation() && !force_acc32;
+                    let bn_choice = if fp16_acc && cout >= 64 && (cout % 64 == 0 || cout % 48 != 0)
+                    {
+                        64
+                    } else if cout % 48 == 0 {
+                        48
+                    } else {
+                        32
+                    };
                     let th16 = push.h >= 16;
-                    let pipes = match (th16, force_acc32, cout % 48 == 0) {
-                        (true, true, true) => (Pipe::Halo16_48Acc32, Pipe::Halo16_48SiluAcc32, 48),
-                        (true, true, false) => (Pipe::Halo16_32Acc32, Pipe::Halo16_32SiluAcc32, 32),
-                        (true, false, true) => (Pipe::Halo16_48, Pipe::Halo16_48Silu, 48),
-                        (true, false, false) => (Pipe::Halo16_32, Pipe::Halo16_32Silu, 32),
-                        (false, true, true) => (Pipe::Halo48Acc32, Pipe::Halo48SiluAcc32, 48),
-                        (false, true, false) => (Pipe::Halo32Acc32, Pipe::Halo32SiluAcc32, 32),
-                        (false, false, true) => (Pipe::Halo48, Pipe::Halo48Silu, 48),
-                        (false, false, false) => (Pipe::Halo32, Pipe::Halo32Silu, 32),
+                    let pipes = match (th16, force_acc32, bn_choice) {
+                        (true, true, 64) => (Pipe::Halo16_64Acc32, Pipe::Halo16_64SiluAcc32, 64),
+                        (true, true, 48) => (Pipe::Halo16_48Acc32, Pipe::Halo16_48SiluAcc32, 48),
+                        (true, true, _) => (Pipe::Halo16_32Acc32, Pipe::Halo16_32SiluAcc32, 32),
+                        (true, false, 64) => (Pipe::Halo16_64, Pipe::Halo16_64Silu, 64),
+                        (true, false, 48) => (Pipe::Halo16_48, Pipe::Halo16_48Silu, 48),
+                        (true, false, _) => (Pipe::Halo16_32, Pipe::Halo16_32Silu, 32),
+                        (false, true, 64) => (Pipe::Halo64Acc32, Pipe::Halo64SiluAcc32, 64),
+                        (false, true, 48) => (Pipe::Halo48Acc32, Pipe::Halo48SiluAcc32, 48),
+                        (false, true, _) => (Pipe::Halo32Acc32, Pipe::Halo32SiluAcc32, 32),
+                        (false, false, 64) => (Pipe::Halo64, Pipe::Halo64Silu, 64),
+                        (false, false, 48) => (Pipe::Halo48, Pipe::Halo48Silu, 48),
+                        (false, false, _) => (Pipe::Halo32, Pipe::Halo32Silu, 32),
                     };
                     let th = if th16 { 16 } else { 8 };
                     let groups = push.batch

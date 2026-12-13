@@ -519,3 +519,29 @@ GateRV3 regression reports are in the same folder.
    then 89.2 in pass 1, 88.3 in pass 2, 89.4 in pass 3, and 83.8 in pass 4.
    FP16 checkerboard scored 64.7, then 63.4, 65.6, 65.6, and 65.3. All remain
    far above the page scores (about 59–70 dB).
+
+## NHWC Vulkan Runtime (`NhwcSession`)
+
+MoESR was ported from the legacy scalar NCHW Vulkan path onto `NhwcSession` (`crates/umzi-infer/src/kernels/moesr/vulkan.rs`, `crates/umzi-vulkan/shaders/moesr/`) supporting FP16, mixed, and FP32 modes:
+
+- **Channel alignment & interleaving**: Padded `FULL_HIDDEN` (`170`) identity branches from `146 -> 152` (bringing `expand` `64 -> 352` and `project` `176 -> 64` onto `16`/`32`-aligned Tensor Core tiles) and interleaved plain `(gate[4], val[4])` quartets ahead of branch gates/inputs; `REDUCED_HIDDEN` (`96`) packs directly (`192 -> 96`).
+- **Tiled depthwise + coalesced Mish gating (`gate_fused.comp`, `gate_mish.comp`)**: `gate_fused.comp` stages `3x3` (`18x10`), `1x11` (`26x8`), and `11x1` (`16x18`) depthwise windows in shared memory for the `24` branch channels; `gate_mish.comp` runs 8 threads/pixel with coalesced loads across `exp` + `dw` + `gate`.
+- **Fused LayerNorm & U-Net transitions (`ops.comp`, `norm.comp`)**: Fused reflection-padded `3 -> 64` input conv + LayerNorm (`OP_INPUT_CONV`), `MishScaledResidual` + next-block `LayerNorm` (`dispatch_pair`), `4`-thread/pixel `4x4`-transpose `LeakyUnshuffle` + `LayerNorm`, `PixelShuffle` + `LeakyResidual` (+ `init` skip on final group), and `ShuffleCropOut`.
+- **Cooperative-matrix `BN=64` halo (`conv_coopmat_halo.comp`, `nhwc.rs`)**: Added `BN=64` specialization support (`Halo16_64`) for `fp16_accumulation=1` to halve DRAM halo tile reloads on `352`/`256`/`192`/`64`-channel `3x3` convs while keeping `BN=32/48` under FP32 accumulation to avoid register spill.
+
+### Vulkan vs CUDA / Inductor / WebGPU Rerun (`batch = 2`, `tile = 256`, `overlap = 0`, 72 tiles)
+
+| Backend | Total (s) | Mean ms/tile | Input MPx/s | PSNR (dB) | SSIMULACRA2 (mean / min) | Peak VRAM MiB (above bg) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Torch FP32 | 72.722 | 528.28 | 0.050 | Reference | — | 1633.28 (862.81) |
+| TorchInductor FP16 | 19.210 | 264.26 | 0.190 | 67.26 | 87.31 / 87.14 | 1360.39 (589.11) |
+| Native CUDA FP16 | 6.926 | 95.87 | 0.526 | 60.25 | 86.24 / 85.62 | 1027.14 (266.00) |
+| Native CUDA mixed | 10.868 | 150.68 | 0.335 | 68.21 | 87.29 / 87.15 | 1047.14 (286.00) |
+| ORT WebGPU FP16 (`Vulkan`) | 98.646 | 1372.48 | 0.037 | 60.48 | 86.93 / 86.52 | 2086.18 (1325.04) |
+| **Vulkan FP16 (default)** | **13.051** | **188.87** | **0.279** | **70.88** | **87.38 / 87.13** | **1350.07 (510.59)** |
+| **Vulkan FP16 (`fp16_accumulation=1`)** | **9.727** | **137.13** | **0.375** | **60.61** | **86.14 / 85.36** | **1441.51 (444.70)** |
+| Vulkan mixed | 47.761 | 675.73 | 0.076 | 70.75 | 87.39 / 87.13 | 1353.45 (476.82) |
+| Vulkan FP32 | 43.263 | 598.94 | 0.084 | 85.59 | 87.55 / 87.39 | 1724.45 (862.76) |
+
+Note: `run` vs `run_tiled(tile_size=256, overlap=0, batch_size=2)` verified bit-exact (`max_diff = 0.0`) on `vulkan-fp16`.
+

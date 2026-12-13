@@ -1,0 +1,114 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+#include "common.glsl"
+
+layout(local_size_x = 16, local_size_y = 8) in;
+
+shared ACT_VEC4 s_sq[180][2];
+shared ACT_VEC4 s_row[208][2];
+shared ACT_VEC4 s_col[288][2];
+shared vec4 s_dw_w[62];
+shared vec4 s_dw_b[6];
+
+void main() {
+    int lx = int(gl_LocalInvocationID.x);
+    int ly = int(gl_LocalInvocationID.y);
+    int tid = ly * 16 + lx;
+    int g = groupIndex();
+
+    int H = op.h;
+    int W = op.w;
+    int chunksX = (W + 15) / 16;
+    int chunksY = (H + 7) / 8;
+    int perImage = chunksX * chunksY;
+    int n = g / perImage;
+    if (n >= op.batch) return;
+    int rem = g % perImage;
+    int yBase = (rem / chunksX) * 8;
+    int xBase = (rem % chunksX) * 16;
+
+    int expC = op.channels.x;
+    int srcN = op.offsets.x + n * H * W * expC + op.channelOffset;
+
+    for (int idx = tid; idx < 180; idx += 128) {
+        int gy = yBase + (idx / 18) - 1;
+        int gx = xBase + (idx % 18) - 1;
+        if (gy >= 0 && gy < H && gx >= 0 && gx < W) {
+            int p = srcN + (gy * W + gx) * expC;
+            s_sq[idx][0] = ACT_VEC4(load4(p));
+            s_sq[idx][1] = ACT_VEC4(load4(p + 4));
+        } else {
+            s_sq[idx][0] = ACT_VEC4(0.0);
+            s_sq[idx][1] = ACT_VEC4(0.0);
+        }
+    }
+    for (int idx = tid; idx < 208; idx += 128) {
+        int gy = yBase + (idx / 26);
+        int gx = xBase + (idx % 26) - 5;
+        if (gy >= 0 && gy < H && gx >= 0 && gx < W) {
+            int p = srcN + (gy * W + gx) * expC + 8;
+            s_row[idx][0] = ACT_VEC4(load4(p));
+            s_row[idx][1] = ACT_VEC4(load4(p + 4));
+        } else {
+            s_row[idx][0] = ACT_VEC4(0.0);
+            s_row[idx][1] = ACT_VEC4(0.0);
+        }
+    }
+    for (int idx = tid; idx < 288; idx += 128) {
+        int gy = yBase + (idx / 16) - 5;
+        int gx = xBase + (idx % 16);
+        if (gy >= 0 && gy < H && gx >= 0 && gx < W) {
+            int p = srcN + (gy * W + gx) * expC + 16;
+            s_col[idx][0] = ACT_VEC4(load4(p));
+            s_col[idx][1] = ACT_VEC4(load4(p + 4));
+        } else {
+            s_col[idx][0] = ACT_VEC4(0.0);
+            s_col[idx][1] = ACT_VEC4(0.0);
+        }
+    }
+    if (tid < 62) s_dw_w[tid] = weight4(op.weights.x, tid);
+    if (tid < 6) s_dw_b[tid] = param4(op.weights.y, tid * 4);
+    barrier();
+
+    int x = xBase + lx;
+    int y = yBase + ly;
+    if (x >= W || y >= H) return;
+
+    vec4 sq0 = s_dw_b[0];
+    vec4 sq1 = s_dw_b[1];
+    [[unroll]] for (int ky = 0; ky < 3; ++ky) {
+        [[unroll]] for (int kx = 0; kx < 3; ++kx) {
+            int sIdx = (ly + ky) * 18 + (lx + kx);
+            int wIdx = (ky * 3 + kx) * 2;
+            sq0 = fma(vec4(s_sq[sIdx][0]), s_dw_w[wIdx], sq0);
+            sq1 = fma(vec4(s_sq[sIdx][1]), s_dw_w[wIdx + 1], sq1);
+        }
+    }
+
+    vec4 rw0 = s_dw_b[2];
+    vec4 rw1 = s_dw_b[3];
+    [[unroll]] for (int kx = 0; kx < 11; ++kx) {
+        int sIdx = ly * 26 + (lx + kx);
+        int wIdx = 18 + kx * 2;
+        rw0 = fma(vec4(s_row[sIdx][0]), s_dw_w[wIdx], rw0);
+        rw1 = fma(vec4(s_row[sIdx][1]), s_dw_w[wIdx + 1], rw1);
+    }
+
+    vec4 cl0 = s_dw_b[4];
+    vec4 cl1 = s_dw_b[5];
+    [[unroll]] for (int ky = 0; ky < 11; ++ky) {
+        int sIdx = (ly + ky) * 16 + lx;
+        int wIdx = 40 + ky * 2;
+        cl0 = fma(vec4(s_col[sIdx][0]), s_dw_w[wIdx], cl0);
+        cl1 = fma(vec4(s_col[sIdx][1]), s_dw_w[wIdx + 1], cl1);
+    }
+
+    int dstBase = op.outputOffset + ((n * H + y) * W + x) * 24;
+    store4(dstBase + 0, sq0);
+    store4(dstBase + 4, sq1);
+    store4(dstBase + 8, rw0);
+    store4(dstBase + 12, rw1);
+    store4(dstBase + 16, cl0);
+    store4(dstBase + 20, cl1);
+}

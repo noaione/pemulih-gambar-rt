@@ -1,0 +1,38 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+layout(local_size_x = 64) in;
+
+void main() {
+    int lane = int(gl_LocalInvocationIndex);
+    int g = groupIndex();
+    int q8 = lane & 7;
+    int p = g * 8 + (lane >> 3);
+    int pixels = op.batch * op.h * op.w;
+    if (p >= pixels) return;
+
+    int expC = op.channels.x;
+    int dstC = op.outputChannels;
+    int dstQuartets = dstC >> 2;
+    int plainQuartets = dstQuartets - 6;
+
+    int expBase = op.offsets.x + p * expC;
+    int dwBase = op.offsets.y + p * 24;
+    int dstBase = op.outputOffset + p * dstC;
+
+    for (int q = q8; q < dstQuartets; q += 8) {
+        vec4 gVal;
+        vec4 vVal;
+        if (q < plainQuartets) {
+            int off = q * 8;
+            gVal = load4(expBase + off);
+            vVal = load4(expBase + off + 4);
+        } else {
+            int brQ = q - plainQuartets;
+            gVal = load4(expBase + plainQuartets * 8 + brQ * 4);
+            vVal = load4(dwBase + brQ * 4);
+        }
+        store4(dstBase + q * 4, mish4(gVal) * vVal);
+    }
+}
