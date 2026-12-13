@@ -1,0 +1,295 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+layout(local_size_x = 128) in;
+
+// Ping-pong SMEM for N*cols <= 528 (2 complex slots per vec4: .xy=re[0..1], .zw=im[0..1]).
+// For DftRows & IDftRowsInverseNorm (W <= 264, cols=2): packs all 8 real channels into 4 complex
+// slots via Hermitian 2-real-in-1-complex packing (1 WG per row, single FFT pass!).
+shared vec4 s_fft[2][528];
+
+const float TWO_PI = 6.283185307179586;
+const float INV_SQRT2 = 0.7071067811865475;
+const float SIN_PI3 = 0.8660254037844386;
+
+vec4 cmul(vec4 v, vec2 w) {
+    return vec4(fma(v.xy, vec2(w.x), -v.zw * w.y), fma(v.xy, vec2(w.y), v.zw * w.x));
+}
+
+vec4 mulDirI(vec4 v, float dir) { return vec4(-v.zw * dir, v.xy * dir); }
+
+int runStockham(int tid, int N, int cols, float dir) {
+    int m = 1;
+    int inBuf = 0;
+    for (int st = 0; st < 4; ++st) {
+        int r = (op.scratch >> (st * 8)) & 255;
+        if (r <= 1) break;
+        int L = N / (m * r);
+        int B = L * m;
+        int outBuf = 1 - inBuf;
+
+        for (int idx = tid; idx < B * cols; idx += 128) {
+            int col = idx % cols;
+            int b = idx / cols;
+            int q = b / m;
+            int j = b - q * m;
+            int stride = L * m * cols;
+            int inBase = (q * m + j) * cols + col;
+            vec2 twStep = vec2(1.0, 0.0);
+            if (j != 0) {
+                float angleJ = dir * TWO_PI * float(j) / float(r * m);
+                twStep = vec2(cos(angleJ), sin(angleJ));
+            }
+
+            if (r == 2) {
+                vec4 a0 = s_fft[inBuf][inBase];
+                vec4 a1 = s_fft[inBuf][inBase + stride];
+                if (j != 0) a1 = cmul(a1, twStep);
+                s_fft[outBuf][(q * 2 * m + j) * cols + col] = a0 + a1;
+                s_fft[outBuf][((q * 2 + 1) * m + j) * cols + col] = a0 - a1;
+            } else if (r == 3) {
+                vec4 a0 = s_fft[inBuf][inBase];
+                vec4 a1 = s_fft[inBuf][inBase + stride];
+                vec4 a2 = s_fft[inBuf][inBase + 2 * stride];
+                if (j != 0) {
+                    a1 = cmul(a1, twStep);
+                    vec2 tw2 = vec2(fma(twStep.x, twStep.x, -twStep.y * twStep.y), 2.0 * twStep.x * twStep.y);
+                    a2 = cmul(a2, tw2);
+                }
+                vec4 t1 = a1 + a2;
+                vec4 m1 = a0 - 0.5 * t1;
+                vec4 m2 = mulDirI(a1 - a2, dir) * SIN_PI3;
+                s_fft[outBuf][(q * 3 * m + j) * cols + col] = a0 + t1;
+                s_fft[outBuf][((q * 3 + 1) * m + j) * cols + col] = m1 + m2;
+                s_fft[outBuf][((q * 3 + 2) * m + j) * cols + col] = m1 - m2;
+            } else if (r == 4) {
+                vec4 a0 = s_fft[inBuf][inBase];
+                vec4 a1 = s_fft[inBuf][inBase + stride];
+                vec4 a2 = s_fft[inBuf][inBase + 2 * stride];
+                vec4 a3 = s_fft[inBuf][inBase + 3 * stride];
+                if (j != 0) {
+                    a1 = cmul(a1, twStep);
+                    vec2 tw2 = vec2(fma(twStep.x, twStep.x, -twStep.y * twStep.y), 2.0 * twStep.x * twStep.y);
+                    a2 = cmul(a2, tw2);
+                    vec2 tw3 =
+                        vec2(fma(tw2.x, twStep.x, -tw2.y * twStep.y), fma(tw2.x, twStep.y, tw2.y * twStep.x));
+                    a3 = cmul(a3, tw3);
+                }
+                vec4 e0 = a0 + a2;
+                vec4 e1 = a0 - a2;
+                vec4 o0 = a1 + a3;
+                vec4 o1 = mulDirI(a1 - a3, dir);
+                s_fft[outBuf][(q * 4 * m + j) * cols + col] = e0 + o0;
+                s_fft[outBuf][((q * 4 + 1) * m + j) * cols + col] = e1 + o1;
+                s_fft[outBuf][((q * 4 + 2) * m + j) * cols + col] = e0 - o0;
+                s_fft[outBuf][((q * 4 + 3) * m + j) * cols + col] = e1 - o1;
+            } else if (r == 8) {
+                vec4 a0 = s_fft[inBuf][inBase];
+                vec4 a1 = s_fft[inBuf][inBase + stride];
+                vec4 a2 = s_fft[inBuf][inBase + 2 * stride];
+                vec4 a3 = s_fft[inBuf][inBase + 3 * stride];
+                vec4 a4 = s_fft[inBuf][inBase + 4 * stride];
+                vec4 a5 = s_fft[inBuf][inBase + 5 * stride];
+                vec4 a6 = s_fft[inBuf][inBase + 6 * stride];
+                vec4 a7 = s_fft[inBuf][inBase + 7 * stride];
+                if (j != 0) {
+                    vec2 tw = twStep;
+                    a1 = cmul(a1, tw);
+                    tw = vec2(fma(tw.x, twStep.x, -tw.y * twStep.y), fma(tw.x, twStep.y, tw.y * twStep.x));
+                    a2 = cmul(a2, tw);
+                    tw = vec2(fma(tw.x, twStep.x, -tw.y * twStep.y), fma(tw.x, twStep.y, tw.y * twStep.x));
+                    a3 = cmul(a3, tw);
+                    tw = vec2(fma(tw.x, twStep.x, -tw.y * twStep.y), fma(tw.x, twStep.y, tw.y * twStep.x));
+                    a4 = cmul(a4, tw);
+                    tw = vec2(fma(tw.x, twStep.x, -tw.y * twStep.y), fma(tw.x, twStep.y, tw.y * twStep.x));
+                    a5 = cmul(a5, tw);
+                    tw = vec2(fma(tw.x, twStep.x, -tw.y * twStep.y), fma(tw.x, twStep.y, tw.y * twStep.x));
+                    a6 = cmul(a6, tw);
+                    tw = vec2(fma(tw.x, twStep.x, -tw.y * twStep.y), fma(tw.x, twStep.y, tw.y * twStep.x));
+                    a7 = cmul(a7, tw);
+                }
+                vec4 e0 = a0 + a4;
+                vec4 e1 = a0 - a4;
+                vec4 e2 = a2 + a6;
+                vec4 e3 = mulDirI(a2 - a6, dir);
+                vec4 o0 = a1 + a5;
+                vec4 o1 = a1 - a5;
+                vec4 o2 = a3 + a7;
+                vec4 o3 = mulDirI(a3 - a7, dir);
+                vec4 s0 = e0 + e2;
+                vec4 s1 = e1 + e3;
+                vec4 s2 = e0 - e2;
+                vec4 s3 = e1 - e3;
+                vec4 d0 = o0 + o2;
+                vec4 d1 = o1 + o3;
+                vec4 d2 = mulDirI(o0 - o2, dir);
+                vec4 d3 = o1 - o3;
+                vec4 c1 = cmul(d1, vec2(INV_SQRT2, dir * INV_SQRT2));
+                vec4 c3 = cmul(d3, vec2(-INV_SQRT2, dir * INV_SQRT2));
+                s_fft[outBuf][(q * 8 * m + j) * cols + col] = s0 + d0;
+                s_fft[outBuf][((q * 8 + 4) * m + j) * cols + col] = s0 - d0;
+                s_fft[outBuf][((q * 8 + 2) * m + j) * cols + col] = s2 + d2;
+                s_fft[outBuf][((q * 8 + 6) * m + j) * cols + col] = s2 - d2;
+                s_fft[outBuf][((q * 8 + 1) * m + j) * cols + col] = s1 + c1;
+                s_fft[outBuf][((q * 8 + 5) * m + j) * cols + col] = s1 - c1;
+                s_fft[outBuf][((q * 8 + 3) * m + j) * cols + col] = s3 + c3;
+                s_fft[outBuf][((q * 8 + 7) * m + j) * cols + col] = s3 - c3;
+            } else {
+                // Direct radix-r from SMEM with zero register/local array spill.
+                float stepU = dir * TWO_PI / float(r);
+                vec2 dWu = vec2(cos(stepU), sin(stepU));
+                vec2 wu = vec2(1.0, 0.0);
+                for (int u = 0; u < r; ++u) {
+                    vec4 acc = s_fft[inBuf][inBase];
+                    vec2 dW =
+                        vec2(fma(wu.x, twStep.x, -wu.y * twStep.y), fma(wu.x, twStep.y, wu.y * twStep.x));
+                    vec2 w = dW;
+                    for (int p = 1; p < r; ++p) {
+                        acc += cmul(s_fft[inBuf][inBase + p * stride], w);
+                        w = vec2(fma(w.x, dW.x, -w.y * dW.y), fma(w.x, dW.y, w.y * dW.x));
+                    }
+                    s_fft[outBuf][((q * r + u) * m + j) * cols + col] = acc;
+                    wu = vec2(fma(wu.x, dWu.x, -wu.y * dWu.y), fma(wu.x, dWu.y, wu.y * dWu.x));
+                }
+            }
+        }
+        barrier();
+        inBuf = outBuf;
+        m *= r;
+    }
+    return inBuf;
+}
+
+void storeRgb4(int idx, vec4 v) {
+    rgb[idx] = v.x;
+    rgb[idx + 1] = v.y;
+    rgb[idx + 2] = v.z;
+    rgb[idx + 3] = v.w;
+}
+
+vec4 loadRgb4(int idx) { return vec4(rgb[idx], rgb[idx + 1], rgb[idx + 2], rgb[idx + 3]); }
+
+void main() {
+    int tid = int(gl_LocalInvocationIndex);
+    int g = groupIndex();
+
+    if (op.kind == 0) { // StockhamDftRows packed: 8 real ch -> 4 complex ch (W <= 264, cols=2)
+        int row = g;
+        if (row >= op.batch * op.h) return;
+        int W = op.inputW;
+        int bins = op.w;
+        int srcRow = op.offsets.x + row * W * op.channels.x + op.channelOffset;
+
+        for (int x = tid; x < W; x += 128) {
+            int p = srcRow + x * op.channels.x;
+            vec4 v0 = load4(p);
+            vec4 v1 = load4(p + 4);
+            s_fft[0][x * 2 + 0] = vec4(v0.x, v0.z, v0.y, v0.w);
+            s_fft[0][x * 2 + 1] = vec4(v1.x, v1.z, v1.y, v1.w);
+        }
+        barrier();
+
+        int buf = runStockham(tid, W, 2, -1.0);
+        float halfOrtho = 0.5 * inversesqrt(float(W));
+        int dstRow = floatIndex(op.outputOffset) + row * bins * 16;
+
+        for (int k = tid; k < bins; k += 128) {
+            int mirror = k == 0 ? 0 : W - k;
+            vec4 zA = s_fft[buf][k * 2 + 0];
+            vec4 mA = s_fft[buf][mirror * 2 + 0];
+            vec4 zB = s_fft[buf][k * 2 + 1];
+            vec4 mB = s_fft[buf][mirror * 2 + 1];
+
+            vec4 re0 = vec4(zA.x + mA.x, zA.z + mA.z, zA.y + mA.y, zA.w + mA.w) * halfOrtho;
+            vec4 im0 = vec4(zA.z - mA.z, mA.x - zA.x, zA.w - mA.w, mA.y - zA.y) * halfOrtho;
+            vec4 re1 = vec4(zB.x + mB.x, zB.z + mB.z, zB.y + mB.y, zB.w + mB.w) * halfOrtho;
+            vec4 im1 = vec4(zB.z - mB.z, mB.x - zB.x, zB.w - mB.w, mB.y - zB.y) * halfOrtho;
+
+            int d = dstRow + k * 16;
+            storeRgb4(d, re0);
+            storeRgb4(d + 4, re1);
+            storeRgb4(d + 8, im0);
+            storeRgb4(d + 12, im1);
+        }
+        return;
+    }
+
+    if (op.kind == 1 || op.kind == 2) { // StockhamDftCols (dir=-1) / StockhamIDftCols (dir=+1)
+        int H = op.h;
+        int bins = op.w;
+        int maxCols = op.inputW;
+        int pairGroupsX = (bins + maxCols - 1) / maxCols;
+        int perImage = pairGroupsX * 4;
+        int n = g / perImage;
+        if (n >= op.batch) return;
+        int rem = g % perImage;
+        int cp = rem & 3;
+        int xBase = (rem >> 2) * maxCols;
+        int cols = min(maxCols, bins - xBase);
+        float dir = (op.kind == 1) ? -1.0 : 1.0;
+
+        int imgElems = H * bins * 16;
+        int srcN = floatIndex(op.offsets.x) + n * imgElems + xBase * 16 + 2 * cp;
+        int dstN = floatIndex(op.outputOffset) + n * imgElems + xBase * 16 + 2 * cp;
+
+        for (int idx = tid; idx < H * cols; idx += 128) {
+            int z = idx / cols;
+            int c = idx % cols;
+            int b = srcN + z * bins * 16 + c * 16;
+            s_fft[0][idx] = vec4(rgb[b], rgb[b + 1], rgb[b + 8], rgb[b + 9]);
+        }
+        barrier();
+
+        int buf = runStockham(tid, H, cols, dir);
+        float ortho = inversesqrt(float(H));
+        for (int idx = tid; idx < H * cols; idx += 128) {
+            int y = idx / cols;
+            int c = idx % cols;
+            vec4 v = s_fft[buf][idx] * ortho;
+            int d = dstN + y * bins * 16 + c * 16;
+            rgb[d] = v.x;
+            rgb[d + 1] = v.y;
+            rgb[d + 8] = v.z;
+            rgb[d + 9] = v.w;
+        }
+        return;
+    }
+
+    // StockhamIDftRowsInverseNorm packed: 4 complex slots (W <= 264, cols=2) -> inv_norm [N, H, W, 8]
+    int row = g;
+    if (row >= op.batch * op.h) return;
+    int W = op.w;
+    int bins = op.inputW;
+    int srcRow = floatIndex(op.offsets.x) + row * bins * 16;
+    float ortho = inversesqrt(float(W));
+
+    for (int k = tid; k < W; k += 128) {
+        int mirror = k < bins ? k : W - k;
+        float imagSign = (k == 0 || k == bins - 1) ? 0.0 : (k < bins ? 1.0 : -1.0);
+        int b = srcRow + mirror * 16;
+        vec4 r0 = loadRgb4(b);
+        vec4 r1 = loadRgb4(b + 4);
+        vec4 i0 = loadRgb4(b + 8) * imagSign;
+        vec4 i1 = loadRgb4(b + 12) * imagSign;
+        s_fft[0][k * 2 + 0] = vec4(r0.x - i0.y, r0.z - i0.w, i0.x + r0.y, i0.z + r0.w);
+        s_fft[0][k * 2 + 1] = vec4(r1.x - i1.y, r1.z - i1.w, i1.x + r1.y, i1.z + r1.w);
+    }
+    barrier();
+
+    int buf = runStockham(tid, W, 2, 1.0);
+    int dstRow = op.outputOffset + row * W * 8;
+    for (int x = tid; x < W; x += 128) {
+        vec4 z0 = s_fft[buf][x * 2 + 0] * ortho;
+        vec4 z1 = s_fft[buf][x * 2 + 1] * ortho;
+        vec4 v0 = vec4(z0.x, z0.z, z0.y, z0.w);
+        vec4 v1 = vec4(z1.x, z1.z, z1.y, z1.w);
+        float sum = dot(v0, v0) + dot(v1, v1);
+        float den = sqrt(sum) * paramF32(op.weights.x, 17) + paramF32(op.weights.x, 16);
+        v0 = fma(v0 / den, param4(op.weights.x, 0), param4(op.weights.x, 8));
+        v1 = fma(v1 / den, param4(op.weights.x, 4), param4(op.weights.x, 12));
+        int dst = dstRow + x * 8;
+        store4(dst, v0);
+        store4(dst + 4, v1);
+    }
+}

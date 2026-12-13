@@ -796,3 +796,30 @@ showed 45.298 ms/tile for FP16 and 42.390 ms/tile for mixed with FP16
 expansion on `9798855404661.jpg`. The separate matrix rerun moved those
 page means to 40.789 and 42.501 ms/tile, respectively. Individual samples
 from the rotating-order check are in `native-interleaved.json`.
+
+## NHWC Vulkan Runtime (`NhwcSession`)
+
+FiGSR was ported from the legacy scalar NCHW Vulkan path onto `NhwcSession` (`crates/umzi-infer/src/kernels/figsr/vulkan.rs`, `crates/umzi-vulkan/shaders/figsr/`) supporting FP16, mixed, and FP32 modes with cooperative-matrix `expand`/`project`/`head`/`end`/`combine`/`tail` convolutions:
+
+- **Mixed-radix Stockham FFT + 2-real-in-1-complex packing (`fft_stockham.comp`)**: Factors `W = 264` (`8 * 3 * 11`) and `H = 264` into register-only radix-`8`/`4`/`3`/`2` butterflies and SMEM-direct higher radices (`<= 13`) in FP32 (`rgb[]`), with Hermitian 2-real-in-1-complex packing for row R2C/C2R (zeroing DC/Nyquist imaginary components on inverse to avoid cross-channel leakage) and chunked direct DFT fallback (`fft_rows.comp`, `fft_cols.comp`) for unfactored/large spatial sizes.
+- **Spectral pipeline (`spectral_norm.comp`, `spectral_fpe.comp`)**: Coalesced FP32 RMS spectral normalization and fused `fpe` (`3x3` depthwise + residual) + `fdc` (`16 -> 16` `1x1`) + `SpectralGelu`.
+- **Tiled spatial branches (`spatial_conv.comp`)**: Shared-memory-tiled `[ky, kx, ic, oc]` `13x13` (`16x16` output tile, 2 pixels/thread with `HFMA2` outer-product partial accumulation under `HALF_MATH`), `1x17`, and `17x1` convolutions.
+- **Fused residual/RMSNorm and gating (`norm.comp`, `ops.comp`)**: Coalesced `dispatch_pair` residual + RMSNorm across blocks, reflection-padded `PackRgb`, `PackBranches`, `SiluGate`, `Concat3`, and `ShuffleRestoreRgb`.
+
+### Vulkan vs CUDA / Inductor Rerun (`batch = 1`, `tile = 256`, `overlap = 0`)
+
+| Backend | Total (s) | Mean ms/tile | Input MPx/s | PSNR (dB) | SSIMULACRA2 (mean / min) | Peak VRAM MiB (above bg) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Torch FP32 | 50.247 | 207.63 | 0.273 | Reference | — | 1455.40 (229.44) |
+| TorchInductor FP16 | 17.186 | 71.02 | 0.798 | 66.49 | 88.51 / 87.48 | 1314.41 (70.44) |
+| Native CUDA FP16 (`--tune-convolutions`) | 10.876 | 44.94 | 1.262 | 62.82 | 88.33 / 87.19 | 1254.41 (96.00) |
+| Native CUDA mixed (`--tune-convolutions`) | 13.975 | 57.75 | 0.982 | 68.08 | 88.69 / 87.44 | 1260.41 (102.00) |
+| **Vulkan FP16 (default)** | **12.920** | **53.39** | **1.062** | **68.29** | **88.81 / 87.68** | **720.19 (73.66)** |
+| **Vulkan FP16 (`fp16_accumulation=1`)** | **11.464** | **47.37** | **1.197** | **63.99** | **88.43 / 87.22** | **785.57 (139.04)** |
+| Vulkan mixed | 31.804 | 131.42 | 0.431 | 68.11 | 88.84 / 87.68 | 780.13 (72.91) |
+| Vulkan FP32 | 31.393 | 129.72 | 0.437 | 96.83 | 90.07 / 88.95 | 842.44 (135.22) |
+
+Notes:
+- ORT WebGPU FP16 (`webgpu-fp16`) is blocked on ONNX export (`ValueError: Expected torch.float16 I/O`).
+- `run` vs `run_tiled(tile_size=256, overlap=0, batch_size=1)` verified bit-exact (`max_diff = 0.0`) on `vulkan-fp16`.
+

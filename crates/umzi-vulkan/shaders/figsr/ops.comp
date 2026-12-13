@@ -1,0 +1,98 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+layout(local_size_x = 64) in;
+
+int reflectAt(int v, int size) { return v < 0 ? -v : (v >= size ? max(0, 2 * size - 2 - v) : v); }
+
+vec4 sigmoid4(vec4 x) {
+    vec4 c = clamp(x, vec4(-80.0), vec4(80.0));
+    return vec4(1.0) / (vec4(1.0) + exp(-c));
+}
+
+void main() {
+    int lane = int(gl_LocalInvocationIndex);
+    int g = groupIndex();
+    int pixels = op.batch * op.h * op.w;
+
+    if (op.kind == 0) { // PackRgb: planar [N, 3, h0, w0] -> padded NHWC [N, ph, pw, 8]
+        int p = g * 64 + lane;
+        if (p >= pixels) return;
+        int x = p % op.w;
+        int y = (p / op.w) % op.h;
+        int n = p / (op.h * op.w);
+        int h0 = op.inputH;
+        int w0 = op.inputW;
+        int ry = reflectAt(y - 4, h0);
+        int rx = reflectAt(x - 4, w0);
+        int plane = h0 * w0;
+        int src = op.offsets.x + n * 3 * plane + ry * w0 + rx;
+        float r = (rgb[src] - paramF32(op.weights.x, 0)) / paramF32(op.weights.x, 3);
+        float gr = (rgb[src + plane] - paramF32(op.weights.x, 1)) / paramF32(op.weights.x, 4);
+        float b = (rgb[src + 2 * plane] - paramF32(op.weights.x, 2)) / paramF32(op.weights.x, 5);
+        int dst = op.outputOffset + p * 8;
+        store4(dst, vec4(r, gr, b, 0.0));
+        store4(dst + 4, vec4(0.0));
+        return;
+    }
+
+    if (op.kind == 1) { // PackBranches: 4x 8ch -> 32ch
+        int pair = lane & 1;
+        int p = g * 32 + (lane >> 1);
+        if (p >= pixels) return;
+        int ch = pair * 4;
+        int dst = op.outputOffset + p * 32 + ch;
+        store4(dst, load4(op.offsets.x + p * 8 + ch));
+        store4(dst + 8, load4(op.offsets.y + p * 8 + ch));
+        store4(dst + 16, load4(op.offsets.z + p * 8 + ch));
+        store4(dst + 24, load4(op.offsets.w + p * 8 + ch));
+        return;
+    }
+
+    if (op.kind == 2) { // SiluGate: &[exp(160), branches(32)] -> gate(80)
+        int q4 = lane & 3;
+        int p = g * 16 + (lane >> 2);
+        if (p >= pixels) return;
+        int expBase = op.offsets.x + p * 160;
+        int brBase = op.offsets.y + p * 32;
+        int dstBase = op.outputOffset + p * 80;
+        for (int k = 0; k < 5; ++k) {
+            int q = q4 + k * 4;
+            int c4 = q * 4;
+            vec4 gVal = load4(expBase + c4);
+            vec4 vVal = (q < 12) ? load4(expBase + 80 + c4) : load4(brBase + c4 - 48);
+            store4(dstBase + c4, gVal * sigmoid4(gVal) * vVal);
+        }
+        return;
+    }
+
+    if (op.kind == 3) { // Concat3: 3x 32ch -> 96ch
+        int q = lane & 7;
+        int p = g * 8 + (lane >> 3);
+        if (p >= pixels) return;
+        int ch = q * 4;
+        int dst = op.outputOffset + p * 96 + ch;
+        store4(dst, load4(op.offsets.x + p * 32 + ch));
+        store4(dst + 32, load4(op.offsets.y + p * 32 + ch));
+        store4(dst + 64, load4(op.offsets.z + p * 32 + ch));
+        return;
+    }
+
+    if (op.kind == 4) { // ShuffleRestoreRgb: [N, ph, pw, 16] -> planar [N, 3, 2*h0, 2*w0]
+        int plane = op.h * op.w;
+        int i = g * 64 + lane;
+        if (i >= op.batch * 3 * plane) return;
+        int x = i % op.w;
+        int y = (i / op.w) % op.h;
+        int c = (i / plane) % 3;
+        int n = i / (3 * plane);
+        int px = (x >> 1) + 4;
+        int py = (y >> 1) + 4;
+        int laneCh = c * 4 + (y & 1) * 2 + (x & 1);
+        float v = loadActivation(op.offsets.x + ((n * op.inputH + py) * op.inputW + px) * 16 + laneCh);
+        float mean = paramF32(op.weights.x, c);
+        float std = paramF32(op.weights.x, c + 3);
+        rgb[op.outputOffset + i] = fma(v, std, mean);
+    }
+}

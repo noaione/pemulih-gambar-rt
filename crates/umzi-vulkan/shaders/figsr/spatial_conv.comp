@@ -1,0 +1,260 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+#include "common.glsl"
+
+layout(local_size_x = 16, local_size_y = 8) in;
+
+#ifdef HALF_STORAGE
+shared f16vec4 s_in[784][2];
+shared f16vec4 s_w[272];
+#else
+shared vec4 s_in[784][2];
+shared vec4 s_w[272];
+#endif
+
+#ifdef HALF_MATH
+void accumOuterHalf2(int idxA, int idxB, int wBase, inout f16vec4 acc0A, inout f16vec4 acc1A,
+                     inout f16vec4 acc0B, inout f16vec4 acc1B) {
+    f16vec4 pA0 = s_in[idxA][0], pA1 = s_in[idxA][1];
+    f16vec4 pB0 = s_in[idxB][0], pB1 = s_in[idxB][1];
+    [[unroll]] for (int ic = 0; ic < 4; ++ic) {
+        f16vec4 w0 = s_w[wBase + ic * 2];
+        f16vec4 w1 = s_w[wBase + ic * 2 + 1];
+        f16vec4 sA = f16vec4(pA0[ic]);
+        f16vec4 sB = f16vec4(pB0[ic]);
+        acc0A = fma(sA, w0, acc0A);
+        acc1A = fma(sA, w1, acc1A);
+        acc0B = fma(sB, w0, acc0B);
+        acc1B = fma(sB, w1, acc1B);
+    }
+    [[unroll]] for (int ic = 0; ic < 4; ++ic) {
+        f16vec4 w0 = s_w[wBase + 8 + ic * 2];
+        f16vec4 w1 = s_w[wBase + 8 + ic * 2 + 1];
+        f16vec4 sA = f16vec4(pA1[ic]);
+        f16vec4 sB = f16vec4(pB1[ic]);
+        acc0A = fma(sA, w0, acc0A);
+        acc1A = fma(sA, w1, acc1A);
+        acc0B = fma(sB, w0, acc0B);
+        acc1B = fma(sB, w1, acc1B);
+    }
+}
+
+void accumOuterHalf1(int idx, int wBase, inout f16vec4 acc0, inout f16vec4 acc1) {
+    f16vec4 p0 = s_in[idx][0], p1 = s_in[idx][1];
+    [[unroll]] for (int ic = 0; ic < 4; ++ic) {
+        f16vec4 s = f16vec4(p0[ic]);
+        acc0 = fma(s, s_w[wBase + ic * 2], acc0);
+        acc1 = fma(s, s_w[wBase + ic * 2 + 1], acc1);
+    }
+    [[unroll]] for (int ic = 0; ic < 4; ++ic) {
+        f16vec4 s = f16vec4(p1[ic]);
+        acc0 = fma(s, s_w[wBase + 8 + ic * 2], acc0);
+        acc1 = fma(s, s_w[wBase + 8 + ic * 2 + 1], acc1);
+    }
+}
+#endif
+
+void accumOuter(int idx, int wBase, inout vec4 acc0, inout vec4 acc1) {
+    vec4 p0 = vec4(s_in[idx][0]);
+    vec4 p1 = vec4(s_in[idx][1]);
+    [[unroll]] for (int ic = 0; ic < 4; ++ic) {
+        vec4 s = vec4(p0[ic]);
+        acc0 = fma(s, vec4(s_w[wBase + ic * 2]), acc0);
+        acc1 = fma(s, vec4(s_w[wBase + ic * 2 + 1]), acc1);
+    }
+    [[unroll]] for (int ic = 0; ic < 4; ++ic) {
+        vec4 s = vec4(p1[ic]);
+        acc0 = fma(s, vec4(s_w[wBase + 8 + ic * 2]), acc0);
+        acc1 = fma(s, vec4(s_w[wBase + 8 + ic * 2 + 1]), acc1);
+    }
+}
+
+void main() {
+    int lx = int(gl_LocalInvocationID.x);
+    int ly = int(gl_LocalInvocationID.y);
+    int tid = ly * 16 + lx;
+    int g = groupIndex();
+
+    int H = op.h;
+    int W = op.w;
+    int cinTotal = op.channels.x;
+    int chOff = op.channelOffset;
+
+    if (op.kind == 0) { // Square 13x13 on 16x16 tile (halo 28x28 = 784, 2 pixels/thread)
+        int chunksX = (W + 15) / 16;
+        int chunksY = (H + 15) / 16;
+        int perImage = chunksX * chunksY;
+        int n = g / perImage;
+        if (n >= op.batch) return;
+        int rem = g % perImage;
+        int yBase = (rem / chunksX) * 16;
+        int xBase = (rem % chunksX) * 16;
+        int srcN = op.offsets.x + n * H * W * cinTotal + chOff;
+
+        for (int idx = tid; idx < 784; idx += 128) {
+            int ty = idx / 28;
+            int tx = idx % 28;
+            int gy = yBase + ty - 6;
+            int gx = xBase + tx - 6;
+            if (gy >= 0 && gy < H && gx >= 0 && gx < W) {
+                int p = srcN + (gy * W + gx) * cinTotal;
+                s_in[idx][0] = ACT_VEC4(load4(p));
+                s_in[idx][1] = ACT_VEC4(load4(p + 4));
+            } else {
+                s_in[idx][0] = ACT_VEC4(0.0);
+                s_in[idx][1] = ACT_VEC4(0.0);
+            }
+        }
+        barrier();
+
+        vec4 acc0A = convBias4(op.weights.y, 0);
+        vec4 acc1A = convBias4(op.weights.y, 4);
+        vec4 acc0B = acc0A, acc1B = acc1A;
+        int x = xBase + lx;
+        int yA = yBase + ly;
+        int yB = yBase + ly + 8;
+        bool validA = (x < W) && (yA < H);
+        bool validB = (x < W) && (yB < H);
+
+        for (int ky = 0; ky < 13; ++ky) {
+            int rowW = ky * 208;
+            for (int wi = tid; wi < 208; wi += 128) s_w[wi] = ACT_VEC4(weight4(op.weights.x, rowW + wi));
+            barrier();
+
+            int rowInA = (ly + ky) * 28 + lx;
+            int rowInB = (ly + 8 + ky) * 28 + lx;
+#ifdef HALF_MATH
+            f16vec4 p0A = f16vec4(0.0), p1A = f16vec4(0.0);
+            f16vec4 p0B = f16vec4(0.0), p1B = f16vec4(0.0);
+            if (validA && validB) {
+                for (int kx = 0; kx < 13; ++kx)
+                    accumOuterHalf2(rowInA + kx, rowInB + kx, kx * 16, p0A, p1A, p0B, p1B);
+                acc0A += vec4(p0A);
+                acc1A += vec4(p1A);
+                acc0B += vec4(p0B);
+                acc1B += vec4(p1B);
+            } else if (validA) {
+                for (int kx = 0; kx < 13; ++kx) accumOuterHalf1(rowInA + kx, kx * 16, p0A, p1A);
+                acc0A += vec4(p0A);
+                acc1A += vec4(p1A);
+            } else if (validB) {
+                for (int kx = 0; kx < 13; ++kx) accumOuterHalf1(rowInB + kx, kx * 16, p0B, p1B);
+                acc0B += vec4(p0B);
+                acc1B += vec4(p1B);
+            }
+#else
+            if (validA)
+                for (int kx = 0; kx < 13; ++kx) accumOuter(rowInA + kx, kx * 16, acc0A, acc1A);
+            if (validB)
+                for (int kx = 0; kx < 13; ++kx) accumOuter(rowInB + kx, kx * 16, acc0B, acc1B);
+#endif
+            barrier();
+        }
+
+        if (validA) {
+            int dstA = op.outputOffset + ((n * H + yA) * W + x) * 8;
+            store4(dstA, acc0A);
+            store4(dstA + 4, acc1A);
+        }
+        if (validB) {
+            int dstB = op.outputOffset + ((n * H + yB) * W + x) * 8;
+            store4(dstB, acc0B);
+            store4(dstB + 4, acc1B);
+        }
+        return;
+    }
+
+    if (op.kind == 1) { // Row 1x17 on 32x4 tile (halo 48x4 = 192)
+        int chunksX = (W + 31) / 32;
+        int chunksY = (H + 3) / 4;
+        int perImage = chunksX * chunksY;
+        int n = g / perImage;
+        if (n >= op.batch) return;
+        int rem = g % perImage;
+        int yBase = (rem / chunksX) * 4;
+        int xBase = (rem % chunksX) * 32;
+        int tx = tid & 31;
+        int ty = tid >> 5;
+        int srcN = op.offsets.x + n * H * W * cinTotal + chOff;
+
+        for (int idx = tid; idx < 192; idx += 128) {
+            int inY = yBase + (idx / 48);
+            int inX = xBase + (idx % 48) - 8;
+            if (inY >= 0 && inY < H && inX >= 0 && inX < W) {
+                int p = srcN + (inY * W + inX) * cinTotal;
+                s_in[idx][0] = ACT_VEC4(load4(p));
+                s_in[idx][1] = ACT_VEC4(load4(p + 4));
+            } else {
+                s_in[idx][0] = ACT_VEC4(0.0);
+                s_in[idx][1] = ACT_VEC4(0.0);
+            }
+        }
+        for (int wi = tid; wi < 272; wi += 128) s_w[wi] = ACT_VEC4(weight4(op.weights.x, wi));
+        barrier();
+
+        int x = xBase + tx;
+        int y = yBase + ty;
+        if (x >= W || y >= H) return;
+
+        vec4 acc0 = convBias4(op.weights.y, 0);
+        vec4 acc1 = convBias4(op.weights.y, 4);
+        int rowIn = ty * 48 + tx;
+#ifdef HALF_MATH
+        f16vec4 p0 = f16vec4(0.0), p1 = f16vec4(0.0);
+        for (int kx = 0; kx < 17; ++kx) accumOuterHalf1(rowIn + kx, kx * 16, p0, p1);
+        acc0 += vec4(p0);
+        acc1 += vec4(p1);
+#else
+        for (int kx = 0; kx < 17; ++kx) accumOuter(rowIn + kx, kx * 16, acc0, acc1);
+#endif
+        int dst = op.outputOffset + ((n * H + y) * W + x) * 8;
+        store4(dst, acc0);
+        store4(dst + 4, acc1);
+        return;
+    }
+
+    // Column 17x1 on 16x8 tile (halo 16x24 = 384)
+    int chunksX = (W + 15) / 16;
+    int chunksY = (H + 7) / 8;
+    int perImage = chunksX * chunksY;
+    int n = g / perImage;
+    if (n >= op.batch) return;
+    int rem = g % perImage;
+    int yBase = (rem / chunksX) * 8;
+    int xBase = (rem % chunksX) * 16;
+    int srcN = op.offsets.x + n * H * W * cinTotal + chOff;
+
+    for (int idx = tid; idx < 384; idx += 128) {
+        int inY = yBase + (idx / 16) - 8;
+        int inX = xBase + (idx % 16);
+        if (inY >= 0 && inY < H && inX >= 0 && inX < W) {
+            int p = srcN + (inY * W + inX) * cinTotal;
+            s_in[idx][0] = ACT_VEC4(load4(p));
+            s_in[idx][1] = ACT_VEC4(load4(p + 4));
+        } else {
+            s_in[idx][0] = ACT_VEC4(0.0);
+            s_in[idx][1] = ACT_VEC4(0.0);
+        }
+    }
+    for (int wi = tid; wi < 272; wi += 128) s_w[wi] = ACT_VEC4(weight4(op.weights.x, wi));
+    barrier();
+
+    int x = xBase + lx;
+    int y = yBase + ly;
+    if (x >= W || y >= H) return;
+
+    vec4 acc0 = convBias4(op.weights.y, 0);
+    vec4 acc1 = convBias4(op.weights.y, 4);
+#ifdef HALF_MATH
+    f16vec4 p0 = f16vec4(0.0), p1 = f16vec4(0.0);
+    for (int ky = 0; ky < 17; ++ky) accumOuterHalf1((ly + ky) * 16 + lx, ky * 16, p0, p1);
+    acc0 += vec4(p0);
+    acc1 += vec4(p1);
+#else
+    for (int ky = 0; ky < 17; ++ky) accumOuter((ly + ky) * 16 + lx, ky * 16, acc0, acc1);
+#endif
+    int dst = op.outputOffset + ((n * H + y) * W + x) * 8;
+    store4(dst, acc0);
+    store4(dst + 4, acc1);
+}

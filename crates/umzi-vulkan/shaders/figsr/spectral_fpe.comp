@@ -1,0 +1,108 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+layout(local_size_x = 16, local_size_y = 8) in;
+
+shared vec4 s_tile[180][4];
+shared vec4 s_w[100];
+
+vec4 loadRgb4(int idx) { return vec4(rgb[idx], rgb[idx + 1], rgb[idx + 2], rgb[idx + 3]); }
+
+void storeRgb4(int idx, vec4 v) {
+    rgb[idx] = v.x;
+    rgb[idx + 1] = v.y;
+    rgb[idx + 2] = v.z;
+    rgb[idx + 3] = v.w;
+}
+
+float geluScalar(float u) {
+    float z = abs(u) * 0.7071067811865475;
+    float t = 1.0 / (1.0 + 0.3275911 * z);
+    float erf =
+        1.0 - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) *
+                  t * exp(-z * z);
+    return u * 0.5 * (1.0 + (u >= 0.0 ? erf : -erf));
+}
+
+void main() {
+    int lx = int(gl_LocalInvocationID.x);
+    int ly = int(gl_LocalInvocationID.y);
+    int tid = ly * 16 + lx;
+    int g = groupIndex();
+
+    int H = op.h;
+    int bins = op.w;
+    int chunksX = (bins + 15) / 16;
+    int chunksY = (H + 7) / 8;
+    int perImage = chunksX * chunksY;
+    int n = g / perImage;
+    if (n >= op.batch) return;
+    int rem = g % perImage;
+    int yBase = (rem / chunksX) * 8;
+    int xBase = (rem % chunksX) * 16;
+    int x = xBase + lx;
+    int y = yBase + ly;
+    bool valid = (x < bins) && (y < H);
+
+    int imgElems = H * bins * 16;
+    int srcN = floatIndex(op.offsets.x) + n * imgElems;
+    int dstN = floatIndex(op.outputOffset) + n * imgElems;
+
+    for (int idx = tid; idx < 180; idx += 128) {
+        int ty = idx / 18;
+        int tx = idx % 18;
+        int gy = yBase + ty - 1;
+        int gx = xBase + tx - 1;
+        if (gy >= 0 && gy < H && gx >= 0 && gx < bins) {
+            int b = srcN + (gy * bins + gx) * 16;
+            s_tile[idx][0] = loadRgb4(b);
+            s_tile[idx][1] = loadRgb4(b + 4);
+            s_tile[idx][2] = loadRgb4(b + 8);
+            s_tile[idx][3] = loadRgb4(b + 12);
+        } else {
+            s_tile[idx][0] = vec4(0.0);
+            s_tile[idx][1] = vec4(0.0);
+            s_tile[idx][2] = vec4(0.0);
+            s_tile[idx][3] = vec4(0.0);
+        }
+    }
+    if (tid < 100) s_w[tid] = tid < 36 ? weight4(op.weights.x, tid) : weight4(op.weights.z, tid - 36);
+    barrier();
+
+    if (!valid) return;
+    int center = (ly + 1) * 18 + (lx + 1);
+    vec4 a0 = s_tile[center][0] + convBias4(op.weights.y, 0);
+    vec4 a1 = s_tile[center][1] + convBias4(op.weights.y, 4);
+    vec4 a2 = s_tile[center][2] + convBias4(op.weights.y, 8);
+    vec4 a3 = s_tile[center][3] + convBias4(op.weights.y, 12);
+    for (int ky = 0; ky < 3; ++ky) {
+        for (int kx = 0; kx < 3; ++kx) {
+            int t = (ly + ky) * 18 + (lx + kx);
+            int wBase = (ky * 3 + kx) * 4;
+            a0 = fma(s_tile[t][0], s_w[wBase + 0], a0);
+            a1 = fma(s_tile[t][1], s_w[wBase + 1], a1);
+            a2 = fma(s_tile[t][2], s_w[wBase + 2], a2);
+            a3 = fma(s_tile[t][3], s_w[wBase + 3], a3);
+        }
+    }
+
+    float outRe[8];
+    float outIm[8];
+    for (int c = 0; c < 8; ++c) {
+        int wR = 36 + (2 * c) * 4;
+        int wI = 36 + (2 * c + 1) * 4;
+        float r = convBias(op.weights.w, 2 * c) + dot(a0, s_w[wR]) + dot(a1, s_w[wR + 1]) +
+                  dot(a2, s_w[wR + 2]) + dot(a3, s_w[wR + 3]);
+        float im = convBias(op.weights.w, 2 * c + 1) + dot(a0, s_w[wI]) + dot(a1, s_w[wI + 1]) +
+                   dot(a2, s_w[wI + 2]) + dot(a3, s_w[wI + 3]);
+        outRe[c] = geluScalar(r);
+        outIm[c] = geluScalar(im);
+    }
+
+    int dst = dstN + (y * bins + x) * 16;
+    storeRgb4(dst, vec4(outRe[0], outRe[1], outRe[2], outRe[3]));
+    storeRgb4(dst + 4, vec4(outRe[4], outRe[5], outRe[6], outRe[7]));
+    storeRgb4(dst + 8, vec4(outIm[0], outIm[1], outIm[2], outIm[3]));
+    storeRgb4(dst + 12, vec4(outIm[4], outIm[5], outIm[6], outIm[7]));
+}

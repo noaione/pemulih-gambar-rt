@@ -1,0 +1,50 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+layout(local_size_x = 64) in;
+
+shared float s_sum[64];
+
+void main() {
+    int lane = int(gl_LocalInvocationIndex);
+    int g = groupIndex();
+    int pixels = op.batch * op.h * op.w;
+
+    int q = lane & 7;
+    int row = lane >> 3;
+    int p = g * 8 + row;
+    bool valid = p < pixels;
+    int ch = q * 4;
+    int idx = p * 32 + ch;
+
+    if (op.kind == 2) { // ResidualAddOnly: &[state_prev, update] -> state_out
+        if (!valid) return;
+        vec4 s = load4(op.offsets.x + idx) + load4(op.offsets.y + idx);
+        store4(op.outputOffset + idx, s);
+        return;
+    }
+
+    vec4 v = vec4(0.0);
+    if (valid) {
+        if (op.kind == 0) { // RmsNormOnly: &[state] -> norm_out
+            v = load4(op.offsets.x + idx);
+        } else { // ResidualNormPair: &[state_prev, update] -> primary norm_out, extra state_out
+            v = load4(op.offsets.x + idx) + load4(op.offsets.y + idx);
+            store4(op.offsets.w + idx, v);
+        }
+    }
+
+    s_sum[lane] = valid ? dot(v, v) : 0.0;
+    barrier();
+
+    if (valid) {
+        int base = row * 8;
+        float sum = s_sum[base] + s_sum[base + 1] + s_sum[base + 2] + s_sum[base + 3] + s_sum[base + 4] +
+                    s_sum[base + 5] + s_sum[base + 6] + s_sum[base + 7];
+        float den = sqrt(sum) * paramF32(op.weights.x, 65) + paramF32(op.weights.x, 64);
+        vec4 scale = param4(op.weights.x, ch);
+        vec4 offset = param4(op.weights.x, 32 + ch);
+        store4(op.outputOffset + idx, fma(v / den, scale, offset));
+    }
+}

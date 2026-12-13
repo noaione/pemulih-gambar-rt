@@ -1,0 +1,153 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+layout(local_size_x = 64) in;
+
+shared vec4 s0[64];
+shared vec4 s1[64];
+shared vec4 s2[64];
+shared vec4 s3[64];
+
+const float TWO_PI = 6.283185307179586;
+
+void main() {
+    int lane = int(gl_LocalInvocationIndex);
+    int g = groupIndex();
+
+    if (op.kind == 0) { // DftRows: exp[..., 128..136] -> rows_fp32 [N, H, bins, 16]
+        int H = op.h;
+        int bins = op.w;
+        int W = op.inputW;
+        int chunksX = (bins + 63) / 64;
+        int row = g / chunksX;
+        if (row >= op.batch * H) return;
+        int x = (g % chunksX) * 64 + lane;
+        bool validX = x < bins;
+
+        float angleStep = -TWO_PI * float(x) / float(W);
+        vec2 dw = vec2(cos(angleStep), sin(angleStep));
+        int srcRow = op.offsets.x + row * W * op.channels.x + op.channelOffset;
+
+        vec4 re0 = vec4(0.0), re1 = vec4(0.0);
+        vec4 im0 = vec4(0.0), im1 = vec4(0.0);
+
+        for (int z0 = 0; z0 < W; z0 += 64) {
+            int z = z0 + lane;
+            if (z < W) {
+                int idx = srcRow + z * op.channels.x;
+                s0[lane] = load4(idx);
+                s1[lane] = load4(idx + 4);
+            }
+            barrier();
+
+            if (validX) {
+                int limit = min(64, W - z0);
+                uint rem = (uint(z0) * uint(x)) % uint(W);
+                float a0 = -TWO_PI * float(rem) / float(W);
+                vec2 wv = vec2(cos(a0), sin(a0));
+                for (int k = 0; k < limit; ++k) {
+                    if (k == 32) {
+                        uint rem2 = (uint(z0 + 32) * uint(x)) % uint(W);
+                        float a2 = -TWO_PI * float(rem2) / float(W);
+                        wv = vec2(cos(a2), sin(a2));
+                    }
+                    vec4 v0 = s0[k];
+                    vec4 v1 = s1[k];
+                    re0 = fma(v0, vec4(wv.x), re0);
+                    re1 = fma(v1, vec4(wv.x), re1);
+                    im0 = fma(v0, vec4(wv.y), im0);
+                    im1 = fma(v1, vec4(wv.y), im1);
+                    wv = vec2(fma(wv.x, dw.x, -wv.y * dw.y), fma(wv.x, dw.y, wv.y * dw.x));
+                }
+            }
+            barrier();
+        }
+
+        if (validX) {
+            float ortho = inversesqrt(float(W));
+            re0 *= ortho;
+            re1 *= ortho;
+            im0 *= ortho;
+            im1 *= ortho;
+            int dst = floatIndex(op.outputOffset) + (row * bins + x) * 16;
+            rgb[dst + 0] = re0.x;
+            rgb[dst + 1] = re0.y;
+            rgb[dst + 2] = re0.z;
+            rgb[dst + 3] = re0.w;
+            rgb[dst + 4] = re1.x;
+            rgb[dst + 5] = re1.y;
+            rgb[dst + 6] = re1.z;
+            rgb[dst + 7] = re1.w;
+            rgb[dst + 8] = im0.x;
+            rgb[dst + 9] = im0.y;
+            rgb[dst + 10] = im0.z;
+            rgb[dst + 11] = im0.w;
+            rgb[dst + 12] = im1.x;
+            rgb[dst + 13] = im1.y;
+            rgb[dst + 14] = im1.z;
+            rgb[dst + 15] = im1.w;
+        }
+        return;
+    }
+
+    // IDftRowsInverseNorm: icols_fp32 [N, H, bins, 16] -> inv_norm [N, H, W, 8]
+    int H = op.h;
+    int W = op.w;
+    int bins = op.inputW;
+    int chunksX = (W + 63) / 64;
+    int row = g / chunksX;
+    if (row >= op.batch * H) return;
+    int x = (g % chunksX) * 64 + lane;
+    bool validX = x < W;
+
+    float angleStep = TWO_PI * float(x) / float(W);
+    vec2 dw = vec2(cos(angleStep), sin(angleStep));
+    int srcRow = floatIndex(op.offsets.x) + row * bins * 16;
+
+    vec4 v0 = vec4(0.0), v1 = vec4(0.0);
+
+    for (int z0 = 0; z0 < bins; z0 += 64) {
+        int z = z0 + lane;
+        if (z < bins) {
+            float m = (z == 0 || 2 * z == W) ? 1.0 : 2.0;
+            int b = srcRow + z * 16;
+            s0[lane] = vec4(rgb[b], rgb[b + 1], rgb[b + 2], rgb[b + 3]) * m;
+            s1[lane] = vec4(rgb[b + 4], rgb[b + 5], rgb[b + 6], rgb[b + 7]) * m;
+            s2[lane] = vec4(rgb[b + 8], rgb[b + 9], rgb[b + 10], rgb[b + 11]) * m;
+            s3[lane] = vec4(rgb[b + 12], rgb[b + 13], rgb[b + 14], rgb[b + 15]) * m;
+        }
+        barrier();
+
+        if (validX) {
+            int limit = min(64, bins - z0);
+            uint rem = (uint(z0) * uint(x)) % uint(W);
+            float a0 = TWO_PI * float(rem) / float(W);
+            vec2 wv = vec2(cos(a0), sin(a0));
+            for (int k = 0; k < limit; ++k) {
+                if (k == 32) {
+                    uint rem2 = (uint(z0 + 32) * uint(x)) % uint(W);
+                    float a2 = TWO_PI * float(rem2) / float(W);
+                    wv = vec2(cos(a2), sin(a2));
+                }
+                v0 = fma(s0[k], vec4(wv.x), fma(-s2[k], vec4(wv.y), v0));
+                v1 = fma(s1[k], vec4(wv.x), fma(-s3[k], vec4(wv.y), v1));
+                wv = vec2(fma(wv.x, dw.x, -wv.y * dw.y), fma(wv.x, dw.y, wv.y * dw.x));
+            }
+        }
+        barrier();
+    }
+
+    if (validX) {
+        float ortho = inversesqrt(float(W));
+        v0 *= ortho;
+        v1 *= ortho;
+        float sum = dot(v0, v0) + dot(v1, v1);
+        float den = sqrt(sum) * paramF32(op.weights.x, 17) + paramF32(op.weights.x, 16);
+        v0 = fma(v0 / den, param4(op.weights.x, 0), param4(op.weights.x, 8));
+        v1 = fma(v1 / den, param4(op.weights.x, 4), param4(op.weights.x, 12));
+        int dst = op.outputOffset + (row * W + x) * 8;
+        store4(dst, v0);
+        store4(dst + 4, v1);
+    }
+}

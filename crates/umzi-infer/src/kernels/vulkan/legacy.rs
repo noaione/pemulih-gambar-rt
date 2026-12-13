@@ -25,6 +25,7 @@ pub(in crate::kernels) struct Tensor {
 #[derive(Clone, Copy)]
 pub(in crate::kernels) enum FilterLayout {
     Oihw = 0,
+    #[allow(dead_code)]
     Ohwi = 1,
     HalfOhwi = 3,
     Depthwise = 4,
@@ -252,7 +253,6 @@ impl Session {
         let model = match package.family {
             ModelFamily::MoSR => crate::kernels::mosr::vulkan::model(package)?,
             ModelFamily::MoESR => crate::kernels::moesr::vulkan::model(package)?,
-            ModelFamily::FiGSR => crate::kernels::figsr::vulkan::model(package)?,
             ModelFamily::GFISRv2 => crate::kernels::gfisrv2::vulkan::model(package)?,
             _ => unreachable!(),
         };

@@ -1,0 +1,37 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+layout(local_size_x = 64) in;
+
+shared float s_sum[64];
+
+void main() {
+    int lane = int(gl_LocalInvocationIndex);
+    int g = groupIndex();
+    int pixels = op.batch * op.h * op.w;
+
+    // 4 threads per pixel (q = 0..3 -> 4 vec4s = 16 floats), 16 pixels per WG: 100% coalesced.
+    int q = lane & 3;
+    int row = lane >> 2;
+    int p = g * 16 + row;
+    bool valid = p < pixels;
+    int off = p * 16 + q * 4;
+    int src = floatIndex(op.offsets.x) + off;
+    vec4 v = valid ? vec4(rgb[src], rgb[src + 1], rgb[src + 2], rgb[src + 3]) : vec4(0.0);
+
+    s_sum[lane] = valid ? dot(v, v) : 0.0;
+    barrier();
+
+    if (valid) {
+        int base = row * 4;
+        float sum = s_sum[base] + s_sum[base + 1] + s_sum[base + 2] + s_sum[base + 3];
+        float den = sqrt(sum) * paramF32(op.weights.x, 33) + paramF32(op.weights.x, 32);
+        vec4 res = fma(v / den, param4(op.weights.x, q * 4), param4(op.weights.x, 16 + q * 4));
+        int dst = floatIndex(op.outputOffset) + off;
+        rgb[dst] = res.x;
+        rgb[dst + 1] = res.y;
+        rgb[dst + 2] = res.z;
+        rgb[dst + 3] = res.w;
+    }
+}
