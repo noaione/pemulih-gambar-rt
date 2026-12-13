@@ -5,7 +5,7 @@ use std::ffi::c_void;
 use sha2::{Digest as Sha2Digest, Sha256};
 use umzi_common::plan_cache::PLAN_FORMAT_VERSION;
 use umzi_common::{Digest, ModelFamily};
-use umzi_cuda::sys::cublaslt::{CUBLAS_STATUS_SUCCESS, CUDA_R_16F};
+use umzi_cuda::sys::cublaslt::{CUBLAS_STATUS_SUCCESS, CUDA_R_16F, CUDA_R_32F};
 use umzi_cuda::sys::cuda::CUstream;
 use umzi_cuda::sys::cudnn::{
     CUDNN_CONVOLUTION_FWD_ALGO_COUNT, CUDNN_DATA_FLOAT, CUDNN_DATA_HALF, CUDNN_FMA_MATH,
@@ -60,6 +60,7 @@ impl ActiveRunner {
         shared: &SharedResources,
         shape: GateShape,
         fp16: bool,
+        fp32: bool,
         tune_projections: bool,
         fp16_qkv: bool,
     ) -> Result<Digest> {
@@ -73,8 +74,10 @@ impl ActiveRunner {
             std::mem::size_of::<umzi_cuda::sys::cublaslt::CublasLtMatmulAlgo>(),
             "cuBLASLt algorithm size",
         )?;
-        let opt_flags =
-            u32::from(fp16) | (u32::from(tune_projections) << 1) | (u32::from(fp16_qkv) << 2);
+        let opt_flags = u32::from(fp16)
+            | (u32::from(tune_projections) << 1)
+            | (u32::from(fp16_qkv) << 2)
+            | (u32::from(fp32) << 3);
         let mut hasher = Sha256::new();
         hasher.update(build);
         hasher.update(content_digest);
@@ -200,11 +203,13 @@ impl ActiveRunner {
         if selective {
             self.optimization_stats[STAT_FP16_QKV_PROJECTIONS] += 1;
         }
-        let half_compute = self.fp16 || selective;
+        let half_compute = (self.fp16 || selective) && !self.fp32;
+        let io_type = if self.fp32 { CUDA_R_32F } else { CUDA_R_16F };
         let mut plan = CublasLtGemmPlan::new(&GemmDesc {
             half_compute,
             with_bias: bias_offset >= 0,
             bias_type: None,
+            input_type: io_type,
             weight: MatrixShape {
                 rows: cin as u64,
                 cols: cout as u64,
@@ -215,7 +220,7 @@ impl ActiveRunner {
                 cols: count as u64,
                 ld: i64::from(ld_in),
             },
-            output_type: CUDA_R_16F,
+            output_type: io_type,
             output: MatrixShape {
                 rows: cout as u64,
                 cols: count as u64,
@@ -259,7 +264,8 @@ impl ActiveRunner {
         let max_cands = if replay { 24 } else { baseline_candidates };
         let results = plan.heuristics(self.blas, self.scratch_limit_bytes as u64, max_cands)?;
         let out_ptr = self.tensor_ptr(op.out);
-        let in_ptr = self.tensor_ptr(input_tensor) + ((2 * op.y) as u64);
+        let element = if self.fp32 { 4 } else { 2 };
+        let in_ptr = self.tensor_ptr(input_tensor) + ((element * op.y) as u64);
         let weight_ptr = self.weight_ptr(op.weight[0]) + (weight_offset as u64);
         let scratch_ptr = self.scratch.as_ptr();
         let stream_raw = self.stream.raw();
@@ -340,7 +346,7 @@ impl ActiveRunner {
         })
     }
 
-    fn prepare_matmul(
+    pub(super) fn prepare_matmul(
         &mut self,
         index: usize,
         a: TensorGeom,

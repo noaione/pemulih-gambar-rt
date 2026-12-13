@@ -455,6 +455,7 @@ extern "C" __global__ void shuffle_concat(half2* out, const half2* in, const hal
 }
 
 #include "fp16.cuh"
+#include "fp32.cuh"
 
 #include "../../common/resize_rgb.cuh"
 

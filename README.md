@@ -6,7 +6,7 @@ Native CUDA inference runtime for [Umzi](https://github.com/umzi2) image restora
 
 | Family | Scale | Precision modes | Notes |
 | --- | ---: | --- | --- |
-| **GateRV3** | 1× | `mixed`, `fp16` | Original (16 px alignment) and IDC (8 px alignment) variants; opt-in kernel fusions |
+| **GateRV3** | 1× | `fp32`, `mixed`, `fp16` | Original (16 px alignment) and IDC (8 px alignment) variants; opt-in kernel fusions |
 | **GateRV2** | 1× | `mixed`, `fp16` | Tuned cuBLASLt/cuDNN plans with optional fast cold start |
 | **MoESR** | 4× | `mixed`, `fp16` | Custom fused tensor-core gate and depthwise kernels |
 | **GFISRv2** | 4× | `fp32`, `mixed`, `fp16` | Requires cuFFT 12 at runtime |

@@ -410,13 +410,8 @@ fn main() {
 
     for (family, _) in KERNEL_FAMILIES {
         let dir = native_dir.join("kernels").join(family);
-        println!(
-            "cargo:rerun-if-changed={}",
-            dir.join("kernels.cu").display()
-        );
-        if dir.join("fp16.cuh").is_file() {
-            println!("cargo:rerun-if-changed={}", dir.join("fp16.cuh").display());
-        }
+        // The whole directory, so headers included by kernels.cu also trigger a rebuild.
+        println!("cargo:rerun-if-changed={}", dir.display());
     }
     println!(
         "cargo:rerun-if-changed={}",

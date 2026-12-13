@@ -8,6 +8,8 @@ pub(super) const DEFAULT_WORKSPACE_BYTES: usize = 64 * 1024 * 1024;
 pub(super) struct GateFeatures {
     pub(super) graph: bool,
     pub(super) fp16: bool,
+    /// FP32 activations, weights and convolutions (`fp32.rs`), without the FP16 fusions.
+    pub(super) fp32: bool,
     pub(super) fuse_silu: bool,
     pub(super) tune_projections: bool,
     pub(super) fuse_gate_pool: bool,

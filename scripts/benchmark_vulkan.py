@@ -290,7 +290,7 @@ def open_runner(args: argparse.Namespace, case: Case, batch: int) -> Generator[t
                 yield run_page, {"tiler": f"gpu run_tiled, {args.gpu_tiling} layout, overlap 0"}
                 return
             session.prepare((batch, 3, TILE, TILE))
-            dtype = np.float32 if vulkan else np.float16
+            dtype = np.float16 if case.backend == "native-cuda" and case.precision == "fp16" else np.float32
             yield native_call(session, dtype), session.get_session_info()
     elif case.backend == "webgpu":
         yield create_webgpu(
@@ -590,6 +590,7 @@ def parse_args() -> argparse.Namespace:
         metavar="NAME=0|1",
         help="Pass a Vulkan kernel option. Repeat to set multiple options.",
     )
+    parser.add_argument("--native-cuda-precision", choices=("mixed", "fp32", "fp16"), action="append")
     parser.add_argument("--webgpu-precision", choices=("fp32", "fp16"), action="append")
     parser.add_argument("--coreml-precision", choices=("fp32", "fp16"), action="append")
     parser.add_argument("--webgpu-vendor-id", type=lambda value: int(value, 0), help="Required GPU vendor for WebGPU")
@@ -709,7 +710,11 @@ def main() -> int:
     if "inductor" in args.backends:
         cases.append(Case("inductor", "fp16"))
     if "native-cuda" in args.backends:
-        cases.extend(Case("native-cuda", "fp16", tiler=tiler) for tiler in tilers)
+        cases.extend(
+            Case("native-cuda", precision, tiler=tiler)
+            for precision in dict.fromkeys(args.native_cuda_precision or ["fp16"])
+            for tiler in tilers
+        )
     if "webgpu" in args.backends:
         cases.extend(
             Case("webgpu", precision) for precision in dict.fromkeys(args.webgpu_precision or ["fp32", "fp16"])

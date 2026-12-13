@@ -389,6 +389,8 @@ schema 2 (FP32 weights). The old-runtime rows are the `compare8` run above.
 | Checkpoint | Runner | Batch-16 MPx/s | Batch-1 ms/tile | Raw PSNR (dB) | SSIMULACRA2 |
 |---|---|---:|---:|---:|---:|
 | Original | CUDA FP16 (native) | 4.585 | 4.86 | 71.59 | 91.93 |
+| Original | CUDA mixed (native) | 4.525 | 4.83 | 79.60 | 92.28 |
+| Original | CUDA FP32 (native) | 1.389 | 14.02 | 141.20 | 94.41 |
 | Original | Vulkan FP16, old runtime | 3.600 | 6.71 | 80.55 | 92.23 |
 | Original | Vulkan FP16 `fp16_accumulation=1`, old runtime | 4.086 | 6.29 | 80.41 | 92.22 |
 | Original | Vulkan FP16 | 3.587 | 6.72 | 85.78 | 92.34 |
@@ -396,6 +398,8 @@ schema 2 (FP32 weights). The old-runtime rows are the `compare8` run above.
 | Original | Vulkan mixed | 3.751 | 6.42 | 85.78 | 92.34 |
 | Original | Vulkan FP32 | 1.547 | 13.86 | 149.70 | 95.00 |
 | IDC | CUDA FP16 (native) | 5.768 | 3.41 | 63.94 | 91.85 |
+| IDC | CUDA mixed (native) | 5.328 | 3.68 | 71.09 | 92.24 |
+| IDC | CUDA FP32 (native) | 1.734 | 10.58 | 122.29 | 93.28 |
 | IDC | Vulkan FP16 | 4.551 | 4.30 | 71.74 | 92.04 |
 | IDC | Vulkan FP16 `fp16_accumulation=1` | 5.149 | 4.19 | 70.94 | 92.07 |
 | IDC | Vulkan mixed | 4.691 | 4.45 | 71.74 | 92.04 |
@@ -405,7 +409,16 @@ An earlier run of the same build measured the original checkpoint with FP16 accu
 at 4.128 MPx/s, so the two runtimes are within run-to-run noise in speed. PSNR is about 5 dB higher than the
 old runtime's; the cause was not isolated. Mixed and FP16 give the same output: with FP32 accumulation
 the only difference is the bias precision, and the biases are FP16 values in both. FP32 matches
-Torch FP32 (TF32 off) to about 150 dB on the original checkpoint and 136 dB on IDC. Per-image rows and per-tile latency samples are in each
+Torch FP32 (TF32 off) to about 150 dB on the original checkpoint and 136 dB on IDC.
+
+CUDA FP32 (`crates/umzi-infer/src/kernels/gaterv3/fp32.rs`, kernels in
+`crates/umzi-cuda/cuda/kernels/gaterv3/fp32.cuh`) runs every op of the schedule without the
+FP16 path's fusions, except residual + RMSNorm. 1×1 convolutions use cuBLASLt with
+`CUBLAS_COMPUTE_32F` and a bias epilogue, 3×3 convolutions with 32 input and output channels a
+custom FMA kernel, and other 3×3 convolutions the timed strict-FP32 cuDNN engines (no TF32 or
+down-conversion; the first four heuristic candidates). It is within 10–20% of Vulkan FP32 and
+at 141 dB (122 dB on IDC) against Torch FP32. The CUDA rows ran in separate invocations
+(`--native-cuda-precision fp32 mixed`, output in `output/vulkan/nhwc/{original,idc}-cuda`). Per-image rows and per-tile latency samples are in each
 run's `report.json`.
 
 ### Even GPU tiling layout, overlap 0 (RTX 3050 Laptop)

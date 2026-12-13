@@ -48,7 +48,7 @@ Image.fromarray(png).save("output/restored-tile.png")
 - **Precision and dtype must match:**
   - `precision="mixed"` (default) expects `np.float32` input and returns `np.float32`.
   - `precision="fp16"` expects `np.float16` input (`tiles.astype(np.float16)`) and returns `np.float16`.
-  - `precision="fp32"` (available on GFISRv2, SMoSR, and FiGSR) expects `np.float32` input and returns `np.float32`.
+  - `precision="fp32"` (available on GateRV3, GFISRv2, SMoSR, and FiGSR) expects `np.float32` input and returns `np.float32`.
   - One `.ummodel` file works with every precision mode supported by its family.
 - **Batching:** Stack equal-size CHW tiles with `np.stack(chw_tiles)` to form `(N, 3, H, W)`; `restored[i]` corresponds to tile `i`.
 - **Padding and dynamic shapes:** The runtime pads each tile to the model's required alignment internally and crops the output back to `scale * H × scale * W`. You can change batch size, height, or width between calls—the session keeps one active shape prepared at a time and re-prepares when the padded shape changes.
@@ -103,8 +103,8 @@ Pass a `umzi.SessionOptions(...)` instance to `InferenceSession` to configure pr
 
 | Field | Default | What it does |
 | --- | --- | --- |
-| `precision` | `"mixed"` | `"mixed"` (FP32 NumPy I/O, half-precision weights/ops where supported), `"fp16"` (FP16 NumPy I/O), or `"fp32"` (GFISRv2, SMoSR, and FiGSR only). |
-| `backend` | `"cuda"` | `"cuda"`, `"vulkan"` (see [GateRV3](gaterv3-vulkan.md) and [other Vulkan kernels](vulkan-first-pass.md)), or `"auto"`. `"auto"` tries CUDA when the session opens and falls back to Vulkan if CUDA cannot open the model (no NVIDIA driver, device or CUDA libraries, or an option CUDA lacks such as GateRV3 `"fp32"`) and the model has a Vulkan kernel. On macOS it opens Vulkan directly. `session.get_backend()` returns the backend that opened. `kernel_options` go to whichever backend opens, so options for the other one raise an error. |
+| `precision` | `"mixed"` | `"mixed"` (FP32 NumPy I/O, half-precision weights/ops where supported), `"fp16"` (FP16 NumPy I/O), or `"fp32"` (GateRV3, GFISRv2, SMoSR, and FiGSR only). |
+| `backend` | `"cuda"` | `"cuda"`, `"vulkan"` (see [GateRV3](gaterv3-vulkan.md) and [other Vulkan kernels](vulkan-first-pass.md)), or `"auto"`. `"auto"` tries CUDA when the session opens and falls back to Vulkan if CUDA cannot open the model (no NVIDIA driver, device or CUDA libraries, or an option CUDA lacks) and the model has a Vulkan kernel. On macOS it opens Vulkan directly. `session.get_backend()` returns the backend that opened. `kernel_options` go to whichever backend opens, so options for the other one raise an error. |
 | `device_id` | `0` | GPU index: a CUDA device (respects `CUDA_VISIBLE_DEVICES`), or a `vulkan_devices()` index on Vulkan, including after an `"auto"` fallback. |
 | `cache_dir` | `None` | Writable directory for saving tuned GPU algorithm choices (`.umplan` files) so subsequent runs skip tuning. Used by GateRV3, GateRV2, MoESR, MoSR, GFISRv2 (`mixed`/`fp16`), SMoSR (`fuse_silu=1` or `tune_convolutions=1`), and FiGSR (`tune_convolutions=1`). CUDA Graphs are still captured per process. |
 | `enable_cuda_graph` | `True` | Captures the forward pass into a CUDA Graph and replays it to reduce CPU launch overhead. Set `False` to submit kernels directly. |
@@ -147,7 +147,8 @@ The `.ummodel` header selects the kernel family automatically (`gaterv3`, `gater
 
 ### GateRV3
 
-- **Scale & precisions:** 1× · `"mixed"`, `"fp16"`
+- **Scale & precisions:** 1× · `"fp32"`, `"mixed"`, `"fp16"`
+  - `"fp32"`: FP32 weights, activations and convolutions (strict FP32, no TF32). The options below do not apply to it. Needs a schema 2 package for exact FP32 weights; see [Exporting checkpoints](export.md).
 - **Alignment:** 16 px (standard) or 8 px (IDC), padded automatically
 - **Options:** All switches default to `0` (off); set to `1` to enable.
 

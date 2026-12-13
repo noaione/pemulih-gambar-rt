@@ -115,6 +115,8 @@ pub struct GemmDesc {
     pub half_compute: bool,
     pub with_bias: bool,
     pub bias_type: Option<c_int>,
+    /// Element type of the weight and input matrices.
+    pub input_type: c_int,
     pub weight: MatrixShape,
     pub input: MatrixShape,
     pub output_type: c_int,
@@ -152,6 +154,7 @@ impl CublasLtGemmPlan {
             half_compute,
             with_bias,
             bias_type,
+            input_type,
             weight,
             input,
             output_type,
@@ -220,7 +223,7 @@ impl CublasLtGemmPlan {
             unsafe {
                 (api.matrix_layout_create)(
                     &mut plan.weight,
-                    CUDA_R_16F,
+                    input_type,
                     weight.rows,
                     weight.cols,
                     weight.ld,
@@ -232,7 +235,7 @@ impl CublasLtGemmPlan {
             unsafe {
                 (api.matrix_layout_create)(
                     &mut plan.input,
-                    CUDA_R_16F,
+                    input_type,
                     input.rows,
                     input.cols,
                     input.ld,

@@ -31,6 +31,7 @@ pub(super) struct ActiveRunner {
     pub(super) height: i32,
     pub(super) width: i32,
     pub(super) fp16: bool,
+    pub(super) fp32: bool,
     pub(super) fuse_silu: bool,
     pub(super) tune_projections: bool,
     pub(super) fuse_gate_pool: bool,
@@ -69,6 +70,9 @@ pub(super) struct ActiveRunner {
     pub(super) apply_channel_attention: Option<CUfunction>,
     pub(super) pool_fused: Vec<bool>,
     pub(super) silu_plan: Option<CudnnBackendPlan>,
+    /// FP32 convolution plans by shape, and their per-op variant packs.
+    pub(super) fp32_convs: BTreeMap<PlanShape, CudnnBackendPlan>,
+    pub(super) fp32_bindings: Vec<Option<CudnnDescriptor>>,
     pub(super) silu_sites: Vec<usize>,
     pub(super) silu_bindings: Vec<Option<CudnnDescriptor>>,
     pub(super) fused_silu_count: i32,
@@ -113,10 +117,11 @@ impl ActiveRunner {
 
         let stage_start = Instant::now();
         let fp16 = features.fp16;
-        let fuse_silu = features.fuse_silu;
-        let tune_projections = features.tune_projections;
-        let fuse_gate_pool = features.fuse_gate_pool;
-        let fp16_qkv = !fp16 && features.fp16_qkv;
+        let fp32 = features.fp32;
+        let fuse_silu = features.fuse_silu && !fp32;
+        let tune_projections = features.tune_projections && !fp32;
+        let fuse_gate_pool = features.fuse_gate_pool && !fp32;
+        let fp16_qkv = !fp16 && !fp32 && features.fp16_qkv;
         let io_bytes = narrow::<u64, usize>(
             shape.rgb_bytes(fp16) / narrow::<i32, u64>(shape.n, "GateRV3 batch")?,
             "GateRV3 tile bytes",
@@ -134,7 +139,7 @@ impl ActiveRunner {
         if let Some(dir) = &shared.cache
             && !dir.as_os_str().is_empty()
         {
-            match Self::compute_plan_key(shared, shape, fp16, tune_projections, fp16_qkv) {
+            match Self::compute_plan_key(shared, shape, fp16, fp32, tune_projections, fp16_qkv) {
                 Ok(key) => {
                     plan_key = key;
                     plan_cache.open(dir, "gaterv3", &plan_key);
@@ -173,12 +178,13 @@ impl ActiveRunner {
             height: shape.h,
             width: shape.w,
             fp16,
+            fp32,
             fuse_silu,
             tune_projections,
             fuse_gate_pool,
             fp16_qkv,
             io_bytes,
-            weight_bytes: model.weight_bytes,
+            weight_bytes: model.weight_bytes * if fp32 { 2 } else { 1 },
             arena_bytes: resolved.arena_bytes,
             workspace_bytes: 0,
             peak_workspace_bytes: 0,
@@ -211,6 +217,8 @@ impl ActiveRunner {
             apply_channel_attention: None,
             pool_fused: Vec::new(),
             silu_plan: None,
+            fp32_convs: BTreeMap::new(),
+            fp32_bindings: Vec::new(),
             silu_sites: Vec::new(),
             silu_bindings: Vec::new(),
             fused_silu_count: 0,
@@ -232,7 +240,11 @@ impl ActiveRunner {
         self.setup_ms[0] = stage_start.elapsed().as_secs_f64() * 1000.0;
         stage_start = Instant::now();
 
-        self.prepare()?;
+        if self.fp32 {
+            self.prepare_fp32()?;
+        } else {
+            self.prepare()?;
+        }
         if self.fuse_silu {
             self.prepare_silu();
         }
@@ -253,6 +265,9 @@ impl ActiveRunner {
         }
         if self.silu_plan.is_some() {
             self.bind_silu();
+        }
+        if self.fp32 {
+            self.bind_fp32()?;
         }
 
         if graph {
@@ -300,11 +315,12 @@ impl ActiveRunner {
             && self.ops[index].input[1] >= 0
     }
 
+    /// Schedule offsets address the FP16 layout; FP32 weights sit at twice them.
     pub(super) const fn weight_ptr(&self, offset: i32) -> CUdeviceptr {
         if offset < 0 {
             0
         } else {
-            self.weights + (offset as u64)
+            self.weights + (offset as u64) * if self.fp32 { 2 } else { 1 }
         }
     }
 

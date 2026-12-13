@@ -40,6 +40,9 @@ impl ActiveRunner {
     }
 
     pub(super) fn forward(&self, target: CUstream) -> Result<()> {
+        if self.fp32 {
+            return self.forward_fp32(target);
+        }
         let mut i = 0usize;
         while i < self.ops.len() {
             let idx = i;

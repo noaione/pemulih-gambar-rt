@@ -89,6 +89,7 @@ impl Gaterv2Session {
                 half_compute,
                 with_bias: true,
                 bias_type: Some(bias_type),
+                input_type: CUDA_R_16F,
                 weight: MatrixShape {
                     rows: cin as u64,
                     cols: cout as u64,

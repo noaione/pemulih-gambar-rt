@@ -24,6 +24,7 @@ use crate::kernels::drain_on_failure;
 use crate::session::{CacheStatus, MemoryInfo, SessionInfo, SessionOptions};
 
 mod forward;
+mod fp32;
 mod network;
 mod options;
 mod plan;
@@ -90,14 +91,10 @@ pub struct Gaterv3Session {
 
 impl Gaterv3Session {
     pub fn open(package: &ModelPackage, options: &SessionOptions) -> Result<Self> {
-        if !matches!(options.precision, Precision::Mixed | Precision::Fp16) {
-            return Err(InferError::InvalidArgument(
-                "Unsupported GateRV3 session precision".into(),
-            ));
-        }
         let mut features = GateFeatures {
             graph: options.enable_cuda_graph,
             fp16: options.precision == Precision::Fp16,
+            fp32: options.precision == Precision::Fp32,
             ..GateFeatures::default()
         };
         let mut workspace_limit = DEFAULT_WORKSPACE_BYTES;
@@ -152,10 +149,14 @@ impl Gaterv3Session {
         let weights = DeviceBuffer::alloc(
             primary.context,
             primary.device,
-            model.weight_bytes,
+            model.weight_bytes * if features.fp32 { 2 } else { 1 },
             "model weights",
         )?;
-        weights.upload(&model.weights_fp16(package))?;
+        if features.fp32 {
+            weights.upload(&model.weights_fp32(package))?;
+        } else {
+            weights.upload(&model.weights_fp16(package))?;
+        }
         let completed = CudaEvent::new(primary.context, true)?;
 
         let shared = Arc::new(SharedResources {
@@ -184,6 +185,19 @@ impl Gaterv3Session {
 
     fn fp16(&self) -> bool {
         self.shared.features.fp16
+    }
+
+    /// Arena layout: FP32 sessions store 4-byte values and skip the FP16-path aliasing.
+    fn resolve(&self, padded: GateShape) -> Result<network::ResolvedModel> {
+        if self.shared.features.fp32 {
+            self.shared.model.resolve_with(padded, 4, false)
+        } else {
+            self.shared.model.resolve(padded)
+        }
+    }
+
+    fn device_weight_bytes(&self) -> u64 {
+        self.shared.model.weight_bytes as u64 * if self.shared.features.fp32 { 2 } else { 1 }
     }
 
     fn matches(&self, padded: GateShape) -> bool {
@@ -227,7 +241,7 @@ impl Gaterv3Session {
             return Ok(());
         }
         self.wait()?;
-        let resolved = self.shared.model.resolve(padded)?;
+        let resolved = self.resolve(padded)?;
         self.active = None;
         let cudnn = self
             .clone_cudnn
@@ -354,8 +368,8 @@ impl KernelSession for Gaterv3Session {
                 active.buffer_sizes()
             } else {
                 [
-                    self.shared.model.weight_bytes as u64,
-                    self.shared.model.resolve(padded)?.arena_bytes as u64,
+                    self.device_weight_bytes(),
+                    self.resolve(padded)?.arena_bytes as u64,
                     self.shared.workspace_limit as u64,
                     if self.shared.features.graph {
                         padded.rgb_bytes(self.fp16()) * 2
@@ -407,7 +421,7 @@ impl KernelSession for Gaterv3Session {
         let mut info = SessionInfo {
             cache_status: CacheStatus::Disabled,
             prepared_input: None,
-            buffer_bytes: [self.shared.model.weight_bytes as u64, 0, 0, 0],
+            buffer_bytes: [self.device_weight_bytes(), 0, 0, 0],
             startup_device_used_bytes: [0; 4],
             model_load_ms: 0.0,
             shape_setup_ms: [0.0; 4],
