@@ -562,7 +562,7 @@ pub(in crate::kernels) struct ExtraPipeline {
     pub mixed: &'static [u8],
     pub fp16: &'static [u8],
     /// `Some(fp16-accumulation code)` marks a cooperative-matrix shader (32-wide subgroups)
-    /// whose `fp16` code accumulates in FP32. Built only for FP16 halo cooperative-matrix
+    /// whose `fp16` code accumulates in FP32. Built only for FP16-math halo cooperative-matrix
     /// sessions; check [`Graph::cooperative_matrix`] before dispatching it.
     pub coopmat: Option<&'static [u8]>,
 }
@@ -906,8 +906,9 @@ impl NhwcSession {
         options.set(5, options.gemm_convolution() && !options.reference());
         options.set(9, options.fp16_accumulation() && options.fp16_math());
 
+        // Mixed runs cooperative matrices with FP16 inputs and FP32 accumulation.
         let matrix = options.cooperative_matrix()
-            && options.fp16_math()
+            && options.fp16_storage()
             && context
                 .supports_fp16_matrix(selected, 16, false)
                 .map_err(vk_err)?;
@@ -1157,6 +1158,8 @@ impl NhwcSession {
         if o.coopmat_convolution() {
             let coopmat_code = if o.coopmat_fp16_accumulation() {
                 shaders::COMMON_CONV_COOPMAT_FULL_HALF
+            } else if !o.fp16_math() {
+                shaders::COMMON_CONV_COOPMAT_MIXED
             } else {
                 shaders::COMMON_CONV_COOPMAT
             };
@@ -1215,6 +1218,8 @@ impl NhwcSession {
         if o.coopmat_halo() {
             let halo_code = if o.coopmat_fp16_accumulation() {
                 shaders::COMMON_CONV_COOPMAT_HALO_FULL_HALF
+            } else if !o.fp16_math() {
+                shaders::COMMON_CONV_COOPMAT_HALO_MIXED
             } else {
                 shaders::COMMON_CONV_COOPMAT_HALO
             };
@@ -1262,6 +1267,8 @@ impl NhwcSession {
             }
             let halo16_code = if o.coopmat_fp16_accumulation() {
                 shaders::COMMON_CONV_COOPMAT_HALO16_FULL_HALF
+            } else if !o.fp16_math() {
+                shaders::COMMON_CONV_COOPMAT_HALO16_MIXED
             } else {
                 shaders::COMMON_CONV_COOPMAT_HALO16
             };
@@ -1380,7 +1387,7 @@ impl NhwcSession {
         self.extra_pipelines.clear();
         for extra in &self.model.extra_pipelines {
             let code = match extra.coopmat {
-                Some(_) if !o.coopmat_halo() => {
+                Some(_) if !(o.coopmat_halo() && o.fp16_math()) => {
                     self.extra_pipelines.push(vk::Pipeline::null());
                     continue;
                 }
@@ -1409,7 +1416,7 @@ impl NhwcSession {
         (self.model.check_shape)(shape)?;
         let [n, _, h, w] = shape.dimensions.map(|v| v as i32);
         let mut g = Graph::new(n, self.model.silu_kind, self.model.silu_stage);
-        g.cooperative_matrix = self.options.coopmat_halo();
+        g.cooperative_matrix = self.options.coopmat_halo() && self.options.fp16_math();
         let input = Tensor {
             id: 0,
             c: 3,
@@ -1442,8 +1449,7 @@ impl NhwcSession {
         let cout = push.output_channels;
         let pixels = push.batch * push.h * push.w;
         if fp32_out && o.fp16_storage() && !o.reference() && cin % 4 == 0 && cout % 4 == 0 {
-            if o.fp16_math()
-                && o.cooperative_matrix()
+            if o.cooperative_matrix()
                 && o.coopmat_convolution()
                 && (push.kernel_size == 1 || push.kernel_size == 3)
             {
@@ -1463,7 +1469,7 @@ impl NhwcSession {
             }
         }
         if !o.reference() && cin % 4 == 0 && cout % 4 == 0 {
-            if o.fp16_storage() && o.fp16_math() && o.cooperative_matrix() {
+            if o.cooperative_matrix() {
                 // Keep shallow/boundary layers (cin < 32 or cout < 32) on FP32 accumulation
                 // even when fp16_accumulation=1 to preserve PSNR at minimal FLOP cost.
                 let force_acc32 = o.coopmat_fp16_accumulation() && (cin < 32 || cout < 32);
@@ -2074,6 +2080,8 @@ impl KernelSession for NhwcSession {
             } else {
                 "FP16 (gemm)"
             }
+        } else if self.options.cooperative_matrix() {
+            "mixed (coopmat, FP32 accumulation)"
         } else if self.options.fp16_storage() {
             "mixed (FP16 storage, FP32 math)"
         } else {

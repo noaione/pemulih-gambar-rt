@@ -34,6 +34,9 @@ const int STRIDE = BK / 4 + 2;
 const int RESULT_STRIDE = BN / 4 + 2;
 
 shared f16vec4 imageTile[BM * RESULT_STRIDE];
+#ifdef FLOAT_BIAS
+shared vec4 biasTile[16 * BN / 4];
+#endif
 shared f16vec4 weightTile[BN * STRIDE];
 #ifdef OUT_FP32
 shared vec4 resultTile[BM * (BN / 4 + 1)];
@@ -79,12 +82,26 @@ void main() {
 #else
     for (int i = lane; i < M * BN / 4; i += 128) {
         int channel = channelBase + 4 * (i % (BN / 4));
+#ifdef FLOAT_BIAS
+        int fb = (op.weights.y >> 2) + channel;
+        biasTile[i] = op.weights.y >= 0 && channel < op.outputChannels
+                          ? vec4(uintBitsToFloat(packed[fb]), uintBitsToFloat(packed[fb + 1]),
+                                 uintBitsToFloat(packed[fb + 2]), uintBitsToFloat(packed[fb + 3]))
+                          : vec4(0);
+#else
         weightTile[i] = op.weights.y >= 0 && channel < op.outputChannels
                             ? filters[op.weights.y / 8 + channel / 4]
                             : f16vec4(0);
+#endif
     }
     barrier();
     coopmat<ACCUMULATOR, gl_ScopeSubgroup, M, M, gl_MatrixUseAccumulator> sum[TM][COLS];
+#ifdef FLOAT_BIAS
+    // FP32 biases seed the FP32 accumulators exactly.
+    [[unroll]] for (int j = 0; j < COLS; ++j) [[unroll]]
+        for (int i = 0; i < TM; ++i)
+            coopMatLoad(sum[i][j], biasTile, uint((columnOffset + M * j) / 4), uint(BN / 4), gl_CooperativeMatrixLayoutRowMajor);
+#else
     [[unroll]] for (int j = 0; j < COLS; ++j) {
         coopmat<float16_t, gl_ScopeSubgroup, M, M, gl_MatrixUseAccumulator> bias;
         coopMatLoad(bias, weightTile, uint((columnOffset + M * j) / 4), uint(BN / 4),
@@ -92,6 +109,7 @@ void main() {
         [[unroll]] for (int i = 0; i < TM; ++i)
             sum[i][j] = coopmat<ACCUMULATOR, gl_ScopeSubgroup, M, M, gl_MatrixUseAccumulator>(bias);
     }
+#endif
     barrier();
 #endif
 

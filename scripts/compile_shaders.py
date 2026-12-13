@@ -52,6 +52,13 @@ VARIANTS: dict[str, tuple[str, str, str]] = {
         V13,
         "HALF_STORAGE HALF_MATH HALO_16X16 FULL_HALF_ACCUMULATION",
     ),
+    "COMMON_CONV_COOPMAT_MIXED": ("common/conv_coopmat", V13, "HALF_STORAGE HALF_MATH FLOAT_BIAS"),
+    "COMMON_CONV_COOPMAT_HALO_MIXED": ("common/conv_coopmat_halo", V13, "HALF_STORAGE HALF_MATH FLOAT_BIAS"),
+    "COMMON_CONV_COOPMAT_HALO16_MIXED": (
+        "common/conv_coopmat_halo",
+        V13,
+        "HALF_STORAGE HALF_MATH HALO_16X16 FLOAT_BIAS",
+    ),
     "COMMON_CONV_COOPMAT_OUT_FP32": ("common/conv_coopmat", V13, "HALF_STORAGE HALF_MATH OUT_FP32 FLOAT_BIAS"),
     "COMMON_CONV_GEMM_OUT_FP32": ("common/conv_gemm", V12, "HALF_STORAGE FLOAT_BIAS OUT_FP32"),
     "COMMON_CONV_GEMM_HALF_OUT_FP32": ("common/conv_gemm", V12, "HALF_STORAGE HALF_MATH FLOAT_BIAS OUT_FP32"),
