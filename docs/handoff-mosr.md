@@ -271,3 +271,60 @@ foreach ($f in @('mosr', 'mosr-l', 'mosr-t')) {
 ## Next
 
 1. Run TorchInductor FP16 (`benchmark_architectures.py mosr inductor`) outside the Windows sandbox if an updated Inductor baseline is needed.
+
+## NHWC Vulkan Runtime (`NhwcSession`)
+
+MoSR was ported from the legacy scalar NCHW Vulkan path onto `NhwcSession` (`crates/umzi-infer/src/kernels/mosr/vulkan.rs`, `crates/umzi-vulkan/shaders/mosr/`) supporting FP16, mixed, and FP32 modes across all upsampler variants (`gps`, `ps`, `dys`):
+
+- **Coalesced planar depthwise gating (`gate_split.comp`, `dw_conv.comp`)**: `gate_split` reads `fc1` (`2*hidden`) once with `4` threads/pixel, fuses plain gating (`mish(fc[0..plain]) * fc[hidden..hidden+plain]`) into `plain_gate[plain]`, applies `mish` to branch gates, and packs both `dw_in` and `br_mish` into coalesced 8-channel planar slices (`[2, dim/8, N*H*W, 8]`). `dw_conv` processes `8` channels per workgroup (`32×16` tiles with `2` vertical pixels/thread and specialized `FIXED_K=7` (`14.2 KB` SMEM) / `FIXED_K=17` (`29.2 KB` SMEM) shared-memory staging and `f16vec4` FMA accumulation in `HALF_STORAGE`, and `16×8` FP32 tiles in `!HALF_STORAGE`), eliminates strided `192 B` read-modify-write traffic, and `gate_merge` reassembles `[plain, dw]` contiguously for `fc2`.
+- **Fused LayerNorm & shortcut/tail ops (`ops.comp`, `norm.comp`)**: Fused zero-padded `3 -> dim` `stem` + block-0 `LayerNorm` (`OP_INPUT_STEM_NORM`), fused `mish(update) + x - 0.5` + next-block `LayerNorm` (`NORM_SHIFTED_RESIDUAL_PAIR` via `dispatch_pair`), zero-padded `3 -> dim` `sc0 + mish` (`OP_SC0_MISH`), and `OP_TAIL_MERGE_SC11` fusing `tail2 + mish(sc1) + sc11(rgb) - 0.5`.
+- **FP32-precise upsamplers (`ops.comp`)**: `OP_ENSEMBLE_SHUFFLE` (`gps`/`ps`) and vectorized `OP_DYSAMPLE` + `OP_DYS_END_RGB` (`dys`, evaluating sampling coordinates, sigmoid modulation, bilinear interpolation, and the final `dim -> 3` 1×1 RGB projection in FP32).
+
+### Vulkan vs CUDA / Inductor / WebGPU Rerun (`samples/4x-test`, `batch = 1`, `tile = 512`, `overlap = 0`, 24 tiles)
+
+All GPU backends ran on RTX 3050 Laptop GPU (`vulkan-device 0`, WebGPU `Vulkan` adapter `0x10DE`). Reports are in `output/architecture-baselines/{mosr,mosr-l,mosr-t}/batch-1/`.
+
+#### `mosr` (`4x_umzi_digital_art_mosr_v2.pth`, k=7, `gps`)
+
+| Backend | Total (s) | Mean ms/tile (Med) | Input MPx/s | PSNR (dB) | SSIMULACRA2 (mean / min) | Peak VRAM MiB (above bg) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Torch FP32 | 22.796 | 949.85 (948.42) | 0.213 | Reference | — | 2172.75 (1302.00) |
+| TorchInductor FP16 | 8.687 | 361.98 (361.54) | 0.559 | 68.09 | 87.36 / 86.09 | 1565.23 (630.00) |
+| Native CUDA FP16 | 3.737 | 155.71 (150.29) | 1.301 | 64.72 | 87.27 / 86.14 | 1067.29 (266.00) |
+| Native CUDA mixed | 6.201 | 258.36 (245.50) | 0.784 | 69.85 | 87.41 / 86.22 | 1101.41 (300.00) |
+| ORT WebGPU FP16 (`Vulkan`) | 35.117 | 1463.22 (1439.76) | 0.138 | 64.03 | 87.22 / 86.05 | 2907.27 (1972.04) |
+| **Vulkan FP16 (default)** | **7.289** | **303.70 (297.27)** | **0.667** | **72.87** | **87.41 / 86.24** | **1125.07 (323.66)** |
+| **Vulkan FP16 (`fp16_accumulation=1`)** | **5.579** | **232.47 (231.38)** | **0.871** | **66.43** | **87.28 / 86.24** | **1125.07 (323.66)** |
+| Vulkan mixed | 23.395 | 974.78 (971.10) | 0.208 | 72.92 | 87.50 / 86.32 | 1123.57 (322.16) |
+| Vulkan FP32 | 24.092 | 1003.83 (977.47) | 0.202 | 135.48 | 89.00 / 87.62 | 1388.32 (586.91) |
+
+#### `mosr-l` (`4x_umzi_digital_art_mosr_l.pth`, k=17, `gps`)
+
+| Backend | Total (s) | Mean ms/tile (Med) | Input MPx/s | PSNR (dB) | SSIMULACRA2 (mean / min) | Peak VRAM MiB (above bg) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Torch FP32 | 36.117 | 1504.86 (1502.29) | 0.135 | Reference | — | 2174.75 (1304.00) |
+| TorchInductor FP16 | 112.524 | 4688.52 (4605.75) | 0.043 | 68.62 | 87.01 / 85.94 | 1588.38 (653.15) |
+| Native CUDA FP16 | 5.140 | 214.17 (208.59) | 0.946 | 62.70 | 86.87 / 85.92 | 1069.41 (268.00) |
+| Native CUDA mixed | 7.874 | 328.07 (325.26) | 0.617 | 67.91 | 86.99 / 85.85 | 1201.85 (400.44) |
+| ORT WebGPU FP16 (`Vulkan`) | 40.294 | 1678.92 (1640.95) | 0.121 | 64.73 | 86.89 / 85.84 | 2907.27 (1972.04) |
+| **Vulkan FP16 (default)** | **8.656** | **360.67 (360.72)** | **0.561** | **69.39** | **87.06 / 85.94** | **1125.76 (324.35)** |
+| **Vulkan FP16 (`fp16_accumulation=1`)** | **6.527** | **271.94 (260.32)** | **0.745** | **63.11** | **86.83 / 85.73** | **1125.76 (324.35)** |
+| Vulkan mixed | 24.220 | 1009.17 (987.97) | 0.201 | 69.45 | 87.11 / 85.98 | 1124.26 (322.85) |
+| Vulkan FP32 | 33.179 | 1382.45 (1359.61) | 0.146 | 134.02 | 88.69 / 87.42 | 1389.76 (588.35) |
+
+#### `mosr-t` (`2x_umzi_digital_art_mosr_t.pth`, k=7, `dys`)
+
+| Backend | Total (s) | Mean ms/tile (Med) | Input MPx/s | PSNR (dB) | SSIMULACRA2 (mean / min) | Peak VRAM MiB (above bg) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Torch FP32 | 4.092 | 170.51 (170.29) | 1.188 | Reference | — | 3837.52 (2966.77) |
+| TorchInductor FP16 | 2.063 | 85.96 (84.19) | 2.356 | 68.97 | 89.74 / 89.11 | 1401.15 (460.52) |
+| Native CUDA FP16 | 0.905 | 37.73 (37.80) | 5.368 | 66.68 | 89.67 / 89.05 | 1069.91 (168.00) |
+| Native CUDA mixed | 1.243 | 51.80 (50.25) | 3.909 | 70.12 | 89.81 / 89.13 | 1117.23 (182.00) |
+| ORT WebGPU FP16 (`Vulkan`) | 7.329 | 305.36 (300.01) | 0.663 | 41.73 | 85.21 / 84.32 | 2214.17 (1273.54) |
+| **Vulkan FP16 (default)** | **1.368** | **57.01 (57.27)** | **3.552** | **79.17** | **90.02 / 89.18** | **993.63 (192.22)** |
+| **Vulkan FP16 (`fp16_accumulation=1`)** | **1.118** | **46.56 (47.35)** | **4.349** | **75.11** | **89.79 / 89.17** | **993.63 (192.22)** |
+| Vulkan mixed | 3.971 | 165.44 (162.14) | 1.224 | 80.49 | 90.02 / 89.32 | 992.13 (190.72) |
+| Vulkan FP32 | 3.840 | 159.98 (156.33) | 1.266 | 127.84 | 91.44 / 90.33 | 1161.51 (360.10) |
+
+Note: `run` vs `run_tiled(tile_size=64, overlap=0, batch_size=1)` verified bit-exact after uint8 quantization (`diff = 0`) across `mosr`, `mosr-l`, and `mosr-t` for `vulkan-fp32`, `vulkan-mixed`, `vulkan-fp16`, and `vulkan-fp16` (`fp16_accumulation=1`).
+

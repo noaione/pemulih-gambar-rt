@@ -1,0 +1,78 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+layout(local_size_x = 64) in;
+
+void main() {
+    int lane = int(gl_LocalInvocationIndex);
+    int g = groupIndex();
+    int t4 = lane & 3;
+    int p = g * 16 + (lane >> 2);
+    int pixels = op.batch * op.h * op.w;
+    if (p >= pixels) return;
+
+    int plain = op.weights.x;
+    int dim = op.weights.y;
+    int plainQ = plain >> 2;
+    int dimQ = dim >> 2;
+
+    if (op.kind == 1) { // gate_merge: plain_gate + dw_out[dim/8] -> gate[hidden]
+        int hidden = op.outputChannels;
+        int plainBase = op.offsets.x + p * plain;
+        int dwBase = op.offsets.y;
+        int gateBase = op.outputOffset + p * hidden;
+
+        for (int q = t4; q < plainQ; q += 4) {
+            int off = q * 4;
+#ifdef HALF_STORAGE
+            quartets[(gateBase + off) >> 2] = quartets[(plainBase + off) >> 2];
+#else
+            store4(gateBase + off, load4(plainBase + off));
+#endif
+        }
+        for (int q = t4; q < dimQ; q += 4) {
+            int slice = q >> 1;
+            int halfIdx = (q & 1) << 2;
+#ifdef HALF_STORAGE
+            quartets[(gateBase + plain + q * 4) >> 2] =
+                quartets[(dwBase + (slice * pixels + p) * 8 + halfIdx) >> 2];
+#else
+            store4(gateBase + plain + q * 4,
+                   load4(dwBase + (slice * pixels + p) * 8 + halfIdx));
+#endif
+        }
+        return;
+    }
+
+    // op.kind == 0: gate_split: fc[2*hidden] -> plain_gate[plain] + dw_pair[2 * dim]
+    int fcC = op.channels.x;
+    int hidden = op.weights.z;
+    int fcBase = op.offsets.x + p * fcC;
+    int plainBase = op.outputOffset + p * plain;
+    int dwInBase = op.offsets.w;
+    int brBase = dwInBase + dim * pixels;
+
+    for (int q = t4; q < plainQ; q += 4) {
+        int off = q * 4;
+        vec4 gv = load4(fcBase + off);
+        vec4 vv = load4(fcBase + hidden + off);
+        store4(plainBase + off, mish4(gv) * vv);
+    }
+
+    for (int q = t4; q < dimQ; q += 4) {
+        int off = q * 4;
+        int slice = q >> 1;
+        int halfIdx = (q & 1) << 2;
+        int planarOff = (slice * pixels + p) * 8 + halfIdx;
+
+        vec4 br = load4(fcBase + plain + off);
+        store4(brBase + planarOff, mish4(br));
+
+#ifdef HALF_STORAGE
+        quartets[(dwInBase + planarOff) >> 2] = quartets[(fcBase + hidden + plain + off) >> 2];
+#else
+        store4(dwInBase + planarOff, load4(fcBase + hidden + plain + off));
+#endif
+    }
+}

@@ -1,0 +1,378 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+layout(local_size_x = 64) in;
+
+const int MAX_DIM = 128;
+
+shared float s_weights[MAX_DIM * 27];
+shared float s_reduce[64];
+shared float s_rgbOut[16][3];
+
+vec4 conv3x3ZeroRgb4(int dim, int k4, int p, int wBase, int bBase) {
+    int hw = op.h * op.w;
+    int px = p % op.w;
+    int py = (p / op.w) % op.h;
+    int n = p / hw;
+    int plane = op.inputH * op.inputW;
+
+    float taps[27];
+    for (int c = 0; c < 3; ++c) {
+        int chBase = (n * 3 + c) * plane;
+        for (int ky = 0; ky < 3; ++ky) {
+            int iy = py + ky - 1;
+            int rowBase = (iy >= 0 && iy < op.h) ? (chBase + iy * op.inputW) : -1;
+            for (int kx = 0; kx < 3; ++kx) {
+                int ix = px + kx - 1;
+                float v = 0.0;
+                if (rowBase >= 0 && ix >= 0 && ix < op.w) {
+                    v = rgb[op.offsets.x + rowBase + ix];
+                }
+                taps[(c * 3 + ky) * 3 + kx] = v;
+            }
+        }
+    }
+
+    vec4 acc = vec4(0.0);
+    for (int i = 0; i < 4; ++i) {
+        int ch = k4 + i;
+        if (ch < dim) {
+            float sum = paramF32(bBase, ch);
+            int baseW = ch * 27;
+            for (int t = 0; t < 27; ++t) {
+                sum = fma(s_weights[baseW + t], taps[t], sum);
+            }
+            if (i == 0) acc.x = sum;
+            if (i == 1) acc.y = sum;
+            if (i == 2) acc.z = sum;
+            if (i == 3) acc.w = sum;
+        }
+    }
+    return acc;
+}
+
+void main() {
+    int lane = int(gl_LocalInvocationIndex);
+    int g = groupIndex();
+
+    if (op.kind == 0) { // OP_INPUT_STEM_NORM: zero-pad 3->dim conv, optional x_init + LayerNorm
+        int dim = op.outputChannels;
+        int totalW = dim * 27;
+        for (int i = lane; i < totalW; i += 64) {
+            s_weights[i] = paramF32(op.weights.x, i);
+        }
+        barrier();
+
+        int k = lane & 3;
+        int row = lane >> 2;
+        int base4 = row * 4;
+        int p = g * 16 + row;
+        int pixels = op.batch * op.h * op.w;
+        bool valid = p < pixels;
+        bool emitNorm = op.weights.z >= 0;
+        int initBase = (emitNorm ? op.offsets.w : op.outputOffset) + p * dim;
+
+        vec4 v[8]; // up to dim = 128 (8 * 16 channels)
+        int chunks = (dim + 15) >> 4;
+        float localSum = 0.0;
+        if (valid) {
+            for (int j = 0; j < chunks; ++j) {
+                int ch = j * 16 + k * 4;
+                vec4 val = vec4(0.0);
+                if (ch < dim) {
+                    val = conv3x3ZeroRgb4(dim, ch, p, op.weights.x, op.weights.y);
+                    store4(initBase + ch, val);
+                    localSum += val.x + val.y + val.z + val.w;
+                }
+                v[j] = val;
+            }
+        }
+        if (!emitNorm) return;
+
+        s_reduce[lane] = localSum;
+        barrier();
+        float mean = (s_reduce[base4] + s_reduce[base4 + 1] + s_reduce[base4 + 2] + s_reduce[base4 + 3]) / float(dim);
+
+        float localVar = 0.0;
+        if (valid) {
+            for (int j = 0; j < chunks; ++j) {
+                int ch = j * 16 + k * 4;
+                if (ch < dim) {
+                    vec4 d = v[j] - mean;
+                    v[j] = d;
+                    localVar += dot(d, d);
+                }
+            }
+        }
+        s_reduce[lane] = localVar;
+        barrier();
+        if (!valid) return;
+
+        float var = (s_reduce[base4] + s_reduce[base4 + 1] + s_reduce[base4 + 2] + s_reduce[base4 + 3]) / float(dim);
+        float invStd = inversesqrt(var + 1e-6);
+        int normDst = op.outputOffset + p * dim;
+        for (int j = 0; j < chunks; ++j) {
+            int ch = j * 16 + k * 4;
+            if (ch < dim) {
+                store4(normDst + ch,
+                       fma(v[j] * invStd, param4(op.weights.z, ch), param4(op.weights.w, ch)));
+            }
+        }
+        return;
+    }
+
+    if (op.kind == 1) { // OP_MISH
+#ifdef HALF_STORAGE
+        int total = (op.batch * op.h * op.w * op.outputChannels) >> 2;
+        int i = g * 64 + lane;
+        if (i >= total) return;
+        int idx = i << 2;
+        store4(op.outputOffset + idx, mish4(load4(op.offsets.x + idx)));
+#else
+        int total = op.batch * op.h * op.w * op.outputChannels;
+        int i = g * 64 + lane;
+        if (i >= total) return;
+        storeScalar(op.outputOffset + i, mish1(loadScalar(op.offsets.x + i)));
+#endif
+        return;
+    }
+
+    if (op.kind == 2) { // OP_SC0_MISH: zero-pad 3->dim conv + mish
+        int dim = op.outputChannels;
+        int totalW = dim * 27;
+        for (int i = lane; i < totalW; i += 64) {
+            s_weights[i] = paramF32(op.weights.x, i);
+        }
+        barrier();
+
+        int k = lane & 3;
+        int p = g * 16 + (lane >> 2);
+        int pixels = op.batch * op.h * op.w;
+        if (p >= pixels) return;
+        int dstBase = op.outputOffset + p * dim;
+        for (int ch = k * 4; ch < dim; ch += 16) {
+            vec4 val = conv3x3ZeroRgb4(dim, ch, p, op.weights.x, op.weights.y);
+            store4(dstBase + ch, mish4(val));
+        }
+        return;
+    }
+
+    if (op.kind == 3) { // OP_TAIL_MERGE_SC11: tail2 + mish(sc1) + sc11(rgb) - 0.5
+        int dim = op.outputChannels;
+        int totalW = dim * 3;
+        for (int i = lane; i < totalW; i += 64) {
+            s_weights[i] = paramF32(op.weights.x, i);
+        }
+        barrier();
+
+        int k = lane & 3;
+        int p = g * 16 + (lane >> 2);
+        int pixels = op.batch * op.h * op.w;
+        if (p >= pixels) return;
+        int plane = op.inputH * op.inputW;
+        int n = p / plane;
+        int yx = p - n * plane;
+        int rgbBase = op.offsets.z + n * 3 * plane + yx;
+        float r = rgb[rgbBase];
+        float gVal = rgb[rgbBase + plane];
+        float b = rgb[rgbBase + 2 * plane];
+
+        int pOff = p * dim;
+        for (int ch = k * 4; ch < dim; ch += 16) {
+            vec4 tail2 = load4(op.offsets.x + pOff + ch);
+            vec4 sc1 = load4(op.offsets.y + pOff + ch);
+            vec4 w0 = vec4(s_weights[(ch + 0) * 3 + 0], s_weights[(ch + 1) * 3 + 0],
+                           s_weights[(ch + 2) * 3 + 0], s_weights[(ch + 3) * 3 + 0]);
+            vec4 w1 = vec4(s_weights[(ch + 0) * 3 + 1], s_weights[(ch + 1) * 3 + 1],
+                           s_weights[(ch + 2) * 3 + 1], s_weights[(ch + 3) * 3 + 1]);
+            vec4 w2 = vec4(s_weights[(ch + 0) * 3 + 2], s_weights[(ch + 1) * 3 + 2],
+                           s_weights[(ch + 2) * 3 + 2], s_weights[(ch + 3) * 3 + 2]);
+            vec4 sc11 = fma(w0, vec4(r), fma(w1, vec4(gVal), fma(w2, vec4(b), param4(op.weights.y, ch))));
+            store4(op.outputOffset + pOff + ch, tail2 + (mish4(sc1) + sc11) - 0.5);
+        }
+        return;
+    }
+
+    if (op.kind == 4) { // OP_ENSEMBLE_SHUFFLE: [N, h, w, upCh] -> planar [N, 3, h*s, w*s]
+        int hOut = op.h;
+        int wOut = op.w;
+        int plane = hOut * wOut;
+        int i = g * 64 + lane;
+        if (i >= op.batch * 3 * plane) return;
+        int x = i % wOut;
+        int y = (i / wOut) % hOut;
+        int c = (i / plane) % 3;
+        int n = i / (3 * plane);
+
+        int a = op.weights.x;
+        int b = op.weights.y;
+        int upCh = op.weights.z;
+        int py = y / a;
+        int px = x / a;
+        int sub = (y - py * a) * a + (x - px * a);
+        int aa = a * a;
+        int baseIdx = op.offsets.x + ((n * op.inputH + py) * op.inputW + px) * upCh + c * aa + sub;
+        int zStride = 3 * aa;
+        float acc = 0.0;
+        for (int z = 0; z < b; ++z) {
+            acc += loadScalar(baseIdx + z * zStride);
+        }
+        rgb[op.outputOffset + i] = acc / float(b);
+        return;
+    }
+
+    if (op.kind == 5) { // OP_DYSAMPLE
+        int a = op.weights.x;
+        int b = op.weights.y;
+        int groupCh = op.weights.z;
+        bool vecPath = op.weights.w != 0;
+        int R = op.inputH;
+        int S = op.inputW;
+        int dim = op.outputChannels;
+        int offCh = op.channels.y;
+        int pixelsOut = op.batch * op.h * op.w;
+        int idx = g * 64 + lane;
+
+        if (vecPath) {
+            int q4 = dim >> 2;
+            if (idx >= pixelsOut * q4) return;
+            int p = idx / q4;
+            int cBase = (idx - p * q4) << 2;
+            int x = p % op.w;
+            int y = (p / op.w) % op.h;
+            int n = p / (op.h * op.w);
+            int grp = cBase / groupCh;
+            int py = y / a;
+            int px = x / a;
+            int sub = (y - py * a) * a + (x - px * a);
+            int aa = a * a;
+            int offBase = ((n * R + py) * S + px) * offCh;
+            int chX = grp * aa + sub;
+            int chY = (b + grp) * aa + sub;
+            float ox = loadScalar(op.offsets.y + offBase + chX);
+            float oy = loadScalar(op.offsets.y + offBase + chY);
+            float sx = loadScalar(op.offsets.z + offBase + chX);
+            float sy = loadScalar(op.offsets.z + offBase + chY);
+
+            vec2 pos = clamp((vec2(x, y) + 0.5) / float(a) - 0.5 +
+                                 0.5 * vec2(ox * sigmoid1(sx), oy * sigmoid1(sy)),
+                             vec2(0.0), vec2(float(S - 1), float(R - 1)));
+            int x0 = int(floor(pos.x));
+            int y0 = int(floor(pos.y));
+            int x1 = min(x0 + 1, S - 1);
+            int y1 = min(y0 + 1, R - 1);
+            float fx = pos.x - float(x0);
+            float fy = pos.y - float(y0);
+
+            int row0 = op.offsets.x + ((n * R + y0) * S) * dim + cBase;
+            int row1 = op.offsets.x + ((n * R + y1) * S) * dim + cBase;
+            vec4 v00 = load4(row0 + x0 * dim);
+            vec4 v01 = load4(row0 + x1 * dim);
+            vec4 v10 = load4(row1 + x0 * dim);
+            vec4 v11 = load4(row1 + x1 * dim);
+            store4(op.outputOffset + p * dim + cBase, mix(mix(v00, v01, fx), mix(v10, v11, fx), fy));
+        } else {
+            if (idx >= pixelsOut * dim) return;
+            int p = idx / dim;
+            int c = idx - p * dim;
+            int x = p % op.w;
+            int y = (p / op.w) % op.h;
+            int n = p / (op.h * op.w);
+            int grp = c / groupCh;
+            int py = y / a;
+            int px = x / a;
+            int sub = (y - py * a) * a + (x - px * a);
+            int aa = a * a;
+            int offBase = ((n * R + py) * S + px) * offCh;
+            int chX = grp * aa + sub;
+            int chY = (b + grp) * aa + sub;
+            float ox = loadScalar(op.offsets.y + offBase + chX);
+            float oy = loadScalar(op.offsets.y + offBase + chY);
+            float sx = loadScalar(op.offsets.z + offBase + chX);
+            float sy = loadScalar(op.offsets.z + offBase + chY);
+
+            vec2 pos = clamp((vec2(x, y) + 0.5) / float(a) - 0.5 +
+                                 0.5 * vec2(ox * sigmoid1(sx), oy * sigmoid1(sy)),
+                             vec2(0.0), vec2(float(S - 1), float(R - 1)));
+            int x0 = int(floor(pos.x));
+            int y0 = int(floor(pos.y));
+            int x1 = min(x0 + 1, S - 1);
+            int y1 = min(y0 + 1, R - 1);
+            float fx = pos.x - float(x0);
+            float fy = pos.y - float(y0);
+
+            int row0 = op.offsets.x + ((n * R + y0) * S) * dim + c;
+            int row1 = op.offsets.x + ((n * R + y1) * S) * dim + c;
+            float v00 = loadScalar(row0 + x0 * dim);
+            float v01 = loadScalar(row0 + x1 * dim);
+            float v10 = loadScalar(row1 + x0 * dim);
+            float v11 = loadScalar(row1 + x1 * dim);
+            storeScalar(op.outputOffset + p * dim + c, mix(mix(v00, v01, fx), mix(v10, v11, fx), fy));
+        }
+        return;
+    }
+
+    // op.kind == 6: OP_DYS_END_RGB: [N, H, W, dim] -> 1x1 conv -> planar [N, 3, H, W]
+    int dim = op.channels.x;
+    int totalW = 3 * dim;
+    for (int i = lane; i < totalW; i += 64) {
+        s_weights[i] = paramF32(op.weights.x, i);
+    }
+    barrier();
+
+    int k = lane & 3;
+    int pxLocal = lane >> 2;
+    int p = g * 16 + pxLocal;
+    int plane = op.h * op.w;
+    int pixels = op.batch * plane;
+    vec3 acc = vec3(0.0);
+    if (p < pixels) {
+        int baseIn = op.offsets.x + p * dim;
+        for (int ch = k * 4; ch < dim; ch += 16) {
+            vec4 v = load4(baseIn + ch);
+            vec4 w0 = vec4(s_weights[ch + 0], s_weights[ch + 1], s_weights[ch + 2], s_weights[ch + 3]);
+            vec4 w1 = vec4(s_weights[dim + ch + 0], s_weights[dim + ch + 1], s_weights[dim + ch + 2],
+                           s_weights[dim + ch + 3]);
+            vec4 w2 = vec4(s_weights[2 * dim + ch + 0], s_weights[2 * dim + ch + 1],
+                           s_weights[2 * dim + ch + 2], s_weights[2 * dim + ch + 3]);
+            acc.x += dot(v, w0);
+            acc.y += dot(v, w1);
+            acc.z += dot(v, w2);
+        }
+    }
+    s_reduce[lane] = acc.x;
+    barrier();
+    if (k == 0) {
+        s_rgbOut[pxLocal][0] = s_reduce[pxLocal * 4 + 0] + s_reduce[pxLocal * 4 + 1] +
+                               s_reduce[pxLocal * 4 + 2] + s_reduce[pxLocal * 4 + 3] +
+                               paramF32(op.weights.y, 0);
+    }
+    barrier();
+    s_reduce[lane] = acc.y;
+    barrier();
+    if (k == 0) {
+        s_rgbOut[pxLocal][1] = s_reduce[pxLocal * 4 + 0] + s_reduce[pxLocal * 4 + 1] +
+                               s_reduce[pxLocal * 4 + 2] + s_reduce[pxLocal * 4 + 3] +
+                               paramF32(op.weights.y, 1);
+    }
+    barrier();
+    s_reduce[lane] = acc.z;
+    barrier();
+    if (k == 0) {
+        s_rgbOut[pxLocal][2] = s_reduce[pxLocal * 4 + 0] + s_reduce[pxLocal * 4 + 1] +
+                               s_reduce[pxLocal * 4 + 2] + s_reduce[pxLocal * 4 + 3] +
+                               paramF32(op.weights.y, 2);
+    }
+    barrier();
+    if (lane < 48) {
+        int ch = lane >> 4;
+        int pl = lane & 15;
+        int px = g * 16 + pl;
+        if (px < pixels) {
+            int n = px / plane;
+            int yx = px - n * plane;
+            rgb[op.outputOffset + (n * 3 + ch) * plane + yx] = s_rgbOut[pl][ch];
+        }
+    }
+}

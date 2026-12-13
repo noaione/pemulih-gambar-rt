@@ -1,0 +1,77 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+layout(local_size_x = 64) in;
+
+shared float s_reduce[64];
+
+void main() {
+    int lane = int(gl_LocalInvocationIndex);
+    int g = groupIndex();
+    int k = lane & 3;
+    int row = lane >> 2;
+    int base4 = row * 4;
+    int p = g * 16 + row;
+    int pixels = op.batch * op.h * op.w;
+    bool valid = p < pixels;
+    int dim = op.outputChannels;
+    int chunks = (dim + 15) >> 4;
+
+    if (op.kind == 1) { // NORM_SHIFTED_RESIDUAL_ONLY: mish(update) + x - 0.5 -> next_x
+        if (!valid) return;
+        int idx = p * dim;
+        for (int ch = k * 4; ch < dim; ch += 16) {
+            vec4 up = load4(op.offsets.x + idx + ch);
+            vec4 rs = load4(op.offsets.y + idx + ch);
+            store4(op.outputOffset + idx + ch, mish4(up) + rs - 0.5);
+        }
+        return;
+    }
+
+    // op.kind == 0: NORM_SHIFTED_RESIDUAL_PAIR: next_x (offsets.w) + LayerNorm(next_x) (outputOffset)
+    vec4 v[8]; // supports up to dim = 128
+    float localSum = 0.0;
+    if (valid) {
+        int idx = p * dim;
+        int exIdx = op.offsets.w + idx;
+        for (int j = 0; j < chunks; ++j) {
+            int ch = j * 16 + k * 4;
+            vec4 nextX = vec4(0.0);
+            if (ch < dim) {
+                nextX = mish4(load4(op.offsets.x + idx + ch)) + load4(op.offsets.y + idx + ch) - 0.5;
+                store4(exIdx + ch, nextX);
+                localSum += nextX.x + nextX.y + nextX.z + nextX.w;
+            }
+            v[j] = nextX;
+        }
+    }
+    s_reduce[lane] = localSum;
+    barrier();
+
+    float mean = (s_reduce[base4] + s_reduce[base4 + 1] + s_reduce[base4 + 2] + s_reduce[base4 + 3]) / float(dim);
+    float localVar = 0.0;
+    if (valid) {
+        for (int j = 0; j < chunks; ++j) {
+            int ch = j * 16 + k * 4;
+            if (ch < dim) {
+                vec4 d = v[j] - mean;
+                v[j] = d;
+                localVar += dot(d, d);
+            }
+        }
+    }
+    s_reduce[lane] = localVar;
+    barrier();
+
+    if (!valid) return;
+    float var = (s_reduce[base4] + s_reduce[base4 + 1] + s_reduce[base4 + 2] + s_reduce[base4 + 3]) / float(dim);
+    float invStd = inversesqrt(var + 1e-6);
+    int dst = op.outputOffset + p * dim;
+    for (int j = 0; j < chunks; ++j) {
+        int ch = j * 16 + k * 4;
+        if (ch < dim) {
+            store4(dst + ch, fma(v[j] * invStd, param4(op.weights.x, ch), param4(op.weights.y, ch)));
+        }
+    }
+}

@@ -1,0 +1,199 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+#ifdef HALF_STORAGE
+layout(local_size_x = 256) in;
+
+const int TW = 32;
+const int TH = 16;
+
+#if defined(FIXED_K) && FIXED_K == 7
+const int K_VAL = 7;
+const int MAX_HALO = 836;
+const int MAX_TAPS = 49;
+#define STAGE_DW_WEIGHTS 1
+#elif defined(FIXED_K) && FIXED_K == 17
+const int K_VAL = 17;
+const int MAX_HALO = 1536;
+const int MAX_TAPS = 289;
+#define STAGE_DW_WEIGHTS 1
+#else
+const int MAX_HALO = 1536;
+const int MAX_TAPS = 289;
+#define STAGE_DW_WEIGHTS 1
+#endif
+
+shared f16vec4 s_in[MAX_HALO][2];
+#if STAGE_DW_WEIGHTS
+shared f16vec4 s_w[MAX_TAPS][2];
+#endif
+#else
+layout(local_size_x = 128) in;
+
+const int TW = 16;
+const int TH = 8;
+shared vec4 s_in[768][2];
+#endif
+
+void main() {
+    int lane = int(gl_LocalInvocationIndex);
+    int g = groupIndex();
+#ifdef FIXED_K
+    int k = K_VAL;
+#else
+    int k = op.kernelSize;
+#endif
+    int rad = k >> 1;
+    int dim = op.channels.y;
+    int slices = dim >> 3;
+    int plane = op.h * op.w;
+    int pixels = op.batch * plane;
+
+    int tilesX = (op.w + TW - 1) / TW;
+    int tilesY = (op.h + TH - 1) / TH;
+    int slice = g % slices;
+    int t = g / slices;
+    int txTile = t % tilesX;
+    int tyTile = (t / tilesX) % tilesY;
+    int n = t / (tilesX * tilesY);
+    if (n >= op.batch) return;
+
+    int tx0 = txTile * TW;
+    int ty0 = tyTile * TH;
+    int haloW = TW + k - 1;
+    int haloH = TH + k - 1;
+    int haloTotal = haloW * haloH;
+    int sliceInBase = op.offsets.x + (slice * pixels + n * plane) * 8;
+
+#ifdef HALF_STORAGE
+    for (int idx = lane; idx < haloTotal; idx += 256) {
+        int hy = idx / haloW;
+        int hx = idx - hy * haloW;
+        int iy = ty0 - rad + hy;
+        int ix = tx0 - rad + hx;
+        f16vec4 v0 = f16vec4(0.0);
+        f16vec4 v1 = f16vec4(0.0);
+        if (iy >= 0 && iy < op.h && ix >= 0 && ix < op.w) {
+            int qIdx = (sliceInBase + (iy * op.w + ix) * 8) >> 2;
+            v0 = quartets[qIdx];
+            v1 = quartets[qIdx + 1];
+        }
+        s_in[idx][0] = v0;
+        s_in[idx][1] = v1;
+    }
+    int taps = k * k;
+    int wSliceBase = op.weights.x + slice * taps * 16;
+#if STAGE_DW_WEIGHTS
+    for (int idx = lane; idx < taps; idx += 256) {
+        s_w[idx][0] = f16vec4(weight4(wSliceBase, idx * 2));
+        s_w[idx][1] = f16vec4(weight4(wSliceBase, idx * 2 + 1));
+    }
+#endif
+    barrier();
+
+    int tx = lane & 31;
+    int ty = lane >> 5;
+    int x = tx0 + tx;
+    int y0 = ty0 + (ty << 1);
+    int y1 = y0 + 1;
+    f16vec4 a00 = f16vec4(0.0);
+    f16vec4 a01 = f16vec4(0.0);
+    f16vec4 a10 = f16vec4(0.0);
+    f16vec4 a11 = f16vec4(0.0);
+
+    int colBase = (ty << 1) * haloW + tx;
+    for (int kx = 0; kx < k; ++kx) {
+        int col = colBase + kx;
+        f16vec4 c0 = s_in[col][0];
+        f16vec4 c1 = s_in[col][1];
+        int wIdx = kx;
+        for (int ky = 0; ky < k; ++ky) {
+            col += haloW;
+            f16vec4 n0 = s_in[col][0];
+            f16vec4 n1 = s_in[col][1];
+#if STAGE_DW_WEIGHTS
+            f16vec4 w0 = s_w[wIdx][0];
+            f16vec4 w1 = s_w[wIdx][1];
+#else
+            int wWord = (wSliceBase >> 2) + (wIdx << 2);
+            f16vec4 w0 = f16vec4(unpackHalf2x16(packed[wWord]), unpackHalf2x16(packed[wWord + 1]));
+            f16vec4 w1 = f16vec4(unpackHalf2x16(packed[wWord + 2]), unpackHalf2x16(packed[wWord + 3]));
+#endif
+            a00 = fma(c0, w0, a00);
+            a01 = fma(c1, w1, a01);
+            a10 = fma(n0, w0, a10);
+            a11 = fma(n1, w1, a11);
+            c0 = n0;
+            c1 = n1;
+            wIdx += k;
+        }
+    }
+
+    if (x < op.w) {
+        vec4 b0 = param4(op.weights.y, slice * 8);
+        vec4 b1 = param4(op.weights.y, slice * 8 + 4);
+        int brBase = op.offsets.x + dim * pixels + (slice * pixels + n * plane) * 8;
+        int outBase = op.outputOffset + (slice * pixels + n * plane) * 8;
+        if (y0 < op.h) {
+            int pOff0 = (y0 * op.w + x) * 8;
+            store4(outBase + pOff0, (vec4(a00) + b0) * load4(brBase + pOff0));
+            store4(outBase + pOff0 + 4, (vec4(a01) + b1) * load4(brBase + pOff0 + 4));
+        }
+        if (y1 < op.h) {
+            int pOff1 = (y1 * op.w + x) * 8;
+            store4(outBase + pOff1, (vec4(a10) + b0) * load4(brBase + pOff1));
+            store4(outBase + pOff1 + 4, (vec4(a11) + b1) * load4(brBase + pOff1 + 4));
+        }
+    }
+#else
+    for (int idx = lane; idx < haloTotal; idx += 128) {
+        int hy = idx / haloW;
+        int hx = idx - hy * haloW;
+        int iy = ty0 - rad + hy;
+        int ix = tx0 - rad + hx;
+        vec4 v0 = vec4(0.0);
+        vec4 v1 = vec4(0.0);
+        if (iy >= 0 && iy < op.h && ix >= 0 && ix < op.w) {
+            int pIdx = sliceInBase + (iy * op.w + ix) * 8;
+            v0 = load4(pIdx);
+            v1 = load4(pIdx + 4);
+        }
+        s_in[idx][0] = v0;
+        s_in[idx][1] = v1;
+    }
+    barrier();
+
+    int tx = lane & 15;
+    int ty = lane >> 4;
+    int x = tx0 + tx;
+    int y = ty0 + ty;
+    vec4 b0 = param4(op.weights.y, slice * 8);
+    vec4 b1 = param4(op.weights.y, slice * 8 + 4);
+    vec4 a0 = b0;
+    vec4 a1 = b1;
+
+    int taps = k * k;
+    int wSliceBase = op.weights.x + slice * taps * 32;
+    int rowBase = ty * haloW + tx;
+    for (int ky = 0; ky < k; ++ky) {
+        int row = rowBase + ky * haloW;
+        int tapBase = ky * k;
+        for (int kx = 0; kx < k; ++kx) {
+            int tap = tapBase + kx;
+            vec4 w0 = weight4(wSliceBase, tap * 2);
+            vec4 w1 = weight4(wSliceBase, tap * 2 + 1);
+            a0 = fma(s_in[row + kx][0], w0, a0);
+            a1 = fma(s_in[row + kx][1], w1, a1);
+        }
+    }
+
+    if (x < op.w && y < op.h) {
+        int pOff = (n * plane + y * op.w + x) * 8 + slice * pixels * 8;
+        int brIdx = op.offsets.x + dim * pixels + pOff;
+        int outIdx = op.outputOffset + pOff;
+        store4(outIdx, a0 * load4(brIdx));
+        store4(outIdx + 4, a1 * load4(brIdx + 4));
+    }
+#endif
+}

@@ -30,6 +30,7 @@ pub(in crate::kernels) enum FilterLayout {
     #[allow(dead_code)]
     HalfOhwi = 3,
     Depthwise = 4,
+    #[allow(dead_code)]
     NoBias = 8,
     #[allow(dead_code)]
     ChannelPairs = 16,
@@ -252,7 +253,6 @@ impl Session {
             ));
         }
         let model = match package.family {
-            ModelFamily::MoSR => crate::kernels::mosr::vulkan::model(package)?,
             ModelFamily::GFISRv2 => crate::kernels::gfisrv2::vulkan::model(package)?,
             _ => unreachable!(),
         };
