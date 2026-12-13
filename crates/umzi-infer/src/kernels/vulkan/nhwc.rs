@@ -9,7 +9,7 @@ use umzi_common::model::{Dtype, IoDesc, TensorDesc};
 use umzi_common::{ModelInfo, Precision, Shape, TilingConstraints, TilingOptions};
 use umzi_cuda::sys::cuda::CUstream;
 use umzi_vulkan::ash::vk;
-use umzi_vulkan::{Buffer, Check, Context, VulkanError, shaders};
+use umzi_vulkan::{Buffer, Check, Context, PipelineCacheLoad, VulkanError, shaders};
 
 use crate::error::{InferError, Result, narrow, vk_err};
 use crate::kernel::KernelSession;
@@ -826,8 +826,9 @@ pub(in crate::kernels) struct NhwcSession {
     weights: Buffer,
     descriptor_layout: vk::DescriptorSetLayout,
     pipeline_layout: vk::PipelineLayout,
-    pipeline_cache: vk::PipelineCache,
     pipelines: [vk::Pipeline; PIPELINE_COUNT],
+    cache_status: CacheStatus,
+    cache_message: String,
     extra_pipelines: Vec<vk::Pipeline>,
     model: NhwcModel,
     device_description: String,
@@ -849,9 +850,6 @@ impl Drop for NhwcSession {
                 if pipeline != vk::Pipeline::null() {
                     device.destroy_pipeline(pipeline, None);
                 }
-            }
-            if self.pipeline_cache != vk::PipelineCache::null() {
-                device.destroy_pipeline_cache(self.pipeline_cache, None);
             }
             if self.pipeline_layout != vk::PipelineLayout::null() {
                 device.destroy_pipeline_layout(self.pipeline_layout, None);
@@ -1018,8 +1016,9 @@ impl NhwcSession {
             weights,
             descriptor_layout,
             pipeline_layout: vk::PipelineLayout::null(),
-            pipeline_cache: vk::PipelineCache::null(),
             pipelines: [vk::Pipeline::null(); PIPELINE_COUNT],
+            cache_status: CacheStatus::Disabled,
+            cache_message: String::new(),
             extra_pipelines: Vec::with_capacity(model.extra_pipelines.len()),
             model,
             device_description,
@@ -1028,8 +1027,34 @@ impl NhwcSession {
             options,
             context,
         };
+        if let Some(dir) = config
+            .cache_dir
+            .as_deref()
+            .filter(|d| !d.as_os_str().is_empty())
+        {
+            session.cache_status = match session.context.load_pipeline_cache(dir).map_err(vk_err)? {
+                PipelineCacheLoad::Loaded => CacheStatus::Hit,
+                PipelineCacheLoad::Missing => CacheStatus::Miss,
+                PipelineCacheLoad::Rejected => CacheStatus::Rebuilt,
+            };
+        }
         session.build_pipelines().map_err(vk_err)?;
+        session.save_pipeline_cache();
         Ok(session)
+    }
+
+    /// Saves newly compiled pipelines; a cache that grew after a hit counts as rebuilt.
+    fn save_pipeline_cache(&mut self) {
+        match self.context.save_pipeline_cache() {
+            Ok(true) if self.cache_status == CacheStatus::Hit => {
+                self.cache_status = CacheStatus::Rebuilt;
+            }
+            Ok(_) => {}
+            Err(e) => {
+                self.cache_status = CacheStatus::Unavailable;
+                self.cache_message = e;
+            }
+        }
     }
 
     fn build_pipelines(&mut self) -> umzi_vulkan::Result<()> {
@@ -1048,9 +1073,6 @@ impl NhwcSession {
             )
         }
         .check("Create Vulkan pipeline layout")?;
-        self.pipeline_cache =
-            unsafe { device.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None) }
-                .check("Create Vulkan pipeline cache")?;
 
         let o = self.options;
         let mut build = |pipe: Pipe, code: &[u8], spec: Option<&vk::SpecializationInfo>| {
@@ -1089,7 +1111,7 @@ impl NhwcSession {
             );
             self.pipelines[pipe as usize] = context.create_pipeline(
                 self.pipeline_layout,
-                self.pipeline_cache,
+                context.pipeline_cache,
                 code,
                 spec,
                 subgroup32,
@@ -1398,7 +1420,7 @@ impl NhwcSession {
             };
             let handle = context.create_pipeline(
                 self.pipeline_layout,
-                self.pipeline_cache,
+                self.context.pipeline_cache,
                 code,
                 None,
                 extra.coopmat.is_some(),
@@ -2041,10 +2063,11 @@ impl KernelSession for NhwcSession {
                 }
             })
             .collect();
-        let tiler = match &mut self.tiler {
-            Some(tiler) => tiler,
-            None => self.tiler.insert(VulkanTiler::new(&self.context)?),
-        };
+        if self.tiler.is_none() {
+            self.tiler = Some(VulkanTiler::new(&self.context)?);
+            self.save_pipeline_cache();
+        }
+        let tiler = self.tiler.as_mut().expect("created above");
         tiler.run(&self.context, &page, &models, input, output)
     }
 
@@ -2056,7 +2079,7 @@ impl KernelSession for NhwcSession {
 
     fn session_info(&self) -> SessionInfo {
         let mut info = SessionInfo {
-            cache_status: CacheStatus::Disabled,
+            cache_status: self.cache_status,
             buffer_bytes: [self.weights.bytes, 0, 0, 0],
             ..Default::default()
         };
@@ -2069,6 +2092,10 @@ impl KernelSession for NhwcSession {
             info.shape_setup_ms[3] = plan.recording_ms;
         }
         info
+    }
+
+    fn cache_message(&self) -> &str {
+        &self.cache_message
     }
 
     fn kernel_message(&self) -> String {

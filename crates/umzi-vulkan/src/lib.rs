@@ -2,6 +2,7 @@
 //! storage buffers, compute pipelines and the embedded SPIR-V shader modules.
 
 use std::ffi::{CStr, c_char};
+use std::path::{Path, PathBuf};
 
 pub use ash;
 use ash::vk;
@@ -105,6 +106,22 @@ pub struct Context {
     require_subgroup32: bool,
     /// storageBuffer8BitAccess is enabled, for 8-bit page buffers.
     pub storage8: bool,
+    /// Shared by every pipeline of this device; see [`Context::load_pipeline_cache`].
+    pub pipeline_cache: vk::PipelineCache,
+    pipeline_cache_uuid: [u8; vk::UUID_SIZE],
+    pipeline_cache_file: Option<PathBuf>,
+    pipeline_cache_bytes: usize,
+}
+
+/// What [`Context::load_pipeline_cache`] found on disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PipelineCacheLoad {
+    /// No cache file yet.
+    Missing,
+    /// The driver accepted the saved pipelines.
+    Loaded,
+    /// The file could not be read or the driver rejected it; starting empty.
+    Rejected,
 }
 
 impl Context {
@@ -151,6 +168,10 @@ impl Context {
             limits: vk::PhysicalDeviceLimits::default(),
             require_subgroup32: false,
             storage8: false,
+            pipeline_cache: vk::PipelineCache::null(),
+            pipeline_cache_uuid: [0; vk::UUID_SIZE],
+            pipeline_cache_file: None,
+            pipeline_cache_bytes: 0,
         })
     }
 
@@ -330,7 +351,9 @@ impl Context {
     ) -> Result<()> {
         let instance = &self.instance;
         self.memory = unsafe { instance.get_physical_device_memory_properties(adapter.handle) };
-        self.limits = unsafe { instance.get_physical_device_properties(adapter.handle) }.limits;
+        let properties = unsafe { instance.get_physical_device_properties(adapter.handle) };
+        self.limits = properties.limits;
+        self.pipeline_cache_uuid = properties.pipeline_cache_uuid;
         let priority = [1.0f32];
         let queues = [vk::DeviceQueueCreateInfo::default()
             .queue_family_index(adapter.family)
@@ -380,7 +403,65 @@ impl Context {
             .check("Create Vulkan command pool")?;
         self.fence = unsafe { device.create_fence(&vk::FenceCreateInfo::default(), None) }
             .check("Create Vulkan fence")?;
+        self.pipeline_cache =
+            unsafe { device.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None) }
+                .check("Create Vulkan pipeline cache")?;
         Ok(())
+    }
+
+    /// Replaces the (empty) pipeline cache with the one saved in `dir` for this driver and
+    /// shader build, and remembers the file for [`Context::save_pipeline_cache`]. The file
+    /// name holds the driver's pipeline-cache UUID and the shader source hash; the driver
+    /// also validates the data's own header and rejects caches from other devices.
+    pub fn load_pipeline_cache(&mut self, dir: &Path) -> Result<PipelineCacheLoad> {
+        let uuid: String = self
+            .pipeline_cache_uuid
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let path = dir.join(format!(
+            "vulkan_{uuid}_{}.umpipeline",
+            &shaders::SOURCE_SHA256[..16]
+        ));
+        let data = std::fs::read(&path);
+        self.pipeline_cache_file = Some(path);
+        let Ok(data) = data else {
+            return Ok(PipelineCacheLoad::Missing);
+        };
+        let device = self.device().clone();
+        let info = vk::PipelineCacheCreateInfo::default().initial_data(&data);
+        let Ok(cache) = (unsafe { device.create_pipeline_cache(&info, None) }) else {
+            return Ok(PipelineCacheLoad::Rejected);
+        };
+        unsafe { device.destroy_pipeline_cache(self.pipeline_cache, None) };
+        self.pipeline_cache = cache;
+        self.pipeline_cache_bytes = data.len();
+        Ok(PipelineCacheLoad::Loaded)
+    }
+
+    /// Writes the pipeline cache back to the file chosen by [`Context::load_pipeline_cache`]
+    /// when it grew. Returns whether it wrote; the write is atomic (temporary file + rename).
+    pub fn save_pipeline_cache(&mut self) -> std::result::Result<bool, String> {
+        let Some(path) = &self.pipeline_cache_file else {
+            return Ok(false);
+        };
+        let data = unsafe { self.device().get_pipeline_cache_data(self.pipeline_cache) }
+            .map_err(|e| format!("Read Vulkan pipeline cache: {e}"))?;
+        if data.len() <= self.pipeline_cache_bytes {
+            return Ok(false);
+        }
+        let staging = path.with_extension("tmp");
+        let written = path
+            .parent()
+            .map_or(Ok(()), std::fs::create_dir_all)
+            .and_then(|()| std::fs::write(&staging, &data))
+            .and_then(|()| std::fs::rename(&staging, path));
+        if let Err(e) = written {
+            let _ = std::fs::remove_file(&staging);
+            return Err(format!("Write {}: {e}", path.display()));
+        }
+        self.pipeline_cache_bytes = data.len();
+        Ok(true)
     }
 
     pub fn allocate_command(&self) -> Result<vk::CommandBuffer> {
@@ -525,6 +606,7 @@ impl Drop for Context {
         unsafe {
             if let Some(device) = self.device.take() {
                 let _ = device.device_wait_idle();
+                device.destroy_pipeline_cache(self.pipeline_cache, None);
                 device.destroy_fence(self.fence, None);
                 device.destroy_command_pool(self.pool, None);
                 device.destroy_device(None);

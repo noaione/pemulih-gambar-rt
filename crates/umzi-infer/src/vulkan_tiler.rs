@@ -279,7 +279,7 @@ impl VulkanTiler {
                     .data(&value);
                 tiler.pipelines[mode] = context.create_pipeline(
                     tiler.pipeline_layout,
-                    vk::PipelineCache::null(),
+                    context.pipeline_cache,
                     shaders::TILING,
                     Some(&specialization),
                     false,
