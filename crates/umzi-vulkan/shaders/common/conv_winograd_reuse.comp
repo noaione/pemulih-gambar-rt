@@ -6,7 +6,11 @@ layout(local_size_x = 32, local_size_y = 1) in;
 layout(constant_id = 1) const bool applySilu = false;
 layout(set = 0, binding = 1, std430) readonly buffer WeightQuartets { f16vec4 filters[]; };
 
+#ifdef INPUT_CHANNELS
+const int channels = INPUT_CHANNELS;
+#else
 const int channels = 32;
+#endif
 const int tiles = 4;
 // Indexed [tile][row][inChannel] for conflict-free 32-lane writes and broadcast reads.
 shared f16vec4 imageTile[tiles][4][channels];
@@ -76,6 +80,9 @@ float finishSpan(float value, int index) {
 
 void writeOut(int image, int py, int px, int ch, vec4 first, vec4 second, float bias) {
     if (image >= op.batch) return;
+#ifdef WIDE_OUTPUT
+    int channels = op.outputChannels;
+#endif
     if (py + 1 < op.h && px + 1 < op.w) {
         int base0 = op.outputOffset + ((image * op.h + py) * op.w + px) * channels + ch;
         int base1 = base0 + op.w * channels;
@@ -97,6 +104,11 @@ void writeOut(int image, int py, int px, int ch, vec4 first, vec4 second, float 
 
 void main() {
     int group = groupIndex();
+#ifdef WIDE_OUTPUT
+    int outputBlocks = (op.outputChannels + 31) / 32;
+    int outputBlock = group % outputBlocks;
+    group /= outputBlocks;
+#endif
     int tilesWide = (op.w + 1) / 2;
     int tilesHigh = (op.h + 1) / 2;
     int tileCount = tilesWide * tilesHigh;
@@ -104,7 +116,13 @@ void main() {
     if (tile0 >= op.batch * tileCount) return;
 
     int ch = int(gl_LocalInvocationID.x);
+#ifdef WIDE_OUTPUT
+    int outputChannel = outputBlock * 32 + ch;
+    int wBase = (op.weights.x >> 3) + outputBlock * 4 * channels * 32;
+#else
+    int outputChannel = ch;
     int wBase = op.weights.x >> 3;
+#endif
     int img0 = tile0 / tileCount;
     int rem0 = tile0 - img0 * tileCount;
     int tx0 = rem0 % tilesWide;
@@ -117,16 +135,43 @@ void main() {
         int img = tile / tileCount;
         int rem = tile - img * tileCount;
         transformSingleTile(img, 2 * (rem / tilesWide), 2 * (rem % tilesWide), ch, t);
+#ifdef INPUT_CHANNELS
+        for (int c = ch + 32; c < channels; c += 32)
+            transformSingleTile(img, 2 * (rem / tilesWide), 2 * (rem % tilesWide), c, t);
+#endif
     }
     barrier();
 
     // The default merges 16-term FP16 partials in FP32; the opt-in path keeps 32 terms in FP16.
     vec4 sum0[4], sum1[4], sum2[4], sum3[4];
     for (int row = 0; row < 4; ++row) {
-        int rowBase = wBase + row * channels * channels + ch;
+        int rowBase = wBase + row * channels * 32 + ch;
+#ifdef INPUT_CHANNELS
+        vec4 full0 = vec4(0), full1 = vec4(0), full2 = vec4(0), full3 = vec4(0);
+        f16vec4 part0 = f16vec4(0), part1 = f16vec4(0), part2 = f16vec4(0), part3 = f16vec4(0);
+        for (int base = 0; base < channels; base += 16) {
+#ifndef FULL_HALF_ACCUMULATION
+            part0 = f16vec4(0); part1 = f16vec4(0); part2 = f16vec4(0); part3 = f16vec4(0);
+#endif
+            for (int c = base; c < base + 16; ++c) {
+                f16vec4 w = filters[rowBase + c * 32];
+                part0 = fma(imageTile[0][row][c], w, part0);
+                part1 = fma(imageTile[1][row][c], w, part1);
+                part2 = fma(imageTile[2][row][c], w, part2);
+                part3 = fma(imageTile[3][row][c], w, part3);
+            }
+#ifndef FULL_HALF_ACCUMULATION
+            full0 += vec4(part0); full1 += vec4(part1); full2 += vec4(part2); full3 += vec4(part3);
+#endif
+        }
+#ifdef FULL_HALF_ACCUMULATION
+        full0 = vec4(part0); full1 = vec4(part1); full2 = vec4(part2); full3 = vec4(part3);
+#endif
+        sum0[row] = full0; sum1[row] = full1; sum2[row] = full2; sum3[row] = full3;
+#else
         f16vec4 pa0 = f16vec4(0), pa1 = f16vec4(0), pa2 = f16vec4(0), pa3 = f16vec4(0);
         for (int c = 0; c < 16; ++c) {
-            f16vec4 w = filters[rowBase + c * channels];
+            f16vec4 w = filters[rowBase + c * 32];
             pa0 = fma(imageTile[0][row][c], w, pa0);
             pa1 = fma(imageTile[1][row][c], w, pa1);
             pa2 = fma(imageTile[2][row][c], w, pa2);
@@ -138,7 +183,7 @@ void main() {
         f16vec4 pb0 = f16vec4(0), pb1 = f16vec4(0), pb2 = f16vec4(0), pb3 = f16vec4(0);
 #endif
         for (int c = 16; c < 32; ++c) {
-            f16vec4 w = filters[rowBase + c * channels];
+            f16vec4 w = filters[rowBase + c * 32];
             pb0 = fma(imageTile[0][row][c], w, pb0);
             pb1 = fma(imageTile[1][row][c], w, pb1);
             pb2 = fma(imageTile[2][row][c], w, pb2);
@@ -155,7 +200,12 @@ void main() {
         sum2[row] = vec4(pa2) + vec4(pb2);
         sum3[row] = vec4(pa3) + vec4(pb3);
 #endif
+#endif
     }
+
+#if defined(INPUT_CHANNELS) || defined(WIDE_OUTPUT)
+    if (outputChannel >= op.outputChannels) return;
+#endif
 
     // A^T m A row reconstruction, matching the prior Winograd FP32 expression order.
     vec4 f0 = sum0[0] + sum0[1] + sum0[2], s0 = sum0[1] - sum0[2] - sum0[3];
@@ -163,13 +213,13 @@ void main() {
     vec4 f2 = sum2[0] + sum2[1] + sum2[2], s2 = sum2[1] - sum2[2] - sum2[3];
     vec4 f3 = sum3[0] + sum3[1] + sum3[2], s3 = sum3[1] - sum3[2] - sum3[3];
 
-    float bias = weight(op.weights.y, ch);
+    float bias = weight(op.weights.y, outputChannel);
     bool fullStrip = img0 < op.batch && tx0 + 3 < tilesWide && px0 + 7 < op.w && py0 + 1 < op.h;
     if (fullStrip) {
-        writeOut(img0, py0, px0, ch, f0, s0, bias);
-        writeOut(img0, py0, px0 + 2, ch, f1, s1, bias);
-        writeOut(img0, py0, px0 + 4, ch, f2, s2, bias);
-        writeOut(img0, py0, px0 + 6, ch, f3, s3, bias);
+        writeOut(img0, py0, px0, outputChannel, f0, s0, bias);
+        writeOut(img0, py0, px0 + 2, outputChannel, f1, s1, bias);
+        writeOut(img0, py0, px0 + 4, outputChannel, f2, s2, bias);
+        writeOut(img0, py0, px0 + 6, outputChannel, f3, s3, bias);
     } else {
         for (int t = 0; t < tiles; ++t) {
             int tile = tile0 + t;
@@ -177,7 +227,7 @@ void main() {
             int rem = tile - img * tileCount;
             vec4 ff = t == 0 ? f0 : (t == 1 ? f1 : (t == 2 ? f2 : f3));
             vec4 ss = t == 0 ? s0 : (t == 1 ? s1 : (t == 2 ? s2 : s3));
-            writeOut(img, 2 * (rem / tilesWide), 2 * (rem % tilesWide), ch, ff, ss, bias);
+            writeOut(img, 2 * (rem / tilesWide), 2 * (rem % tilesWide), outputChannel, ff, ss, bias);
         }
     }
 }

@@ -44,6 +44,18 @@ VARIANTS: dict[str, tuple[str, str, str]] = {
     "COMMON_CONV": ("common/conv", V12, ""),
     "COMMON_WINOGRAD": ("common/conv_winograd_reuse", V12, "HALF_STORAGE HALF_MATH"),
     "COMMON_WINOGRAD_FULL_HALF": ("common/conv_winograd_reuse", V12, "HALF_STORAGE HALF_MATH FULL_HALF_ACCUMULATION"),
+    "COMMON_WINOGRAD_WIDE": ("common/conv_winograd_reuse", V12, "HALF_STORAGE HALF_MATH WIDE_OUTPUT"),
+    "COMMON_WINOGRAD_WIDE_FULL_HALF": (
+        "common/conv_winograd_reuse",
+        V12,
+        "HALF_STORAGE HALF_MATH WIDE_OUTPUT FULL_HALF_ACCUMULATION",
+    ),
+    "COMMON_WINOGRAD_48": ("common/conv_winograd_reuse", V12, "HALF_STORAGE HALF_MATH WIDE_OUTPUT INPUT_CHANNELS=48"),
+    "COMMON_WINOGRAD_48_FULL_HALF": (
+        "common/conv_winograd_reuse",
+        V12,
+        "HALF_STORAGE HALF_MATH WIDE_OUTPUT INPUT_CHANNELS=48 FULL_HALF_ACCUMULATION",
+    ),
     "COMMON_WINOGRAD_SPAN": ("common/conv_winograd_reuse", V12, "HALF_STORAGE HALF_MATH FUSE_SPAN"),
     "COMMON_WINOGRAD_SPAN_FULL_HALF": (
         "common/conv_winograd_reuse",

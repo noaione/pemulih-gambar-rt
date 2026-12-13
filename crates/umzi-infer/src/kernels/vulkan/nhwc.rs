@@ -737,27 +737,41 @@ enum Pipe {
 }
 const PIPELINE_COUNT: usize = Pipe::WinogradSpan as usize + 1;
 
-fn transform_winograd_filters(source: &[u8], destination: &mut [u8]) {
+fn transform_winograd_filters(
+    source: &[u8],
+    destination: &mut [u8],
+    input_channels: usize,
+    output_channels: usize,
+) -> bool {
     let load = |i: usize| half::f16::from_le_bytes([source[2 * i], source[2 * i + 1]]).to_f32();
     let transform = |a: f32, b: f32, c: f32| [a, (a + b + c) * 0.5, (a - b + c) * 0.5, c];
-    for out in 0..32 {
-        for input in 0..32 {
+    for out in 0..output_channels {
+        for input in 0..input_channels {
             let rows: [[f32; 4]; 3] = std::array::from_fn(|y| {
-                let base = (out * 9 + y * 3) * 32 + input;
-                transform(load(base), load(base + 32), load(base + 64))
+                let base = (out * 9 + y * 3) * input_channels + input;
+                transform(
+                    load(base),
+                    load(base + input_channels),
+                    load(base + 2 * input_channels),
+                )
             });
             for x in 0..4 {
                 for (y, value) in transform(rows[0][x], rows[1][x], rows[2][x])
                     .into_iter()
                     .enumerate()
                 {
-                    let index = ((y * 32 + input) * 32 + out) * 4 + x;
-                    destination[2 * index..2 * index + 2]
-                        .copy_from_slice(&half::f16::from_f32(value).to_le_bytes());
+                    let index =
+                        (((out / 32 * 4 + y) * input_channels + input) * 32 + out % 32) * 4 + x;
+                    let value = half::f16::from_f32(value);
+                    if !value.is_finite() {
+                        return false;
+                    }
+                    destination[2 * index..2 * index + 2].copy_from_slice(&value.to_le_bytes());
                 }
             }
         }
     }
+    true
 }
 
 const GEMM_PIPES: [Pipe; 8] = [
@@ -982,11 +996,16 @@ impl NhwcSession {
         }
         let mut winograd_weights = HashMap::new();
         if device.vendor_id == 0x106b
-            && model.info.kernel == "gaterv3"
+            && matches!(model.info.kernel, "gaterv3" | "figsr" | "smosr")
+            && (model.info.kernel == "gaterv3" || device.driver_name == "MoltenVK")
             && options.fp16_math()
             && !options.cooperative_matrix()
             && !options.reference()
-            && limits.max_compute_shared_memory_size >= 4096
+            && limits.max_compute_shared_memory_size
+                >= match model.info.kernel {
+                    "smosr" => 6144,
+                    _ => 4096,
+                }
         {
             let mut graph = Graph::new(1, model.silu_kind, model.silu_stage);
             (model.build_graph)(
@@ -1008,21 +1027,36 @@ impl NhwcSession {
                         ..
                     }
                 ) && p.kernel_size == 3
-                    && p.channels[0] == 32
+                    && match model.info.kernel {
+                        "smosr" => p.channels[0] == 48,
+                        _ => p.channels[0] == 32,
+                    }
                     && p.channel_offset == 0
-                    && p.output_channels == 32
+                    && match model.info.kernel {
+                        "gaterv3" => p.output_channels == 32,
+                        "figsr" => p.output_channels % 32 == 0,
+                        _ => true,
+                    }
                     && !winograd_weights.contains_key(&p.weights[0])
                 {
                     let offset = align_up(model.weights.len(), 8);
-                    let end = offset + 32 * 32 * 16 * 2;
+                    let end = offset
+                        + p.channels[0] as usize
+                            * align_up(p.output_channels as usize, 32)
+                            * 16
+                            * 2;
                     if end > (limits.max_storage_buffer_range as usize).min(i32::MAX as usize) {
                         break;
                     }
                     let mut transformed = vec![0; end - offset];
-                    transform_winograd_filters(
+                    if !transform_winograd_filters(
                         &model.weights[p.weights[0] as usize..],
                         &mut transformed,
-                    );
+                        p.channels[0] as usize,
+                        p.output_channels as usize,
+                    ) {
+                        continue;
+                    }
                     model.weights.resize(offset, 0);
                     model.weights.extend_from_slice(&transformed);
                     winograd_weights.insert(p.weights[0], offset as i32);
@@ -1261,21 +1295,26 @@ impl NhwcSession {
         }
 
         if !self.winograd_weights.is_empty() {
-            let code = if o.fp16_accumulation() {
-                shaders::COMMON_WINOGRAD_FULL_HALF
-            } else {
-                shaders::COMMON_WINOGRAD
+            let code = match (self.model.info.kernel, o.fp16_accumulation()) {
+                ("smosr", true) => shaders::COMMON_WINOGRAD_48_FULL_HALF,
+                ("smosr", false) => shaders::COMMON_WINOGRAD_48,
+                ("figsr", true) => shaders::COMMON_WINOGRAD_WIDE_FULL_HALF,
+                ("figsr", false) => shaders::COMMON_WINOGRAD_WIDE,
+                (_, true) => shaders::COMMON_WINOGRAD_FULL_HALF,
+                (_, false) => shaders::COMMON_WINOGRAD,
             };
             build(Pipe::Winograd, code, None)?;
             if o.fuse_silu() {
                 build(Pipe::WinogradSilu, code, Some(&spec_silu))?;
             }
-            let span_code = if o.fp16_accumulation() {
-                shaders::COMMON_WINOGRAD_SPAN_FULL_HALF
-            } else {
-                shaders::COMMON_WINOGRAD_SPAN
-            };
-            build(Pipe::WinogradSpan, span_code, None)?;
+            if self.model.info.kernel == "gaterv3" {
+                let span_code = if o.fp16_accumulation() {
+                    shaders::COMMON_WINOGRAD_SPAN_FULL_HALF
+                } else {
+                    shaders::COMMON_WINOGRAD_SPAN
+                };
+                build(Pipe::WinogradSpan, span_code, None)?;
+            }
         }
 
         if o.coopmat_convolution() {
@@ -1548,7 +1587,7 @@ impl NhwcSession {
             fp32: true,
         };
         let output = (self.model.build_graph)(&mut g, input);
-        if !self.winograd_weights.is_empty() {
+        if self.model.info.kernel == "gaterv3" && !self.winograd_weights.is_empty() {
             let mut uses = vec![0usize; g.next_id];
             for step in &g.steps {
                 for input in &step.inputs {
@@ -1925,9 +1964,16 @@ impl NhwcSession {
                 StepKind::Conv { silu, fp32_out } => {
                     let (pipe, groups) = if !fp32_out
                         && push.kernel_size == 3
-                        && push.channels[0] == 32
+                        && match self.model.info.kernel {
+                            "smosr" => push.channels[0] == 48,
+                            _ => push.channels[0] == 32,
+                        }
                         && push.channel_offset == 0
-                        && push.output_channels == 32
+                        && match self.model.info.kernel {
+                            "gaterv3" => push.output_channels == 32,
+                            "figsr" => push.output_channels % 32 == 0,
+                            _ => true,
+                        }
                         && self.winograd_weights.contains_key(&push.weights[0])
                     {
                         push.weights[0] = self.winograd_weights[&push.weights[0]];
@@ -1939,7 +1985,8 @@ impl NhwcSession {
                             } else {
                                 Pipe::Winograd
                             },
-                            ceil_div(push.batch * ceil_div(push.h, 2) * ceil_div(push.w, 2), 4),
+                            ceil_div(push.batch * ceil_div(push.h, 2) * ceil_div(push.w, 2), 4)
+                                * ceil_div(push.output_channels, 32),
                         )
                     } else {
                         self.select_conv(&push, silu, fp32_out)
@@ -2310,7 +2357,12 @@ mod tests {
         let mut source = vec![0; 32 * 32 * 9 * 2];
         source[4 * 32 * 2..4 * 32 * 2 + 2].copy_from_slice(&half::f16::from_f32(1.0).to_le_bytes());
         let mut output = vec![0; 32 * 32 * 16 * 2];
-        super::transform_winograd_filters(&source, &mut output);
+        assert!(super::transform_winograd_filters(
+            &source,
+            &mut output,
+            32,
+            32
+        ));
         let expected = [0.0, 0.5, -0.5, 0.0];
         for y in 0..4 {
             for x in 0..4 {
@@ -2319,6 +2371,60 @@ mod tests {
                 assert_eq!(value, expected[y] * expected[x]);
             }
         }
+    }
+
+    #[test]
+    fn winograd_transform_packs_output_blocks() {
+        let mut source = vec![0; 64 * 32 * 9 * 2];
+        let center = (32 * 9 * 32 + 4 * 32) * 2;
+        source[center..center + 2].copy_from_slice(&half::f16::from_f32(1.0).to_le_bytes());
+        let mut output = vec![0; 64 * 32 * 16 * 2];
+        assert!(super::transform_winograd_filters(
+            &source,
+            &mut output,
+            32,
+            64
+        ));
+        let index = (4 * 32 * 32 + 32 * 32) * 4 * 2 + 2;
+        assert_eq!(
+            half::f16::from_le_bytes([output[index], output[index + 1]]).to_f32(),
+            0.25
+        );
+        assert!(output[..4 * 32 * 32 * 4 * 2].iter().all(|&byte| byte == 0));
+    }
+
+    #[test]
+    fn winograd_transform_pads_48_channel_output() {
+        let mut source = vec![0; 48 * 48 * 9 * 2];
+        let center = (47 * 9 * 48 + 4 * 48 + 47) * 2;
+        source[center..center + 2].copy_from_slice(&half::f16::from_f32(1.0).to_le_bytes());
+        let mut output = vec![0; 64 * 48 * 16 * 2];
+        assert!(super::transform_winograd_filters(
+            &source,
+            &mut output,
+            48,
+            48
+        ));
+        let index = (((5 * 48 + 47) * 32 + 15) * 4 + 1) * 2;
+        assert_eq!(
+            half::f16::from_le_bytes([output[index], output[index + 1]]).to_f32(),
+            0.25
+        );
+        let padded = (((5 * 48 + 47) * 32 + 16) * 4 + 1) * 2;
+        assert_eq!(&output[padded..padded + 2], &[0, 0]);
+    }
+
+    #[test]
+    fn winograd_rejects_overflowed_weights() {
+        let value = half::f16::from_f32(65504.0).to_le_bytes();
+        let source: Vec<u8> = value.into_iter().cycle().take(32 * 32 * 9 * 2).collect();
+        let mut output = vec![0; 32 * 32 * 16 * 2];
+        assert!(!super::transform_winograd_filters(
+            &source,
+            &mut output,
+            32,
+            32
+        ));
     }
     use super::*;
 
