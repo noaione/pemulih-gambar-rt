@@ -24,10 +24,17 @@ layout(set = 0, binding = 1, std430) readonly buffer WeightQuartets { f16vec4 fi
 const int M = 16;
 const int COLS = BN / M; // 2 or 3
 const int TW = 16;
+#ifdef HALO_16X16
+const int TH = 16;
+const int ROWS = 4;
+const int BK = 16;
+#else
 const int TH = 8;
+const int ROWS = 2;
+const int BK = 32;
+#endif
 const int HW = TW + 2;
 const int HALO = (TH + 2) * HW;
-const int BK = 32;
 const int STRIDE = BK / 4 + 2;
 const int KSTRIDE = 3 * BK / 4 + 2;
 const int RESULT_STRIDE = BN / 4 + 2;
@@ -52,8 +59,8 @@ void main() {
     int cin = op.channels.x - op.channelOffset;
 
 #ifdef FULL_HALF_ACCUMULATION
-    coopmat<ACCUMULATOR, gl_ScopeSubgroup, M, M, gl_MatrixUseAccumulator> sum[2][COLS];
-    [[unroll]] for (int i = 0; i < 2; ++i) [[unroll]]
+    coopmat<ACCUMULATOR, gl_ScopeSubgroup, M, M, gl_MatrixUseAccumulator> sum[ROWS][COLS];
+    [[unroll]] for (int i = 0; i < ROWS; ++i) [[unroll]]
         for (int j = 0; j < COLS; ++j)
             sum[i][j] = coopmat<ACCUMULATOR, gl_ScopeSubgroup, M, M, gl_MatrixUseAccumulator>(0.0);
 #else
@@ -64,11 +71,11 @@ void main() {
                             : f16vec4(0);
     }
     barrier();
-    coopmat<ACCUMULATOR, gl_ScopeSubgroup, M, M, gl_MatrixUseAccumulator> sum[2][COLS];
+    coopmat<ACCUMULATOR, gl_ScopeSubgroup, M, M, gl_MatrixUseAccumulator> sum[ROWS][COLS];
     [[unroll]] for (int j = 0; j < COLS; ++j) {
         coopmat<float16_t, gl_ScopeSubgroup, M, M, gl_MatrixUseAccumulator> bias;
         coopMatLoad(bias, weightTile, uint(M * j / 4), uint(BN / 4), gl_CooperativeMatrixLayoutRowMajor);
-        [[unroll]] for (int i = 0; i < 2; ++i)
+        [[unroll]] for (int i = 0; i < ROWS; ++i)
             sum[i][j] = coopmat<ACCUMULATOR, gl_ScopeSubgroup, M, M, gl_MatrixUseAccumulator>(bias);
     }
     barrier();
@@ -102,15 +109,15 @@ void main() {
         [[unroll]] for (int dx = 0; dx < 3; ++dx) {                                                          \
             int tap = dx;                                                                                    \
             [[unroll]] for (int kk = 0; kk < (KSTEPS); kk += M / 4) {                                        \
-                coopmat<float16_t, gl_ScopeSubgroup, M, M, gl_MatrixUseA> a[2];                              \
+                coopmat<float16_t, gl_ScopeSubgroup, M, M, gl_MatrixUseA> a[ROWS];                           \
                 coopmat<float16_t, gl_ScopeSubgroup, M, M, gl_MatrixUseB> w[COLS];                           \
-                [[unroll]] for (int i = 0; i < 2; ++i)                                                       \
-                    coopMatLoad(a[i], haloTile, uint(((2 * subgroup + i + dy) * HW + dx) * STRIDE + kk),     \
+                [[unroll]] for (int i = 0; i < ROWS; ++i)                                                    \
+                    coopMatLoad(a[i], haloTile, uint(((ROWS * subgroup + i + dy) * HW + dx) * STRIDE + kk),  \
                                 uint(STRIDE), gl_CooperativeMatrixLayoutRowMajor);                           \
                 [[unroll]] for (int j = 0; j < COLS; ++j)                                                    \
                     coopMatLoad(w[j], weightTile, uint(M * j * KSTRIDE + tap * (BK / 4) + kk),               \
                                 uint(KSTRIDE), gl_CooperativeMatrixLayoutColumnMajor);                       \
-                [[unroll]] for (int i = 0; i < 2; ++i) [[unroll]]                                            \
+                [[unroll]] for (int i = 0; i < ROWS; ++i) [[unroll]]                                         \
                     for (int j = 0; j < COLS; ++j) sum[i][j] = coopMatMulAdd(a[i], w[j], sum[i][j]);         \
             }                                                                                                \
         }                                                                                                    \
@@ -118,19 +125,60 @@ void main() {
 
     int weightBase = op.weights.x / 8;
     for (int k = 0; k < cin; k += BK) {
+#ifdef HALO_16X16
+        HALO_CHUNK(4, 4)
+#else
         if (cin - k <= 16) {
             HALO_CHUNK(4, 4)
         } else {
             HALO_CHUNK(BK / 4, BK / 4)
         }
+#endif
         barrier();
     }
 
-    [[unroll]] for (int i = 0; i < 2; ++i) [[unroll]]
+#ifdef HALO_16X16
+    for (int phase = 0; phase < 2; ++phase) {
+        if (subgroup / 2 == phase) {
+            [[unroll]] for (int i = 0; i < ROWS; ++i) [[unroll]]
+                for (int j = 0; j < COLS; ++j) {
+                    coopmat<float16_t, gl_ScopeSubgroup, M, M, gl_MatrixUseAccumulator> rounded =
+                        coopmat<float16_t, gl_ScopeSubgroup, M, M, gl_MatrixUseAccumulator>(sum[i][j]);
+                    coopMatStore(rounded, haloTile,
+                                 uint((ROWS * (subgroup % 2) + i) * TW * RESULT_STRIDE + M * j / 4),
+                                 uint(RESULT_STRIDE), gl_CooperativeMatrixLayoutRowMajor);
+                }
+        }
+        barrier();
+
+        for (int i = lane; i < 8 * TW * (BN / 4); i += 128) {
+            int pixel = i / (BN / 4);
+            int column = i % (BN / 4);
+            int y = y0 + phase * 8 + pixel / TW;
+            int x = x0 + pixel % TW;
+            int outputChannel = channelBase + 4 * column;
+            if (x >= op.w || y >= op.h || outputChannel >= op.outputChannels) continue;
+            vec4 v = vec4(haloTile[pixel * RESULT_STRIDE + column]);
+#ifdef FULL_HALF_ACCUMULATION
+            if (op.weights.y >= 0) v += vec4(filters[op.weights.y / 8 + outputChannel / 4]);
+#endif
+            if (applySilu) {
+#ifdef FULL_HALF_ACCUMULATION
+                v = vec4(f16vec4(v));
+#endif
+                v *= vec4(sigmoid(v.x), sigmoid(v.y), sigmoid(v.z), sigmoid(v.w));
+            }
+            int p = (b * op.h + y) * op.w + x;
+            activations[(op.outputOffset + p * op.outputChannels + outputChannel) / 4] = f16vec4(v);
+        }
+        if (phase == 0) barrier();
+    }
+#else
+    [[unroll]] for (int i = 0; i < ROWS; ++i) [[unroll]]
         for (int j = 0; j < COLS; ++j) {
             coopmat<float16_t, gl_ScopeSubgroup, M, M, gl_MatrixUseAccumulator> rounded =
                 coopmat<float16_t, gl_ScopeSubgroup, M, M, gl_MatrixUseAccumulator>(sum[i][j]);
-            coopMatStore(rounded, haloTile, uint((2 * subgroup + i) * TW * RESULT_STRIDE + M * j / 4),
+            coopMatStore(rounded, haloTile, uint((ROWS * subgroup + i) * TW * RESULT_STRIDE + M * j / 4),
                          uint(RESULT_STRIDE), gl_CooperativeMatrixLayoutRowMajor);
         }
     barrier();
@@ -155,4 +203,5 @@ void main() {
         int p = (b * op.h + y) * op.w + x;
         activations[(op.outputOffset + p * op.outputChannels + outputChannel) / 4] = f16vec4(v);
     }
+#endif
 }

@@ -664,8 +664,16 @@ enum Pipe {
     Gemm64Fp32Out = 38,
     Coopmat32Fp32Out = 39,
     Coopmat64Fp32Out = 40,
+    Halo16_32 = 41,
+    Halo16_48 = 42,
+    Halo16_32Silu = 43,
+    Halo16_48Silu = 44,
+    Halo16_32Acc32 = 45,
+    Halo16_48Acc32 = 46,
+    Halo16_32SiluAcc32 = 47,
+    Halo16_48SiluAcc32 = 48,
 }
-const PIPELINE_COUNT: usize = Pipe::Coopmat64Fp32Out as usize + 1;
+const PIPELINE_COUNT: usize = Pipe::Halo16_48SiluAcc32 as usize + 1;
 
 const GEMM_PIPES: [Pipe; 8] = [
     Pipe::Gemm8,
@@ -1011,6 +1019,14 @@ impl NhwcSession {
                     | Pipe::Halo48SiluAcc32
                     | Pipe::Coopmat32Fp32Out
                     | Pipe::Coopmat64Fp32Out
+                    | Pipe::Halo16_32
+                    | Pipe::Halo16_48
+                    | Pipe::Halo16_32Silu
+                    | Pipe::Halo16_48Silu
+                    | Pipe::Halo16_32Acc32
+                    | Pipe::Halo16_48Acc32
+                    | Pipe::Halo16_32SiluAcc32
+                    | Pipe::Halo16_48SiluAcc32
             );
             self.pipelines[pipe as usize] = context.create_pipeline(
                 self.pipeline_layout,
@@ -1182,6 +1198,43 @@ impl NhwcSession {
                     build(pipe, shaders::COMMON_CONV_COOPMAT_HALO, Some(&spec))?;
                 }
             }
+            let halo16_code = if o.coopmat_fp16_accumulation() {
+                shaders::COMMON_CONV_COOPMAT_HALO16_FULL_HALF
+            } else {
+                shaders::COMMON_CONV_COOPMAT_HALO16
+            };
+            for (pipe, silu, bn) in [
+                (Pipe::Halo16_32, 0u32, 32u32),
+                (Pipe::Halo16_48, 0, 48),
+                (Pipe::Halo16_32Silu, 1, 32),
+                (Pipe::Halo16_48Silu, 1, 48),
+            ] {
+                if silu == 1 && !o.fuse_silu() {
+                    continue;
+                }
+                let data: Vec<u8> = [silu, bn].iter().flat_map(|v| v.to_ne_bytes()).collect();
+                let spec = vk::SpecializationInfo::default()
+                    .map_entries(&halo_entries)
+                    .data(&data);
+                build(pipe, halo16_code, Some(&spec))?;
+            }
+            if o.coopmat_fp16_accumulation() {
+                for (pipe, silu, bn) in [
+                    (Pipe::Halo16_32Acc32, 0u32, 32u32),
+                    (Pipe::Halo16_48Acc32, 0, 48),
+                    (Pipe::Halo16_32SiluAcc32, 1, 32),
+                    (Pipe::Halo16_48SiluAcc32, 1, 48),
+                ] {
+                    if silu == 1 && !o.fuse_silu() {
+                        continue;
+                    }
+                    let data: Vec<u8> = [silu, bn].iter().flat_map(|v| v.to_ne_bytes()).collect();
+                    let spec = vk::SpecializationInfo::default()
+                        .map_entries(&halo_entries)
+                        .data(&data);
+                    build(pipe, shaders::COMMON_CONV_COOPMAT_HALO16, Some(&spec))?;
+                }
+            }
         }
 
         if !o.fp16_storage() && !o.reference() {
@@ -1345,36 +1398,23 @@ impl NhwcSession {
                 // even when fp16_accumulation=1 to preserve PSNR at minimal FLOP cost.
                 let force_acc32 = o.coopmat_fp16_accumulation() && (cin < 32 || cout < 32);
                 if push.kernel_size == 3 && o.coopmat_halo() && push.h >= 8 && push.w >= 16 {
-                    let (pipe, bn) = if force_acc32 {
-                        if cout % 48 == 0 {
-                            (
-                                if silu {
-                                    Pipe::Halo48SiluAcc32
-                                } else {
-                                    Pipe::Halo48Acc32
-                                },
-                                48,
-                            )
-                        } else {
-                            (
-                                if silu {
-                                    Pipe::Halo32SiluAcc32
-                                } else {
-                                    Pipe::Halo32Acc32
-                                },
-                                32,
-                            )
-                        }
-                    } else if cout % 48 == 0 {
-                        (if silu { Pipe::Halo48Silu } else { Pipe::Halo48 }, 48)
-                    } else {
-                        (if silu { Pipe::Halo32Silu } else { Pipe::Halo32 }, 32)
+                    let th16 = push.h >= 16;
+                    let pipes = match (th16, force_acc32, cout % 48 == 0) {
+                        (true, true, true) => (Pipe::Halo16_48Acc32, Pipe::Halo16_48SiluAcc32, 48),
+                        (true, true, false) => (Pipe::Halo16_32Acc32, Pipe::Halo16_32SiluAcc32, 32),
+                        (true, false, true) => (Pipe::Halo16_48, Pipe::Halo16_48Silu, 48),
+                        (true, false, false) => (Pipe::Halo16_32, Pipe::Halo16_32Silu, 32),
+                        (false, true, true) => (Pipe::Halo48Acc32, Pipe::Halo48SiluAcc32, 48),
+                        (false, true, false) => (Pipe::Halo32Acc32, Pipe::Halo32SiluAcc32, 32),
+                        (false, false, true) => (Pipe::Halo48, Pipe::Halo48Silu, 48),
+                        (false, false, false) => (Pipe::Halo32, Pipe::Halo32Silu, 32),
                     };
+                    let th = if th16 { 16 } else { 8 };
                     let groups = push.batch
-                        * ceil_div(push.h, 8)
+                        * ceil_div(push.h, th)
                         * ceil_div(push.w, 16)
-                        * ceil_div(cout, bn);
-                    return (pipe, groups);
+                        * ceil_div(cout, pipes.2);
+                    return (if silu { pipes.1 } else { pipes.0 }, groups);
                 }
                 if (push.kernel_size == 1 || push.kernel_size == 3) && o.coopmat_convolution() {
                     if cout >= 64 && (cout % 64 == 0 || cout % 48 != 0) {

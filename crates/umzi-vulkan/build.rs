@@ -77,6 +77,23 @@ const VARIANTS: &[(&str, &str, &str, &[&str])] = &[
         &["HALF_STORAGE", "HALF_MATH", "FULL_HALF_ACCUMULATION"],
     ),
     (
+        "COMMON_CONV_COOPMAT_HALO16",
+        "common/conv_coopmat_halo",
+        V13,
+        &["HALF_STORAGE", "HALF_MATH", "HALO_16X16"],
+    ),
+    (
+        "COMMON_CONV_COOPMAT_HALO16_FULL_HALF",
+        "common/conv_coopmat_halo",
+        V13,
+        &[
+            "HALF_STORAGE",
+            "HALF_MATH",
+            "HALO_16X16",
+            "FULL_HALF_ACCUMULATION",
+        ],
+    ),
+    (
         "COMMON_CONV_COOPMAT_OUT_FP32",
         "common/conv_coopmat",
         V13,
