@@ -1,0 +1,111 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+#include "schedule.glsl"
+
+// 3x3 stride-1 FP32 convolution (NHWC) with 8x16 halo tile reuse in shared memory.
+// Supports BN = 32 (local_size_x = 128) or BN = 48 (local_size_x = 192).
+layout(local_size_x = 128, local_size_x_id = 0) in;
+layout(constant_id = 1) const bool applySilu = false;
+layout(constant_id = 2) const int BN = 32; // 32 or 48
+layout(set = 0, binding = 0, std430) buffer ActivationQuartets { vec4 activations[]; };
+layout(set = 0, binding = 1, std430) readonly buffer WeightQuartets { vec4 filters[]; };
+
+const int TW = 16;
+const int TH = 8;
+const int HW = TW + 2;
+const int HALO = (TH + 2) * HW;
+const int BK = 8;
+const int TN = BN / 4; // 8 or 12
+
+shared vec4 haloTile[HALO][BK / 4];
+shared vec4 weightTile[9][BK][TN];
+
+void main() {
+    int tilesX = (op.w + TW - 1) / TW;
+    int tilesY = (op.h + TH - 1) / TH;
+    int channelGroups = (op.outputChannels + BN - 1) / BN;
+    int group = groupIndex();
+    int channelBase = group % channelGroups * BN;
+    group /= channelGroups;
+    int b = group / (tilesX * tilesY);
+    if (b >= op.batch) return;
+    int y0 = group / tilesX % tilesY * TH;
+    int x0 = group % tilesX * TW;
+
+    int lane = int(gl_LocalInvocationIndex);
+    int wg = int(gl_WorkGroupSize.x);
+    int tx = lane % TN;
+    int ty = lane / TN; // 0..15
+    int yLocal = ty / 2;
+    int xHalf = (ty % 2) * 8;
+    int cin = op.channels.x - op.channelOffset;
+    int weightBase = op.weights.x / 16;
+
+    vec4 sum[8];
+    [[unroll]] for (int r = 0; r < 8; ++r)
+        sum[r] = vec4(0);
+
+    for (int k = 0; k < cin; k += BK) {
+        for (int i = lane; i < HALO * (BK / 4); i += wg) {
+            int pixel = i / (BK / 4);
+            int quartet = i % (BK / 4);
+            int y = y0 + pixel / HW - 1;
+            int x = x0 + pixel % HW - 1;
+            int depth = k + 4 * quartet;
+            bool inside = depth < cin && x >= 0 && x < op.w && y >= 0 && y < op.h;
+            int channel = op.offsets.x + op.channelOffset + depth;
+            haloTile[pixel][quartet] =
+                inside ? activations[(((b * op.h + y) * op.w + x) * op.channels.x + channel) / 4] : vec4(0);
+        }
+        for (int i = lane; i < 9 * BN * (BK / 4); i += wg) {
+            int tap = i / (BN * (BK / 4));
+            int rem = i % (BN * (BK / 4));
+            int n = rem / (BK / 4);
+            int quartet = rem % (BK / 4);
+            int depth = k + 4 * quartet;
+            bool inside = (channelBase + n) < op.outputChannels && depth < cin;
+            vec4 w = inside
+                         ? filters[weightBase + (channelBase + n) * 9 * (cin / 4) + (tap * cin + depth) / 4]
+                         : vec4(0);
+            [[unroll]] for (int j = 0; j < 4; ++j)
+                weightTile[tap][4 * quartet + j][n / 4][n % 4] = w[j];
+        }
+        barrier();
+
+        [[unroll]] for (int dy = 0; dy < 3; ++dy) {
+            [[unroll]] for (int dx = 0; dx < 3; ++dx) {
+                int tap = dy * 3 + dx;
+                int rowBase = (yLocal + dy) * HW + xHalf + dx;
+                [[unroll]] for (int kk = 0; kk < BK; ++kk) {
+                    vec4 w = weightTile[tap][kk][tx];
+                    int kq = kk / 4;
+                    int kc = kk % 4;
+                    [[unroll]] for (int r = 0; r < 8; ++r) {
+                        float a = haloTile[rowBase + r][kq][kc];
+                        sum[r] = fma(vec4(a), w, sum[r]);
+                    }
+                }
+            }
+        }
+        barrier();
+    }
+
+    int outY = y0 + yLocal;
+    int outputChannel = channelBase + 4 * tx;
+    if (outY >= op.h || outputChannel >= op.outputChannels) return;
+    vec4 bias = op.weights.y < 0 ? vec4(0) : filters[op.weights.y / 16 + outputChannel / 4];
+    [[unroll]] for (int r = 0; r < 8; ++r) {
+        int outX = x0 + xHalf + r;
+        if (outX >= op.w) break;
+        vec4 value = sum[r] + bias;
+        if (applySilu) {
+            value = vec4(rounded(value.x), rounded(value.y), rounded(value.z), rounded(value.w));
+            value *= vec4(sigmoid(value.x), sigmoid(value.y), sigmoid(value.z), sigmoid(value.w));
+        } else if (op.mixed != 0) {
+            value = vec4(rounded(value.x), rounded(value.y), rounded(value.z), rounded(value.w));
+        }
+        int p = (b * op.h + outY) * op.w + outX;
+        activations[(op.outputOffset + p * op.outputChannels + outputChannel) / 4] = value;
+    }
+}

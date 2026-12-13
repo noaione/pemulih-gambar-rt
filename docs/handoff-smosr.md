@@ -1249,11 +1249,11 @@ batch 1, overlap 0, 242 tiles total) via `scripts/benchmark_architectures.py`:
 | TorchInductor FP16 | 2.960 | 12.23 | 4.636 | 70.41 | 88.969 | 1431.2 | 144.8 |
 | CUDA Native FP16 | 1.988 | 8.21 | 6.903 | 61.85 | 88.723 | 1391.7 | 42.0 |
 | ORT WebGPU FP16 (Dawn Vulkan) | 12.590 | 52.02 | 1.090 | 69.00 | 88.974 | 1475.2 | 192.0 |
-| Vulkan FP16 (default, FP32 accum) | 2.368 | 9.79 | 5.795 | 72.27 | 89.009 | 1412.4 | 57.6 |
-| Vulkan FP16 (`fp16_accumulation=1`) | 1.929 | 7.97 | 7.114 | 59.91 | 88.505 | 1407.2 | 47.3 |
+| Vulkan FP16 (default, FP32 accum) | 2.384 | 9.85 | 5.756 | 72.27 | 89.009 | 1382.4 | 70.6 |
+| Vulkan FP16 (`fp16_accumulation=1`) | 2.066 | 8.54 | 6.642 | 70.09 | 88.972 | 1396.4 | 81.9 |
 | Vulkan FP16 (`cooperative_matrix=0`) | 5.918 | 24.45 | 2.319 | 69.78 | 89.000 | 1335.2 | 52.0 |
 | Vulkan Mixed (FP16 storage, FP32 math) | 7.297 | 30.15 | 1.881 | 72.91 | 89.064 | 1421.7 | 51.3 |
-| Vulkan FP32 | 29.889 | 123.51 | 0.459 | 130.57 | 90.169 | 1375.4 | 92.2 |
+| Vulkan FP32 | 7.082 | 29.27 | 1.938 | 129.15 | 90.121 | 1419.4 | 106.9 |
 
 Portable GEMM fallback (`conv_gemm`) was also verified on Intel(R) UHD Graphics
 (`device_id=1`, `FP16`, finite output, max diff 0.0059 vs NVIDIA Vulkan FP16 on

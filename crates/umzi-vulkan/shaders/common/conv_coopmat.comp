@@ -68,6 +68,12 @@ void main() {
     int subgroup = int(gl_SubgroupID);
     int rowOffset = (subgroup / SUBGROUP_COLS) * (M * TM);
     int columnOffset = (subgroup % SUBGROUP_COLS) * (M * COLS);
+#ifdef FULL_HALF_ACCUMULATION
+    coopmat<ACCUMULATOR, gl_ScopeSubgroup, M, M, gl_MatrixUseAccumulator> sum[TM][COLS];
+    [[unroll]] for (int i = 0; i < TM; ++i) [[unroll]]
+        for (int j = 0; j < COLS; ++j)
+            sum[i][j] = coopmat<ACCUMULATOR, gl_ScopeSubgroup, M, M, gl_MatrixUseAccumulator>(0.0);
+#else
     for (int i = lane; i < M * BN / 4; i += 128) {
         int channel = channelBase + 4 * (i % (BN / 4));
         weightTile[i] = op.weights.y >= 0 && channel < op.outputChannels
@@ -84,6 +90,7 @@ void main() {
             sum[i][j] = coopmat<ACCUMULATOR, gl_ScopeSubgroup, M, M, gl_MatrixUseAccumulator>(bias);
     }
     barrier();
+#endif
 
     for (int tap = 0; tap < taps; ++tap) {
         int dy = tap / op.kernelSize - pad;
@@ -140,11 +147,16 @@ void main() {
         int p = pixelBase + row;
         int outputChannel = channelBase + 4 * column;
         if (p >= pixels || outputChannel >= op.outputChannels) continue;
-        f16vec4 value = imageTile[row * RESULT_STRIDE + column];
+        vec4 v = vec4(imageTile[row * RESULT_STRIDE + column]);
+#ifdef FULL_HALF_ACCUMULATION
+        if (op.weights.y >= 0) v += vec4(filters[op.weights.y / 8 + outputChannel / 4]);
+#endif
         if (applySilu) {
-            vec4 v = vec4(value);
-            value = f16vec4(v * vec4(sigmoid(v.x), sigmoid(v.y), sigmoid(v.z), sigmoid(v.w)));
+#ifdef FULL_HALF_ACCUMULATION
+            v = vec4(f16vec4(v));
+#endif
+            v *= vec4(sigmoid(v.x), sigmoid(v.y), sigmoid(v.z), sigmoid(v.w));
         }
-        activations[(op.outputOffset + p * op.outputChannels + outputChannel) / 4] = value;
+        activations[(op.outputOffset + p * op.outputChannels + outputChannel) / 4] = f16vec4(v);
     }
 }

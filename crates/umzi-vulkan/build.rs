@@ -20,6 +20,8 @@ const VARIANTS: &[(&str, &str, &str, &[&str])] = &[
     ),
     ("SMOSR_BASELINE", "smosr/baseline", V12, &[]),
     ("COMMON_CONV", "common/conv", V12, &[]),
+    ("COMMON_CONV_FP32", "common/conv_fp32", V12, &[]),
+    ("COMMON_CONV_FP32_HALO", "common/conv_fp32_halo", V12, &[]),
     (
         "COMMON_CONV_HALF",
         "common/conv",

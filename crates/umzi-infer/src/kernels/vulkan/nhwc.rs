@@ -488,8 +488,22 @@ enum Pipe {
     Halo48 = 18,
     Halo32Silu = 19,
     Halo48Silu = 20,
+    Coopmat32Acc32 = 21,
+    Coopmat48Acc32 = 22,
+    Coopmat64Acc32 = 23,
+    Coopmat32SiluAcc32 = 24,
+    Coopmat48SiluAcc32 = 25,
+    Coopmat64SiluAcc32 = 26,
+    Halo32Acc32 = 27,
+    Halo48Acc32 = 28,
+    Halo32SiluAcc32 = 29,
+    Halo48SiluAcc32 = 30,
+    Fp32Halo32 = 31,
+    Fp32Halo48 = 32,
+    Fp32Halo32Silu = 33,
+    Fp32Halo48Silu = 34,
 }
-const PIPELINE_COUNT: usize = Pipe::Halo48Silu as usize + 1;
+const PIPELINE_COUNT: usize = Pipe::Fp32Halo48Silu as usize + 1;
 
 const GEMM_PIPES: [Pipe; 8] = [
     Pipe::Gemm8,
@@ -649,7 +663,7 @@ impl NhwcSession {
         options.set(2, fp16_storage);
         options.set(3, fp16_math && fp16_storage);
         options.set(4, options.fuse_silu() && !options.reference());
-        options.set(5, options.gemm_convolution() && options.fp16_storage());
+        options.set(5, options.gemm_convolution() && !options.reference());
         options.set(9, options.fp16_accumulation() && options.fp16_math());
 
         let matrix = options.cooperative_matrix()
@@ -856,7 +870,9 @@ impl NhwcSession {
                     .size(4)
             });
             let portable_half = o.fp16_accumulation() && !o.cooperative_matrix();
-            let gemm_code = if !o.fp16_math() {
+            let gemm_code = if !o.fp16_storage() {
+                shaders::COMMON_CONV_FP32
+            } else if !o.fp16_math() {
                 shaders::COMMON_CONV_GEMM_MIXED
             } else if portable_half {
                 shaders::COMMON_CONV_GEMM_FULL_HALF
@@ -910,6 +926,29 @@ impl NhwcSession {
                     .data(&data);
                 build(pipe, coopmat_code, Some(&spec))?;
             }
+            if o.coopmat_fp16_accumulation() {
+                let acc32_configs = [
+                    (Pipe::Coopmat32Acc32, 0u32, 32u32, 2u32),
+                    (Pipe::Coopmat48Acc32, 0, 48, 2),
+                    (Pipe::Coopmat64Acc32, 0, 64, 2),
+                    (Pipe::Coopmat32SiluAcc32, 1, 32, 2),
+                    (Pipe::Coopmat48SiluAcc32, 1, 48, 2),
+                    (Pipe::Coopmat64SiluAcc32, 1, 64, 2),
+                ];
+                for (pipe, silu, bn, tm) in acc32_configs {
+                    if silu == 1 && !o.fuse_silu() {
+                        continue;
+                    }
+                    let data: Vec<u8> = [silu, bn, tm]
+                        .iter()
+                        .flat_map(|v| v.to_ne_bytes())
+                        .collect();
+                    let spec = vk::SpecializationInfo::default()
+                        .map_entries(&coopmat_entries)
+                        .data(&data);
+                    build(pipe, shaders::COMMON_CONV_COOPMAT, Some(&spec))?;
+                }
+            }
         }
 
         if o.coopmat_halo() {
@@ -938,6 +977,52 @@ impl NhwcSession {
                     .map_entries(&halo_entries)
                     .data(&data);
                 build(pipe, halo_code, Some(&spec))?;
+            }
+            if o.coopmat_fp16_accumulation() {
+                for (pipe, silu, bn) in [
+                    (Pipe::Halo32Acc32, 0u32, 32u32),
+                    (Pipe::Halo48Acc32, 0, 48),
+                    (Pipe::Halo32SiluAcc32, 1, 32),
+                    (Pipe::Halo48SiluAcc32, 1, 48),
+                ] {
+                    if silu == 1 && !o.fuse_silu() {
+                        continue;
+                    }
+                    let data: Vec<u8> = [silu, bn].iter().flat_map(|v| v.to_ne_bytes()).collect();
+                    let spec = vk::SpecializationInfo::default()
+                        .map_entries(&halo_entries)
+                        .data(&data);
+                    build(pipe, shaders::COMMON_CONV_COOPMAT_HALO, Some(&spec))?;
+                }
+            }
+        }
+
+        if !o.fp16_storage() && !o.reference() {
+            let fp32_halo_entries = [0u32, 1, 2].map(|id| {
+                vk::SpecializationMapEntry::default()
+                    .constant_id(id)
+                    .offset(id * 4)
+                    .size(4)
+            });
+            let allow_192 = context.limits.max_compute_work_group_invocations >= 192
+                && context.limits.max_compute_work_group_size[0] >= 192;
+            for (pipe, silu, bn, wg) in [
+                (Pipe::Fp32Halo32, 0u32, 32u32, 128u32),
+                (Pipe::Fp32Halo32Silu, 1, 32, 128),
+                (Pipe::Fp32Halo48, 0, 48, 192),
+                (Pipe::Fp32Halo48Silu, 1, 48, 192),
+            ] {
+                if (silu == 1 && !o.fuse_silu()) || (wg == 192 && !allow_192) {
+                    continue;
+                }
+                let data: Vec<u8> = [wg, silu, bn]
+                    .iter()
+                    .flat_map(|v| v.to_ne_bytes())
+                    .collect();
+                let spec = vk::SpecializationInfo::default()
+                    .map_entries(&fp32_halo_entries)
+                    .data(&data);
+                build(pipe, shaders::COMMON_CONV_FP32_HALO, Some(&spec))?;
             }
         }
         Ok(())
@@ -976,10 +1061,33 @@ impl NhwcSession {
         let cin = push.channels[0] - push.channel_offset;
         let cout = push.output_channels;
         let pixels = push.batch * push.h * push.w;
-        if o.fp16_storage() && !o.reference() && cin % 4 == 0 && cout % 4 == 0 {
-            if o.fp16_math() && o.cooperative_matrix() {
+        if !o.reference() && cin % 4 == 0 && cout % 4 == 0 {
+            if o.fp16_storage() && o.fp16_math() && o.cooperative_matrix() {
+                // Keep shallow/boundary layers (cin < 32 or cout < 32) on FP32 accumulation
+                // even when fp16_accumulation=1 to preserve PSNR at minimal FLOP cost.
+                let force_acc32 = o.coopmat_fp16_accumulation() && (cin < 32 || cout < 32);
                 if push.kernel_size == 3 && o.coopmat_halo() {
-                    let (pipe, bn) = if cout % 48 == 0 {
+                    let (pipe, bn) = if force_acc32 {
+                        if cout % 48 == 0 {
+                            (
+                                if silu {
+                                    Pipe::Halo48SiluAcc32
+                                } else {
+                                    Pipe::Halo48Acc32
+                                },
+                                48,
+                            )
+                        } else {
+                            (
+                                if silu {
+                                    Pipe::Halo32SiluAcc32
+                                } else {
+                                    Pipe::Halo32Acc32
+                                },
+                                32,
+                            )
+                        }
+                    } else if cout % 48 == 0 {
                         (if silu { Pipe::Halo48Silu } else { Pipe::Halo48 }, 48)
                     } else {
                         (if silu { Pipe::Halo32Silu } else { Pipe::Halo32 }, 32)
@@ -992,33 +1100,69 @@ impl NhwcSession {
                 }
                 if (push.kernel_size == 1 || push.kernel_size == 3) && o.coopmat_convolution() {
                     if cout % 48 == 0 {
-                        let pipe = if silu {
-                            Pipe::Coopmat48Silu
-                        } else {
-                            Pipe::Coopmat48
+                        let pipe = match (force_acc32, silu) {
+                            (true, true) => Pipe::Coopmat48SiluAcc32,
+                            (true, false) => Pipe::Coopmat48Acc32,
+                            (false, true) => Pipe::Coopmat48Silu,
+                            (false, false) => Pipe::Coopmat48,
                         };
                         return (pipe, ceil_div(pixels, 128) * ceil_div(cout, 48));
                     }
                     if cout >= 64 {
-                        let pipe = if silu {
-                            Pipe::Coopmat64Silu
-                        } else {
-                            Pipe::Coopmat64
+                        let pipe = match (force_acc32, silu) {
+                            (true, true) => Pipe::Coopmat64SiluAcc32,
+                            (true, false) => Pipe::Coopmat64Acc32,
+                            (false, true) => Pipe::Coopmat64Silu,
+                            (false, false) => Pipe::Coopmat64,
                         };
-                        let tile = 32 * coopmat_rows_64(o) as i32;
+                        let rows = if force_acc32 { 2 } else { coopmat_rows_64(o) };
+                        let tile = 32 * rows as i32;
                         return (pipe, ceil_div(pixels, tile) * ceil_div(cout, 64));
                     }
                     if cout == 32 {
-                        let pipe = if silu {
-                            Pipe::Coopmat32Silu
-                        } else {
-                            Pipe::Coopmat32
+                        let pipe = match (force_acc32, silu) {
+                            (true, true) => Pipe::Coopmat32SiluAcc32,
+                            (true, false) => Pipe::Coopmat32Acc32,
+                            (false, true) => Pipe::Coopmat32Silu,
+                            (false, false) => Pipe::Coopmat32,
                         };
                         return (pipe, ceil_div(pixels, 128));
                     }
                 }
             }
-            if (push.kernel_size == 1 || push.kernel_size == 3) && o.gemm_convolution() {
+            let fp32_aligned = o.fp16_storage()
+                || (push.weights[0] % 16 == 0
+                    && (push.weights[1] < 0 || push.weights[1] % 16 == 0));
+            if !o.fp16_storage() && push.kernel_size == 3 && fp32_aligned {
+                let allow_192 = self.context.limits.max_compute_work_group_invocations >= 192
+                    && self.context.limits.max_compute_work_group_size[0] >= 192;
+                let (pipe, bn) = if cout % 48 == 0 && allow_192 {
+                    (
+                        if silu {
+                            Pipe::Fp32Halo48Silu
+                        } else {
+                            Pipe::Fp32Halo48
+                        },
+                        48,
+                    )
+                } else {
+                    (
+                        if silu {
+                            Pipe::Fp32Halo32Silu
+                        } else {
+                            Pipe::Fp32Halo32
+                        },
+                        32,
+                    )
+                };
+                let groups =
+                    push.batch * ceil_div(push.h, 8) * ceil_div(push.w, 16) * ceil_div(cout, bn);
+                return (pipe, groups);
+            }
+            if (push.kernel_size == 1 || push.kernel_size == 3)
+                && o.gemm_convolution()
+                && fp32_aligned
+            {
                 return gemm_dispatch(pixels, cout, silu);
             }
         }
