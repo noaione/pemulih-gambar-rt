@@ -5,6 +5,8 @@ pub mod gfisrv2;
 pub mod moesr;
 pub mod mosr;
 pub mod smosr;
+#[cfg(feature = "vulkan")]
+mod vulkan;
 
 use umzi_common::{ModelFamily, ModelPackage};
 
@@ -39,9 +41,7 @@ fn open_vulkan(package: &ModelPackage, options: &SessionOptions) -> Result<Box<d
         ModelFamily::GateRV3 => Ok(Box::new(gaterv3::Gaterv3VulkanSession::open(
             package, options,
         )?)),
-        _ => Err(InferError::InvalidArgument(
-            "The Vulkan backend supports GateRV3 models only".into(),
-        )),
+        _ => Ok(Box::new(vulkan::Session::open(package, options)?)),
     }
 }
 
@@ -53,8 +53,8 @@ fn open_vulkan(_: &ModelPackage, _: &SessionOptions) -> Result<Box<dyn KernelSes
 }
 
 /// Whether [`open_kernel`] has a Vulkan kernel for `family` in this build.
-pub fn vulkan_supports(family: ModelFamily) -> bool {
-    cfg!(feature = "vulkan") && family == ModelFamily::GateRV3
+pub fn vulkan_supports(_family: ModelFamily) -> bool {
+    cfg!(feature = "vulkan")
 }
 
 /// Spatial size and channel counts of one convolution in a kernel's forward pass.

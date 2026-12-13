@@ -32,10 +32,10 @@ from rtx_session import create_rtx_session
 from torch import Tensor
 from torch.nn import functional
 
-from umzi_native import InferenceSession, SessionOptions, __version__, peek_model
+from umzi_native import InferenceSession, SessionOptions, __version__, peek_model, vulkan_devices
 
 METRIC = Path(r"C:\Tools\imaging\ssimulacra2.exe")
-NATIVE_BACKENDS = ("native-mixed", "native-fp16", "native-fp32")
+NATIVE_BACKENDS = ("native-mixed", "native-fp16", "native-fp32", "vulkan-fp32")
 RTX_BACKENDS = ("rtx", "rtx-fp32")
 BACKENDS = (
     "fp32",
@@ -712,10 +712,17 @@ def main() -> None:
         parser.error("Variable edge tiles require SMoSR native or Torch FP32, batch 1, tile >= 3, and zero overlap")
     if args.native_cache_dir and not native:
         parser.error("--native-cache-dir requires a native backend")
-    if native and (
-        args.family not in ("smosr", "figsr", "gfisrv2", "mosr", "mosr-l", "mosr-t")
-        or batch != 1
-        or not args.native_model
+    vulkan = args.backend == "vulkan-fp32"
+    if vulkan and (not args.native_model or args.native_cache_dir or args.tune_convolutions):
+        parser.error("Vulkan requires --native-model and does not use CUDA plan caching or tuning")
+    if (
+        native
+        and not vulkan
+        and (
+            args.family not in ("smosr", "figsr", "gfisrv2", "mosr", "mosr-l", "mosr-t")
+            or batch != 1
+            or not args.native_model
+        )
     ):
         parser.error("Native baselines require SMoSR, FiGSR, GFISRv2, or MoSR, batch 1, and --native-model")
     if args.family not in ("smosr", "gfisrv2", "mosr", "mosr-l", "mosr-t") and args.native_cache_dir:
@@ -863,7 +870,16 @@ def main() -> None:
             }
             if args.native_cache_dir:
                 report["native"]["cache_dir"] = str(args.native_cache_dir.resolve())
+            device_id = 0
+            if vulkan:
+                adapter = next((d for d in vulkan_devices() if d["vendor_id"] == 0x10DE), None)
+                if adapter is None:
+                    raise RuntimeError("The CUDA reference benchmark requires an NVIDIA Vulkan device")
+                device_id = adapter["index"]
+                report["native"]["adapter"] = adapter
             options = SessionOptions(
+                backend="vulkan" if vulkan else "cuda",
+                device_id=device_id,
                 precision=precision,
                 kernel_options=kernel_options,
                 cache_dir=args.native_cache_dir,
@@ -872,7 +888,13 @@ def main() -> None:
             session.prepare((1, 3, family.tile, family.tile))
             report["setup"]["first_tile"] = session.get_session_info()
             report["native"]["buffer_policy"] = "NumPy host input and output through InferenceSession.run"
+            report["timing"] = "synchronized host forward including input and output transfers"
             runners = {1: NativeRunner(session)}
+            if batch > 1:
+                batch_session = stack.enter_context(InferenceSession(args.native_model, options))
+                batch_session.prepare((batch, 3, family.tile, family.tile))
+                runners[batch] = NativeRunner(batch_session)
+                report["setup"][str(batch)] = batch_session.get_session_info()
         else:
             runners = torch_runners(checkpoint, family, batch, args.backend, report)
         if reference:

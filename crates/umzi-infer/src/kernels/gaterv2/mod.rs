@@ -194,48 +194,8 @@ impl Gaterv2Session {
         let (tune_plans, workspace_limit) = Self::parse_options(options)?;
         let arch = parse_architecture(package.section(1))?;
         let network = Network::build(arch);
-        let table = package.section(2);
+        let package_offsets = parameter_offsets(package, &network)?;
         let data = package.section(3);
-        let checkpoint = package.section(4);
-        if !checkpoint.is_empty() && checkpoint.len() != 32 {
-            return Err(InferError::InvalidArgument(
-                "Invalid GateRV2 model metadata size".into(),
-            ));
-        }
-        if table.len() != network.counts.len() * 16
-            || data.is_empty()
-            || data.len() > (512usize << 20)
-        {
-            return Err(InferError::InvalidArgument(
-                "Invalid GateRV2 parameter table or weights".into(),
-            ));
-        }
-        let mut reader = BinaryReader::new(table);
-        let mut package_offsets: Vec<usize> = Vec::with_capacity(network.counts.len());
-        let mut end = 0u64;
-        for (idx, &count) in network.counts.iter().enumerate() {
-            let offset = reader.read_u64()?;
-            let stored = reader.read_u64()?;
-            if stored != count
-                || offset % 256 != 0
-                || offset < end
-                || offset > data.len() as u64
-                || count > ((data.len() as u64) - offset) / 4
-            {
-                return Err(InferError::InvalidArgument(format!(
-                    "Invalid GateRV2 parameter {idx}"
-                )));
-            }
-            // `offset <= data.len()` was checked above, so this cannot fail.
-            package_offsets.push(narrow(offset, "GateRV2 parameter offset")?);
-            end = offset + count * 4;
-        }
-        if end != data.len() as u64 {
-            return Err(InferError::InvalidArgument(
-                "Unexpected trailing GateRV2 weight data".into(),
-            ));
-        }
-
         let primary = PrimaryContext::retain(options.device_id)?;
         let _scope = primary.scope()?;
         let (cubins, ptx) = kernel_images(ModelFamily::GateRV2);
@@ -693,3 +653,50 @@ impl KernelSession for Gaterv2Session {
         }))
     }
 }
+
+fn parameter_offsets(package: &ModelPackage, network: &network::Network) -> Result<Vec<usize>> {
+    let table = package.section(2);
+    let data = package.section(3);
+    let checkpoint = package.section(4);
+    if !checkpoint.is_empty() && checkpoint.len() != 32 {
+        return Err(InferError::InvalidArgument(
+            "Invalid GateRV2 model metadata size".into(),
+        ));
+    }
+    if table.len() != network.counts.len() * 16 || data.is_empty() || data.len() > (512usize << 20)
+    {
+        return Err(InferError::InvalidArgument(
+            "Invalid GateRV2 parameter table or weights".into(),
+        ));
+    }
+    let mut reader = BinaryReader::new(table);
+    let mut package_offsets: Vec<usize> = Vec::with_capacity(network.counts.len());
+    let mut end = 0u64;
+    for (idx, &count) in network.counts.iter().enumerate() {
+        let offset = reader.read_u64()?;
+        let stored = reader.read_u64()?;
+        if stored != count
+            || offset % 256 != 0
+            || offset < end
+            || offset > data.len() as u64
+            || count > ((data.len() as u64) - offset) / 4
+        {
+            return Err(InferError::InvalidArgument(format!(
+                "Invalid GateRV2 parameter {idx}"
+            )));
+        }
+        // `offset <= data.len()` was checked above, so this cannot fail.
+        package_offsets.push(narrow(offset, "GateRV2 parameter offset")?);
+        end = offset + count * 4;
+    }
+    if end != data.len() as u64 {
+        return Err(InferError::InvalidArgument(
+            "Unexpected trailing GateRV2 weight data".into(),
+        ));
+    }
+
+    Ok(package_offsets)
+}
+
+#[cfg(feature = "vulkan")]
+pub(super) mod vulkan;

@@ -629,3 +629,6 @@ impl KernelSession for SmosrSession {
         }))
     }
 }
+
+#[cfg(feature = "vulkan")]
+pub(super) mod vulkan;

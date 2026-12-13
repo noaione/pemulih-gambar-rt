@@ -666,3 +666,6 @@ impl KernelSession for FigsrSession {
         }))
     }
 }
+
+#[cfg(feature = "vulkan")]
+pub(super) mod vulkan;

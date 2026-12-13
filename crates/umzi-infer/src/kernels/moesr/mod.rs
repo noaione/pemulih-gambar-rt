@@ -732,3 +732,6 @@ impl KernelSession for MoesrSession {
         }))
     }
 }
+
+#[cfg(feature = "vulkan")]
+pub(super) mod vulkan;

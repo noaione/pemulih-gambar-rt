@@ -33,6 +33,7 @@ const WORKGROUP: usize = 256;
 /// that reads planar FP32 input at `input_offset` of `arena` and writes planar FP32
 /// output at `output_offset`. Its tiles are `tile_h` × `tile_w`, which may be larger
 /// (aligned) than the group's.
+#[derive(Clone, Copy)]
 pub(crate) struct ModelBatch {
     pub shape: Shape,
     pub command: vk::CommandBuffer,

@@ -1,0 +1,16 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "baseline.glsl"
+
+float modelOperation() {
+    float v = 0.;
+    switch (op) {
+        case 10: // LeakyUnshuffle
+            v = leaky(data[base + ((c / 4) * R + y * 2 + c % 4 / 2) * S + x * 2 + c % 2]);
+            break;
+        case 11: // LeakyResidual
+            v = leaky(data[A + i]) + data[B + i];
+            break;
+    }
+    return v;
+}

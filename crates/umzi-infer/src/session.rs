@@ -42,7 +42,7 @@ pub struct MemoryInfo {
     pub device_total: u64,
 }
 
-/// Which GPU API runs the kernels. Vulkan supports GateRV3 with host input only, and
+/// Which GPU API runs the kernels. Vulkan supports host input and GPU page tiling, and
 /// only in builds with the `vulkan` feature.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Backend {

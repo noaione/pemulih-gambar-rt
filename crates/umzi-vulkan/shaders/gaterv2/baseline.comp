@@ -1,0 +1,59 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "baseline.glsl"
+
+float modelOperation() {
+    float v = 0.;
+    switch (op) {
+        case 14: // Crop
+            v = data[src + (y + a) * S + x + a];
+            break;
+
+        case 29: // MultiplyHalves
+            v = data[src + p] * data[src + C * area + p];
+            break;
+        case 30: // Mean
+            for (int z = 0; z < R * S; z++) v += data[src + z];
+            v /= R * S;
+            break;
+        case 31: // PoolResidual
+            v = data[A + i] * data[B + n * C + c] * wt(a, c) + data[D + i];
+            break;
+        case 32: // Unshuffle
+            v = data[base + ((c / 4) * R + y * 2 + c % 4 / 2) * S + x * 2 + c % 2];
+            break;
+        case 33: // NormalizeQk
+        {
+            float sum = 0.;
+            for (int z = 0; z < a; z++) {
+                float u = data[base + (z + c / a * a) * area + p];
+                sum += u * u;
+            }
+            v = data[src + p] * inversesqrt(sum);
+            break;
+        }
+        case 34: // AttentionMatrix
+        {
+            for (int z = 0; z < R * S; z++) {
+                float key = c == a ? 1. : data[base + (a + c) * R * S + z];
+                float value = x == b ? 1. : data[B + (n * (2 * a + b) + 2 * a + x) * R * S + z];
+                v += key * value;
+            }
+            if (x == b && c < a) v += intBitsToFloat(d);
+            break;
+        }
+        case 35: // Attention
+        {
+            float denom = 0.;
+            for (int z = 0; z <= a; z++) {
+                float q = z == a ? 1. : data[base + z * area + p];
+                int addr = B + (n * (a + 1) + z) * (C + 1);
+                v += q * data[addr + c];
+                denom += q * data[addr + C];
+            }
+            v /= denom;
+            break;
+        }
+    }
+    return v;
+}

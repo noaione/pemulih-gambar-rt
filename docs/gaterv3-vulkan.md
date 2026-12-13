@@ -9,9 +9,9 @@ extensions. On NVIDIA the CUDA backend stays the faster choice; NVIDIA-only exte
 Select it with `SessionOptions(backend="vulkan")` in Python (`vulkan_devices()` lists adapters)
 or `Backend::Vulkan` in Rust. `backend="auto"` (`Backend::Auto`) tries CUDA first when the
 session opens and falls back to Vulkan when CUDA cannot open the model; on macOS it opens
-Vulkan directly. `get_backend()` (`InferenceSession::backend` in Rust) tells which one opened. Only GateRV3 is implemented on Vulkan, through `run` and
-`run_tiled` with every tiling layout (see [Page tiling](#page-tiling)); other families return
-`Unimplemented`.
+Vulkan directly. `get_backend()` (`InferenceSession::backend` in Rust) tells which one opened. GateRV3 supports `run` and
+`run_tiled` with every tiling layout (see [Page tiling](#page-tiling)).
+See [Vulkan first pass](vulkan-first-pass.md) for the other model families.
 
 ## Building
 

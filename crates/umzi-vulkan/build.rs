@@ -18,6 +18,12 @@ const VARIANTS: &[(&str, &str, &str, &[&str])] = &[
         V12,
         &["HALF_STORAGE"],
     ),
+    ("SMOSR_BASELINE", "smosr/baseline", V12, &[]),
+    ("MOESR_BASELINE", "moesr/baseline", V12, &[]),
+    ("MOSR_BASELINE", "mosr/baseline", V12, &[]),
+    ("FIGSR_BASELINE", "figsr/baseline", V12, &[]),
+    ("GFISRV2_BASELINE", "gfisrv2/baseline", V12, &[]),
+    ("GATERV2_BASELINE", "gaterv2/baseline", V12, &[]),
     ("TILING", "tiling", V12, &[]),
     (
         "GATERV3_CONV_COOPMAT",

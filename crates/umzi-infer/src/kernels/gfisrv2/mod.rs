@@ -862,3 +862,6 @@ impl KernelSession for Gfisrv2Session {
         }))
     }
 }
+
+#[cfg(feature = "vulkan")]
+pub(super) mod vulkan;
