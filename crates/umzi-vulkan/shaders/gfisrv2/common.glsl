@@ -21,20 +21,21 @@ void store4(int index, vec4 v) {
 
 float paramF32(int byteOffset, int i) { return uintBitsToFloat(packed[(byteOffset >> 2) + i]); }
 
-vec4 param4(int byteOffset, int c) {
-    int base = (byteOffset >> 2) + c;
-    return vec4(uintBitsToFloat(packed[base]), uintBitsToFloat(packed[base + 1]),
-                uintBitsToFloat(packed[base + 2]), uintBitsToFloat(packed[base + 3]));
-}
+// FP32 parameters start 16-byte aligned and are read in quads (c % 4 == 0).
+layout(set = 0, binding = 1, std430) readonly buffer WeightQuads { vec4 packedQuads[]; };
+
+vec4 param4(int byteOffset, int c) { return packedQuads[(byteOffset >> 4) + (c >> 2)]; }
 
 // FP32 spectral tensors live in the arena as floats (aliased binding in HALF_STORAGE mode).
-vec4 loadRgb4(int idx) { return vec4(rgb[idx], rgb[idx + 1], rgb[idx + 2], rgb[idx + 3]); }
+// Their float offsets are 16-byte aligned, so quads go through a vec4 view.
+#ifdef HALF_STORAGE
+layout(set = 0, binding = 2, std430) buffer PlanarRgbQuads { vec4 rgb4[]; };
+#else
+layout(set = 0, binding = 0, std430) buffer ActivationFloatQuads { vec4 rgb4[]; };
+#endif
 
-void storeRgb4(int idx, vec4 v) {
-    rgb[idx] = v.x;
-    rgb[idx + 1] = v.y;
-    rgb[idx + 2] = v.z;
-    rgb[idx + 3] = v.w;
-}
+vec4 loadRgb4(int idx) { return rgb4[idx >> 2]; }
+
+void storeRgb4(int idx, vec4 v) { rgb4[idx >> 2] = v; }
 
 vec4 silu4(vec4 x) { return x / (vec4(1.0) + exp(-x)); }

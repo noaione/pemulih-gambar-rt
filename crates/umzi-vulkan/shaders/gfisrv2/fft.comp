@@ -4,10 +4,9 @@
 
 layout(local_size_x = 128) in;
 
-// Spectrum layout: 64 floats per bin, real-channel quad rq (0..7) has its real parts at
-// (rq / 2) * 16 + (rq % 2) * 4 and imaginary parts 8 floats later. Channels 30 and 31 are zero.
-// Stockham passes keep `cols` vec4 slots per point in shared memory (each slot = 2 complex values,
-// .xy = re, .zw = im); two real channels share one complex FFT (Hermitian packing).
+// Spectrum layout: 64 floats per bin, channel r (0..31) stores (re, im) at 2r. Channels 30 and 31
+// stay zero. Stockham passes keep `cols` vec4 slots per point in shared memory (each slot = 2
+// complex values, .xy = re, .zw = im); two real channels share one complex FFT (Hermitian packing).
 shared vec4 s_fft[2][528];
 
 const float TWO_PI = 6.283185307179586;
@@ -162,27 +161,31 @@ int runStockham(int tid, int N, int cols, float dir) {
     return inBuf;
 }
 
-int reIndex(int rq) { return (rq >> 1) * 16 + (rq & 1) * 4; }
-
-int cpIndex(int cp) { return reIndex(cp >> 1) + (cp & 1) * 2; }
-
 vec4 realQuad(int index, int rq) {
     vec4 v = load4(index);
     return rq == 7 ? vec4(v.xy, 0.0, 0.0) : v; // channels 30, 31 belong to the spatial branches
 }
 
-// Column passes skip channels 30 and 31, so their spectrum lanes are stale.
-vec4 spectrumQuad(int index, int rq) {
-    vec4 v = loadRgb4(index);
-    return rq == 7 ? vec4(v.xy, 0.0, 0.0) : v;
+// Real/imaginary parts of the 4 channels of quad rq at spectrum float index `bin`.
+void loadQuad(int bin, int rq, out vec4 re, out vec4 im) {
+    vec4 a = loadRgb4(bin + 8 * rq);
+    vec4 b = loadRgb4(bin + 8 * rq + 4);
+    re = vec4(a.xz, b.xz);
+    im = vec4(a.yw, b.yw);
+}
+
+void storeQuad(int bin, int rq, vec4 re, vec4 im) {
+    storeRgb4(bin + 8 * rq, vec4(re.x, im.x, re.y, im.y));
+    storeRgb4(bin + 8 * rq + 4, vec4(re.z, im.z, re.w, im.w));
 }
 
 // Some cuFFT C2R plans (op.channelOffset != 0) fold the imaginary DC and Nyquist parts into the
 // real output instead of ignoring them; match the reference.
 vec4 packedEndpoints(int row, int bins, int rq, int x) {
     if (op.channelOffset == 0) return vec4(0.0);
-    vec4 dc = spectrumQuad(row + reIndex(rq) + 8, rq);
-    vec4 nyquist = spectrumQuad(row + (bins - 1) * 64 + reIndex(rq) + 8, rq);
+    vec4 re, dc, nyquist;
+    loadQuad(row, rq, re, dc);
+    loadQuad(row + (bins - 1) * 64, rq, re, nyquist);
     return nyquist + ((x & 1) == 0 ? dc : -dc);
 }
 
@@ -203,8 +206,7 @@ void main() {
         for (int i = tid; i < W * cols; i += 128) {
             int x = i / cols;
             int c = i % cols;
-            vec4 v = realQuad(src + x * op.channels.x + 4 * c, rq0 + c);
-            s_fft[0][i] = v.xzyw;
+            s_fft[0][i] = realQuad(src + x * op.channels.x + 4 * c, rq0 + c).xzyw;
         }
         barrier();
 
@@ -219,43 +221,35 @@ void main() {
             vec4 m = s_fft[buf][mirror * cols + c];
             vec4 re = vec4(z.x + m.x, z.z + m.z, z.y + m.y, z.w + m.w) * halfOrtho;
             vec4 im = vec4(z.z - m.z, m.x - z.x, z.w - m.w, m.y - z.y) * halfOrtho;
-            int d = dstRow + k * 64 + reIndex(rq0 + c);
-            storeRgb4(d, re);
-            storeRgb4(d + 8, im);
+            storeQuad(dstRow + k * 64, rq0 + c, re, im);
         }
         return;
     }
 
     if (op.kind == 1 || op.kind == 2) { // ColsForward (dir=-1) / ColsInverse (dir=+1)
+        // One bin x `cols` complex pairs per workgroup: 16 * cols contiguous bytes per point.
         int H = op.h;
         int bins = op.w;
-        int maxCols = op.inputW;
-        int perImage = (bins + maxCols - 1) / maxCols * 15;
-        int n = g / perImage;
-        if (n >= op.batch) return;
-        int rem = g % perImage;
-        int cp = rem % 15;
-        int xBase = rem / 15 * maxCols;
-        int cols = min(maxCols, bins - xBase);
+        int cols = op.inputW;
+        int pairs = 16 / cols;
+        int cp0 = g % pairs * cols;
+        int bin = g / pairs;
+        if (bin >= op.batch * bins) return;
+        int n = bin / bins;
+        int k = bin % bins;
         float dir = op.kind == 1 ? -1.0 : 1.0;
-        int imgElems = H * bins * 64;
-        int srcN = floatIndex(op.offsets.x) + n * imgElems + xBase * 64 + cpIndex(cp);
-        int dstN = floatIndex(op.outputOffset) + n * imgElems + xBase * 64 + cpIndex(cp);
+        int base = n * H * bins * 64 + k * 64 + 4 * cp0;
+        int src = floatIndex(op.offsets.x) + base;
+        int dst = floatIndex(op.outputOffset) + base;
         for (int i = tid; i < H * cols; i += 128) {
-            int b = srcN + (i / cols) * bins * 64 + (i % cols) * 64;
-            s_fft[0][i] = vec4(rgb[b], rgb[b + 1], rgb[b + 8], rgb[b + 9]);
+            s_fft[0][i] = loadRgb4(src + (i / cols) * bins * 64 + 4 * (i % cols)).xzyw;
         }
         barrier();
 
         int buf = runStockham(tid, H, cols, dir);
         float ortho = inversesqrt(float(H));
         for (int i = tid; i < H * cols; i += 128) {
-            vec4 v = s_fft[buf][i] * ortho;
-            int d = dstN + (i / cols) * bins * 64 + (i % cols) * 64;
-            rgb[d] = v.x;
-            rgb[d + 1] = v.y;
-            rgb[d + 8] = v.z;
-            rgb[d + 9] = v.w;
+            storeRgb4(dst + (i / cols) * bins * 64 + 4 * (i % cols), s_fft[buf][i].xzyw * ortho);
         }
         return;
     }
@@ -276,9 +270,9 @@ void main() {
             int mirror = k < bins ? k : W - k;
             // irfft ignores the imaginary DC and Nyquist parts.
             float imagSign = (k == 0 || 2 * k == W) ? 0.0 : (k < bins ? 1.0 : -1.0);
-            int b = srcRow + mirror * 64 + reIndex(rq0 + c);
-            vec4 r = spectrumQuad(b, rq0 + c);
-            vec4 im = spectrumQuad(b + 8, rq0 + c) * imagSign;
+            vec4 r, im;
+            loadQuad(srcRow + mirror * 64, rq0 + c, r, im);
+            im *= imagSign;
             s_fft[0][i] = vec4(r.x - im.y, r.z - im.w, im.x + r.y, im.z + r.w);
         }
         barrier();
@@ -316,36 +310,29 @@ void main() {
             phase = (phase + k) % W;
         }
         float ortho = inversesqrt(float(W));
-        int d = floatIndex(op.outputOffset) + (row * bins + k) * 64 + reIndex(rq);
-        storeRgb4(d, re * ortho);
-        storeRgb4(d + 8, im * ortho);
+        storeQuad(floatIndex(op.outputOffset) + (row * bins + k) * 64, rq, re * ortho, im * ortho);
         return;
     }
 
     if (op.kind == 5 || op.kind == 6) { // ColsDirect forward / inverse: one bin x complex pair
         int H = op.h;
         int bins = op.w;
-        int cp = t % 15;
-        int k = t / 15 % bins;
-        int y = t / (15 * bins) % H;
-        int n = t / (15 * bins * H);
+        int cp = t % 16;
+        int k = t / 16 % bins;
+        int y = t / (16 * bins) % H;
+        int n = t / (16 * bins * H);
         if (n >= op.batch) return;
         float dir = op.kind == 5 ? -1.0 : 1.0;
-        int src = floatIndex(op.offsets.x) + (n * H * bins + k) * 64 + cpIndex(cp);
+        int src = floatIndex(op.offsets.x) + (n * H * bins + k) * 64 + 4 * cp;
         vec4 acc = vec4(0.0);
         int phase = 0;
         for (int z = 0; z < H; ++z) {
             float a = dir * TWO_PI * float(phase) / float(H);
-            int b = src + z * bins * 64;
-            acc += cmul(vec4(rgb[b], rgb[b + 1], rgb[b + 8], rgb[b + 9]), vec2(cos(a), sin(a)));
+            acc += cmul(loadRgb4(src + z * bins * 64).xzyw, vec2(cos(a), sin(a)));
             phase = (phase + y) % H;
         }
         acc *= inversesqrt(float(H));
-        int d = floatIndex(op.outputOffset) + ((n * H + y) * bins + k) * 64 + cpIndex(cp);
-        rgb[d] = acc.x;
-        rgb[d + 1] = acc.y;
-        rgb[d + 8] = acc.z;
-        rgb[d + 9] = acc.w;
+        storeRgb4(floatIndex(op.outputOffset) + ((n * H + y) * bins + k) * 64 + 4 * cp, acc.xzyw);
         return;
     }
 
@@ -356,20 +343,17 @@ void main() {
     int x = t / 8 % W;
     int row = t / (8 * W);
     if (row >= op.batch * op.h) return;
-    int src = floatIndex(op.offsets.x) + row * bins * 64 + reIndex(rq);
-    vec4 acc = spectrumQuad(src, rq);
+    int srcRow = floatIndex(op.offsets.x) + row * bins * 64;
+    vec4 acc, im;
+    loadQuad(srcRow, rq, acc, im);
     int phase = 0;
     for (int k = 1; k < bins; ++k) {
         phase = (phase + x) % W;
         float a = TWO_PI * float(phase) / float(W);
-        vec4 re = spectrumQuad(src + k * 64, rq);
-        if (2 * k == W) {
-            acc = fma(re, vec4(cos(a)), acc);
-        } else {
-            vec4 im = spectrumQuad(src + k * 64 + 8, rq);
-            acc += 2.0 * (re * cos(a) - im * sin(a));
-        }
+        vec4 re;
+        loadQuad(srcRow + k * 64, rq, re, im);
+        acc += 2 * k == W ? re * cos(a) : 2.0 * (re * cos(a) - im * sin(a));
     }
-    acc -= packedEndpoints(floatIndex(op.offsets.x) + row * bins * 64, bins, rq, x);
+    acc -= packedEndpoints(srcRow, bins, rq, x);
     storeRgb4(floatIndex(op.outputOffset) + (row * W + x) * 32 + 4 * rq, acc * inversesqrt(float(W)));
 }

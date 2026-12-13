@@ -46,14 +46,16 @@ const STAGE_CONV: usize = 2;
 const STAGE_FFT: usize = 3;
 const STAGE_SPECTRAL: usize = 4;
 const STAGE_GATE: usize = 5;
+const STAGE_FFT_COLS: usize = 6;
 
-const STAGE_NAMES: [&str; 6] = [
+const STAGE_NAMES: [&str; 7] = [
     "gpu_io_ns",
     "gpu_norm_ns",
     "gpu_conv_ns",
-    "gpu_fft_ns",
+    "gpu_fft_rows_ns",
     "gpu_spectral_ns",
     "gpu_gate_ns",
+    "gpu_fft_cols_ns",
 ];
 
 /// Channel of the inverse-FFT input in `exp` (canonical order).
@@ -219,7 +221,7 @@ fn pack_conv(
 
 /// Spectrum lane of real channel `r` (re or im part).
 fn spectrum_lane(r: usize, imag: bool) -> usize {
-    (r / 8) * 16 + usize::from(imag) * 8 + r % 8
+    2 * r + usize::from(imag)
 }
 
 fn pack_block(
@@ -389,10 +391,13 @@ fn fourier(g: &mut Graph, b: &BlockOffsets, exp: Tensor) -> Tensor {
     let (h, w) = (exp.h, exp.w);
     let bins = w / 2 + 1;
     let row_cols = if w <= STOCKHAM_SLOTS / 2 { 2 } else { 1 };
-    let col_cols = if h <= STOCKHAM_SLOTS / 2 { 2 } else { 1 };
+    let col_cols = [4, 2, 1]
+        .into_iter()
+        .find(|&c| h * c <= STOCKHAM_SLOTS)
+        .unwrap_or(1);
     let w_factors = factor_stockham(w);
     let h_factors = factor_stockham(h);
-    let fft = |g: &mut Graph, kind, x: Tensor, c, ow, groups, f: &dyn Fn(&mut _)| {
+    let fft = |g: &mut Graph, kind: i32, x: Tensor, c, ow, groups, f: &dyn Fn(&mut _)| {
         g.dispatch(
             Some(PIPE_FFT),
             kind,
@@ -402,7 +407,11 @@ fn fourier(g: &mut Graph, b: &BlockOffsets, exp: Tensor) -> Tensor {
             ow,
             true,
             WorkSize::Groups(groups),
-            STAGE_FFT,
+            if matches!(kind, FFT_COLS | FFT_COLS_INVERSE) {
+                STAGE_FFT_COLS
+            } else {
+                STAGE_FFT
+            },
             f,
         )
     };
@@ -442,7 +451,7 @@ fn fourier(g: &mut Graph, b: &BlockOffsets, exp: Tensor) -> Tensor {
             x,
             SPECTRUM,
             bins,
-            n * ceil_div(bins, col_cols) * 15,
+            n * bins * (16 / col_cols),
             &|p| {
                 p.input_w = col_cols;
                 p.scratch = f;
@@ -458,7 +467,7 @@ fn fourier(g: &mut Graph, b: &BlockOffsets, exp: Tensor) -> Tensor {
             x,
             SPECTRUM,
             bins,
-            ceil_div(n * h * bins * 15, 128),
+            ceil_div(n * h * bins * 16, 128),
             &|_| {},
         ),
     };
@@ -686,7 +695,7 @@ fn stockham_factors_cover_tile_sizes() {
     assert!(factor_stockham(65).is_some());
     assert!(factor_stockham(79).is_none());
     assert!(factor_stockham(1024).is_none());
-    assert_eq!(spectrum_lane(29, true), 3 * 16 + 8 + 5);
+    assert_eq!(spectrum_lane(29, true), 59);
 }
 
 #[test]
