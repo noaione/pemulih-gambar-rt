@@ -572,3 +572,71 @@ Reference implementation patterns: `crates/umzi-infer/src/kernels/figsr/vulkan.r
    C:\Python314\python.exe scripts/benchmark_architectures.py gfisrv2 webgpu-fp16 --webgpu-backend Vulkan --webgpu-vendor-id 0x10DE
    ```
    (For `inductor` on Windows if C++ compile needs OpenMP headers, invoke from VS `vcvars64.bat`; clean up large `output/architecture-baselines/gfisrv2/batch-2/fp32/*.npy` only after comparisons finish.)
+
+### 5. Port status and results (2026-12-13, `vulkanic-rust`)
+
+GFISRv2 now runs on `NhwcSession` (`crates/umzi-infer/src/kernels/gfisrv2/vulkan.rs`,
+shaders in `crates/umzi-vulkan/shaders/gfisrv2/`). The legacy scalar path
+(`kernels/vulkan/legacy.rs`, `baseline.glsl`, every `baseline.comp`/`.spv`) is deleted.
+
+Design notes:
+
+- **Expand layout** (both paths): plain `(g, v)` quad pairs `[0, 160)`, branch gates
+  `[160, 208)`, branch inputs `[208, 256)` (Fourier `208..238`, then 3×3, 1×11, 11×1).
+- **Spectrum**: FP32 `[N, H, bins, 64]` with interleaved `(re, im)` lanes; rows/cols use the
+  sliced Stockham FFT (`fft.comp`, direct DFT fallback for unfactorable sizes), and all 16
+  complex pairs are processed so the pad lanes stay finite. FP32 tensors and FP32 parameters
+  are read through `vec4` views (16-byte aligned offsets).
+- **cuFFT C2R quirk**: some cuFFT plans fold the imaginary DC/Nyquist parts into the C2R
+  output (`packed_inverse`, measured boundaries). The Vulkan inverse emulates this to match
+  the Torch CUDA FP32 reference.
+- **Fused FP16 cooperative-matrix block** (`conv.comp`, enabled whenever `coopmat_halo` is
+  active): expand writes a 176-channel block tensor `[branch inputs 48 | gate 128]` with
+  `silu(g) * v` already applied to the plain part. The gate kernel (kind 1) writes the
+  branch gates in place (`Graph::dispatch_in_place`), and project fuses
+  `state + silu(z) * gamma` with the next block's RMSNorm. `ExtraPipeline::coopmat` carries
+  the FP16-accumulation variant. Without cooperative matrices, the graph uses the common
+  convolutions plus `norm.comp` and gate kind 0.
+
+FP32 accuracy against Torch CUDA FP32 (`abl.py`-style direct `run`): 96–120 dB on
+`1x7x9`, `1x79x65`, `2x256x256`, `1x128x160` and `1x40x600`.
+
+Stage profile (`tile=256, batch=2`, FP16, GPU ms per call; CUDA FP16 total ≈ 97 ms):
+
+| Build | conv | norm | fft rows | fft cols | spectral | gate | host |
+|---|---|---|---|---|---|---|---|
+| First NHWC port | 87.5 | 6.8 | 49.1 (both) | — | 34.4 | 20.5 | 207 |
+| Interleaved spectrum + `vec4` views | 90 | 7.0 | 10.4 | 12.0 | 17.4 | 20.1 | 175 |
+| Fused coopmat block | 108 (incl. norm) | 0 | 10.4 | 12.0 | 17.5 | 11.8 | 162 |
+| Fused, `fp16_accumulation=1` | 65 | 0 | 10.0 | 13.5 | 18.5 | 10.8 | 130 |
+
+Page benchmark (`samples/mscale`, tile 256, batch 2, overlap 32, RTX 3050 Laptop, device 0;
+PSNR in dB against the FP32 model output; latency is individual batch-1 tile calls):
+
+| Backend | s/page (003 / 004 / 005) | ms/tile (B1 latency) | PSNR pages 003 / 004 / 005 | noise | rect-65x79 |
+|---|---|---|---|---|---|
+| CUDA native-fp16 | 1.187 / 1.235 / 1.215 | 50.9 / 52.4 / 51.4 | 58.3 / 57.8 / 53.4 | 46.5 | — |
+| CUDA native-mixed | ≈1.87 | ≈76 | — | — | — |
+| Vulkan fp16 (FP32 accumulation, default) | 1.819 / 1.868 / 1.917 | 79.8 / 78.2 / 77.1 | 66.5 / 66.3 / 62.8 | 55.9 | 55.7 |
+| Vulkan fp16 `fp16_accumulation=1` | 1.437 / 1.586 / 1.514 | 61.7 / 67.6 / 62.7 | 57.2 / 56.5 / 53.8 | 46.4 | 46.5 |
+| Vulkan mixed | 6.143 / 5.963 / 5.965 | 256.9 / 247.5 / 247.4 | — / — / 62.8 | — | 55.7 |
+| Vulkan fp32 | 5.370 / 5.570 / 5.414 | 223.1 / 232.7 / 223.2 | — / — / 121.7 | — | 93.7 |
+
+Like CUDA FP16, Vulkan with `fp16_accumulation=1` accumulates in FP16. At matching accuracy it
+is 21–28% slower per page than CUDA native-fp16. The default Vulkan FP16 mode keeps FP32
+accumulation: it is about 9 dB more accurate and 50–55% slower.
+
+`run` vs `run_tiled`: GFISRv2's Fourier branch is global, so tiler padding changes the
+whole tile. Direct `run` and `run_tiled` therefore differ in the same way on CUDA native
+and Vulkan (for example, a max difference of 0.94 on a 79×65 crop with both backends).
+Tiled parity is covered by the page PSNR above.
+
+Open items:
+
+- **Mixed** is slower than FP32. The shared runtime turns on cooperative matrices only when
+  FP16 math is enabled, so mixed convolutions fall back to scalar GEMM. Allowing FP16-input,
+  FP32-accumulation cooperative matrices in mixed mode would affect every family; decide that
+  in the shared runtime.
+- With FP32 accumulation, the fused project convolution reaches about 12 TFLOPS. The
+  remaining FP16 gap is mostly the convolutions and the spectral kernel (17.5 ms against
+  ≈11 ms on CUDA).
