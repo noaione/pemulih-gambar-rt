@@ -420,3 +420,37 @@ the default-tuned cache checks.
 
 After Python edits, run `ruff format scripts src`, `ruff check scripts src`,
 and `pyrefly check` from the repository root.
+
+## Vulkan NHWC backend
+
+Updated 2026-12-13. GateRV2 (`crates/umzi-infer/src/kernels/gaterv2/vulkan.rs`,
+`crates/umzi-vulkan/shaders/gaterv2/*.comp`) now runs on the shared NHWC Vulkan
+runtime (`nhwc.rs`) in FP16, mixed (`FP16 storage, FP32 math`), and FP32 modes:
+
+- Cross-vendor core Vulkan 1.2 + `VK_KHR_cooperative_matrix` (`cooperative_matrix=0` fallback
+  to portable `conv_gemm`), zero vendor-specific extensions.
+- Fused input `3x3` + reflection pad + RMSNorm (`ops.comp`), output `3x3` + crop + RGB residual (`ops.comp`),
+  `ShuffleConcat`, shared-memory RMSNorm with fused residual/unshuffle/Mish (`norm.comp`),
+  4-row paired `local_gate` + `pool_project`, 16x16 halo-tiled `inception`, and FP32 linear attention
+  (`conv_coopmat` / `conv_gemm` `OUT_FP32` + `attn_prepare` / `attn_reduce` / `attn_gate`).
+- Batch-16, 128x128 tiles, overlap 0 on `samples/halftone` (RTX 3050 Laptop):
+
+| Backend | Total s | ms/tile | MPx/s | Pooled PSNR (dB) | Mean SSIMULACRA2 | Peak VRAM (MiB) | Peak above bg (MiB) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Torch CUDA FP32 (ref) | 8.693 | 43.80 | 1.062 | — | — | 2013.4 | 754.0 |
+| TorchInductor FP16 (FP32 attn) | 8.437 | 31.84 | 1.095 | 73.75 | 90.531 | 1611.6 | 352.2 |
+| CUDA Native FP16 | 1.708 | 4.04 | 5.407 | 73.85 | 90.436 | 1524.4 | 242.4 |
+| CUDA Native Mixed | 1.878 | 4.09 | 4.917 | 77.92 | 90.569 | 1534.4 | 248.0 |
+| ORT WebGPU FP16 (Dawn Vulkan) | 7.881 | 31.78 | 1.172 | 71.56 | 90.479 | 2461.9 | 1175.5 |
+| Vulkan FP16 (default, FP32 accum) | 2.307 | 5.48 | 4.003 | 77.92 | 90.605 | 1559.7 | 273.3 |
+| Vulkan FP16 (`fp16_accumulation=1`) | 2.165 | 5.80 | 4.266 | 76.16 | 90.583 | 1561.7 | 275.3 |
+| Vulkan FP16 (`cooperative_matrix=0`) | 3.594 | 9.46 | 2.569 | 76.13 | 90.682 | 1559.7 | 273.3 |
+| Vulkan Mixed (FP16 storage, FP32 math) | 4.135 | 10.45 | 2.233 | 78.15 | 90.680 | 1559.8 | 273.4 |
+| Vulkan FP32 | 4.894 | 11.65 | 1.887 | 139.87 | 92.681 | 1791.6 | 505.2 |
+
+Per-image highlights:
+- `vulkan-fp16` (default): `watanare-page-085.jpg` (`1.136 s`, `5.40 ms/tile`), `watanare-page-086.jpg` (`1.171 s`, `5.56 ms/tile`), `checkerboard` `39.10 dB`.
+- `vulkan-fp16` (`fp16_accumulation=1`): `watanare-page-085.jpg` (`1.070 s`, `5.57 ms/tile`), `watanare-page-086.jpg` (`1.094 s`, `6.03 ms/tile`), `checkerboard` `38.63 dB`.
+- `vulkan-fp32`: `watanare-page-085.jpg` (`2.402 s`, `11.79 ms/tile`), `watanare-page-086.jpg` (`2.493 s`, `11.51 ms/tile`), `checkerboard` `96.81 dB`.
+- `webgpu-fp16` returned `non-finite` on the checkerboard stress case; all five Vulkan configurations passed all 12 stress cases finitely.
+- Verified `run` vs `run_tiled` (`128x128`, overlap 0) exact `0.0` float diff on NVIDIA and finite execution on `Intel(R) UHD Graphics` (`FP16 (gemm)`, `max diff = 0.000759` vs NVIDIA on `64x64`).

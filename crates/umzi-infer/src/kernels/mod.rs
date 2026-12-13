@@ -41,6 +41,7 @@ fn open_vulkan(package: &ModelPackage, options: &SessionOptions) -> Result<Box<d
         ModelFamily::GateRV3 => Ok(Box::new(gaterv3::Gaterv3VulkanSession::open(
             package, options,
         )?)),
+        ModelFamily::GateRV2 => gaterv2::vulkan::open(package, options),
         ModelFamily::SMoSR => smosr::vulkan::open(package, options),
         _ => Ok(Box::new(vulkan::Session::open(package, options)?)),
     }

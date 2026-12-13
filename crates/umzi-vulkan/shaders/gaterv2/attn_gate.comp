@@ -1,0 +1,51 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+// GateRV2 linear attention part 3 fused with MishGate:
+// out = mish(g) * cat(identity, (vsum + Q M) / (tokens + Q ksum)).
+layout(local_size_x = 64) in;
+
+vec4 mish4(vec4 v) { return vec4(mish(v.x), mish(v.y), mish(v.z), mish(v.w)); }
+
+void main() {
+    int q = 64 * groupIndex() + int(gl_LocalInvocationIndex);
+    int keys = op.channels.x;
+    int values = op.outputChannels; // dim
+    int hidden = 3 * values / 2;
+    int vectors = hidden / 4;
+    int token = q / vectors;
+    int tokens = op.h * op.w;
+    if (token >= op.batch * tokens) return;
+
+    int ch = 4 * (q % vectors);
+    int expBase = op.offsets.x + token * 2 * hidden;
+    vec4 gate = load4(expBase + ch);
+    int identity = hidden - values; // dim / 2
+    vec4 val;
+    if (ch < identity) {
+        val = load4(expBase + hidden + ch);
+    } else {
+        int c0 = ch - identity;
+        int n = token / tokens;
+        int qBase = floatIndex(op.offsets.y) + token * (2 * keys + values);
+        int slotSize = keys + values + keys * values;
+        int stateBase = floatIndex(op.offsets.z) + n * slotSize;
+        int matBase = stateBase + keys + values + c0;
+
+        float contraction = 0.0;
+        vec4 prod = vec4(0.0);
+        for (int i = 0; i < keys; ++i) {
+            float qv = rgb[qBase + i];
+            contraction = fma(qv, rgb[stateBase + i], contraction);
+            int mIdx = matBase + i * values;
+            vec4 m = vec4(rgb[mIdx], rgb[mIdx + 1], rgb[mIdx + 2], rgb[mIdx + 3]);
+            prod = fma(vec4(qv), m, prod);
+        }
+        float inv = 1.0 / (float(tokens) + contraction);
+        int vIdx = stateBase + keys + c0;
+        vec4 vsum = vec4(rgb[vIdx], rgb[vIdx + 1], rgb[vIdx + 2], rgb[vIdx + 3]);
+        val = (vsum + prod) * inv;
+    }
+    store4(op.outputOffset + token * hidden + ch, mish4(gate) * val);
+}

@@ -1,0 +1,130 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+// GateRV2 RMSNorm and fused residual/unshuffle/Mish ops with shared-memory reduction.
+// Parameter packing:
+//   kind == 0: RmsNorm(offsets.x) -> outputOffset
+//   kind == 1: PoolResidual(offsets.x * rgb(offsets.y) + offsets.z) -> offsets.w, RmsNorm -> outputOffset
+//   kind == 2: MishScaledResidual(mish(offsets.x) * weights.z + offsets.y) -> offsets.w, RmsNorm ->
+//   outputOffset kind == 3: Mish(offsets.x) -> offsets.w, RmsNorm -> outputOffset kind == 4:
+//   MishScaledResidual only (mish(offsets.x) * weights.z + offsets.y) -> outputOffset kind == 5: Mish only
+//   (mish(offsets.x)) -> outputOffset kind == 6: PixelUnshuffle(2)(offsets.x) -> offsets.w, RmsNorm ->
+//   outputOffset
+layout(local_size_x = 64) in;
+
+const int MAX_QUARTETS = 8; // up to 2048 channels (GateRV2 <= 512)
+shared float partial[64];
+
+vec4 rounded4(vec4 v) {
+#ifdef HALF_STORAGE
+    return vec4(f16vec4(v));
+#else
+    return vec4(rounded(v.x), rounded(v.y), rounded(v.z), rounded(v.w));
+#endif
+}
+
+vec4 computeValue(int pixel, int c) {
+    int C = op.outputChannels;
+    int idx = pixel * C + c;
+    if (op.kind == 0) return load4(op.offsets.x + idx);
+    if (op.kind == 1) {
+        int n = pixel / (op.h * op.w);
+        int mBase = floatIndex(op.offsets.y) + n * C + c;
+        vec4 mul = vec4(rgb[mBase], rgb[mBase + 1], rgb[mBase + 2], rgb[mBase + 3]);
+        return rounded4(fma(load4(op.offsets.x + idx), mul, load4(op.offsets.z + idx)));
+    }
+    if (op.kind == 2 || op.kind == 4) {
+        vec4 a = load4(op.offsets.x + idx);
+        vec4 m = vec4(mish(a.x), mish(a.y), mish(a.z), mish(a.w));
+        vec4 g = param4(op.weights.z, c);
+        return rounded4(fma(m, g, load4(op.offsets.y + idx)));
+    }
+    if (op.kind == 3 || op.kind == 5) {
+        vec4 a = load4(op.offsets.x + idx);
+        return rounded4(vec4(mish(a.x), mish(a.y), mish(a.z), mish(a.w)));
+    }
+    // kind == 6: PixelUnshuffle(2)
+    int hw = op.h * op.w;
+    int n = pixel / hw;
+    int rem = pixel % hw;
+    int y = rem / op.w;
+    int x = rem % op.w;
+    int srcC = C / 4;
+    int stride = 2 * op.w * srcC;
+    int pos = op.offsets.x + ((n * 2 * op.h + 2 * y) * 2 * op.w + 2 * x) * srcC + (c / 4);
+    return vec4(float(data[pos]), float(data[pos + srcC]), float(data[pos + stride]),
+                float(data[pos + stride + srcC]));
+}
+
+void main() {
+    int lane = int(gl_LocalInvocationIndex);
+    int g = groupIndex();
+
+    if (op.kind == 4 || op.kind == 5) { // Elementwise without RMSNorm reduction
+        int perPixel = op.outputChannels / 4;
+        int q = g * 64 + lane;
+        int p = q / perPixel;
+        if (p >= op.batch * op.h * op.w) return;
+        int c = 4 * (q % perPixel);
+        vec4 val = computeValue(p, c);
+        store4(op.outputOffset + p * op.outputChannels + c, val);
+        return;
+    }
+
+    int quartetsPerPixel = op.outputChannels / 4;
+    int threads = 64;
+    while (threads > quartetsPerPixel || quartetsPerPixel % threads != 0) threads >>= 1;
+    int count = quartetsPerPixel / threads;
+    int slot = lane / threads;
+    int pixel = g * (64 / threads) + slot;
+    bool inside = pixel < op.batch * op.h * op.w;
+    bool writeX = op.kind != 0 && op.offsets.w >= 0;
+
+    vec4 values[MAX_QUARTETS];
+    float sum = 0.0;
+    if (inside) {
+        int base = pixel * op.outputChannels;
+        for (int i = 0; i < count; ++i) {
+            int c = 4 * (lane % threads + i * threads);
+            vec4 val = computeValue(pixel, c);
+            if (writeX) store4(op.offsets.w + base + c, val);
+            values[i] = val;
+            sum = fma(val.x, val.x, sum);
+            sum = fma(val.y, val.y, sum);
+            sum = fma(val.z, val.z, sum);
+            sum = fma(val.w, val.w, sum);
+        }
+    }
+    partial[lane] = sum;
+    barrier();
+    if (threads >= 32) {
+        int sub = lane % threads;
+        for (int step = threads >> 1; step >= 16; step >>= 1) {
+            if (sub < step) partial[lane] += partial[lane + step];
+            barrier();
+        }
+        if (!inside) return;
+        float total = 0.0;
+        for (int i = 0; i < 16; ++i) total += partial[slot * threads + i];
+        float inverse = 1.0 / (sqrt(total) * inversesqrt(float(op.outputChannels)) + 1e-6);
+        int base = pixel * op.outputChannels;
+        for (int i = 0; i < count; ++i) {
+            int c = 4 * (lane % threads + i * threads);
+            store4(op.outputOffset + base + c,
+                   fma(values[i] * inverse, param4(op.weights.x, c), param4(op.weights.y, c)));
+        }
+        return;
+    }
+    if (!inside) return;
+
+    float total = 0.0;
+    for (int i = 0; i < threads; ++i) total += partial[slot * threads + i];
+    float inverse = 1.0 / (sqrt(total) * inversesqrt(float(op.outputChannels)) + 1e-6);
+    int base = pixel * op.outputChannels;
+    for (int i = 0; i < count; ++i) {
+        int c = 4 * (lane % threads + i * threads);
+        store4(op.outputOffset + base + c,
+               fma(values[i] * inverse, param4(op.weights.x, c), param4(op.weights.y, c)));
+    }
+}

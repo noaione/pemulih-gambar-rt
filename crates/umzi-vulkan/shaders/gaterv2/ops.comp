@@ -1,0 +1,145 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+// GateRV2 input 3x3 (fused with reflection pad and optional RMSNorm), output 3x3
+// (fused with crop and RGB residual), and decoder ShuffleConcat.
+layout(local_size_x = 64) in;
+
+shared float kernelWeights[64 * 27];
+
+int reflectEdge(int value, int size, int padded) {
+    if (value < size) return value;
+    return padded - size < size ? 2 * size - 2 - value : size - 1;
+}
+
+void main() {
+    int lane = int(gl_LocalInvocationIndex);
+    int g = groupIndex();
+
+    if (op.kind == 0) { // InputConv: [N, 3, h0, w0] -> x [N, ph, pw, base] + optional norm
+        int cout = op.outputChannels;
+        for (int i = lane; i < cout * 27; i += 64) kernelWeights[i] = paramF32(op.weights.x, i);
+        barrier();
+
+        int p = g * 64 + lane;
+        int pixels = op.batch * op.h * op.w;
+        if (p >= pixels) return;
+        int pw = op.w;
+        int ph = op.h;
+        int h0 = op.inputH;
+        int w0 = op.inputW;
+        int x = p % pw;
+        int y = p / pw % ph;
+        int n = p / (ph * pw);
+        int plane = h0 * w0;
+
+        float taps[27];
+        for (int c = 0; c < 3; ++c) {
+            int chBase = (n * 3 + c) * plane;
+            for (int ky = 0; ky < 3; ++ky) {
+                int py = y + ky - 1;
+                int ry = (py >= 0 && py < ph) ? reflectEdge(py, h0, ph) * w0 : -1;
+                for (int kx = 0; kx < 3; ++kx) {
+                    int px = x + kx - 1;
+                    float v = 0.0;
+                    if (ry >= 0 && px >= 0 && px < pw)
+                        v = rgb[op.offsets.x + chBase + ry + reflectEdge(px, w0, pw)];
+                    taps[(c * 3 + ky) * 3 + kx] = v;
+                }
+            }
+        }
+
+        float values[64];
+        float sum = 0.0;
+        for (int c = 0; c < cout; ++c) {
+            float acc = 0.0;
+            int wBase = c * 27;
+            for (int t = 0; t < 27; ++t) acc = fma(kernelWeights[wBase + t], taps[t], acc);
+            float v = acc + paramF32(op.weights.y, c);
+            values[c] = v;
+            sum = fma(v, v, sum);
+        }
+        int dst = op.outputOffset + p * cout;
+        for (int c = 0; c < cout; c += 4)
+            store4(dst + c, vec4(values[c], values[c + 1], values[c + 2], values[c + 3]));
+        if (op.offsets.w >= 0) {
+            float inverse = 1.0 / (sqrt(sum) * inversesqrt(float(cout)) + 1e-6);
+            int normDst = op.offsets.w + p * cout;
+            for (int c = 0; c < cout; c += 4) {
+                vec4 val = vec4(values[c], values[c + 1], values[c + 2], values[c + 3]);
+                vec4 scale = param4(op.weights.z, c);
+                vec4 offset = param4(op.weights.w, c);
+                store4(normDst + c, fma(val * inverse, scale, offset));
+            }
+        }
+        return;
+    }
+
+    if (op.kind == 1) { // OutputConv: [N, ph, pw, cin] -> planar [N, 3, h0, w0] + input residual
+        int cin = op.channels.x;
+        for (int i = lane; i < 3 * cin * 9; i += 64) kernelWeights[i] = paramF32(op.weights.x, i);
+        barrier();
+
+        int p = g * 64 + lane;
+        int h0 = op.h;
+        int w0 = op.w;
+        int ph = op.inputH;
+        int pw = op.inputW;
+        int plane = h0 * w0;
+        if (p >= op.batch * plane) return;
+        int x = p % w0;
+        int y = p / w0 % h0;
+        int n = p / plane;
+
+        vec3 acc = vec3(0.0);
+        for (int ky = 0; ky < 3; ++ky) {
+            int py = y + ky - 1;
+            if (py < 0 || py >= ph) continue;
+            for (int kx = 0; kx < 3; ++kx) {
+                int px = x + kx - 1;
+                if (px < 0 || px >= pw) continue;
+                int src = op.offsets.x + ((n * ph + py) * pw + px) * cin;
+                int tap = ky * 3 + kx;
+                for (int c = 0; c < cin; c += 4) {
+                    vec4 v = load4(src + c);
+                    for (int o = 0; o < 3; ++o) {
+                        int wIdx = (o * cin + c) * 9 + tap;
+                        vec4 w = vec4(kernelWeights[wIdx], kernelWeights[wIdx + 9], kernelWeights[wIdx + 18],
+                                      kernelWeights[wIdx + 27]);
+                        acc[o] += dot(v, w);
+                    }
+                }
+            }
+        }
+        int resBase = op.offsets.y + (n * 3 * plane) + y * w0 + x;
+        int outBase = op.outputOffset + (n * 3 * plane) + y * w0 + x;
+        for (int o = 0; o < 3; ++o) {
+            float outVal = acc[o] + paramF32(op.weights.y, o) + rgb[resBase + o * plane];
+            rgb[outBase + o * plane] = outVal;
+        }
+        return;
+    }
+
+    if (op.kind == 2) { // ShuffleConcat: cat(PixelShuffle(2)(up), skip)
+        int q = g * 64 + lane;
+        int perPixel = op.outputChannels / 4;
+        int p = q / perPixel;
+        if (p >= op.batch * op.h * op.w) return;
+        int c = 4 * (q % perPixel);
+        int halfC = op.channels.y;
+        int src;
+        if (c < halfC) {
+            int hw = op.h * op.w;
+            int n = p / hw;
+            int rem = p % hw;
+            int y = rem / op.w;
+            int x = rem % op.w;
+            int s = (y & 1) * 2 + (x & 1);
+            src = op.offsets.x + (((n * (op.h / 2) + (y >> 1)) * (op.w / 2) + (x >> 1)) * 4 + s) * halfC + c;
+        } else {
+            src = op.offsets.y + p * halfC + (c - halfC);
+        }
+        store4(op.outputOffset + p * op.outputChannels + c, load4(src));
+    }
+}

@@ -29,6 +29,7 @@ pub(in crate::kernels) enum FilterLayout {
     HalfOhwi = 3,
     Depthwise = 4,
     NoBias = 8,
+    #[allow(dead_code)]
     ChannelPairs = 16,
 }
 
@@ -253,7 +254,6 @@ impl Session {
             ModelFamily::MoESR => crate::kernels::moesr::vulkan::model(package)?,
             ModelFamily::FiGSR => crate::kernels::figsr::vulkan::model(package)?,
             ModelFamily::GFISRv2 => crate::kernels::gfisrv2::vulkan::model(package)?,
-            ModelFamily::GateRV2 => crate::kernels::gaterv2::vulkan::model(package)?,
             _ => unreachable!(),
         };
         let mut context = Context::open_instance().map_err(vk_err)?;

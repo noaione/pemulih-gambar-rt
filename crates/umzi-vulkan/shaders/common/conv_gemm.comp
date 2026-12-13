@@ -143,6 +143,14 @@ void main() {
 #endif
             value *= vec4(sigmoid(value.x), sigmoid(value.y), sigmoid(value.z), sigmoid(value.w));
         }
+#ifdef OUT_FP32
+        int dst = floatIndex(op.outputOffset) + p * op.outputChannels + outputChannel;
+        rgb[dst] = value.x;
+        rgb[dst + 1] = value.y;
+        rgb[dst + 2] = value.z;
+        rgb[dst + 3] = value.w;
+#else
         activations[(op.outputOffset + p * op.outputChannels + outputChannel) / 4] = f16vec4(value);
+#endif
     }
 }

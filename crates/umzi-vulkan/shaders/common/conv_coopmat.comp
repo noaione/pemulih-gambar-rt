@@ -35,6 +35,9 @@ const int RESULT_STRIDE = BN / 4 + 2;
 
 shared f16vec4 imageTile[BM * RESULT_STRIDE];
 shared f16vec4 weightTile[BN * STRIDE];
+#ifdef OUT_FP32
+shared vec4 resultTile[BM * (BN / 4 + 1)];
+#endif
 
 void main() {
     int pixels = op.batch * op.h * op.w;
@@ -68,7 +71,7 @@ void main() {
     int subgroup = int(gl_SubgroupID);
     int rowOffset = (subgroup / SUBGROUP_COLS) * (M * TM);
     int columnOffset = (subgroup % SUBGROUP_COLS) * (M * COLS);
-#ifdef FULL_HALF_ACCUMULATION
+#if defined(FULL_HALF_ACCUMULATION) || defined(OUT_FP32)
     coopmat<ACCUMULATOR, gl_ScopeSubgroup, M, M, gl_MatrixUseAccumulator> sum[TM][COLS];
     [[unroll]] for (int i = 0; i < TM; ++i) [[unroll]]
         for (int j = 0; j < COLS; ++j)
@@ -131,6 +134,37 @@ void main() {
         }
     }
 
+#ifdef OUT_FP32
+    [[unroll]] for (int i = 0; i < TM; ++i) [[unroll]]
+        for (int j = 0; j < COLS; ++j)
+            coopMatStore(sum[i][j], resultTile,
+                         uint((rowOffset + M * i) * (BN / 4 + 1) + (columnOffset + M * j) / 4),
+                         uint(BN / 4 + 1), gl_CooperativeMatrixLayoutRowMajor);
+    barrier();
+
+    for (int i = lane; i < BM * BN / 4; i += 128) {
+        int row = i / (BN / 4);
+        int column = i % (BN / 4);
+        int p = pixelBase + row;
+        int outputChannel = channelBase + 4 * column;
+        if (p >= pixels || outputChannel >= op.outputChannels) continue;
+        vec4 v = resultTile[row * (BN / 4 + 1) + column];
+        if (op.weights.y >= 0) {
+#ifdef FLOAT_BIAS
+            int b = (op.weights.y >> 2) + outputChannel;
+            v += vec4(uintBitsToFloat(packed[b]), uintBitsToFloat(packed[b + 1]),
+                      uintBitsToFloat(packed[b + 2]), uintBitsToFloat(packed[b + 3]));
+#else
+            v += vec4(filters[op.weights.y / 8 + outputChannel / 4]);
+#endif
+        }
+        int dst = floatIndex(op.outputOffset) + p * op.outputChannels + outputChannel;
+        rgb[dst] = v.x;
+        rgb[dst + 1] = v.y;
+        rgb[dst + 2] = v.z;
+        rgb[dst + 3] = v.w;
+    }
+#else
     [[unroll]] for (int i = 0; i < TM; ++i) [[unroll]]
         for (int j = 0; j < COLS; ++j) {
             coopmat<float16_t, gl_ScopeSubgroup, M, M, gl_MatrixUseAccumulator> rounded =
@@ -159,4 +193,5 @@ void main() {
         }
         activations[(op.outputOffset + p * op.outputChannels + outputChannel) / 4] = f16vec4(v);
     }
+#endif
 }

@@ -1,0 +1,49 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+// GateRV2 spatial average pool reduction + 1x1 sca projection * gamma0 in FP32.
+// Grid: batch * ceil_div(C, 4) workgroups of 128 threads (32 lanes per output channel).
+layout(local_size_x = 128) in;
+
+shared float mean[256];
+shared float red[4][32];
+
+void main() {
+    int channels = op.outputChannels;
+    int blocksPerImage = (channels + 3) / 4;
+    int group = groupIndex();
+    int n = group / blocksPerImage;
+    if (n >= op.batch) return;
+    int oBase = (group % blocksPerImage) * 4;
+    int lane = int(gl_LocalInvocationIndex);
+    int tiles = op.scratch;
+    int pixels = op.inputH * op.inputW;
+    int partBase = floatIndex(op.offsets.x) + n * tiles * channels;
+
+    for (int c = lane; c < channels; c += 128) {
+        float s = 0.0;
+        for (int t = 0; t < tiles; ++t) s += rgb[partBase + t * channels + c];
+        mean[c] = s / float(pixels);
+    }
+    barrier();
+
+    int q = lane / 32;
+    int sub = lane % 32;
+    int o = oBase + q;
+    float acc = 0.0;
+    if (o < channels) {
+        int wRow = o * channels;
+        for (int i = sub; i < channels; i += 32) acc = fma(paramF32(op.weights.x, wRow + i), mean[i], acc);
+    }
+    red[q][sub] = acc;
+    barrier();
+
+    if (sub == 0 && o < channels) {
+        float sum = 0.0;
+        for (int i = 0; i < 32; ++i) sum += red[q][i];
+        float b = paramF32(op.weights.y, o);
+        float g0 = paramF32(op.weights.z, o);
+        rgb[floatIndex(op.outputOffset) + n * channels + o] = (sum + b) * g0;
+    }
+}

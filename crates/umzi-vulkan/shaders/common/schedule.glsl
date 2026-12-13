@@ -22,6 +22,14 @@ op;
 
 float rounded(float value) { return op.mixed == 0 ? value : roundBinary16(value); }
 
+int floatIndex(int offset) {
+#ifdef HALF_STORAGE
+    return offset >> 1;
+#else
+    return offset;
+#endif
+}
+
 void storeActivation(int index, float value) {
 #ifdef HALF_STORAGE
     data[index] = float16_t(value);

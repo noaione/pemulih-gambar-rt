@@ -896,14 +896,16 @@ def main() -> None:
         native
         and not vulkan
         and (
-            args.family not in ("smosr", "figsr", "gfisrv2", "mosr", "mosr-l", "mosr-t")
-            or batch != 1
+            args.family not in ("gaterv2", "moesr", "smosr", "figsr", "gfisrv2", "mosr", "mosr-l", "mosr-t")
             or not args.native_model
         )
     ):
-        parser.error("Native baselines require SMoSR, FiGSR, GFISRv2, or MoSR, batch 1, and --native-model")
-    if args.family not in ("smosr", "gfisrv2", "mosr", "mosr-l", "mosr-t") and args.native_cache_dir:
-        parser.error("--native-cache-dir requires SMoSR, GFISRv2, or MoSR")
+        parser.error("Native baselines require a supported family and --native-model")
+    if (
+        args.family not in ("gaterv2", "moesr", "smosr", "gfisrv2", "mosr", "mosr-l", "mosr-t")
+        and args.native_cache_dir
+    ):
+        parser.error("--native-cache-dir requires GateRV2, MoESR, SMoSR, GFISRv2, or MoSR")
     if args.family != "smosr" and (args.mixed_fp16_accumulation or args.fuse_silu):
         parser.error("The FP16 accumulation and SiLU fusion options require SMoSR")
     if args.tag is not None:

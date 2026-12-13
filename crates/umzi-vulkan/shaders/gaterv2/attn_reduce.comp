@@ -1,0 +1,27 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+// GateRV2 linear attention part 2 (FP32): reduces multi-chunk attention states when tokens > 64.
+// Grid: batch workgroups of 256 threads.
+layout(local_size_x = 256) in;
+
+void main() {
+    int n = groupIndex();
+    if (n >= op.batch) return;
+    int lane = int(gl_LocalInvocationIndex);
+    int keys = op.channels.x;
+    int values = op.outputChannels;
+    int chunks = (op.h * op.w + 63) / 64;
+    int slotSize = keys + values + keys * values;
+    int srcBase = floatIndex(op.offsets.x) + n * chunks * slotSize;
+    int dstBase = floatIndex(op.outputOffset) + n * slotSize;
+    float eps = intBitsToFloat(op.scratch);
+
+    for (int i = lane; i < slotSize; i += 256) {
+        float s = 0.0;
+        for (int c = 0; c < chunks; ++c) s += rgb[srcBase + c * slotSize + i];
+        if (i < keys) s += eps;
+        rgb[dstBase + i] = s;
+    }
+}

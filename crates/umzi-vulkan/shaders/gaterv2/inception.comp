@@ -1,0 +1,146 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+// GateRV2 MishInception gate with 16x16 shared-memory halo tiles for 3x3 / 11x1 / 1x11 branches.
+// Packed branch weights: [square_w (9 * band), row_w (11 * band), column_w (11 * band)] in FP32.
+// Packed branch biases:  [square_b (band),     row_b (band),      column_b (band)]      in FP32.
+layout(local_size_x = 256) in;
+
+const int TILE = 16;
+const int HALO = 5;
+#ifdef HALF_STORAGE
+shared f16vec4 staged[(TILE + 2 * HALO) * TILE];
+#else
+shared vec4 staged[(TILE + 2 * HALO) * TILE];
+#endif
+shared vec4 branchW[11];
+
+vec4 mish4(vec4 v) { return vec4(mish(v.x), mish(v.y), mish(v.z), mish(v.w)); }
+
+void main() {
+    int pixels = op.batch * op.h * op.w;
+    int lane = int(gl_LocalInvocationIndex);
+    int hidden = op.outputChannels; // 3 * C / 2
+    int band = hidden / 12;         // C / 8
+    int g = groupIndex();
+
+    if (band % 4 != 0) {
+        // Fallback for small base=16 models where band=2 is not a multiple of 4.
+        int i = g * 256 + lane;
+        if (i >= pixels * hidden) return;
+        int p = i / hidden;
+        int c = i % hidden;
+        int x = p % op.w;
+        int y = p / op.w % op.h;
+        int stride = op.channels.x;
+        int identity = hidden - 3 * band;
+        int srcBase = op.offsets.x + p * stride;
+        float gate = float(data[srcBase + c]);
+        float val;
+        if (c < identity) {
+            val = float(data[srcBase + hidden + c]);
+        } else {
+            int z = c - identity;
+            int part = z / band;
+            int b = z % band;
+            int kw = part == 1 ? 11 : part == 0 ? 3 : 1;
+            int kh = part == 2 ? 11 : part == 0 ? 3 : 1;
+            int tapOff = part == 0 ? 0 : part == 1 ? 9 : 20;
+            int hx = kw / 2;
+            int hy = kh / 2;
+            val = paramF32(op.weights.y, part * band + b);
+            for (int dy = -hy; dy <= hy; ++dy) {
+                if (y + dy < 0 || y + dy >= op.h) continue;
+                for (int dx = -hx; dx <= hx; ++dx) {
+                    if (x + dx < 0 || x + dx >= op.w) continue;
+                    int tap = (dy + hy) * kw + dx + hx;
+                    float s = float(data[op.offsets.x + (p + dy * op.w + dx) * stride + hidden + c]);
+                    val = fma(s, paramF32(op.weights.x, (tapOff + tap) * band + b), val);
+                }
+            }
+        }
+        storeActivation(op.outputOffset + p * hidden + c, mish(gate) * val);
+        return;
+    }
+
+    int identity = (hidden - 3 * band) / 4; // in quartets
+    int identityGroups = (pixels * identity + 255) / 256;
+    if (g < identityGroups) {
+        int i = g * 256 + lane;
+        if (i >= pixels * identity) return;
+        int p = i / identity;
+        int c = 4 * (i % identity);
+        int base = op.offsets.x + p * op.channels.x + c;
+        store4(op.outputOffset + p * hidden + c, mish4(load4(base)) * load4(base + hidden));
+        return;
+    }
+
+    g -= identityGroups;
+    int bandQuartets = band / 4;
+    int tilesX = (op.w + TILE - 1) / TILE;
+    int tilesY = (op.h + TILE - 1) / TILE;
+    int tiles = op.batch * tilesY * tilesX;
+    int part = g / (bandQuartets * tiles);
+    int quartet = g / tiles % bandQuartets;
+    int tile = g % tiles;
+    int n = tile / (tilesY * tilesX);
+    int x0 = tile % tilesX * TILE;
+    int y0 = tile / tilesX % tilesY * TILE;
+
+    int kw = part == 1 ? 11 : part == 0 ? 3 : 1;
+    int kh = part == 2 ? 11 : part == 0 ? 3 : 1;
+    int tapOff = part == 0 ? 0 : part == 1 ? 9 : 20;
+    int hx = kw / 2;
+    int hy = kh / 2;
+    int spanX = TILE + 2 * hx;
+    int c = hidden - 3 * band + part * band + 4 * quartet;
+    int source = op.offsets.x + hidden + c;
+    int image = n * op.h * op.w;
+
+    int b = c % band;
+    int taps = kw * kh;
+    int tapBase = tapOff * band + b;
+    if (lane < taps) branchW[lane] = param4(op.weights.x, tapBase + lane * band);
+    for (int i = lane; i < spanX * (TILE + 2 * hy); i += 256) {
+        int x = x0 - hx + i % spanX;
+        int y = y0 - hy + i / spanX;
+        bool inside = x >= 0 && x < op.w && y >= 0 && y < op.h;
+#ifdef HALF_STORAGE
+        staged[i] = inside ? quartets[(source + (image + y * op.w + x) * op.channels.x) / 4] : f16vec4(0);
+#else
+        staged[i] = inside ? load4(source + (image + y * op.w + x) * op.channels.x) : vec4(0.0);
+#endif
+    }
+    barrier();
+
+    int tx = lane % TILE;
+    int ty = lane / TILE;
+    int x = x0 + tx;
+    int y = y0 + ty;
+    if (x >= op.w || y >= op.h) return;
+    int p = image + y * op.w + x;
+    vec4 value = param4(op.weights.y, part * band + b);
+    if (part == 0) {
+        for (int dy = -1; dy <= 1; ++dy) {
+            if (y + dy < 0 || y + dy >= op.h) continue;
+            for (int dx = -1; dx <= 1; ++dx) {
+                if (x + dx < 0 || x + dx >= op.w) continue;
+                int tap = (dy + 1) * 3 + dx + 1;
+                value = fma(vec4(staged[(ty + dy + 1) * 18 + tx + dx + 1]), branchW[tap], value);
+            }
+        }
+    } else if (part == 1) {
+        for (int dx = -5; dx <= 5; ++dx) {
+            if (x + dx < 0 || x + dx >= op.w) continue;
+            value = fma(vec4(staged[ty * 26 + tx + dx + 5]), branchW[dx + 5], value);
+        }
+    } else {
+        for (int dy = -5; dy <= 5; ++dy) {
+            if (y + dy < 0 || y + dy >= op.h) continue;
+            value = fma(vec4(staged[(ty + dy + 5) * 16 + tx]), branchW[dy + 5], value);
+        }
+    }
+    vec4 gate = load4(op.offsets.x + p * op.channels.x + c);
+    store4(op.outputOffset + p * hidden + c, mish4(gate) * value);
+}

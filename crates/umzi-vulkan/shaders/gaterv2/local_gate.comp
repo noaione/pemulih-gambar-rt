@@ -1,0 +1,108 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+#include "common.glsl"
+
+// GateRV2 paired 3x3 local gate + MultiplyHalves + workgroup spatial sum to FP32 partial buffer.
+// C is outputChannels (pairs = C / 2 <= 128), columns = 128 / pairs, rows = 4.
+layout(local_size_x = 128) in;
+
+const int GATE_ROWS = 4;
+shared vec2 sums[128];
+
+#ifdef HALF_STORAGE
+layout(set = 0, binding = 0, std430) buffer ActivationPairs { f16vec2 actPairs[]; };
+#endif
+
+void main() {
+    int channels = op.outputChannels;
+    int pairs = channels / 2;
+    int columns = 128 / pairs;
+    int tilesX = (op.w + columns - 1) / columns;
+    int tilesY = (op.h + GATE_ROWS - 1) / GATE_ROWS;
+    int tilesPerImage = tilesX * tilesY;
+
+    int group = groupIndex();
+    int n = group / tilesPerImage;
+    if (n >= op.batch) return;
+    int tile = group % tilesPerImage;
+    int tileY = tile / tilesX;
+    int tileX = tile % tilesX;
+
+    int lane = int(gl_LocalInvocationIndex);
+    int p = lane % pairs;
+    int column = lane / pairs;
+    int x = tileX * columns + column;
+    int y0 = tileY * GATE_ROWS;
+    int stride = 2 * channels;
+
+    vec4 w0[9], w1[9];
+    [[unroll]] for (int t = 0; t < 9; ++t) {
+        w0[t] = param4(op.weights.x, t * 2 * channels + 4 * p);
+        w1[t] = param4(op.weights.x, (9 + t) * 2 * channels + 4 * p);
+    }
+
+    vec2 a1[GATE_ROWS], a2[GATE_ROWS];
+    [[unroll]] for (int r = 0; r < GATE_ROWS; ++r) {
+        a1[r] = vec2(0.0);
+        a2[r] = vec2(0.0);
+    }
+
+    int imgBase = op.offsets.x + n * op.h * op.w * stride + 2 * p;
+    if (x < op.w) {
+        for (int i = 0; i < GATE_ROWS + 2; ++i) {
+            int yy = y0 + i - 1;
+            if (yy < 0 || yy >= op.h) continue;
+            for (int kx = 0; kx < 3; ++kx) {
+                int xx = x + kx - 1;
+                if (xx < 0 || xx >= op.w) continue;
+                int at = imgBase + (yy * op.w + xx) * stride;
+#ifdef HALF_STORAGE
+                vec2 a = vec2(actPairs[at >> 1]);
+                vec2 b = vec2(actPairs[(at + channels) >> 1]);
+#else
+                vec2 a = vec2(data[at], data[at + 1]);
+                vec2 b = vec2(data[at + channels], data[at + channels + 1]);
+#endif
+                [[unroll]] for (int ky = 0; ky < 3; ++ky) {
+                    int r = i - ky;
+                    if (r < 0 || r >= GATE_ROWS) continue;
+                    int tap = ky * 3 + kx;
+                    a1[r] = fma(w1[tap].xy, vec2(a.y), fma(w0[tap].xy, vec2(a.x), a1[r]));
+                    a2[r] = fma(w1[tap].zw, vec2(b.y), fma(w0[tap].zw, vec2(b.x), a2[r]));
+                }
+            }
+        }
+    }
+
+    vec2 b1 = vec2(paramF32(op.weights.y, 2 * p), paramF32(op.weights.y, 2 * p + 1));
+    vec2 b2 = vec2(paramF32(op.weights.y, channels + 2 * p), paramF32(op.weights.y, channels + 2 * p + 1));
+    vec2 total = vec2(0.0);
+    int outImg = op.outputOffset + n * op.h * op.w * channels + 2 * p;
+    [[unroll]] for (int r = 0; r < GATE_ROWS; ++r) {
+        int y = y0 + r;
+        if (x < op.w && y < op.h) {
+            vec2 g = (a1[r] + b1) * (a2[r] + b2);
+#ifdef HALF_STORAGE
+            f16vec2 h = f16vec2(g);
+            actPairs[(outImg + (y * op.w + x) * channels) >> 1] = h;
+            vec2 rounded = vec2(h);
+#else
+            vec2 rounded = vec2(rounded(g.x), rounded(g.y));
+            data[outImg + (y * op.w + x) * channels] = rounded.x;
+            data[outImg + (y * op.w + x) * channels + 1] = rounded.y;
+#endif
+            total += rounded;
+        }
+    }
+
+    sums[lane] = total;
+    barrier();
+    if (lane < pairs) {
+        vec2 s = vec2(0.0);
+        for (int c = 0; c < columns; ++c) s += sums[c * pairs + lane];
+        int dst = floatIndex(op.offsets.w) + (n * tilesPerImage + tile) * channels + 2 * lane;
+        rgb[dst] = s.x;
+        rgb[dst + 1] = s.y;
+    }
+}

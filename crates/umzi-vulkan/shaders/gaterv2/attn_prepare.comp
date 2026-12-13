@@ -1,0 +1,118 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+#include "common.glsl"
+
+// GateRV2 linear attention part 1 (FP32): normalizes Q and K over 64-token chunks
+// and accumulates key_sum, value_sum, and K^T V into contiguous attn_state [K + V + K*V].
+// Grid: chunks * batch * ceil_div(V, 32) workgroups of 256 threads.
+layout(local_size_x = 256) in;
+
+shared float normalized[64][65];
+shared float valueTile[64][33];
+shared float red[256];
+
+void main() {
+    int keys = op.channels.x;
+    int values = op.outputChannels;
+    int tokens = op.h * op.w;
+    int chunks = (tokens + 63) / 64;
+    int slices = (values + 31) / 32;
+
+    int g = groupIndex();
+    int slice = g % slices;
+    int rest = g / slices;
+    int chunk = rest % chunks;
+    int n = rest / chunks;
+    if (n >= op.batch) return;
+
+    int lane = int(gl_LocalInvocationIndex);
+    int t0 = chunk * 64;
+    int count = min(64, tokens - t0);
+    int stride = 2 * keys + values;
+    int base = floatIndex(op.offsets.x) + (n * tokens + t0) * stride;
+
+    // 8 groups of 32 threads normalize K (and Q in slice 0) using shared-memory reductions.
+    int grp = lane / 32;
+    int sub = lane % 32;
+    for (int t = grp; t < 64; t += 8) {
+        bool inRange = t < count;
+        int row = base + t * stride;
+        float ka = (inRange && sub < keys) ? rgb[row + keys + sub] : 0.0;
+        float kb = (inRange && sub + 32 < keys) ? rgb[row + keys + sub + 32] : 0.0;
+        red[lane] = fma(kb, kb, ka * ka);
+        barrier();
+        for (int step = 16; step >= 1; step >>= 1) {
+            if (sub < step) red[lane] += red[lane + step];
+            barrier();
+        }
+        if (inRange) {
+            float kInv = inversesqrt(red[grp * 32]);
+            normalized[t][sub] = ka * kInv;
+            normalized[t][sub + 32] = kb * kInv;
+        } else {
+            normalized[t][sub] = 0.0;
+            normalized[t][sub + 32] = 0.0;
+        }
+        barrier();
+
+        if (slice == 0) {
+            float qa = (inRange && sub < keys) ? rgb[row + sub] : 0.0;
+            float qb = (inRange && sub + 32 < keys) ? rgb[row + sub + 32] : 0.0;
+            red[lane] = fma(qb, qb, qa * qa);
+            barrier();
+            for (int step = 16; step >= 1; step >>= 1) {
+                if (sub < step) red[lane] += red[lane + step];
+                barrier();
+            }
+            if (inRange) {
+                float qInv = inversesqrt(red[grp * 32]);
+                if (sub < keys) rgb[row + sub] = qa * qInv;
+                if (sub + 32 < keys) rgb[row + sub + 32] = qb * qInv;
+            }
+            barrier();
+        }
+    }
+
+    int c0 = slice * 32;
+    for (int i = lane; i < 64 * 32; i += 256) {
+        int t = i / 32;
+        int c = i % 32;
+        valueTile[t][c] = (t < count && c0 + c < values) ? rgb[base + t * stride + 2 * keys + c0 + c] : 0.0;
+    }
+    barrier();
+
+    int slotSize = keys + values + keys * values;
+    int finalSums = chunks == 1 ? 1 : 0;
+    int slot = finalSums != 0 ? n : n * chunks + chunk;
+    int stateBase = floatIndex(op.outputOffset) + slot * slotSize;
+
+    if (slice == 0 && lane < keys) {
+        float s = 0.0;
+        for (int t = 0; t < count; ++t) s += normalized[t][lane];
+        rgb[stateBase + lane] = finalSums != 0 ? s + intBitsToFloat(op.scratch) : s;
+    }
+
+    int c = lane % 32;
+    int eighth = lane / 32;
+    if (c0 + c >= values) return;
+    if (eighth == 0) {
+        float total = 0.0;
+        for (int t = 0; t < count; ++t) total += valueTile[t][c];
+        rgb[stateBase + keys + c0 + c] = total;
+    }
+
+    float acc[8];
+    [[unroll]] for (int m = 0; m < 8; ++m)
+        acc[m] = 0.0;
+    for (int t = 0; t < count; ++t) {
+        float v = valueTile[t][c];
+        [[unroll]] for (int m = 0; m < 8; ++m)
+            acc[m] = fma(normalized[t][eighth * 8 + m], v, acc[m]);
+    }
+    int matBase = stateBase + keys + values;
+    [[unroll]] for (int m = 0; m < 8; ++m) {
+        int key = eighth * 8 + m;
+        if (key < keys) rgb[matBase + key * values + c0 + c] = acc[m];
+    }
+}

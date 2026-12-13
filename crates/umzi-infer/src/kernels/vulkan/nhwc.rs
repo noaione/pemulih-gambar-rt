@@ -64,6 +64,7 @@ pub(in crate::kernels) enum WorkSize {
     Pixels,
     Elements,
     PlanarRgbElements,
+    Groups(i32),
 }
 
 #[derive(Clone, Copy)]
@@ -72,12 +73,13 @@ pub(in crate::kernels) struct Tensor {
     pub c: i32,
     pub h: i32,
     pub w: i32,
+    pub fp32: bool,
 }
 
 #[derive(Clone)]
 enum StepKind {
-    Conv { silu: bool },
-    Custom { work: WorkSize },
+    Conv { silu: bool, fp32_out: bool },
+    Custom { pipe: Option<usize>, work: WorkSize },
 }
 
 #[derive(Clone)]
@@ -85,6 +87,7 @@ struct Step {
     kind: StepKind,
     inputs: Vec<Tensor>,
     out: Tensor,
+    extra_out: Option<Tensor>,
     push: Push,
     stage: usize,
 }
@@ -98,6 +101,10 @@ pub(in crate::kernels) struct Graph {
 }
 
 impl Graph {
+    pub fn batch(&self) -> i32 {
+        self.n
+    }
+
     pub fn new(n: i32, silu_kind: Option<i32>, silu_stage: usize) -> Self {
         Self {
             n,
@@ -117,6 +124,35 @@ impl Graph {
         bias: Option<usize>,
         stage: usize,
     ) -> Tensor {
+        self.conv_impl(x, 0, cout, k, weight, bias, false, stage)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn conv_slice_f32_out(
+        &mut self,
+        x: Tensor,
+        channel_offset: i32,
+        cout: i32,
+        k: i32,
+        weight: usize,
+        bias: Option<usize>,
+        stage: usize,
+    ) -> Tensor {
+        self.conv_impl(x, channel_offset, cout, k, weight, bias, true, stage)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn conv_impl(
+        &mut self,
+        x: Tensor,
+        channel_offset: i32,
+        cout: i32,
+        k: i32,
+        weight: usize,
+        bias: Option<usize>,
+        fp32_out: bool,
+        stage: usize,
+    ) -> Tensor {
         let mut push = Push {
             channels: [x.c, 0, 0, 0],
             weights: [
@@ -132,6 +168,7 @@ impl Graph {
             input_h: x.h,
             input_w: x.w,
             kernel_size: k,
+            channel_offset,
             ..Default::default()
         };
         let out = Tensor {
@@ -139,13 +176,18 @@ impl Graph {
             c: cout,
             h: x.h,
             w: x.w,
+            fp32: fp32_out,
         };
         self.next_id += 1;
         push.output_channels = cout;
         self.steps.push(Step {
-            kind: StepKind::Conv { silu: false },
+            kind: StepKind::Conv {
+                silu: false,
+                fp32_out,
+            },
             inputs: vec![x],
             out,
+            extra_out: None,
             push,
             stage,
         });
@@ -160,6 +202,23 @@ impl Graph {
         c: i32,
         h: i32,
         w: i32,
+        work: WorkSize,
+        stage: usize,
+        configure: impl FnOnce(&mut Push),
+    ) -> Tensor {
+        self.dispatch(None, kind, inputs, c, h, w, false, work, stage, configure)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn dispatch(
+        &mut self,
+        pipe: Option<usize>,
+        kind: i32,
+        inputs: &[Tensor],
+        c: i32,
+        h: i32,
+        w: i32,
+        fp32_out: bool,
         work: WorkSize,
         stage: usize,
         configure: impl FnOnce(&mut Push),
@@ -184,16 +243,71 @@ impl Graph {
             c,
             h,
             w,
+            fp32: fp32_out,
         };
         self.next_id += 1;
         self.steps.push(Step {
-            kind: StepKind::Custom { work },
+            kind: StepKind::Custom { pipe, work },
             inputs: inputs.to_vec(),
             out,
+            extra_out: None,
             push,
             stage,
         });
         out
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn dispatch_pair(
+        &mut self,
+        pipe: Option<usize>,
+        kind: i32,
+        inputs: &[Tensor],
+        primary: (i32, i32, i32, bool),
+        extra: (i32, i32, i32, bool),
+        work: WorkSize,
+        stage: usize,
+        configure: impl FnOnce(&mut Push),
+    ) -> (Tensor, Tensor) {
+        let x = inputs[0];
+        let mut push = Push {
+            output_channels: primary.0,
+            h: primary.1,
+            w: primary.2,
+            batch: self.n,
+            kind,
+            input_h: x.h,
+            input_w: x.w,
+            ..Default::default()
+        };
+        for (slot, input) in inputs.iter().take(4).enumerate() {
+            push.channels[slot] = input.c;
+        }
+        configure(&mut push);
+        let out = Tensor {
+            id: self.next_id,
+            c: primary.0,
+            h: primary.1,
+            w: primary.2,
+            fp32: primary.3,
+        };
+        let extra_out = Tensor {
+            id: self.next_id + 1,
+            c: extra.0,
+            h: extra.1,
+            w: extra.2,
+            fp32: extra.3,
+        };
+        self.next_id += 2;
+        self.steps.push(Step {
+            kind: StepKind::Custom { pipe, work },
+            inputs: inputs.to_vec(),
+            out,
+            extra_out: Some(extra_out),
+            push,
+            stage,
+        });
+        (out, extra_out)
     }
 
     pub fn silu(&mut self, x: Tensor) -> Tensor {
@@ -228,16 +342,21 @@ impl Graph {
             let mut fused = Vec::with_capacity(self.steps.len());
             let mut i = 0;
             while i < self.steps.len() {
-                if let StepKind::Conv { .. } = self.steps[i].kind
+                if let StepKind::Conv {
+                    fp32_out: false, ..
+                } = self.steps[i].kind
                     && let Some(next) = self.steps.get(i + 1)
-                    && matches!(next.kind, StepKind::Custom { .. })
+                    && matches!(next.kind, StepKind::Custom { pipe: None, .. })
                     && next.push.kind == silu_kind
                     && next.inputs.len() == 1
                     && next.inputs[0].id == self.steps[i].out.id
                     && uses[self.steps[i].out.id] == 1
                 {
                     let mut conv_step = self.steps[i].clone();
-                    conv_step.kind = StepKind::Conv { silu: true };
+                    conv_step.kind = StepKind::Conv {
+                        silu: true,
+                        fp32_out: false,
+                    };
                     conv_step.out = next.out;
                     fused.push(conv_step);
                     i += 2;
@@ -251,6 +370,10 @@ impl Graph {
 
         let mut last = vec![0usize; self.next_id];
         for (i, step) in self.steps.iter().enumerate() {
+            last[step.out.id] = last[step.out.id].max(i + 1);
+            if let Some(extra) = step.extra_out {
+                last[extra.id] = last[extra.id].max(i + 1);
+            }
             for inp in &step.inputs {
                 last[inp.id] = i + 1;
             }
@@ -274,31 +397,50 @@ impl Graph {
         let mut live: Vec<(usize, usize, usize)> = Vec::new();
         let mut arena_elems = 0usize;
 
+        let n = self.n as usize;
         for (i, step) in self.steps.iter().enumerate() {
             live.retain(|&(id, _, _)| last[id] > i);
-            if step.out.id == output.id {
-                continue;
-            }
-            let elems = (self.n as usize)
-                .checked_mul(step.out.c as usize)
-                .and_then(|v| v.checked_mul(step.out.h as usize))
-                .and_then(|v| v.checked_mul(step.out.w as usize))
-                .ok_or_else(|| InferError::OutOfMemory("Vulkan tensor element overflow".into()))?;
-            let aligned_elems = align_up(elems, 4);
-            let mut start = 0usize;
-            for &(_, a, b) in &live {
-                if a - start >= aligned_elems {
-                    break;
+            for tensor in [Some(step.out), step.extra_out].into_iter().flatten() {
+                if tensor.id == output.id {
+                    continue;
                 }
-                start = b;
+                let elems = n
+                    .checked_mul(tensor.c as usize)
+                    .and_then(|v| v.checked_mul(tensor.h as usize))
+                    .and_then(|v| v.checked_mul(tensor.w as usize))
+                    .ok_or_else(|| {
+                        InferError::OutOfMemory("Vulkan tensor element overflow".into())
+                    })?;
+                let slots = if tensor.fp32 && element_bytes == 2 {
+                    elems.checked_mul(2).ok_or_else(|| {
+                        InferError::OutOfMemory("Vulkan tensor element overflow".into())
+                    })?
+                } else {
+                    elems
+                };
+                let align = if tensor.fp32 && element_bytes == 2 {
+                    8
+                } else {
+                    4
+                };
+                let aligned_elems = align_up(slots, align);
+                let mut start = 0usize;
+                for &(_, a, b) in &live {
+                    let aligned_start = align_up(start, align);
+                    if a >= aligned_start && a - aligned_start >= aligned_elems {
+                        break;
+                    }
+                    start = b;
+                }
+                start = align_up(start, align);
+                let end = start.checked_add(aligned_elems).ok_or_else(|| {
+                    InferError::OutOfMemory("Vulkan arena element overflow".into())
+                })?;
+                arena_elems = arena_elems.max(end);
+                live.push((tensor.id, start, end));
+                live.sort_by_key(|x| x.1);
+                elem_offsets[tensor.id] = start;
             }
-            let end = start
-                .checked_add(aligned_elems)
-                .ok_or_else(|| InferError::OutOfMemory("Vulkan arena element overflow".into()))?;
-            arena_elems = arena_elems.max(end);
-            live.push((step.out.id, start, end));
-            live.sort_by_key(|x| x.1);
-            elem_offsets[step.out.id] = start;
         }
 
         let arena_bytes = arena_elems
@@ -326,6 +468,9 @@ impl Graph {
             step.push.offsets = [-1; 4];
             for (slot, inp) in step.inputs.iter().enumerate().take(4) {
                 step.push.offsets[slot] = resolve_offset(inp.id);
+            }
+            if let Some(extra) = step.extra_out {
+                step.push.offsets[3] = resolve_offset(extra.id);
             }
             step.push.output_offset = resolve_offset(step.out.id);
             step.push.mixed = i32::from(mixed);
@@ -364,11 +509,22 @@ struct CompiledGraph {
 
 type BuildGraphFn = Box<dyn Fn(&mut Graph, Tensor) -> Tensor + Send + Sync>;
 
+#[derive(Clone, Copy)]
+pub(in crate::kernels) struct ExtraPipeline {
+    pub fp32: &'static [u8],
+    pub mixed: &'static [u8],
+    pub fp16: &'static [u8],
+    pub subgroup32: bool,
+}
+
 pub(in crate::kernels) struct NhwcModel {
     pub info: ModelInfo,
     pub constraints: TilingConstraints,
     pub ops_shader: &'static [u8],
     pub ops_shader_half: &'static [u8],
+    pub extra_pipelines: Vec<ExtraPipeline>,
+    pub needs_fp32_conv_out: bool,
+    pub min_workgroup_size: u32,
     pub silu_kind: Option<i32>,
     pub silu_stage: usize,
     pub stage_names: &'static [&'static str],
@@ -502,8 +658,14 @@ enum Pipe {
     Fp32Halo48 = 32,
     Fp32Halo32Silu = 33,
     Fp32Halo48Silu = 34,
+    Gemm8Fp32Out = 35,
+    Gemm16Fp32Out = 36,
+    Gemm32Fp32Out = 37,
+    Gemm64Fp32Out = 38,
+    Coopmat32Fp32Out = 39,
+    Coopmat64Fp32Out = 40,
 }
-const PIPELINE_COUNT: usize = Pipe::Fp32Halo48Silu as usize + 1;
+const PIPELINE_COUNT: usize = Pipe::Coopmat64Fp32Out as usize + 1;
 
 const GEMM_PIPES: [Pipe; 8] = [
     Pipe::Gemm8,
@@ -516,6 +678,13 @@ const GEMM_PIPES: [Pipe; 8] = [
     Pipe::Gemm64Silu,
 ];
 
+const GEMM_FP32_OUT_PIPES: [Pipe; 4] = [
+    Pipe::Gemm8Fp32Out,
+    Pipe::Gemm16Fp32Out,
+    Pipe::Gemm32Fp32Out,
+    Pipe::Gemm64Fp32Out,
+];
+
 fn ceil_div(value: i32, divisor: i32) -> i32 {
     (value - 1) / divisor + 1
 }
@@ -525,13 +694,17 @@ fn align_up(value: usize, align: usize) -> usize {
 }
 
 fn gemm_dispatch(pixels: i32, channels: i32, silu: bool) -> (Pipe, i32) {
+    gemm_dispatch_from(&GEMM_PIPES[if silu { 4 } else { 0 }..], pixels, channels)
+}
+
+fn gemm_dispatch_from(table: &[Pipe], pixels: i32, channels: i32) -> (Pipe, i32) {
     let index = (0..4)
         .rev()
         .find(|&i| channels % (8 << i) == 0)
         .unwrap_or(0);
     let bn = 8 << index;
     let groups = ceil_div(pixels, 4096 / bn) * ceil_div(channels, bn);
-    (GEMM_PIPES[index + if silu { 4 } else { 0 }], groups)
+    (table[index], groups)
 }
 
 fn coopmat_rows_64(o: Options) -> u32 {
@@ -589,6 +762,7 @@ pub(in crate::kernels) struct NhwcSession {
     pipeline_layout: vk::PipelineLayout,
     pipeline_cache: vk::PipelineCache,
     pipelines: [vk::Pipeline; PIPELINE_COUNT],
+    extra_pipelines: Vec<vk::Pipeline>,
     model: NhwcModel,
     device_description: String,
     precision: Precision,
@@ -605,7 +779,7 @@ impl Drop for NhwcSession {
         let device = self.context.device();
         unsafe {
             let _ = device.device_wait_idle();
-            for &pipeline in &self.pipelines {
+            for &pipeline in self.pipelines.iter().chain(&self.extra_pipelines) {
                 if pipeline != vk::Pipeline::null() {
                     device.destroy_pipeline(pipeline, None);
                 }
@@ -694,17 +868,6 @@ impl NhwcSession {
             device.device_name, device.driver_name, device.driver_info
         );
         let limits = context.limits;
-        if limits.max_compute_work_group_invocations < 128
-            || limits.max_compute_work_group_size[0] < 128
-            || limits.max_push_constants_size < size_of::<Push>() as u32
-            || limits.max_per_stage_descriptor_storage_buffers
-                < if options.fp16_storage() { 3 } else { 2 }
-        {
-            return Err(InferError::InvalidArgument(
-                "Vulkan GPU does not meet NHWC compute limits".into(),
-            ));
-        }
-
         let weight_precision = if options.fp16_math() {
             WeightPrecision::Fp16
         } else if options.fp16_storage() {
@@ -713,6 +876,17 @@ impl NhwcSession {
             WeightPrecision::Fp32
         };
         let model = build_model(weight_precision)?;
+        let required_wg = model.min_workgroup_size.max(128);
+        if limits.max_compute_work_group_invocations < required_wg
+            || limits.max_compute_work_group_size[0] < required_wg
+            || limits.max_push_constants_size < size_of::<Push>() as u32
+            || limits.max_per_stage_descriptor_storage_buffers
+                < if options.fp16_storage() { 3 } else { 2 }
+        {
+            return Err(InferError::InvalidArgument(
+                "Vulkan GPU does not meet NHWC compute limits".into(),
+            ));
+        }
         let weight_bytes = model.weights.len();
         if weight_bytes > limits.max_storage_buffer_range as usize {
             return Err(InferError::OutOfMemory(
@@ -779,6 +953,7 @@ impl NhwcSession {
             pipeline_layout: vk::PipelineLayout::null(),
             pipeline_cache: vk::PipelineCache::null(),
             pipelines: [vk::Pipeline::null(); PIPELINE_COUNT],
+            extra_pipelines: Vec::with_capacity(model.extra_pipelines.len()),
             model,
             device_description,
             precision,
@@ -824,6 +999,18 @@ impl NhwcSession {
                     | Pipe::Halo48
                     | Pipe::Halo32Silu
                     | Pipe::Halo48Silu
+                    | Pipe::Coopmat32Acc32
+                    | Pipe::Coopmat48Acc32
+                    | Pipe::Coopmat64Acc32
+                    | Pipe::Coopmat32SiluAcc32
+                    | Pipe::Coopmat48SiluAcc32
+                    | Pipe::Coopmat64SiluAcc32
+                    | Pipe::Halo32Acc32
+                    | Pipe::Halo48Acc32
+                    | Pipe::Halo32SiluAcc32
+                    | Pipe::Halo48SiluAcc32
+                    | Pipe::Coopmat32Fp32Out
+                    | Pipe::Coopmat64Fp32Out
             );
             self.pipelines[pipe as usize] = context.create_pipeline(
                 self.pipeline_layout,
@@ -1025,6 +1212,70 @@ impl NhwcSession {
                 build(pipe, shaders::COMMON_CONV_FP32_HALO, Some(&spec))?;
             }
         }
+
+        if self.model.needs_fp32_conv_out && o.fp16_storage() {
+            if o.gemm_convolution() {
+                let gemm_entries = [0u32, 1].map(|id| {
+                    vk::SpecializationMapEntry::default()
+                        .constant_id(id)
+                        .offset(id * 4)
+                        .size(4)
+                });
+                let gemm_code = if o.fp16_math() {
+                    shaders::COMMON_CONV_GEMM_HALF_OUT_FP32
+                } else {
+                    shaders::COMMON_CONV_GEMM_OUT_FP32
+                };
+                for (i, &pipe) in GEMM_FP32_OUT_PIPES.iter().enumerate() {
+                    let bn = 8u32 << i;
+                    let data: Vec<u8> = [bn, 0u32].iter().flat_map(|v| v.to_ne_bytes()).collect();
+                    let spec = vk::SpecializationInfo::default()
+                        .map_entries(&gemm_entries)
+                        .data(&data);
+                    build(pipe, gemm_code, Some(&spec))?;
+                }
+            }
+            if o.coopmat_convolution() {
+                let coopmat_entries = [1u32, 2, 3].map(|id| {
+                    vk::SpecializationMapEntry::default()
+                        .constant_id(id)
+                        .offset(4 * (id - 1))
+                        .size(4)
+                });
+                for (pipe, bn) in [
+                    (Pipe::Coopmat32Fp32Out, 32u32),
+                    (Pipe::Coopmat64Fp32Out, 64),
+                ] {
+                    let data: Vec<u8> = [0u32, bn, 2u32]
+                        .iter()
+                        .flat_map(|v| v.to_ne_bytes())
+                        .collect();
+                    let spec = vk::SpecializationInfo::default()
+                        .map_entries(&coopmat_entries)
+                        .data(&data);
+                    build(pipe, shaders::COMMON_CONV_COOPMAT_OUT_FP32, Some(&spec))?;
+                }
+            }
+        }
+
+        self.extra_pipelines.clear();
+        for extra in &self.model.extra_pipelines {
+            let code = if o.fp16_math() {
+                extra.fp16
+            } else if o.fp16_storage() {
+                extra.mixed
+            } else {
+                extra.fp32
+            };
+            let handle = context.create_pipeline(
+                self.pipeline_layout,
+                self.pipeline_cache,
+                code,
+                None,
+                extra.subgroup32,
+            )?;
+            self.extra_pipelines.push(handle);
+        }
         Ok(())
     }
 
@@ -1036,7 +1287,13 @@ impl NhwcSession {
         (self.model.check_shape)(shape)?;
         let [n, _, h, w] = shape.dimensions.map(|v| v as i32);
         let mut g = Graph::new(n, self.model.silu_kind, self.model.silu_stage);
-        let input = Tensor { id: 0, c: 3, h, w };
+        let input = Tensor {
+            id: 0,
+            c: 3,
+            h,
+            w,
+            fp32: true,
+        };
         let output = (self.model.build_graph)(&mut g, input);
         let compiled = g.finish(
             input,
@@ -1056,17 +1313,38 @@ impl NhwcSession {
         Ok(compiled)
     }
 
-    fn select_conv(&self, push: &Push, silu: bool) -> (Pipe, i32) {
+    fn select_conv(&self, push: &Push, silu: bool, fp32_out: bool) -> (Pipe, i32) {
         let o = self.options;
         let cin = push.channels[0] - push.channel_offset;
         let cout = push.output_channels;
         let pixels = push.batch * push.h * push.w;
+        if fp32_out && o.fp16_storage() && !o.reference() && cin % 4 == 0 && cout % 4 == 0 {
+            if o.fp16_math()
+                && o.cooperative_matrix()
+                && o.coopmat_convolution()
+                && (push.kernel_size == 1 || push.kernel_size == 3)
+            {
+                if cout >= 64 {
+                    return (
+                        Pipe::Coopmat64Fp32Out,
+                        ceil_div(pixels, 64) * ceil_div(cout, 64),
+                    );
+                }
+                return (
+                    Pipe::Coopmat32Fp32Out,
+                    ceil_div(pixels, 128) * ceil_div(cout, 32),
+                );
+            }
+            if (push.kernel_size == 1 || push.kernel_size == 3) && o.gemm_convolution() {
+                return gemm_dispatch_from(&GEMM_FP32_OUT_PIPES, pixels, cout);
+            }
+        }
         if !o.reference() && cin % 4 == 0 && cout % 4 == 0 {
             if o.fp16_storage() && o.fp16_math() && o.cooperative_matrix() {
                 // Keep shallow/boundary layers (cin < 32 or cout < 32) on FP32 accumulation
                 // even when fp16_accumulation=1 to preserve PSNR at minimal FLOP cost.
                 let force_acc32 = o.coopmat_fp16_accumulation() && (cin < 32 || cout < 32);
-                if push.kernel_size == 3 && o.coopmat_halo() {
+                if push.kernel_size == 3 && o.coopmat_halo() && push.h >= 8 && push.w >= 16 {
                     let (pipe, bn) = if force_acc32 {
                         if cout % 48 == 0 {
                             (
@@ -1099,16 +1377,7 @@ impl NhwcSession {
                     return (pipe, groups);
                 }
                 if (push.kernel_size == 1 || push.kernel_size == 3) && o.coopmat_convolution() {
-                    if cout % 48 == 0 {
-                        let pipe = match (force_acc32, silu) {
-                            (true, true) => Pipe::Coopmat48SiluAcc32,
-                            (true, false) => Pipe::Coopmat48Acc32,
-                            (false, true) => Pipe::Coopmat48Silu,
-                            (false, false) => Pipe::Coopmat48,
-                        };
-                        return (pipe, ceil_div(pixels, 128) * ceil_div(cout, 48));
-                    }
-                    if cout >= 64 {
+                    if cout >= 64 && (cout % 64 == 0 || cout % 48 != 0) {
                         let pipe = match (force_acc32, silu) {
                             (true, true) => Pipe::Coopmat64SiluAcc32,
                             (true, false) => Pipe::Coopmat64Acc32,
@@ -1118,6 +1387,15 @@ impl NhwcSession {
                         let rows = if force_acc32 { 2 } else { coopmat_rows_64(o) };
                         let tile = 32 * rows as i32;
                         return (pipe, ceil_div(pixels, tile) * ceil_div(cout, 64));
+                    }
+                    if cout % 48 == 0 {
+                        let pipe = match (force_acc32, silu) {
+                            (true, true) => Pipe::Coopmat48SiluAcc32,
+                            (true, false) => Pipe::Coopmat48Acc32,
+                            (false, true) => Pipe::Coopmat48Silu,
+                            (false, false) => Pipe::Coopmat48,
+                        };
+                        return (pipe, ceil_div(pixels, 128) * ceil_div(cout, 48));
                     }
                     if cout == 32 {
                         let pipe = match (force_acc32, silu) {
@@ -1343,31 +1621,36 @@ impl NhwcSession {
 
         let rw = vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE;
         for step in &compiled.steps {
-            let (pipe, groups) = match step.kind {
-                StepKind::Conv { silu } => self.select_conv(&step.push, silu),
-                StepKind::Custom { work } => {
+            let (pipeline, groups) = match step.kind {
+                StepKind::Conv { silu, fp32_out } => {
+                    let (pipe, groups) = self.select_conv(&step.push, silu, fp32_out);
+                    (self.pipelines[pipe as usize], groups)
+                }
+                StepKind::Custom { pipe, work } => {
                     let pixels = step.push.batch * step.push.h * step.push.w;
-                    let items = match work {
-                        WorkSize::Pixels => pixels,
+                    let groups = match work {
+                        WorkSize::Pixels => ceil_div(pixels, 64),
                         WorkSize::Elements => {
                             let elems = pixels * step.push.output_channels;
-                            if o.fp16_storage() && step.push.output_channels % 4 == 0 {
+                            let items = if o.fp16_storage() && step.push.output_channels % 4 == 0 {
                                 elems / 4
                             } else {
                                 elems
-                            }
+                            };
+                            ceil_div(items, 64)
                         }
-                        WorkSize::PlanarRgbElements => pixels * 3,
+                        WorkSize::PlanarRgbElements => ceil_div(pixels * 3, 64),
+                        WorkSize::Groups(groups) => groups,
                     };
-                    (Pipe::Ops, ceil_div(items, 64))
+                    let handle = match pipe {
+                        Some(idx) => self.extra_pipelines[idx],
+                        None => self.pipelines[Pipe::Ops as usize],
+                    };
+                    (handle, groups)
                 }
             };
             unsafe {
-                device.cmd_bind_pipeline(
-                    core,
-                    vk::PipelineBindPoint::COMPUTE,
-                    self.pipelines[pipe as usize],
-                );
+                device.cmd_bind_pipeline(core, vk::PipelineBindPoint::COMPUTE, pipeline);
                 device.cmd_push_constants(
                     core,
                     self.pipeline_layout,
@@ -1730,6 +2013,7 @@ mod tests {
             c: 3,
             h: 4,
             w: 4,
+            fp32: true,
         };
         let a = g.conv(inp, 16, 3, 0, Some(64), 0);
         let b = g.silu(a);
@@ -1740,7 +2024,10 @@ mod tests {
         assert_eq!(compiled.steps.len(), 3);
         assert!(matches!(
             compiled.steps[0].kind,
-            StepKind::Conv { silu: true }
+            StepKind::Conv {
+                silu: true,
+                fp32_out: false
+            }
         ));
         assert_ne!(
             compiled.steps[0].push.output_offset,
