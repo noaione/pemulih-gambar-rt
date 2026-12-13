@@ -13,16 +13,17 @@ use umzi_vulkan::ash::vk;
 use umzi_vulkan::{Buffer, Check, Context};
 
 #[derive(Clone, Copy)]
-pub(super) struct Tensor {
+pub(in crate::kernels) struct Tensor {
     id: usize,
     pub c: i32,
     pub h: i32,
     pub w: i32,
 }
+
 // Bits select storage, grouping and bias in baseline.glsl.
 #[repr(i32)]
 #[derive(Clone, Copy)]
-pub(super) enum FilterLayout {
+pub(in crate::kernels) enum FilterLayout {
     Oihw = 0,
     Ohwi = 1,
     HalfOhwi = 3,
@@ -35,7 +36,7 @@ struct Step {
     inputs: Vec<Tensor>,
     push: [i32; 24],
 }
-pub(super) struct Graph {
+pub(in crate::kernels) struct Graph {
     n: i32,
     steps: Vec<Step>,
 }
@@ -165,13 +166,17 @@ struct Plan {
     pushes: Vec<[i32; 24]>,
 }
 type Forward = Box<dyn Fn(&mut Graph, Tensor) -> Tensor + Send>;
-pub(super) struct Model {
+pub(in crate::kernels) struct Model {
     pub shader: &'static [u8],
     pub info: ModelInfo,
     pub constraints: TilingConstraints,
     pub forward: Forward,
 }
-pub(super) fn validate(package: &ModelPackage, config: &[u32], bytes: usize) -> Result<()> {
+pub(in crate::kernels) fn validate(
+    package: &ModelPackage,
+    config: &[u32],
+    bytes: usize,
+) -> Result<()> {
     if package.section(1)
         != config
             .iter()
@@ -205,7 +210,7 @@ impl Drop for Prepared {
         }
     }
 }
-pub(super) struct Session {
+pub(in crate::kernels) struct Session {
     model: Model,
     name: String,
     prepared: Vec<Prepared>,
@@ -244,12 +249,11 @@ impl Session {
             ));
         }
         let model = match package.family {
-            ModelFamily::SMoSR => super::smosr::vulkan::model(package)?,
-            ModelFamily::MoSR => super::mosr::vulkan::model(package)?,
-            ModelFamily::MoESR => super::moesr::vulkan::model(package)?,
-            ModelFamily::FiGSR => super::figsr::vulkan::model(package)?,
-            ModelFamily::GFISRv2 => super::gfisrv2::vulkan::model(package)?,
-            ModelFamily::GateRV2 => super::gaterv2::vulkan::model(package)?,
+            ModelFamily::MoSR => crate::kernels::mosr::vulkan::model(package)?,
+            ModelFamily::MoESR => crate::kernels::moesr::vulkan::model(package)?,
+            ModelFamily::FiGSR => crate::kernels::figsr::vulkan::model(package)?,
+            ModelFamily::GFISRv2 => crate::kernels::gfisrv2::vulkan::model(package)?,
+            ModelFamily::GateRV2 => crate::kernels::gaterv2::vulkan::model(package)?,
             _ => unreachable!(),
         };
         let mut context = Context::open_instance().map_err(vk_err)?;
@@ -653,7 +657,8 @@ impl Graph {
 // Numeric values match the dispatch cases in baseline.comp.
 #[repr(i32)]
 #[derive(Clone, Copy)]
-pub(super) enum Op {
+#[allow(dead_code)]
+pub(in crate::kernels) enum Op {
     Conv = 1,
     Shuffle = 2,
     Add = 3,

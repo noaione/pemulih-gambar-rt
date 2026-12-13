@@ -1,4 +1,4 @@
-"""Profile GateRV3 dispatch groups with opt-in Vulkan timestamp queries."""
+"""Profile Vulkan dispatch groups with opt-in Vulkan timestamp queries."""
 
 from __future__ import annotations
 
@@ -9,7 +9,10 @@ import time
 from collections import defaultdict
 from pathlib import Path
 
-from benchmark_vulkan import BATCH, ROOT, batch_sample, load_page, parse_vulkan_options
+from benchmark import ROOT, tensor_image
+from benchmark_vulkan import parse_vulkan_options
+from PIL import Image
+from torch.nn import functional
 
 from umzi_native import InferenceSession, SessionOptions
 
@@ -19,15 +22,16 @@ def main() -> None:
     parser.add_argument("--model", type=Path, required=True)
     parser.add_argument("--image", type=Path, default=ROOT / "samples/input/page-001.jpg")
     parser.add_argument("--device", type=int, default=0)
-    parser.add_argument("--batch", type=int, choices=(1, BATCH), default=1)
+    parser.add_argument("--tile", type=int, default=128)
+    parser.add_argument("--batch", type=int, default=1)
     parser.add_argument("--precision", choices=("fp32", "mixed", "fp16"), default="mixed")
     parser.add_argument("--runs", type=int, default=5)
     parser.add_argument("--reference", action="store_true")
     parser.add_argument("--host-only", action="store_true", help="Time host calls with GPU timestamps disabled")
     parser.add_argument("--vulkan-option", action="append", default=[], metavar="NAME=0|1")
     args = parser.parse_args()
-    if args.runs < 1:
-        parser.error("--runs must be positive")
+    if args.runs < 1 or args.tile < 1 or args.batch < 1:
+        parser.error("--runs, --tile, and --batch must be positive")
     try:
         kernel_options = parse_vulkan_options(args.vulkan_option)
     except ValueError as error:
@@ -42,8 +46,11 @@ def main() -> None:
     if kernel_options.get("reference") and args.precision == "fp16":
         parser.error("The reference kernels support mixed and FP32")
 
-    tiles = load_page(args.image).tiles
-    sample = (batch_sample(tiles[:BATCH]) if args.batch == BATCH else tiles[0][2]).numpy()
+    with Image.open(args.image) as image:
+        tensor = tensor_image(image)
+    crop = tensor[:, :, : args.tile, : args.tile]
+    patch = functional.pad(crop, (0, args.tile - crop.shape[-1], 0, args.tile - crop.shape[-2]), mode="replicate")
+    sample = patch.repeat(args.batch, 1, 1, 1).numpy()
     options = SessionOptions(
         backend="vulkan",
         device_id=args.device,

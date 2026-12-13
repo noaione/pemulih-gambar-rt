@@ -1,0 +1,88 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "schedule.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(constant_id = 1) const bool applySilu = false;
+
+// Shared-memory tiled NHWC convolution (32 pixels x 32 output channels, 4x4 per lane).
+// Supports FP32 storage, FP16 storage (HALF_STORAGE), and FP32 biases (FLOAT_BIAS).
+const int tile = 32;
+const int depth = 16;
+shared float inputs[tile][depth];
+shared float filters[depth][tile];
+
+float sampleInput(int pixel, int k, int cin) {
+    int x = pixel % op.w + k / cin % op.kernelSize - op.kernelSize / 2;
+    int y = pixel / op.w % op.h + k / cin / op.kernelSize - op.kernelSize / 2;
+    if (x < 0 || x >= op.w || y < 0 || y >= op.h) return 0.0;
+    int image = pixel / (op.h * op.w);
+    int index = ((image * op.h + y) * op.w + x) * op.channels.x + op.channelOffset + k % cin;
+    return loadActivation(op.offsets.x + index);
+}
+
+float loadBias(int channel) {
+    if (op.weights.y < 0) return 0.0;
+#if defined(FLOAT_BIAS) || !defined(HALF_STORAGE)
+    return uintBitsToFloat(packed[(op.weights.y >> 2) + channel]);
+#else
+    return weight(op.weights.y, channel);
+#endif
+}
+
+void main() {
+    int outputBlocks = (op.outputChannels + tile - 1) / tile;
+    int group = groupIndex();
+    int basePixel = group / outputBlocks * tile;
+    int baseChannel = group % outputBlocks * tile;
+    int totalPixels = op.batch * op.h * op.w;
+    if (basePixel >= totalPixels) return;
+    int lx = int(gl_LocalInvocationID.x);
+    int ly = int(gl_LocalInvocationID.y);
+    int cin = op.channels.x - op.channelOffset;
+    int length = cin * op.kernelSize * op.kernelSize;
+    vec4 sum[4] = vec4[4](vec4(0), vec4(0), vec4(0), vec4(0));
+    for (int start = 0; start < length; start += depth) {
+        for (int i = 0; i < 8; ++i) {
+            int linear = int(gl_LocalInvocationIndex) + 64 * i;
+            int spatial = linear / depth;
+            int k = linear % depth;
+            int coordinate = start + k;
+            int pixel = basePixel + spatial;
+            int channel = baseChannel + spatial;
+            inputs[spatial][k] =
+                pixel < totalPixels && coordinate < length ? sampleInput(pixel, coordinate, cin) : 0.0;
+#ifdef HALF_STORAGE
+            filters[k][spatial] = channel < op.outputChannels && coordinate < length
+                                      ? weight(op.weights.x, channel * length + coordinate)
+                                      : 0.0;
+#else
+            filters[k][spatial] =
+                channel < op.outputChannels && coordinate < length
+                    ? uintBitsToFloat(packed[(op.weights.x >> 2) + channel * length + coordinate])
+                    : 0.0;
+#endif
+        }
+        barrier();
+        for (int k = 0; k < depth; ++k) {
+            vec4 b = vec4(filters[k][lx], filters[k][lx + 8], filters[k][lx + 16], filters[k][lx + 24]);
+            for (int r = 0; r < 4; ++r) sum[r] = fma(vec4(inputs[ly + 8 * r][k]), b, sum[r]);
+        }
+        barrier();
+    }
+    for (int r = 0; r < 4; ++r) {
+        int pixel = basePixel + ly + 8 * r;
+        if (pixel >= totalPixels) break;
+        for (int j = 0; j < 4; ++j) {
+            int channel = baseChannel + lx + 8 * j;
+            if (channel < op.outputChannels) {
+                float value = sum[r][j] + loadBias(channel);
+                if (applySilu) {
+                    value = rounded(value);
+                    value *= sigmoid(value);
+                }
+                storeActivation(op.outputOffset + pixel * op.outputChannels + channel, value);
+            }
+        }
+    }
+}

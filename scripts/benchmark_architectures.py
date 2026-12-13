@@ -35,8 +35,18 @@ from torch.nn import functional
 from umzi_native import InferenceSession, SessionOptions, __version__, peek_model, vulkan_devices
 
 METRIC = Path(r"C:\Tools\imaging\ssimulacra2.exe")
-NATIVE_BACKENDS = ("native-mixed", "native-fp16", "native-fp32", "vulkan-fp32")
+NATIVE_BACKENDS = (
+    "native-mixed",
+    "native-fp16",
+    "native-fp32",
+    "vulkan-fp16",
+    "vulkan-mixed",
+    "vulkan-fp32",
+)
+VULKAN_BACKENDS = ("vulkan-fp16", "vulkan-mixed", "vulkan-fp32")
+WEBGPU_BACKENDS = ("webgpu-fp16", "webgpu-fp32")
 RTX_BACKENDS = ("rtx", "rtx-fp32")
+FIXED_SHAPE_BACKENDS = (*RTX_BACKENDS, *WEBGPU_BACKENDS)
 BACKENDS = (
     "fp32",
     "inductor",
@@ -45,6 +55,7 @@ BACKENDS = (
     "supplied",
     "eager-fp16",
     *RTX_BACKENDS,
+    *WEBGPU_BACKENDS,
     *NATIVE_BACKENDS,
 )
 RTX_WORKSPACE_BYTES = 512 * 2**20
@@ -245,8 +256,8 @@ def validate_stress(
         count, _, height, width = sample.shape
         row: dict[str, Any] = {"input_shape": list(sample.shape)}
         rows[label] = row
-        if count not in runners or (backend in RTX_BACKENDS and (height, width) != (family.tile, family.tile)):
-            row["skipped"] = "outside the fixed RTX input shapes"
+        if count not in runners or (backend in FIXED_SHAPE_BACKENDS and (height, width) != (family.tile, family.tile)):
+            row["skipped"] = "outside the fixed ONNX input shapes"
             continue
         try:
             pred, seconds = runners[count].measure(sample)
@@ -433,16 +444,32 @@ class RtxRunner(Runner):
         return self.output
 
 
-def prepare_rtx_graph(checkpoint: Path, directory: Path, batch: int, tile: int, scale: int, dtype: torch.dtype):
+def prepare_onnx_graph(
+    checkpoint: Path,
+    directory: Path,
+    batch: int,
+    tile: int,
+    scale: int,
+    dtype: torch.dtype,
+    *,
+    opset_version: int = 20,
+    prefix: str = "",
+):
     import onnx
 
-    path = directory / f"t{tile}-b{batch}.onnx"
+    path = directory / f"{prefix}t{tile}-b{batch}.onnx"
     model, _ = load_checkpoint(checkpoint)
     model.eval().to(device="cuda", dtype=dtype)
     sample = torch.zeros((batch, 3, tile, tile), dtype=dtype, device="cuda")
     print(f"Exporting {path.name}", flush=True)
     torch.onnx.export(
-        model, (sample,), str(path), dynamo=False, opset_version=20, input_names=["input"], output_names=["output"]
+        model,
+        (sample,),
+        str(path),
+        dynamo=False,
+        opset_version=opset_version,
+        input_names=["input"],
+        output_names=["output"],
     )
     graph = onnx.load(path, load_external_data=False)
     inp, out = graph.graph.input[0], graph.graph.output[0]
@@ -538,7 +565,7 @@ def rtx_runners(checkpoint: Path, directory: Path, family: Family, batch: int, r
         stage = report["setup"].setdefault(str(count), {"input_shape": [count, 3, tile, tile]})
         try:
             started = time.perf_counter()
-            path, input_name, permutations = prepare_rtx_graph(checkpoint, directory, count, tile, family.scale, dtype)
+            path, input_name, permutations = prepare_onnx_graph(checkpoint, directory, count, tile, family.scale, dtype)
             stage.update(
                 export_seconds=time.perf_counter() - started,
                 graph=path.name,
@@ -554,6 +581,126 @@ def rtx_runners(checkpoint: Path, directory: Path, family: Family, batch: int, r
     if errors:
         raise RuntimeError(f"RTX setup failed for {', '.join(errors)}. See each shape's setup record.")
     return runners
+
+
+class WebGpuRunner(Runner):
+    """Run ONNX Runtime WebGPU on CPU NumPy buffers; timed interval includes transfers."""
+
+    def __init__(self, session: Any, input_name: str, output_name: str, dtype: torch.dtype):
+        self.session = session
+        self.input_name = input_name
+        self.output_name = output_name
+        super().__init__(self.forward, dtype)
+
+    def prepare(self, host: Tensor) -> Tensor:
+        return host.to(dtype=self.dtype).contiguous()
+
+    def forward(self, sample: Tensor) -> Tensor:
+        (output,) = self.session.run([self.output_name], {self.input_name: sample.numpy()})
+        return torch.from_numpy(output).float()
+
+
+def webgpu_runners(
+    checkpoint: Path,
+    directory: Path,
+    family: Family,
+    batch: int,
+    report: dict[str, Any],
+    *,
+    precision: str,
+    dawn_backend: str | None,
+    vendor_id: int | None,
+) -> dict[int, Runner]:
+    import importlib.metadata
+    import sys
+
+    import onnxruntime as ort
+    import onnxruntime_ep_webgpu as plugin  # pyrefly: ignore[missing-import]
+
+    ep_name = plugin.get_ep_name()
+    ort.disable_telemetry_events()
+    devices = [device for device in ort.get_ep_devices() if device.ep_name == ep_name]
+    if not devices:
+        ort.register_execution_provider_library("umzi_webgpu", plugin.get_library_path())
+        devices = [device for device in ort.get_ep_devices() if device.ep_name == ep_name]
+    gpus = [device for device in devices if device.device.type == ort.OrtHardwareDeviceType.GPU]
+    gpu = next((device for device in gpus if vendor_id is None or device.device.vendor_id == vendor_id), None)
+    if gpu is None:
+        raise RuntimeError(f"No ONNX Runtime WebGPU GPU device matches vendor ID {vendor_id}")
+    if dawn_backend == "Vulkan" and sys.platform == "win32":
+        import ctypes
+
+        ctypes.WinDLL(str(Path(os.environ["SystemRoot"]) / "System32/vulkan-1.dll"))
+
+    dtype = torch.float16 if precision == "fp16" else torch.float32
+    np_dtype = np.float16 if precision == "fp16" else np.float32
+    runners: dict[int, Runner] = {}
+    for count in sorted({1, batch}):
+        tile = family.tile
+        stage = report["setup"].setdefault(str(count), {"input_shape": [count, 3, tile, tile]})
+        started = time.perf_counter()
+        path, input_name, permutations = prepare_onnx_graph(
+            checkpoint,
+            directory,
+            count,
+            tile,
+            family.scale,
+            dtype,
+            opset_version=18,
+            prefix=f"webgpu-{precision}-",
+        )
+        export_seconds = time.perf_counter() - started
+        options = ort.SessionOptions()
+        options.log_severity_level = 3
+        options.add_session_config_entry("session.disable_cpu_ep_fallback", "1")
+        options.add_session_config_entry("session.record_ep_graph_assignment_info", "1")
+        provider_options = {"preferredLayout": "NHWC"}
+        if dawn_backend:
+            provider_options["dawnBackendType"] = dawn_backend
+        options.add_provider_for_devices([gpu], provider_options)
+        session = ort.InferenceSession(str(path), sess_options=options, enable_fallback=False)
+        assigned: dict[str, int] = {}
+        for subgraph in session.get_provider_graph_assignment_info():
+            assigned[subgraph.ep_name] = assigned.get(subgraph.ep_name, 0) + len(subgraph.get_nodes())
+        if ep_name not in session.get_providers() or set(assigned) != {ep_name} or not assigned[ep_name]:
+            raise RuntimeError(f"WebGPU-only graph placement was not verified: {assigned}")
+        output_info = session.get_outputs()[0]
+        expected_in = [count, 3, tile, tile]
+        expected_out = [count, 3, tile * family.scale, tile * family.scale]
+        if session.get_inputs()[0].shape != expected_in or output_info.shape != expected_out:
+            raise RuntimeError(f"Unexpected WebGPU I/O shapes for {path}")
+        runner = WebGpuRunner(session, input_name, output_info.name, dtype)
+        sample = torch.zeros((count, 3, tile, tile), dtype=torch.float32)
+        first_call = runner.measure(sample)[1]
+        warm_call = runner.measure(sample)[1]
+        stage.update(
+            export_seconds=export_seconds,
+            graph=path.name,
+            graph_sha256=digest(path),
+            normalized_transpose_permutations=permutations,
+            providers=session.get_providers(),
+            assigned_nodes=assigned,
+            vendor=gpu.device.vendor,
+            vendor_id=gpu.device.vendor_id,
+            device_id=gpu.device.device_id,
+            ort_webgpu_plugin=importlib.metadata.version("onnxruntime-ep-webgpu"),
+            dawn_backend=dawn_backend or "default",
+            first_call_seconds=first_call,
+            warm_call_seconds=warm_call,
+            input_dtype=np_dtype.__name__,
+        )
+        runners[count] = runner
+    return runners
+
+
+def parse_vulkan_options(entries: list[str]) -> dict[str, int]:
+    options: dict[str, int] = {}
+    for entry in entries:
+        name, separator, value = entry.partition("=")
+        if not name or not separator or value not in ("0", "1") or name in options:
+            raise ValueError(f"Expected a unique Vulkan option in NAME=0|1 form, got {entry!r}")
+        options[name] = int(value)
+    return options
 
 
 def supplied_graph(directory: Path, family: Family, paths: list[Path], batch: int, base: Path, report: dict[str, Any]):
@@ -682,6 +829,30 @@ def main() -> None:
         action="store_true",
         help="Fuse SMoSR mixed or FP16 convolutions with bias and SiLU",
     )
+    parser.add_argument(
+        "--vulkan-device",
+        type=int,
+        help="Override the Vulkan device index (default picks the NVIDIA adapter)",
+    )
+    parser.add_argument(
+        "--vulkan-option",
+        action="append",
+        default=[],
+        metavar="NAME=0|1",
+        help="Pass a Vulkan kernel option. Repeat to set multiple options.",
+    )
+    parser.add_argument(
+        "--webgpu-backend",
+        choices=("D3D12", "Vulkan"),
+        default="Vulkan",
+        help="Dawn backend for WebGPU runs (default: Vulkan)",
+    )
+    parser.add_argument(
+        "--webgpu-vendor-id",
+        type=lambda value: int(value, 0),
+        default=0x10DE,
+        help="Required GPU vendor ID for WebGPU runs (default: 0x10DE)",
+    )
     args = parser.parse_args()
     family = FAMILIES[args.family]
     if args.tile is not None:
@@ -712,9 +883,15 @@ def main() -> None:
         parser.error("Variable edge tiles require SMoSR native or Torch FP32, batch 1, tile >= 3, and zero overlap")
     if args.native_cache_dir and not native:
         parser.error("--native-cache-dir requires a native backend")
-    vulkan = args.backend == "vulkan-fp32"
+    vulkan = args.backend in VULKAN_BACKENDS
     if vulkan and (not args.native_model or args.native_cache_dir or args.tune_convolutions):
         parser.error("Vulkan requires --native-model and does not use CUDA plan caching or tuning")
+    try:
+        vulkan_options = parse_vulkan_options(args.vulkan_option)
+    except ValueError as error:
+        parser.error(str(error))
+    if vulkan_options and not vulkan:
+        parser.error("--vulkan-option requires a Vulkan backend")
     if (
         native
         and not vulkan
@@ -730,8 +907,8 @@ def main() -> None:
     if args.family != "smosr" and (args.mixed_fp16_accumulation or args.fuse_silu):
         parser.error("The FP16 accumulation and SiLU fusion options require SMoSR")
     if args.tag is not None:
-        if not native and args.backend not in RTX_BACKENDS:
-            parser.error("--tag requires a native or TensorRT-RTX backend")
+        if not native and args.backend not in (*RTX_BACKENDS, *WEBGPU_BACKENDS):
+            parser.error("--tag requires a native, TensorRT-RTX, or WebGPU backend")
         if not re.fullmatch(r"[a-zA-Z0-9_-]+", args.tag):
             parser.error("--tag requires a name using letters, digits, underscores, or hyphens")
     if args.tune_convolutions and (not native or (args.family == "smosr" and args.backend == "native-fp32")):
@@ -840,6 +1017,19 @@ def main() -> None:
             return
         if args.backend in RTX_BACKENDS:
             runners = rtx_runners(checkpoint, directory, family, batch, report)
+        elif args.backend in WEBGPU_BACKENDS:
+            _, webgpu_precision = args.backend.split("-", 1)
+            runners = webgpu_runners(
+                checkpoint,
+                directory,
+                family,
+                batch,
+                report,
+                precision=webgpu_precision,
+                dawn_backend=args.webgpu_backend,
+                vendor_id=args.webgpu_vendor_id,
+            )
+            report["timing"] = "synchronized host forward including input and output transfers"
         elif native:
             packaged = peek_model(args.native_model)
             if (
@@ -862,6 +1052,8 @@ def main() -> None:
                 kernel_options["fp16_accumulation"] = 1
             if args.fuse_silu:
                 kernel_options["fuse_silu"] = 1
+            if vulkan:
+                kernel_options.update(vulkan_options)
             report["native"] = {
                 "precision": precision,
                 "package_sha256": packaged.digest,
@@ -872,9 +1064,15 @@ def main() -> None:
                 report["native"]["cache_dir"] = str(args.native_cache_dir.resolve())
             device_id = 0
             if vulkan:
-                adapter = next((d for d in vulkan_devices() if d["vendor_id"] == 0x10DE), None)
-                if adapter is None:
-                    raise RuntimeError("The CUDA reference benchmark requires an NVIDIA Vulkan device")
+                devices = vulkan_devices()
+                if args.vulkan_device is not None:
+                    adapter = next((d for d in devices if d["index"] == args.vulkan_device), None)
+                    if adapter is None:
+                        raise RuntimeError(f"Unavailable Vulkan device index {args.vulkan_device}")
+                else:
+                    adapter = next((d for d in devices if d["vendor_id"] == 0x10DE), None)
+                    if adapter is None:
+                        raise RuntimeError("The CUDA reference benchmark requires an NVIDIA Vulkan device")
                 device_id = adapter["index"]
                 report["native"]["adapter"] = adapter
             options = SessionOptions(

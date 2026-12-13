@@ -1,0 +1,146 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_control_flow_attributes : require
+#pragma use_vulkan_memory_model
+#include "schedule.glsl"
+
+// 3x3 stride-1 convolution (NHWC FP16) on KHR cooperative matrices, for input/output
+// channel counts divisible by 4. A workgroup of four 32-wide subgroups computes an
+// 8 x 16-pixel tile x BN output channels (BN = 32 or 48).
+#ifdef FULL_HALF_ACCUMULATION
+#define ACCUMULATOR float16_t
+#else
+#define ACCUMULATOR float
+#endif
+layout(local_size_x = 128) in;
+layout(constant_id = 1) const bool applySilu = false;
+layout(constant_id = 2) const int BN = 32; // 32 or 48
+layout(set = 0, binding = 0, std430) buffer ActivationQuartets { f16vec4 activations[]; };
+layout(set = 0, binding = 1, std430) readonly buffer WeightQuartets { f16vec4 filters[]; };
+
+const int M = 16;
+const int COLS = BN / M; // 2 or 3
+const int TW = 16;
+const int TH = 8;
+const int HW = TW + 2;
+const int HALO = (TH + 2) * HW;
+const int BK = 32;
+const int STRIDE = BK / 4 + 2;
+const int KSTRIDE = 3 * BK / 4 + 2;
+const int RESULT_STRIDE = BN / 4 + 2;
+
+shared f16vec4 haloTile[HALO * STRIDE];
+shared f16vec4 weightTile[BN * KSTRIDE];
+
+void main() {
+    int tilesX = (op.w + TW - 1) / TW;
+    int tilesY = (op.h + TH - 1) / TH;
+    int channelGroups = (op.outputChannels + BN - 1) / BN;
+    int group = groupIndex();
+    int channelBase = group % channelGroups * BN;
+    group /= channelGroups;
+    int b = group / (tilesX * tilesY);
+    if (b >= op.batch) return;
+    int y0 = group / tilesX % tilesY * TH;
+    int x0 = group % tilesX * TW;
+
+    int lane = int(gl_LocalInvocationIndex);
+    int subgroup = int(gl_SubgroupID);
+    int cin = op.channels.x - op.channelOffset;
+
+    for (int i = lane; i < M * BN / 4; i += 128) {
+        int channel = channelBase + 4 * (i % (BN / 4));
+        weightTile[i] = op.weights.y >= 0 && channel < op.outputChannels
+                            ? filters[op.weights.y / 8 + channel / 4]
+                            : f16vec4(0);
+    }
+    barrier();
+    coopmat<ACCUMULATOR, gl_ScopeSubgroup, M, M, gl_MatrixUseAccumulator> sum[2][COLS];
+    [[unroll]] for (int j = 0; j < COLS; ++j) {
+        coopmat<float16_t, gl_ScopeSubgroup, M, M, gl_MatrixUseAccumulator> bias;
+        coopMatLoad(bias, weightTile, uint(M * j / 4), uint(BN / 4), gl_CooperativeMatrixLayoutRowMajor);
+        [[unroll]] for (int i = 0; i < 2; ++i)
+            sum[i][j] = coopmat<ACCUMULATOR, gl_ScopeSubgroup, M, M, gl_MatrixUseAccumulator>(bias);
+    }
+    barrier();
+
+#define HALO_CHUNK(CQ, KSTEPS)                                                                               \
+    for (int i = lane; i < HALO * (CQ); i += 128) {                                                          \
+        int pixel = i / (CQ);                                                                                \
+        int quartet = i % (CQ);                                                                              \
+        int y = y0 + pixel / HW - 1;                                                                         \
+        int x = x0 + pixel % HW - 1;                                                                         \
+        int depth = k + 4 * quartet;                                                                         \
+        bool inside = depth < cin && x >= 0 && x < op.w && y >= 0 && y < op.h;                               \
+        int channel = op.offsets.x + op.channelOffset + depth;                                               \
+        haloTile[pixel * STRIDE + quartet] =                                                                 \
+            inside ? activations[(((b * op.h + y) * op.w + x) * op.channels.x + channel) / 4] : f16vec4(0);  \
+    }                                                                                                        \
+    for (int dy = 0; dy < 3; ++dy) {                                                                         \
+        if (dy > 0) barrier();                                                                               \
+        for (int i = lane; i < BN * 3 * (CQ); i += 128) {                                                    \
+            int n = i / (3 * (CQ));                                                                          \
+            int tap = i / (CQ) % 3;                                                                          \
+            int quartet = i % (CQ);                                                                          \
+            bool inside = (channelBase + n) < op.outputChannels && (k + 4 * quartet) < cin;                  \
+            weightTile[n * KSTRIDE + tap * (BK / 4) + quartet] =                                             \
+                inside ? filters[weightBase + (channelBase + n) * 9 * (cin / 4) +                            \
+                                 ((3 * dy + tap) * cin + k) / 4 + quartet]                                   \
+                       : f16vec4(0);                                                                         \
+        }                                                                                                    \
+        barrier();                                                                                           \
+        [[unroll]] for (int dx = 0; dx < 3; ++dx) {                                                          \
+            int tap = dx;                                                                                    \
+            [[unroll]] for (int kk = 0; kk < (KSTEPS); kk += M / 4) {                                        \
+                coopmat<float16_t, gl_ScopeSubgroup, M, M, gl_MatrixUseA> a[2];                              \
+                coopmat<float16_t, gl_ScopeSubgroup, M, M, gl_MatrixUseB> w[COLS];                           \
+                [[unroll]] for (int i = 0; i < 2; ++i)                                                       \
+                    coopMatLoad(a[i], haloTile, uint(((2 * subgroup + i + dy) * HW + dx) * STRIDE + kk),     \
+                                uint(STRIDE), gl_CooperativeMatrixLayoutRowMajor);                           \
+                [[unroll]] for (int j = 0; j < COLS; ++j)                                                    \
+                    coopMatLoad(w[j], weightTile, uint(M * j * KSTRIDE + tap * (BK / 4) + kk),               \
+                                uint(KSTRIDE), gl_CooperativeMatrixLayoutColumnMajor);                       \
+                [[unroll]] for (int i = 0; i < 2; ++i) [[unroll]]                                            \
+                    for (int j = 0; j < COLS; ++j) sum[i][j] = coopMatMulAdd(a[i], w[j], sum[i][j]);         \
+            }                                                                                                \
+        }                                                                                                    \
+    }
+
+    int weightBase = op.weights.x / 8;
+    for (int k = 0; k < cin; k += BK) {
+        if (cin - k <= 16) {
+            HALO_CHUNK(4, 4)
+        } else {
+            HALO_CHUNK(BK / 4, BK / 4)
+        }
+        barrier();
+    }
+
+    [[unroll]] for (int i = 0; i < 2; ++i) [[unroll]]
+        for (int j = 0; j < COLS; ++j) {
+            coopmat<float16_t, gl_ScopeSubgroup, M, M, gl_MatrixUseAccumulator> rounded =
+                coopmat<float16_t, gl_ScopeSubgroup, M, M, gl_MatrixUseAccumulator>(sum[i][j]);
+            coopMatStore(rounded, haloTile, uint((2 * subgroup + i) * TW * RESULT_STRIDE + M * j / 4),
+                         uint(RESULT_STRIDE), gl_CooperativeMatrixLayoutRowMajor);
+        }
+    barrier();
+
+    for (int i = lane; i < TH * TW * (BN / 4); i += 128) {
+        int pixel = i / (BN / 4);
+        int column = i % (BN / 4);
+        int y = y0 + pixel / TW;
+        int x = x0 + pixel % TW;
+        int outputChannel = channelBase + 4 * column;
+        if (x >= op.w || y >= op.h || outputChannel >= op.outputChannels) continue;
+        f16vec4 value = haloTile[pixel * RESULT_STRIDE + column];
+        if (applySilu) {
+            vec4 v = vec4(value);
+            value = f16vec4(v * vec4(sigmoid(v.x), sigmoid(v.y), sigmoid(v.z), sigmoid(v.w)));
+        }
+        int p = (b * op.h + y) * op.w + x;
+        activations[(op.outputOffset + p * op.outputChannels + outputChannel) / 4] = value;
+    }
+}

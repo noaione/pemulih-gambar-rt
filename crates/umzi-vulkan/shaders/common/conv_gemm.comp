@@ -1,0 +1,148 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+#include "schedule.glsl"
+
+// Portable FP16 implicit-GEMM convolution (1x1 or 3x3, stride 1) on NHWC activations.
+// 128 invocations each own 8 pixels x 4 output channels, so a workgroup covers
+// BM x BN outputs with BM = 4096 / BN. Reduction runs per tap in 16-channel
+// chunks staged in shared memory; default merges FP16 partials in FP32.
+layout(local_size_x = 128) in;
+layout(constant_id = 0) const int BN = 64;
+layout(constant_id = 1) const bool applySilu = false;
+const int BK = 16;
+const int TN = BN / 4;
+const int TM = 128 / TN;
+const int BM = TM * 8;
+const int LOADS = BM / 32;
+
+layout(set = 0, binding = 0, std430) buffer ActivationQuartets { f16vec4 activations[]; };
+layout(set = 0, binding = 1, std430) readonly buffer WeightQuartets { f16vec4 filters[]; };
+
+shared f16vec4 imageTile[BK][BM / 4];
+shared f16vec4 weightTile[BK][TN];
+
+void main() {
+    int pixels = op.batch * op.h * op.w;
+    int channelGroups = (op.outputChannels + BN - 1) / BN;
+    int group = groupIndex();
+    int pixelBase = group / channelGroups * BM;
+    if (pixelBase >= pixels) return;
+    int channelBase = group % channelGroups * BN;
+
+    int lane = int(gl_LocalInvocationIndex);
+    int tx = lane % TN;
+    int ty = lane / TN;
+    int cin = op.channels.x - op.channelOffset;
+    int taps = op.kernelSize * op.kernelSize;
+    int pad = op.kernelSize / 2;
+    int quartet = lane % 4;
+
+    int loadPixel[LOADS];
+    int loadX[LOADS];
+    int loadY[LOADS];
+    [[unroll]] for (int r = 0; r < LOADS; ++r) {
+        int p = pixelBase + r * 32 + lane / 4;
+        loadPixel[r] = p < pixels ? p : -1;
+        loadX[r] = p % op.w;
+        loadY[r] = p / op.w % op.h;
+    }
+#ifdef FULL_HALF_ACCUMULATION
+    f16vec4 sum[8];
+#else
+    vec4 sum[8];
+#endif
+    [[unroll]] for (int i = 0; i < 8; ++i)
+        sum[i] = f16vec4(0);
+    for (int tap = 0; tap < taps; ++tap) {
+        int dy = tap / op.kernelSize - pad;
+        int dx = tap % op.kernelSize - pad;
+        int shift = (dy * op.w + dx) * op.channels.x;
+        for (int k = 0; k < cin; k += BK) {
+            int channel = op.offsets.x + op.channelOffset + k + 4 * quartet;
+            bool depthInside = k + 4 * quartet < cin;
+            [[unroll]] for (int r = 0; r < LOADS; ++r) {
+                int x = loadX[r] + dx;
+                int y = loadY[r] + dy;
+                bool inside = depthInside && loadPixel[r] >= 0 && x >= 0 && x < op.w && y >= 0 && y < op.h;
+                f16vec4 a =
+                    inside ? activations[(loadPixel[r] * op.channels.x + shift + channel) / 4] : f16vec4(0);
+                int row = r * 32 + lane / 4;
+                [[unroll]] for (int j = 0; j < 4; ++j)
+                    imageTile[4 * quartet + j][row / 4][row % 4] = a[j];
+            }
+            [[unroll]] for (int column = lane / 4; column < BN; column += 32) {
+                int weightChannel = channelBase + column;
+                int weightRow = op.weights.x / 8 + weightChannel * taps * (cin / 4);
+                f16vec4 b = weightChannel < op.outputChannels && depthInside
+                                ? filters[weightRow + (tap * cin + k) / 4 + quartet]
+                                : f16vec4(0);
+                [[unroll]] for (int j = 0; j < 4; ++j)
+                    weightTile[4 * quartet + j][column / 4][column % 4] = b[j];
+            }
+            barrier();
+
+#ifdef FULL_HALF_ACCUMULATION
+            [[unroll]] for (int kk = 0; kk < BK; ++kk) {
+                f16vec4 a = imageTile[kk][2 * ty];
+                f16vec4 a2 = imageTile[kk][2 * ty + 1];
+                f16vec4 b = weightTile[kk][tx];
+                [[unroll]] for (int i = 0; i < 4; ++i) {
+                    sum[i] = fma(f16vec4(a[i]), b, sum[i]);
+                    sum[4 + i] = fma(f16vec4(a2[i]), b, sum[4 + i]);
+                }
+            }
+#elif defined(HALF_MATH)
+            f16vec4 partial[8];
+            [[unroll]] for (int i = 0; i < 8; ++i)
+                partial[i] = f16vec4(0);
+            [[unroll]] for (int kk = 0; kk < BK; ++kk) {
+                f16vec4 a = imageTile[kk][2 * ty];
+                f16vec4 a2 = imageTile[kk][2 * ty + 1];
+                f16vec4 b = weightTile[kk][tx];
+                [[unroll]] for (int i = 0; i < 4; ++i) {
+                    partial[i] = fma(f16vec4(a[i]), b, partial[i]);
+                    partial[4 + i] = fma(f16vec4(a2[i]), b, partial[4 + i]);
+                }
+            }
+            [[unroll]] for (int i = 0; i < 8; ++i)
+                sum[i] += vec4(partial[i]);
+#else
+            [[unroll]] for (int kk = 0; kk < BK; ++kk) {
+                vec4 a = vec4(imageTile[kk][2 * ty]);
+                vec4 a2 = vec4(imageTile[kk][2 * ty + 1]);
+                vec4 b = vec4(weightTile[kk][tx]);
+                [[unroll]] for (int i = 0; i < 4; ++i) {
+                    sum[i] = fma(vec4(a[i]), b, sum[i]);
+                    sum[4 + i] = fma(vec4(a2[i]), b, sum[4 + i]);
+                }
+            }
+#endif
+            barrier();
+        }
+    }
+
+    int outputChannel = channelBase + 4 * tx;
+    if (outputChannel >= op.outputChannels) return;
+#ifdef FLOAT_BIAS
+    vec4 bias = op.weights.y < 0 ? vec4(0)
+                                 : vec4(uintBitsToFloat(packed[(op.weights.y >> 2) + outputChannel]),
+                                        uintBitsToFloat(packed[(op.weights.y >> 2) + outputChannel + 1]),
+                                        uintBitsToFloat(packed[(op.weights.y >> 2) + outputChannel + 2]),
+                                        uintBitsToFloat(packed[(op.weights.y >> 2) + outputChannel + 3]));
+#else
+    vec4 bias = op.weights.y < 0 ? vec4(0) : vec4(filters[op.weights.y / 8 + outputChannel / 4]);
+#endif
+    [[unroll]] for (int i = 0; i < 8; ++i) {
+        int p = pixelBase + 8 * ty + i;
+        if (p >= pixels) break;
+        vec4 value = vec4(sum[i]) + bias;
+        if (applySilu) {
+#ifdef HALF_MATH
+            value = vec4(f16vec4(value));
+#endif
+            value *= vec4(sigmoid(value.x), sigmoid(value.y), sigmoid(value.z), sigmoid(value.w));
+        }
+        activations[(op.outputOffset + p * op.outputChannels + outputChannel) / 4] = f16vec4(value);
+    }
+}

@@ -1,0 +1,139 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "../common/schedule.glsl"
+
+// SMoSR non-convolution operations in NHWC layout (FP16 quartet or FP32 scalar).
+layout(local_size_x = 64) in;
+
+#ifdef HALF_STORAGE
+layout(set = 0, binding = 0, std430) buffer ActivationQuartets { f16vec4 quartets[]; };
+
+vec4 load4(int index) { return vec4(quartets[index / 4]); }
+void store4(int index, vec4 v) { quartets[index / 4] = f16vec4(v); }
+#endif
+
+int reflectCoord(int coord, int extent) {
+    if (coord < 0) return -coord;
+    return coord < extent ? coord : 2 * extent - coord - 2;
+}
+
+vec4 sigmoid4(vec4 x) { return vec4(sigmoid(x.x), sigmoid(x.y), sigmoid(x.z), sigmoid(x.w)); }
+
+void main() {
+    int i = 64 * groupIndex() + int(gl_LocalInvocationIndex);
+    switch (op.kind) {
+        case 1: { // PackReflect: planar FP32 RGB -> NHWC 8ch reflected
+            int pixels = op.batch * op.h * op.w;
+            if (i >= pixels) return;
+            int px = i % op.w;
+            int py = i / op.w % op.h;
+            int n = i / (op.h * op.w);
+            int x = reflectCoord(px - op.kernelSize, op.inputW);
+            int y = reflectCoord(py - op.kernelSize, op.inputH);
+            int plane = op.inputH * op.inputW;
+            int base = op.offsets.x + n * 3 * plane + y * op.inputW + x;
+            float r = rgb[base];
+            float g = rgb[base + plane];
+            float b = rgb[base + 2 * plane];
+#ifdef HALF_STORAGE
+            int dst = (op.outputOffset + i * 8) / 4;
+            quartets[dst] = f16vec4(r, g, b, 0.0);
+            quartets[dst + 1] = f16vec4(0.0);
+#else
+            int dst = op.outputOffset + i * 8;
+            storeActivation(dst, r);
+            storeActivation(dst + 1, g);
+            storeActivation(dst + 2, b);
+            for (int c = 3; c < 8; ++c) storeActivation(dst + c, 0.0);
+#endif
+            return;
+        }
+        case 2: { // Silu
+#ifdef HALF_STORAGE
+            int total = op.batch * op.h * op.w * (op.outputChannels / 4);
+            if (i >= total) return;
+            int idx = op.offsets.x + i * 4;
+            vec4 x = load4(idx);
+            store4(op.outputOffset + i * 4, x * sigmoid4(x));
+#else
+            int total = op.batch * op.h * op.w * op.outputChannels;
+            if (i >= total) return;
+            float x = loadActivation(op.offsets.x + i);
+            storeActivation(op.outputOffset + i, x * sigmoid(x));
+#endif
+            return;
+        }
+        case 3: { // TanhGate (+ optional middle skip in offsets.z)
+#ifdef HALF_STORAGE
+            int perPixel = op.outputChannels / 4;
+            int total = op.batch * op.h * op.w * perPixel;
+            if (i >= total) return;
+            int p = i / perPixel;
+            int c = 4 * (i % perPixel);
+            int proj = op.offsets.x + p * op.channels.x + c;
+            int skip = op.offsets.y + p * op.channels.y + c;
+            vec4 val = load4(proj);
+            vec4 gate = load4(proj + op.outputChannels);
+            vec4 sc = load4(skip);
+            vec4 res = (val + sc) * tanh(gate);
+            if (op.offsets.z >= 0) res += load4(op.offsets.z + p * op.channels.z + c);
+            store4(op.outputOffset + p * op.outputChannels + c, res);
+#else
+            int total = op.batch * op.h * op.w * op.outputChannels;
+            if (i >= total) return;
+            int p = i / op.outputChannels;
+            int c = i % op.outputChannels;
+            int proj = op.offsets.x + p * op.channels.x + c;
+            int skip = op.offsets.y + p * op.channels.y + c;
+            float val = loadActivation(proj);
+            float gate = loadActivation(proj + op.outputChannels);
+            float sc = loadActivation(skip);
+            float res = (val + sc) * tanh(gate);
+            if (op.offsets.z >= 0) res += loadActivation(op.offsets.z + p * op.channels.z + c);
+            storeActivation(op.outputOffset + p * op.outputChannels + c, res);
+#endif
+            return;
+        }
+        case 4: { // Join: rgb[0..12] + body[0..48] + 0[0..4] -> 64ch
+#ifdef HALF_STORAGE
+            int perPixel = op.outputChannels / 4;
+            int total = op.batch * op.h * op.w * perPixel;
+            if (i >= total) return;
+            int p = i / perPixel;
+            int c = 4 * (i % perPixel);
+            vec4 v = vec4(0.0);
+            if (c < 12)
+                v = load4(op.offsets.x + p * op.channels.x + c);
+            else if (c < 60)
+                v = load4(op.offsets.y + p * op.channels.y + c - 12);
+            store4(op.outputOffset + p * op.outputChannels + c, v);
+#else
+            int total = op.batch * op.h * op.w * op.outputChannels;
+            if (i >= total) return;
+            int p = i / op.outputChannels;
+            int c = i % op.outputChannels;
+            float v = 0.0;
+            if (c < 12)
+                v = loadActivation(op.offsets.x + p * op.channels.x + c);
+            else if (c < 60)
+                v = loadActivation(op.offsets.y + p * op.channels.y + c - 12);
+            storeActivation(op.outputOffset + p * op.outputChannels + c, v);
+#endif
+            return;
+        }
+        case 5: { // ShuffleCrop: NHWC 16ch -> planar FP32 RGB 2x cropped
+            int total = op.batch * 3 * op.h * op.w;
+            if (i >= total) return;
+            int x = i % op.w;
+            int row = i / op.w;
+            int y = row % op.h;
+            int c = row / op.h % 3;
+            int n = row / (3 * op.h);
+            int lane = c * 4 + (y % 2) * 2 + (x % 2);
+            int pad = op.kernelSize;
+            int pixel = (n * op.inputH + y / 2 + pad) * op.inputW + x / 2 + pad;
+            rgb[op.outputOffset + i] = loadActivation(op.offsets.x + pixel * op.channels.x + lane);
+            return;
+        }
+    }
+}
