@@ -10,7 +10,7 @@ layout(local_size_x = 64) in;
 
 const int chunkSize = 256;
 shared float partial[64];
-shared float average[2048];
+shared float average[256]; // GateRV3 validation limits mean channels to 256.
 
 void main() {
     int lane = int(gl_LocalInvocationIndex);

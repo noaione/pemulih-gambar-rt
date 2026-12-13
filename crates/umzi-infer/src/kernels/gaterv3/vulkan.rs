@@ -31,8 +31,9 @@ const STAGE_LOCAL: usize = 3;
 const STAGE_INCEPTION: usize = 4;
 const STAGE_ATTENTION: usize = 5;
 const STAGE_OPS: usize = 6;
+const STAGE_MEAN: usize = 7;
 
-const STAGE_NAMES: [&str; 7] = [
+const STAGE_NAMES: [&str; 8] = [
     "gpu_io_ns",
     "gpu_norm_ns",
     "gpu_conv_ns",
@@ -40,6 +41,7 @@ const STAGE_NAMES: [&str; 7] = [
     "gpu_inception_ns",
     "gpu_attention_ns",
     "gpu_ops_ns",
+    "gpu_mean_ns",
 ];
 
 /// The schedule's weights for one session precision.
@@ -252,7 +254,7 @@ fn build_graph(
                     chunks,
                     true,
                     WorkSize::Groups(n * (out.c / 8) * chunks),
-                    STAGE_LOCAL,
+                    STAGE_MEAN,
                     |_| {},
                 );
                 g.dispatch(
@@ -264,7 +266,7 @@ fn build_graph(
                     1,
                     false,
                     WorkSize::Groups(n * out.c / 4),
-                    STAGE_LOCAL,
+                    STAGE_MEAN,
                     |push| {
                         weights(push);
                         push.input_h = source.h;

@@ -3,7 +3,7 @@
 //! liveness reuse, cooperative-matrix / portable GEMM / tiled FP32 convolutions,
 //! optional SiLU fusion, GPU timestamp profiling, and `VulkanTiler` integration.
 
-use std::time::Instant;
+use std::{collections::HashMap, time::Instant};
 
 use umzi_common::model::{Dtype, IoDesc, TensorDesc};
 use umzi_common::{ModelInfo, Precision, Shape, TilingConstraints, TilingOptions};
@@ -391,6 +391,7 @@ impl Graph {
                 if let StepKind::Conv {
                     fp32_out: false, ..
                 } = self.steps[i].kind
+                    && self.steps[i].push.scratch == 0
                     && let Some(next) = self.steps.get(i + 1)
                     && matches!(next.kind, StepKind::Custom { pipe: None, .. })
                     && next.push.kind == silu_kind
@@ -730,8 +731,34 @@ enum Pipe {
     Halo16_64Silu = 54,
     Halo16_64Acc32 = 55,
     Halo16_64SiluAcc32 = 56,
+    Winograd = 57,
+    WinogradSilu = 58,
+    WinogradSpan = 59,
 }
-const PIPELINE_COUNT: usize = Pipe::Halo16_64SiluAcc32 as usize + 1;
+const PIPELINE_COUNT: usize = Pipe::WinogradSpan as usize + 1;
+
+fn transform_winograd_filters(source: &[u8], destination: &mut [u8]) {
+    let load = |i: usize| half::f16::from_le_bytes([source[2 * i], source[2 * i + 1]]).to_f32();
+    let transform = |a: f32, b: f32, c: f32| [a, (a + b + c) * 0.5, (a - b + c) * 0.5, c];
+    for out in 0..32 {
+        for input in 0..32 {
+            let rows: [[f32; 4]; 3] = std::array::from_fn(|y| {
+                let base = (out * 9 + y * 3) * 32 + input;
+                transform(load(base), load(base + 32), load(base + 64))
+            });
+            for x in 0..4 {
+                for (y, value) in transform(rows[0][x], rows[1][x], rows[2][x])
+                    .into_iter()
+                    .enumerate()
+                {
+                    let index = ((y * 32 + input) * 32 + out) * 4 + x;
+                    destination[2 * index..2 * index + 2]
+                        .copy_from_slice(&half::f16::from_f32(value).to_le_bytes());
+                }
+            }
+        }
+    }
+}
 
 const GEMM_PIPES: [Pipe; 8] = [
     Pipe::Gemm8,
@@ -824,6 +851,7 @@ pub(in crate::kernels) struct NhwcSession {
     prepared: Option<Prepared>,
     tile_models: Vec<Prepared>,
     weights: Buffer,
+    winograd_weights: HashMap<i32, i32>,
     descriptor_layout: vk::DescriptorSetLayout,
     pipeline_layout: vk::PipelineLayout,
     pipelines: [vk::Pipeline; PIPELINE_COUNT],
@@ -940,7 +968,7 @@ impl NhwcSession {
         } else {
             WeightPrecision::Fp32
         };
-        let model = build_model(weight_precision)?;
+        let mut model = build_model(weight_precision)?;
         let required_wg = model.min_workgroup_size.max(128);
         if limits.max_compute_work_group_invocations < required_wg
             || limits.max_compute_work_group_size[0] < required_wg
@@ -951,6 +979,55 @@ impl NhwcSession {
             return Err(InferError::InvalidArgument(
                 "Vulkan GPU does not meet NHWC compute limits".into(),
             ));
+        }
+        let mut winograd_weights = HashMap::new();
+        if device.vendor_id == 0x106b
+            && model.info.kernel == "gaterv3"
+            && options.fp16_math()
+            && !options.cooperative_matrix()
+            && !options.reference()
+            && limits.max_compute_shared_memory_size >= 4096
+        {
+            let mut graph = Graph::new(1, model.silu_kind, model.silu_stage);
+            (model.build_graph)(
+                &mut graph,
+                Tensor {
+                    id: 0,
+                    c: 3,
+                    h: 128,
+                    w: 128,
+                    fp32: true,
+                },
+            );
+            for step in &graph.steps {
+                let p = step.push;
+                if matches!(
+                    step.kind,
+                    StepKind::Conv {
+                        fp32_out: false,
+                        ..
+                    }
+                ) && p.kernel_size == 3
+                    && p.channels[0] == 32
+                    && p.channel_offset == 0
+                    && p.output_channels == 32
+                    && !winograd_weights.contains_key(&p.weights[0])
+                {
+                    let offset = align_up(model.weights.len(), 8);
+                    let end = offset + 32 * 32 * 16 * 2;
+                    if end > (limits.max_storage_buffer_range as usize).min(i32::MAX as usize) {
+                        break;
+                    }
+                    let mut transformed = vec![0; end - offset];
+                    transform_winograd_filters(
+                        &model.weights[p.weights[0] as usize..],
+                        &mut transformed,
+                    );
+                    model.weights.resize(offset, 0);
+                    model.weights.extend_from_slice(&transformed);
+                    winograd_weights.insert(p.weights[0], offset as i32);
+                }
+            }
         }
         let weight_bytes = model.weights.len();
         if weight_bytes > limits.max_storage_buffer_range as usize {
@@ -1014,6 +1091,7 @@ impl NhwcSession {
             prepared: None,
             tile_models: Vec::new(),
             weights,
+            winograd_weights,
             descriptor_layout,
             pipeline_layout: vk::PipelineLayout::null(),
             pipelines: [vk::Pipeline::null(); PIPELINE_COUNT],
@@ -1164,7 +1242,12 @@ impl NhwcSession {
                 shaders::COMMON_CONV_GEMM
             };
             for (i, &pipe) in GEMM_PIPES.iter().enumerate() {
-                let bn = 8u32 << (i % 4);
+                // BN=8 requires more than 32 KiB of shared memory in FP32.
+                let bn = if !o.fp16_storage() && i % 4 == 0 {
+                    16
+                } else {
+                    8u32 << (i % 4)
+                };
                 let silu = u32::from(i >= 4);
                 if silu == 1 && !o.fuse_silu() {
                     continue;
@@ -1175,6 +1258,24 @@ impl NhwcSession {
                     .data(&data);
                 build(pipe, gemm_code, Some(&spec))?;
             }
+        }
+
+        if !self.winograd_weights.is_empty() {
+            let code = if o.fp16_accumulation() {
+                shaders::COMMON_WINOGRAD_FULL_HALF
+            } else {
+                shaders::COMMON_WINOGRAD
+            };
+            build(Pipe::Winograd, code, None)?;
+            if o.fuse_silu() {
+                build(Pipe::WinogradSilu, code, Some(&spec_silu))?;
+            }
+            let span_code = if o.fp16_accumulation() {
+                shaders::COMMON_WINOGRAD_SPAN_FULL_HALF
+            } else {
+                shaders::COMMON_WINOGRAD_SPAN
+            };
+            build(Pipe::WinogradSpan, span_code, None)?;
         }
 
         if o.coopmat_convolution() {
@@ -1447,6 +1548,47 @@ impl NhwcSession {
             fp32: true,
         };
         let output = (self.model.build_graph)(&mut g, input);
+        if !self.winograd_weights.is_empty() {
+            let mut uses = vec![0usize; g.next_id];
+            for step in &g.steps {
+                for input in &step.inputs {
+                    uses[input.id] += 1;
+                }
+            }
+            let mut fused = Vec::with_capacity(g.steps.len());
+            let mut i = 0;
+            while i < g.steps.len() {
+                let conv = &g.steps[i];
+                if matches!(
+                    conv.kind,
+                    StepKind::Conv {
+                        fp32_out: false,
+                        ..
+                    }
+                ) && self.winograd_weights.contains_key(&conv.push.weights[0])
+                    && let Some(next) = g.steps.get(i + 1)
+                    && matches!(next.kind, StepKind::Custom { pipe: None, .. })
+                    && next.push.kind == 11
+                    && next.inputs.len() == 2
+                    && next.inputs[0].id == conv.out.id
+                    && uses[conv.out.id] == 1
+                    && next.inputs[1].c == conv.out.c
+                    && next.inputs[1].h == conv.out.h
+                    && next.inputs[1].w == conv.out.w
+                {
+                    let mut step = conv.clone();
+                    step.inputs.push(next.inputs[1]);
+                    step.out = next.out;
+                    step.push.scratch = 1;
+                    fused.push(step);
+                    i += 2;
+                } else {
+                    fused.push(conv.clone());
+                    i += 1;
+                }
+            }
+            g.steps = fused;
+        }
         let compiled = g.finish(
             input,
             output,
@@ -1594,6 +1736,10 @@ impl NhwcSession {
                 && o.gemm_convolution()
                 && fp32_aligned
             {
+                if !o.fp16_storage() && cout % 16 != 0 {
+                    let pipe = if silu { Pipe::Gemm8Silu } else { Pipe::Gemm8 };
+                    return (pipe, ceil_div(pixels, 256) * ceil_div(cout, 16));
+                }
                 return gemm_dispatch(pixels, cout, silu);
             }
         }
@@ -1774,9 +1920,30 @@ impl NhwcSession {
 
         let rw = vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE;
         for step in &compiled.steps {
+            let mut push = step.push;
             let (pipeline, groups) = match step.kind {
                 StepKind::Conv { silu, fp32_out } => {
-                    let (pipe, groups) = self.select_conv(&step.push, silu, fp32_out);
+                    let (pipe, groups) = if !fp32_out
+                        && push.kernel_size == 3
+                        && push.channels[0] == 32
+                        && push.channel_offset == 0
+                        && push.output_channels == 32
+                        && self.winograd_weights.contains_key(&push.weights[0])
+                    {
+                        push.weights[0] = self.winograd_weights[&push.weights[0]];
+                        (
+                            if push.scratch == 1 {
+                                Pipe::WinogradSpan
+                            } else if silu {
+                                Pipe::WinogradSilu
+                            } else {
+                                Pipe::Winograd
+                            },
+                            ceil_div(push.batch * ceil_div(push.h, 2) * ceil_div(push.w, 2), 4),
+                        )
+                    } else {
+                        self.select_conv(&push, silu, fp32_out)
+                    };
                     (self.pipelines[pipe as usize], groups)
                 }
                 StepKind::Custom { pipe, work } => {
@@ -1809,7 +1976,7 @@ impl NhwcSession {
                     self.pipeline_layout,
                     vk::ShaderStageFlags::COMPUTE,
                     0,
-                    step.push.bytes(),
+                    push.bytes(),
                 );
             }
             context.dispatch(core, groups as u32)?;
@@ -2138,6 +2305,21 @@ impl KernelSession for NhwcSession {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn winograd_transforms_center_tap() {
+        let mut source = vec![0; 32 * 32 * 9 * 2];
+        source[4 * 32 * 2..4 * 32 * 2 + 2].copy_from_slice(&half::f16::from_f32(1.0).to_le_bytes());
+        let mut output = vec![0; 32 * 32 * 16 * 2];
+        super::transform_winograd_filters(&source, &mut output);
+        let expected = [0.0, 0.5, -0.5, 0.0];
+        for y in 0..4 {
+            for x in 0..4 {
+                let index = ((y * 32 * 32) * 4 + x) * 2;
+                let value = half::f16::from_le_bytes([output[index], output[index + 1]]).to_f32();
+                assert_eq!(value, expected[y] * expected[x]);
+            }
+        }
+    }
     use super::*;
 
     #[test]

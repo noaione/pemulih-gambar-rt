@@ -406,3 +406,115 @@ per page. Peak Metal deltas were unchanged to 0.1 MiB.
 | KosmicKrisp / GPU | On | 001 | 1738.5 | 1.615 | 15.72 | 76.14 | 94.16 | 143.4 / 296.2 |
 | KosmicKrisp / GPU | On | 005 | 1750.6 | 1.604 | 15.83 | 78.94 | 90.84 | 143.4 / 296.2 |
 | KosmicKrisp / GPU | On | 009 | 1751.1 | 1.604 | 15.72 | 73.28 | 91.08 | 143.4 / 296.2 |
+
+## Rerun after the NHWC runtime port (c539c72, 2026-12-13)
+
+GateRV3 Vulkan now runs on the shared NHWC runtime. On this M4 the FP16 batch-16
+throughput is **10–14% lower** than the last pre-port build (`4b454a9`). Batch-1 latency
+is unchanged to 5% slower, and fidelity is unchanged.
+
+Same workload and cached MPS FP32 reference as above. The schema 2 package stores FP32
+weights (147 MB, previously 74 MB). The Vulkan Configurator on this machine now forces
+`VK_LAYER_LUNARG_api_dump` on for all applications, so every run below set
+`XDG_DATA_HOME` to an empty directory to hide that configuration.
+
+### Old against new, same session
+
+`4b454a9` was rebuilt and run in the order old, new, new, old. Host tiler; each value
+is the mean of two runs.
+
+| Driver | FP16 accumulation | Old MPx/s | New MPx/s | Change | Old ms/tile | New ms/tile | Old / new PSNR (dB) | Old / new SSIMULACRA2 |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| MoltenVK | off | 1.665 | 1.445 | -13.2% | 19.27 | 19.23 | 80.81 / 80.80 | 92.19 / 92.26 |
+| MoltenVK | on | 1.766 | 1.576 | -10.7% | 19.08 | 19.43 | 75.52 / 75.50 | 91.99 / 92.12 |
+| KosmicKrisp | off | 1.505 | 1.290 | -14.3% | 16.48 | 17.28 | 80.81 / 80.80 | 92.26 / 92.24 |
+| KosmicKrisp | on | 1.608 | 1.438 | -10.6% | 15.88 | 16.56 | 75.52 / 75.50 | 92.03 / 92.09 |
+
+### All current configurations
+
+One run each. Peak MiB is process Metal allocation above baseline (batch 1 / batch 16).
+
+| Runner | Accumulation | Batch-16 total s | Median page ms | MPx/s | Mean batch-1 ms | Median page mean ms | PSNR dB | SSIMULACRA2 | Peak MiB |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| MoltenVK FP16 / host | off | 5.847 | 1951.0 | 1.441 | 19.50 | 19.52 | 80.80 | 92.26 | 80.4 / 227.6 |
+| MoltenVK FP16 / GPU | off | 5.838 | 1943.8 | 1.443 | 19.75 | 19.77 | 80.80 | 92.26 | 80.8 / 301.8 |
+| KosmicKrisp FP16 / host | off | 6.503 | 2166.8 | 1.295 | 17.29 | 17.27 | 80.80 | 92.24 | 151.9 / 299.1 |
+| KosmicKrisp FP16 / GPU | off | 6.465 | 2153.0 | 1.303 | 17.33 | 17.33 | 80.80 | 92.24 | 141.2 / 311.7 |
+| MoltenVK FP16 / host | on | 5.365 | 1789.6 | 1.570 | 18.76 | 19.29 | 75.50 | 92.12 | 80.4 / 227.6 |
+| MoltenVK FP16 / GPU | on | 5.333 | 1778.8 | 1.580 | 19.96 | 19.97 | 75.50 | 92.12 | 80.8 / 301.8 |
+| KosmicKrisp FP16 / host | on | 5.857 | 1954.0 | 1.438 | 16.40 | 16.39 | 75.50 | 92.09 | 151.9 / 299.1 |
+| KosmicKrisp FP16 / GPU | on | 5.774 | 1923.9 | 1.459 | 16.42 | 16.43 | 75.50 | 92.09 | 141.2 / 311.7 |
+| MoltenVK mixed / host | off | 6.387 | 2123.9 | 1.319 | 20.33 | 20.08 | 85.77 | 92.34 | 80.6 / 227.8 |
+| MoltenVK mixed / GPU | off | 6.270 | 2092.6 | 1.344 | 20.42 | 20.38 | 85.77 | 92.34 | 81.0 / 302.1 |
+| MoltenVK FP32 / host | off | failed | — | — | — | — | — | — | — |
+| MoltenVK FP32 / GPU | off | failed | — | — | — | — | — | — | — |
+| KosmicKrisp mixed / host | off | 6.753 | 2249.8 | 1.247 | 18.04 | 18.05 | 85.79 | 92.37 | 152.3 / 299.5 |
+| KosmicKrisp mixed / GPU | off | 6.689 | 2230.7 | 1.259 | 17.96 | 17.95 | 85.79 | 92.37 | 141.6 / 311.9 |
+| KosmicKrisp FP32 / host | off | failed | — | — | — | — | — | — | — |
+| KosmicKrisp FP32 / GPU | off | failed | — | — | — | — | — | — | — |
+
+| Runner | Accumulation | Page | Batch-16 ms | MPx/s | Mean batch-1 ms | PSNR dB | SSIMULACRA2 | Peak MiB |
+|---|---|---|---:|---:|---:|---:|---:|---:|
+| MoltenVK FP16 / host | off | 001 | 1940.1 | 1.447 | 19.52 | 80.37 | 94.32 | 80.4 / 227.6 |
+| MoltenVK FP16 / host | off | 005 | 1951.0 | 1.439 | 19.30 | 84.39 | 90.90 | 80.4 / 227.6 |
+| MoltenVK FP16 / host | off | 009 | 1955.5 | 1.436 | 19.68 | 79.16 | 91.55 | 80.4 / 227.6 |
+| MoltenVK FP16 / GPU | off | 001 | 1938.2 | 1.449 | 20.01 | 80.37 | 94.32 | 80.8 / 301.8 |
+| MoltenVK FP16 / GPU | off | 005 | 1956.4 | 1.435 | 19.48 | 84.39 | 90.90 | 80.8 / 301.8 |
+| MoltenVK FP16 / GPU | off | 009 | 1943.8 | 1.445 | 19.77 | 79.16 | 91.55 | 80.8 / 301.8 |
+| KosmicKrisp FP16 / host | off | 001 | 2165.8 | 1.297 | 17.42 | 80.39 | 94.36 | 151.9 / 299.1 |
+| KosmicKrisp FP16 / host | off | 005 | 2170.5 | 1.294 | 17.27 | 84.32 | 90.91 | 151.9 / 299.1 |
+| KosmicKrisp FP16 / host | off | 009 | 2166.8 | 1.296 | 17.18 | 79.16 | 91.44 | 151.9 / 299.1 |
+| KosmicKrisp FP16 / GPU | off | 001 | 2153.0 | 1.304 | 17.33 | 80.39 | 94.36 | 141.2 / 311.7 |
+| KosmicKrisp FP16 / GPU | off | 005 | 2165.8 | 1.297 | 17.35 | 84.32 | 90.91 | 141.2 / 311.7 |
+| KosmicKrisp FP16 / GPU | off | 009 | 2145.9 | 1.309 | 17.29 | 79.16 | 91.44 | 141.2 / 311.7 |
+| MoltenVK FP16 / host | on | 001 | 1783.5 | 1.574 | 17.62 | 76.04 | 94.23 | 80.4 / 227.6 |
+| MoltenVK FP16 / host | on | 005 | 1792.2 | 1.567 | 19.38 | 78.87 | 90.81 | 80.4 / 227.6 |
+| MoltenVK FP16 / host | on | 009 | 1789.6 | 1.569 | 19.29 | 73.30 | 91.31 | 80.4 / 227.6 |
+| MoltenVK FP16 / GPU | on | 001 | 1774.0 | 1.583 | 19.97 | 76.04 | 94.23 | 80.8 / 301.8 |
+| MoltenVK FP16 / GPU | on | 005 | 1780.2 | 1.577 | 19.64 | 78.87 | 90.81 | 80.8 / 301.8 |
+| MoltenVK FP16 / GPU | on | 009 | 1778.8 | 1.579 | 20.26 | 73.30 | 91.31 | 80.8 / 301.8 |
+| KosmicKrisp FP16 / host | on | 001 | 1946.6 | 1.443 | 16.43 | 76.04 | 94.12 | 151.9 / 299.1 |
+| KosmicKrisp FP16 / host | on | 005 | 1954.0 | 1.437 | 16.38 | 78.88 | 90.84 | 151.9 / 299.1 |
+| KosmicKrisp FP16 / host | on | 009 | 1956.1 | 1.436 | 16.39 | 73.31 | 91.31 | 151.9 / 299.1 |
+| KosmicKrisp FP16 / GPU | on | 001 | 1914.3 | 1.467 | 16.43 | 76.04 | 94.12 | 141.2 / 311.7 |
+| KosmicKrisp FP16 / GPU | on | 005 | 1923.9 | 1.460 | 16.45 | 78.88 | 90.84 | 141.2 / 311.7 |
+| KosmicKrisp FP16 / GPU | on | 009 | 1936.0 | 1.450 | 16.38 | 73.31 | 91.31 | 141.2 / 311.7 |
+| MoltenVK mixed / host | off | 001 | 2105.7 | 1.334 | 19.74 | 83.97 | 94.39 | 80.6 / 227.8 |
+| MoltenVK mixed / host | off | 005 | 2157.7 | 1.301 | 20.08 | 88.96 | 91.07 | 80.6 / 227.8 |
+| MoltenVK mixed / host | off | 009 | 2123.9 | 1.322 | 21.17 | 85.76 | 91.57 | 80.6 / 227.8 |
+| MoltenVK mixed / GPU | off | 001 | 2092.7 | 1.342 | 20.52 | 83.97 | 94.39 | 81.0 / 302.1 |
+| MoltenVK mixed / GPU | off | 005 | 2092.6 | 1.342 | 20.36 | 88.96 | 91.07 | 81.0 / 302.1 |
+| MoltenVK mixed / GPU | off | 009 | 2084.6 | 1.347 | 20.38 | 85.76 | 91.57 | 81.0 / 302.1 |
+| KosmicKrisp mixed / host | off | 001 | 2244.7 | 1.251 | 18.05 | 83.96 | 94.43 | 152.3 / 299.5 |
+| KosmicKrisp mixed / host | off | 005 | 2258.8 | 1.243 | 18.07 | 89.01 | 91.13 | 152.3 / 299.5 |
+| KosmicKrisp mixed / host | off | 009 | 2249.8 | 1.248 | 17.99 | 85.78 | 91.55 | 152.3 / 299.5 |
+| KosmicKrisp mixed / GPU | off | 001 | 2225.7 | 1.262 | 17.95 | 83.96 | 94.43 | 141.6 / 311.9 |
+| KosmicKrisp mixed / GPU | off | 005 | 2230.7 | 1.259 | 17.98 | 89.01 | 91.13 | 141.6 / 311.9 |
+| KosmicKrisp mixed / GPU | off | 009 | 2232.1 | 1.258 | 17.95 | 85.78 | 91.55 | 141.6 / 311.9 |
+
+### Where the time went
+
+MoltenVK, FP16, batch 16, `page-001.jpg`, median of seven calls with GPU timestamps
+(`scripts/profile_vulkan.py`).
+
+| Group | Old (ms) | New (ms) |
+|---|---:|---:|
+| Convolutions (1×1 and 3×3) | 100.7 | 117.9 |
+| RMSNorm | 12.7 | 14.0 |
+| Local gate | 6.1 | 12.3 |
+| Inception gate | 16.9 | 16.6 |
+| Attention | 1.8 | 1.8 |
+| Other ops and I/O | 10.9 | 10.5 |
+| Host time per call | 156.0 | 176.1 |
+
+- Neither driver on the M4 reports cooperative matrices, so the port's cooperative-matrix
+  work does not apply. The old runtime used Winograd for eligible 3×3 convolutions; the
+  shared runtime's convolution selection (`select_conv` in `kernels/vulkan/nhwc.rs`) has
+  no Winograd route and falls back to GEMM. This is the likely cause of the convolution
+  gap; restoring Winograd has not been tried.
+- The local gate takes about twice as long. The cause has not been investigated.
+- FP32 fails on both drivers: the 8-output-channel variant of `common/conv_fp32.comp`
+  needs 33,280 bytes of shared memory and Apple's limit is 32,768.
+
+Reports are under `output/gaterv3-mac/nhwc/`: `default/`, `accum/`, `mixed-fp32/` and
+`ab/`. The package was exported with `umzi-cli export` as `gaterv3-nhwc.ummodel`.
