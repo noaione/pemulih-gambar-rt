@@ -1,0 +1,5 @@
+# Shader and CUDA kernel sources are LF on every platform.
+*.comp text eol=lf
+*.glsl text eol=lf
+*.cu text eol=lf
+*.cuh text eol=lf

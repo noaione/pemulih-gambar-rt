@@ -43,6 +43,7 @@ jobs:
           python -m pip install "ruff>=0.17"
           python -m ruff format --check scripts src
           python -m ruff check scripts src
+          python scripts/compile_shaders.py --check
 
       - name: Build platform wheel and standalone CLI
         run: |

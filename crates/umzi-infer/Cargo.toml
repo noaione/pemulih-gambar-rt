@@ -17,7 +17,7 @@ half = { workspace = true, optional = true }
 
 [features]
 default = ["vulkan"]
-# The Vulkan backend; needs the Vulkan SDK's glslc and spirv-val to build.
+# The Vulkan backend; its shaders are precompiled (scripts/compile_shaders.py).
 vulkan = ["dep:umzi-vulkan", "dep:half"]
 
 [lints]

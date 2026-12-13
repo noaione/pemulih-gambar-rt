@@ -15,19 +15,25 @@ See [Vulkan first pass](vulkan-first-pass.md) for the other model families.
 
 ## Building
 
-`crates/umzi-vulkan/build.rs` compiles the GLSL shaders with `glslc` and validates them with
-`spirv-val`. Both come from the LunarG Vulkan SDK; the build looks in `$VULKAN_SDK/Bin`
-(`bin` on Linux) and then `PATH`. ash is pinned to a git revision that has the Vulkan 1.4
-headers.
+The compiled SPIR-V is committed in `crates/umzi-vulkan/spv/`, so building needs only Rust: no
+Vulkan SDK. ash is pinned to a git revision that has the Vulkan 1.4 headers.
+
+After editing anything in `crates/umzi-vulkan/shaders/`, or adding a variant to `VARIANTS` in
+`scripts/compile_shaders.py`, rebuild and commit the output:
+
+```sh
+python scripts/compile_shaders.py          # needs glslc and spirv-val
+python scripts/compile_shaders.py --check  # no SDK; CI runs this to catch stale output
+```
+
+Both tools come from the LunarG Vulkan SDK; the script looks in `$VULKAN_SDK` and then `PATH`.
+Cargo does not compile shaders, so a shader edit has no effect until the script has run.
 
 The backend is the `vulkan` Cargo feature of `umzi-infer`, `umzi-py` and `umzi-cli`, on by
 default. Build with `--no-default-features` (for maturin, `maturin build
---no-default-features`) to leave it out along with the SDK requirement. Then
-`backend="vulkan"` raises an error, `"auto"` uses only CUDA, and `vulkan_devices()` returns an
-empty list. macOS has no CUDA, so disabling the feature there is a compile error.
-
-The CI workflow does not install the SDK yet, so CI builds of this branch fail until a step
-provides `glslc` and `spirv-val`.
+--no-default-features`) to leave it out. Then `backend="vulkan"` raises an error, `"auto"` uses
+only CUDA, and `vulkan_devices()` returns an empty list. macOS has no CUDA, so disabling the
+feature there is a compile error.
 
 ## Kernel layout
 

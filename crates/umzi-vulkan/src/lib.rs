@@ -8,7 +8,7 @@ use ash::vk;
 use ash::vk::TaggedStructure as _;
 
 pub mod shaders {
-    include!(concat!(env!("OUT_DIR"), "/shaders.rs"));
+    include!("../spv/shaders.rs");
 }
 
 #[derive(Debug, thiserror::Error)]
