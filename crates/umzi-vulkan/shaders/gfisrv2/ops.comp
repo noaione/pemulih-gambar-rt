@@ -1,0 +1,95 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+layout(local_size_x = 64) in;
+
+shared float kernelWeights[48 * 27];
+
+void main() {
+    int lane = int(gl_LocalInvocationIndex);
+    int g = groupIndex();
+
+    if (op.kind == 0) { // InputConvNorm: planar [N, 3, H, W] -> primary norm0, extra init [N, H, W, 48]
+        for (int i = lane; i < 48 * 27; i += 64) kernelWeights[i] = paramF32(op.weights.x, i);
+        barrier();
+
+        int p = g * 64 + lane;
+        int H = op.h;
+        int W = op.w;
+        if (p >= op.batch * H * W) return;
+        int x = p % W;
+        int y = (p / W) % H;
+        int n = p / (H * W);
+        int plane = H * W;
+
+        float taps[27];
+        for (int c = 0; c < 3; ++c) {
+            int chBase = op.offsets.x + (n * 3 + c) * plane;
+            for (int ky = 0; ky < 3; ++ky) {
+                int py = y + ky - 1;
+                for (int kx = 0; kx < 3; ++kx) {
+                    int px = x + kx - 1;
+                    bool inside = py >= 0 && py < H && px >= 0 && px < W;
+                    taps[(c * 3 + ky) * 3 + kx] = inside ? rgb[chBase + py * W + px] : 0.0;
+                }
+            }
+        }
+
+        float values[48];
+        float sum = 0.0;
+        for (int c = 0; c < 48; ++c) {
+            float acc = 0.0;
+            for (int t = 0; t < 27; ++t) acc = fma(kernelWeights[c * 27 + t], taps[t], acc);
+            float v = acc + paramF32(op.weights.y, c);
+#ifdef HALF_STORAGE
+            v = float(float16_t(v)); // norm sees the stored init value
+#else
+            v = rounded(v);
+#endif
+            values[c] = v;
+            sum = fma(v, v, sum);
+        }
+
+        int initDst = op.offsets.w + p * 48;
+        for (int c = 0; c < 48; c += 4) {
+            store4(initDst + c, vec4(values[c], values[c + 1], values[c + 2], values[c + 3]));
+        }
+        float inv = 1.0 / (sqrt(sum) * inversesqrt(48.0) + 1e-6);
+        int normDst = op.outputOffset + p * 48;
+        for (int c = 0; c < 48; c += 4) {
+            vec4 val = vec4(values[c], values[c + 1], values[c + 2], values[c + 3]) * inv;
+            store4(normDst + c, fma(val, param4(op.weights.z, c), param4(op.weights.w, c)));
+        }
+        return;
+    }
+
+    if (op.kind == 1 || op.kind == 2) { // Silu / Add (channel counts are multiples of 4)
+        int i = g * 64 + lane;
+        int elems = op.batch * op.h * op.w * op.outputChannels;
+#ifdef HALF_STORAGE
+        if (4 * i >= elems) return;
+        vec4 a = load4(op.offsets.x + 4 * i);
+        store4(op.outputOffset + 4 * i, op.kind == 1 ? silu4(a) : a + load4(op.offsets.y + 4 * i));
+#else
+        if (i >= elems) return;
+        float a = data[op.offsets.x + i];
+        data[op.outputOffset + i] = rounded(op.kind == 1 ? a / (1.0 + exp(-a)) : a + data[op.offsets.y + i]);
+#endif
+        return;
+    }
+
+    // Shuffle: [N, H, W, 48] -> planar [N, 3, 4H, 4W]
+    int hOut = op.h;
+    int wOut = op.w;
+    int plane = hOut * wOut;
+    int i = g * 64 + lane;
+    if (i >= op.batch * 3 * plane) return;
+    int x = i % wOut;
+    int y = (i / wOut) % hOut;
+    int c = (i / plane) % 3;
+    int n = i / (3 * plane);
+    int laneCh = c * 16 + (y & 3) * 4 + (x & 3);
+    rgb[op.outputOffset + i] =
+        loadActivation(op.offsets.x + ((n * op.inputH + (y >> 2)) * op.inputW + (x >> 2)) * 48 + laneCh);
+}

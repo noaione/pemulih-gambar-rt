@@ -1,0 +1,119 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+#include "common.glsl"
+
+// Builds the 128-channel gate from exp[256] (canonical order) and the raw inverse-FFT output
+// [N, H, W, 32] FP32: gate[c] = silu(exp[c]) * value[c] with value =
+//   exp[128 + c] (c < 80), RMSNorm30(fourier)[c - 80] (80..110),
+//   3x3 / 1x11 / 11x1 depthwise of exp[238..256) (110..128).
+// The depthwise sources are read as aligned quad pairs; lanes outside a branch have zero weights.
+layout(local_size_x = 16, local_size_y = 8) in;
+
+shared ACT_VEC4 s_sq[180][2];  // 10 x 18, exp[236..244)
+shared ACT_VEC4 s_row[208][2]; // 8 x 26, exp[244..252)
+shared ACT_VEC4 s_col[288][2]; // 18 x 16, exp[248..256)
+shared vec4 s_dw[128][5];      // gate value quads 27..31
+shared float s_inv[128];
+
+void main() {
+    int lx = int(gl_LocalInvocationID.x);
+    int ly = int(gl_LocalInvocationID.y);
+    int tid = ly * 16 + lx;
+    int g = groupIndex();
+    int H = op.h;
+    int W = op.w;
+    int tilesX = (W + 15) / 16;
+    int perImage = tilesX * ((H + 7) / 8);
+    int n = g / perImage;
+    if (n >= op.batch) return;
+    int rem = g % perImage;
+    int y0 = rem / tilesX * 8;
+    int x0 = rem % tilesX * 16;
+    int expN = op.offsets.x + n * H * W * 256;
+
+    for (int i = tid; i < 180; i += 128) {
+        int gy = y0 + i / 18 - 1;
+        int gx = x0 + i % 18 - 1;
+        bool inside = gy >= 0 && gy < H && gx >= 0 && gx < W;
+        int p = expN + (gy * W + gx) * 256 + 236;
+        s_sq[i][0] = inside ? ACT_VEC4(load4(p)) : ACT_VEC4(0.0);
+        s_sq[i][1] = inside ? ACT_VEC4(load4(p + 4)) : ACT_VEC4(0.0);
+    }
+    for (int i = tid; i < 208; i += 128) {
+        int gy = y0 + i / 26;
+        int gx = x0 + i % 26 - 5;
+        bool inside = gy < H && gx >= 0 && gx < W;
+        int p = expN + (gy * W + gx) * 256 + 244;
+        s_row[i][0] = inside ? ACT_VEC4(load4(p)) : ACT_VEC4(0.0);
+        s_row[i][1] = inside ? ACT_VEC4(load4(p + 4)) : ACT_VEC4(0.0);
+    }
+    for (int i = tid; i < 288; i += 128) {
+        int gy = y0 + i / 16 - 5;
+        int gx = x0 + i % 16;
+        bool inside = gy >= 0 && gy < H && gx < W;
+        int p = expN + (gy * W + gx) * 256 + 248;
+        s_col[i][0] = inside ? ACT_VEC4(load4(p)) : ACT_VEC4(0.0);
+        s_col[i][1] = inside ? ACT_VEC4(load4(p + 4)) : ACT_VEC4(0.0);
+    }
+    barrier();
+
+    int x = x0 + lx;
+    int y = y0 + ly;
+    if (x < W && y < H) {
+        int wq = op.weights.x; // [sq 9][row 11][col 11] taps x 8 lanes, then 3 x 8 biases
+        vec4 sqA = param4(wq, 31 * 8 + 0), sqB = param4(wq, 31 * 8 + 4);
+        vec4 rwA = param4(wq, 31 * 8 + 8), rwB = param4(wq, 31 * 8 + 12);
+        vec4 clA = param4(wq, 31 * 8 + 16), clB = param4(wq, 31 * 8 + 20);
+        [[unroll]] for (int t = 0; t < 9; ++t) {
+            int s = (ly + t / 3) * 18 + lx + t % 3;
+            sqA = fma(vec4(s_sq[s][0]), param4(wq, t * 8), sqA);
+            sqB = fma(vec4(s_sq[s][1]), param4(wq, t * 8 + 4), sqB);
+        }
+        [[unroll]] for (int t = 0; t < 11; ++t) {
+            int s = ly * 26 + lx + t;
+            rwA = fma(vec4(s_row[s][0]), param4(wq, (9 + t) * 8), rwA);
+            rwB = fma(vec4(s_row[s][1]), param4(wq, (9 + t) * 8 + 4), rwB);
+            s = (ly + t) * 16 + lx;
+            clA = fma(vec4(s_col[s][0]), param4(wq, (20 + t) * 8), clA);
+            clB = fma(vec4(s_col[s][1]), param4(wq, (20 + t) * 8 + 4), clB);
+        }
+        s_dw[tid][0] = sqA;
+        s_dw[tid][1] = sqB;
+        s_dw[tid][2] = rwA;
+        s_dw[tid][3] = vec4(rwB.xy, clA.zw);
+        s_dw[tid][4] = clB;
+
+        int f = floatIndex(op.offsets.y) + ((n * H + y) * W + x) * 32;
+        float sum = 0.0;
+        for (int q = 0; q < 8; ++q) {
+            vec4 v = loadRgb4(f + 4 * q);
+            sum += dot(v, v);
+        }
+        s_inv[tid] = 1.0 / (sqrt(sum) * inversesqrt(30.0) + 1e-6);
+    }
+    barrier();
+
+    for (int i = tid; i < 128 * 32; i += 128) {
+        int p = i >> 5;
+        int q = i & 31;
+        int px = x0 + (p & 15);
+        int py = y0 + (p >> 4);
+        if (px >= W || py >= H) continue;
+        int pixel = (n * H + py) * W + px;
+        int e = op.offsets.x + pixel * 256 + 4 * q;
+        vec4 gv = load4(e);
+        vec4 v;
+        if (q < 20) {
+            v = load4(e + 128);
+        } else if (q < 28) {
+            int fq = min(q - 20, 7);
+            vec4 fv = loadRgb4(floatIndex(op.offsets.y) + pixel * 32 + 4 * fq) * s_inv[p];
+            fv = fma(fv, param4(op.weights.y, 4 * fq), param4(op.weights.y, 32 + 4 * fq));
+            v = q < 27 ? fv : vec4(fv.xy, s_dw[p][0].zw);
+        } else {
+            v = s_dw[p][q - 27];
+        }
+        store4(op.outputOffset + pixel * 128 + 4 * q, silu4(gv) * v);
+    }
+}

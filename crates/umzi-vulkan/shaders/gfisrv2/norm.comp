@@ -1,0 +1,51 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+// 4 lanes per pixel (3 quads = 12 channels each), 16 pixels per workgroup.
+layout(local_size_x = 64) in;
+
+shared float s_sum[64];
+
+void main() {
+    int lane = int(gl_LocalInvocationIndex);
+    int k = lane & 3;
+    int row = lane >> 2;
+    int p = groupIndex() * 16 + row;
+    bool valid = p < op.batch * op.h * op.w;
+    int idx = p * 48 + k * 12;
+
+    // state + silu(update) * gamma; kind 0 also writes RMSNorm(state) for the next block.
+    vec4 s[3];
+    float sum = 0.0;
+    for (int j = 0; j < 3; ++j) {
+        s[j] = vec4(0.0);
+        if (valid) {
+            int c = idx + 4 * j;
+            s[j] = fma(silu4(load4(op.offsets.x + c)), param4(op.weights.x, k * 12 + 4 * j),
+                       load4(op.offsets.y + c));
+#ifdef HALF_STORAGE
+            s[j] = vec4(f16vec4(s[j]));
+#endif
+            sum += dot(s[j], s[j]);
+        }
+    }
+    if (op.kind == 1) {
+        if (valid)
+            for (int j = 0; j < 3; ++j) store4(op.outputOffset + idx + 4 * j, s[j]);
+        return;
+    }
+    if (valid)
+        for (int j = 0; j < 3; ++j) store4(op.offsets.w + idx + 4 * j, s[j]);
+
+    s_sum[lane] = sum;
+    barrier();
+    if (!valid) return;
+    int base = row * 4;
+    float total = s_sum[base] + s_sum[base + 1] + s_sum[base + 2] + s_sum[base + 3];
+    float inv = 1.0 / (sqrt(total) * inversesqrt(48.0) + 1e-6);
+    for (int j = 0; j < 3; ++j) {
+        int c = k * 12 + 4 * j;
+        store4(op.outputOffset + idx + 4 * j, fma(s[j] * inv, param4(op.weights.y, c), param4(op.weights.z, c)));
+    }
+}

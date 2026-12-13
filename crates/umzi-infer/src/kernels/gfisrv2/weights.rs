@@ -4,7 +4,7 @@ use super::network::{Filter, Network};
 use super::{BAND, BLOCKS, CHANNELS, FOURIER, FREQ_LANES, HIDDEN, RGB_LANES, SCALE};
 use umzi_cuda::float_to_half;
 
-fn block_canon(block_index: usize) -> [usize; HIDDEN] {
+pub(super) fn block_canon(block_index: usize) -> [usize; HIDDEN] {
     let mut map = [0usize; HIDDEN];
     for (k, slot) in map.iter_mut().take(HIDDEN - CHANNELS).enumerate() {
         *slot = k;

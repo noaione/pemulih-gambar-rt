@@ -46,7 +46,7 @@ fn open_vulkan(package: &ModelPackage, options: &SessionOptions) -> Result<Box<d
         ModelFamily::FiGSR => figsr::vulkan::open(package, options),
         ModelFamily::MoESR => moesr::vulkan::open(package, options),
         ModelFamily::MoSR => mosr::vulkan::open(package, options),
-        _ => Ok(Box::new(vulkan::Session::open(package, options)?)),
+        ModelFamily::GFISRv2 => gfisrv2::vulkan::open(package, options),
     }
 }
 

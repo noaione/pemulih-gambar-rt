@@ -1,0 +1,98 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+// Fused spectral block on [N, H, bins, 64] FP32: RMSNorm(60) -> 3x3 depthwise + residual ->
+// 1x1 (64 -> 64, rows already in the GELU output order) -> GELU. One 4 x 16-bin tile per workgroup.
+layout(local_size_x = 256) in;
+
+const int TW = 16;
+const int TH = 4;
+const int HW = TW + 2;
+const int HALO = (TH + 2) * HW;
+const int STRIDE = 65; // pad to avoid bank conflicts on per-bin reads
+
+shared float s_in[HALO * STRIDE];
+shared float s_inv[HALO];
+
+float gelu(float u) {
+    float z = abs(u) * 0.7071067811865475;
+    float t = 1.0 / (1.0 + 0.3275911 * z);
+    float erf =
+        1.0 - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) *
+                  t * exp(-z * z);
+    return u * 0.5 * (1.0 + (u >= 0.0 ? erf : -erf));
+}
+
+void main() {
+    int tid = int(gl_LocalInvocationIndex);
+    int g = groupIndex();
+    int H = op.h;
+    int bins = op.w;
+    int tilesX = (bins + TW - 1) / TW;
+    int perImage = tilesX * ((H + TH - 1) / TH);
+    int n = g / perImage;
+    if (n >= op.batch) return;
+    int rem = g % perImage;
+    int y0 = rem / tilesX * TH;
+    int x0 = rem % tilesX * TW;
+    int base = floatIndex(op.offsets.x) + n * H * bins * 64;
+
+    for (int i = tid; i < HALO * 64; i += 256) {
+        int hb = i >> 6;
+        int gy = y0 + hb / HW - 1;
+        int gx = x0 + hb % HW - 1;
+        // Column passes skip channels 30 and 31 (lanes 54, 55, 62, 63); treat them as zero.
+        bool inside = gy >= 0 && gy < H && gx >= 0 && gx < bins && !(i % 64 >= 48 && (i & 7) >= 6);
+        s_in[hb * STRIDE + (i & 63)] = inside ? rgb[base + (gy * bins + gx) * 64 + (i & 63)] : 0.0;
+    }
+    barrier();
+    if (tid < HALO) {
+        float sum = 0.0;
+        for (int c = 0; c < 64; ++c) sum = fma(s_in[tid * STRIDE + c], s_in[tid * STRIDE + c], sum);
+        int gy = y0 + tid / HW - 1;
+        int gx = x0 + tid % HW - 1;
+        bool inside = gy >= 0 && gy < H && gx >= 0 && gx < bins;
+        s_inv[tid] = inside ? 1.0 / (sqrt(sum) * inversesqrt(60.0) + 1e-6) : -1.0;
+    }
+    barrier();
+    for (int i = tid; i < HALO * 64; i += 256) {
+        int hb = i >> 6;
+        int c = i & 63;
+        float inv = s_inv[hb];
+        float v = s_in[hb * STRIDE + c];
+        // Zero padding applies to the normalized spectrum.
+        s_in[hb * STRIDE + c] =
+            inv < 0.0 ? 0.0 : fma(v * inv, paramF32(op.weights.x, c), paramF32(op.weights.x, 64 + c));
+    }
+    barrier();
+
+    int b = tid & 63;
+    int c0 = (tid >> 6) * 16; // uniform per subgroup: weight reads broadcast
+    int ty = b >> 4;
+    int tx = b & 15;
+    float acc[16];
+    for (int j = 0; j < 16; ++j)
+        acc[j] = s_in[((ty + 1) * HW + tx + 1) * STRIDE + c0 + j] + paramF32(op.weights.y, 9 * 64 + c0 + j);
+    for (int tap = 0; tap < 9; ++tap) {
+        int hb = (ty + tap / 3) * HW + tx + tap % 3;
+        for (int j = 0; j < 16; ++j)
+            acc[j] = fma(s_in[hb * STRIDE + c0 + j], paramF32(op.weights.y, tap * 64 + c0 + j), acc[j]);
+    }
+    barrier();
+    for (int j = 0; j < 16; ++j) s_in[b * STRIDE + c0 + j] = acc[j];
+    barrier();
+
+    vec4 o[4];
+    for (int m = 0; m < 4; ++m) o[m] = param4(op.weights.z, 64 * 64 + c0 + 4 * m);
+    for (int k = 0; k < 64; ++k) {
+        float a = s_in[b * STRIDE + k];
+        for (int m = 0; m < 4; ++m) o[m] = fma(vec4(a), param4(op.weights.z, k * 64 + c0 + 4 * m), o[m]);
+    }
+    int gy = y0 + ty;
+    int gx = x0 + tx;
+    if (gy >= H || gx >= bins) return;
+    int dst = floatIndex(op.outputOffset) + (n * H * bins + gy * bins + gx) * 64 + c0;
+    for (int m = 0; m < 4; ++m)
+        storeRgb4(dst + 4 * m, vec4(gelu(o[m].x), gelu(o[m].y), gelu(o[m].z), gelu(o[m].w)));
+}
