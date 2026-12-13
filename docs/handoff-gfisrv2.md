@@ -619,7 +619,8 @@ PSNR in dB against the FP32 model output; latency is individual batch-1 tile cal
 | CUDA native-mixed | ≈1.87 | ≈76 | — | — | — |
 | Vulkan fp16 (FP32 accumulation, default) | 1.819 / 1.868 / 1.917 | 79.8 / 78.2 / 77.1 | 66.5 / 66.3 / 62.8 | 55.9 | 55.7 |
 | Vulkan fp16 `fp16_accumulation=1` | 1.437 / 1.586 / 1.514 | 61.7 / 67.6 / 62.7 | 57.2 / 56.5 / 53.8 | 46.4 | 46.5 |
-| Vulkan mixed | 6.143 / 5.963 / 5.965 | 256.9 / 247.5 / 247.4 | — / — / 62.8 | — | 55.7 |
+| Vulkan mixed (scalar GEMM, before section 6) | 6.143 / 5.963 / 5.965 | 256.9 / 247.5 / 247.4 | — / — / 62.8 | — | 55.7 |
+| Vulkan mixed (cooperative matrices, section 6) | 2.024 / 2.098 / 2.095 | 87.5 / 84.6 / 84.8 | 66.5 / 66.2 / 62.8 | 55.8 | 55.7 |
 | Vulkan fp32 | 5.370 / 5.570 / 5.414 | 223.1 / 232.7 / 223.2 | — / — / 121.7 | — | 93.7 |
 
 Like CUDA FP16, Vulkan with `fp16_accumulation=1` accumulates in FP16. At matching accuracy it
@@ -633,10 +634,37 @@ Tiled parity is covered by the page PSNR above.
 
 Open items:
 
-- **Mixed** is slower than FP32. The shared runtime turns on cooperative matrices only when
-  FP16 math is enabled, so mixed convolutions fall back to scalar GEMM. Allowing FP16-input,
-  FP32-accumulation cooperative matrices in mixed mode would affect every family; decide that
-  in the shared runtime.
 - With FP32 accumulation, the fused project convolution reaches about 12 TFLOPS. The
   remaining FP16 gap is mostly the convolutions and the spectral kernel (17.5 ms against
   ≈11 ms on CUDA).
+
+### 6. Mixed precision on cooperative matrices (all NHWC families)
+
+Before this change, the shared runtime (`kernels/vulkan/nhwc.rs`) used cooperative matrices
+only with FP16 math, so mixed convolutions ran on scalar GEMM at about FP32 speed. Mixed now
+uses the cooperative-matrix convolutions (`COMMON_CONV_COOPMAT{,_HALO,_HALO16}_MIXED`): FP16
+inputs and weights, FP32 accumulation and FP32 biases. The biases are loaded into an FP32
+shared tile that seeds the accumulators exactly. Elementwise shaders are unchanged. MoSR's
+mixed output now matches FP16 bit for bit, because its FP16 elementwise shaders already
+compute in FP32. GFISRv2's fused block shader stays FP16-only, so its mixed sessions use the
+common convolutions.
+
+Each family's default benchmark (`scripts/benchmark_architectures.py <family> vulkan-mixed`,
+RTX 3050 Laptop, device 0) was rerun against fresh FP32 references. "Before" and CUDA numbers
+come from each family's handoff. Batch time is total batch-size throughput time; latency is
+the mean of individual batch-1 tile calls.
+
+| Model | Vulkan mixed before: batch s / ms per tile / PSNR | Vulkan mixed now: batch s / ms per tile / PSNR | CUDA native mixed: batch s / ms per tile | Now vs CUDA |
+|---|---|---|---|---|
+| SMoSR (b1, 256) | 7.297 / 30.15 / 72.91 | 2.452 / 10.13 / 72.69 | — (FP16 1.988 / 8.21) | — |
+| GateRV2 (b16, 128) | 4.135 / 10.45 / 78.15 | 2.243 / 5.33 / 78.15 | 1.878 / 4.09 | +19% |
+| FiGSR (b1, 256) | 31.804 / 131.42 / 68.11 | 14.938 / 61.73 / 68.22 | 13.975 / 57.75 | +7% |
+| MoESR (b2, 256) | 47.761 / 675.73 / 70.75 | 12.626 / 174.93 / 70.76 | 10.868 / 150.68 | +16% |
+| MoSR (b1, 512) | 23.395 / 974.78 / 72.92 | 7.055 / 293.95 / 73.00 | 6.201 / 258.36 | +14% |
+| MoSR-L (b1, 512) | 24.220 / 1009.17 / 69.45 | 8.486 / 353.58 / 69.45 | 7.874 / 328.07 | +8% |
+| MoSR-T (b1, 512) | 3.971 / 165.44 / 80.49 | 1.271 / 52.97 / 80.82 | 1.243 / 51.80 | +2% |
+| GFISRv2 (b2, 256, s/page) | ≈6.0 / ≈250 / 62.8 (page 005) | ≈2.07 / ≈85.6 / 62.8 | ≈1.87 / ≈76 | ≈+10% |
+
+The SSIMULACRA2 means are unchanged within 0.1 points. On 256×256 crops of
+`samples/4x-test`, cooperative-matrix mixed scores 0.05–0.08 dB higher PSNR than the old GEMM
+mixed path for MoSR, MoSR-T and SMoSR.
