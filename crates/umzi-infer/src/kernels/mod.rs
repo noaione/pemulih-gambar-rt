@@ -38,9 +38,7 @@ pub fn open_kernel(
 #[cfg(feature = "vulkan")]
 fn open_vulkan(package: &ModelPackage, options: &SessionOptions) -> Result<Box<dyn KernelSession>> {
     match package.family {
-        ModelFamily::GateRV3 => Ok(Box::new(gaterv3::Gaterv3VulkanSession::open(
-            package, options,
-        )?)),
+        ModelFamily::GateRV3 => gaterv3::vulkan::open(package, options),
         ModelFamily::GateRV2 => gaterv2::vulkan::open(package, options),
         ModelFamily::SMoSR => smosr::vulkan::open(package, options),
         ModelFamily::FiGSR => figsr::vulkan::open(package, options),

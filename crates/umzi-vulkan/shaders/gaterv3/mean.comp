@@ -1,0 +1,65 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+// Channel attention scale: spatial mean, then a C x C projection.
+//   kind 0: FP32 partial sums [N, chunks, C] of 256-pixel chunks, eight lanes per channel.
+//   kind 1: mean of the partial sums (scratch = chunks, inputH * inputW = pixels), projection,
+//           one workgroup per four output channels.
+layout(local_size_x = 64) in;
+
+const int chunkSize = 256;
+shared float partial[64];
+shared float average[2048];
+
+void main() {
+    int lane = int(gl_LocalInvocationIndex);
+    int group = groupIndex();
+    int channels = op.outputChannels;
+
+    if (op.kind == 0) {
+        int pixels = op.inputH * op.inputW;
+        int chunks = (pixels + chunkSize - 1) / chunkSize;
+        int blocks = channels / 8;
+        int image = group / (blocks * chunks);
+        if (image >= op.batch) return;
+        int chunk = group / blocks % chunks;
+        int c = group % blocks * 8 + lane % 8;
+        int end = min(chunk * chunkSize + chunkSize, pixels);
+        float sum = 0.0;
+        for (int p = chunk * chunkSize + lane / 8; p < end; p += 8)
+            sum += loadActivation(op.offsets.x + (image * pixels + p) * channels + c);
+        partial[lane] = sum;
+        barrier();
+        if (lane < 8) {
+            for (int j = 1; j < 8; ++j) sum += partial[lane + j * 8];
+            rgb[floatIndex(op.outputOffset) + (image * chunks + chunk) * channels + c] = sum;
+        }
+        return;
+    }
+
+    // Four output channels per workgroup, 16 lanes each over contiguous weight rows.
+    int outputs = channels / 4;
+    int image = group / outputs;
+    if (image >= op.batch) return;
+    int chunks = op.scratch;
+    int source = floatIndex(op.offsets.x) + image * chunks * channels;
+    for (int c = lane; c < channels; c += 64) {
+        float sum = 0.0;
+        for (int j = 0; j < chunks; ++j) sum += rgb[source + j * channels + c];
+#ifdef HALF_STORAGE
+        average[c] = float(float16_t(sum / float(op.inputH * op.inputW)));
+#else
+        average[c] = rounded(sum / float(op.inputH * op.inputW));
+#endif
+    }
+    barrier();
+    int c = group % outputs * 4 + lane / 16;
+    float sum = 0.0;
+    for (int k = lane % 16; k < channels; k += 16) sum = fma(average[k], param(op.weights.x, c * channels + k), sum);
+    partial[lane] = sum;
+    barrier();
+    if (lane % 16 != 0) return;
+    for (int j = 1; j < 16; ++j) sum += partial[lane + j];
+    storeActivation(op.outputOffset + image * channels + c, sum + param(op.weights.y, c));
+}

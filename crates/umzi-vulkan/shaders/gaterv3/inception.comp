@@ -1,18 +1,14 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
-#include "schedule.glsl"
+#include "common.glsl"
 
-// Inception gate: out = mish(gate) * branch(values) for `hidden` channels, where the
-// last three bands of `hidden / 12` channels pass through a 3×3, an 11×1 or a 1×11
-// depthwise convolution and the rest are identity. Workgroups split by kind so no
-// workgroup diverges: the first ones copy identity channels pixel-major (256 items
-// each); the rest each own 64 (pixel, channel) items of one band, channel fastest, so
-// the branch is uniform and reads stay contiguous. Arithmetic order matches gates.comp.
+// Inception gate: mish(g) * [identity | 3x3 | 1x11 | 11x1 depthwise bands], four channels
+// per invocation (hidden / 12 must be a multiple of four). Identity quartets come first,
+// then each band's quartets.
 layout(local_size_x = 64) in;
 
-float bandConv(int pixel, int x, int y, int c, int band, int part, int kw, int kh, int offset) {
-    int branch = part * band + c % band;
-    float result = weight(op.weights.y, branch);
+vec4 bandConv(int pixel, int x, int y, int c, int band, int part, int kw, int kh, int offset) {
+    vec4 result = param4(op.weights.y, part * band + c % band);
     int base = op.offsets.x + pixel * op.channels.x + op.outputChannels + c;
     int tapBase = offset * band + c % band;
     for (int dy = -kh / 2; dy <= kh / 2; ++dy) {
@@ -20,8 +16,8 @@ float bandConv(int pixel, int x, int y, int c, int band, int part, int kw, int k
         for (int dx = -kw / 2; dx <= kw / 2; ++dx) {
             if (x + dx < 0 || x + dx >= op.w) continue;
             int tap = (dy + kh / 2) * kw + dx + kw / 2;
-            result = fma(loadActivation(base + (dy * op.w + dx) * op.channels.x),
-                         weight(op.weights.x, tapBase + tap * band), result);
+            result = fma(load4(base + (dy * op.w + dx) * op.channels.x), param4(op.weights.x, tapBase + tap * band),
+                         result);
         }
     }
     return result;
@@ -32,37 +28,35 @@ void main() {
     int lane = int(gl_LocalInvocationIndex);
     int hidden = op.outputChannels;
     int band = hidden / 12;
-    int identity = hidden - 3 * band;
-    int identityGroups = (pixels * identity + 255) / 256;
+    int identity = (hidden - 3 * band) / 4; // in quartets
+    int identityGroups = (pixels * identity + 63) / 64;
     int g = groupIndex();
 
     if (g < identityGroups) {
-        int end = min(pixels * identity, (g + 1) * 256);
-        for (int i = g * 256 + lane; i < end; i += 64) {
-            int p = i / identity;
-            int c = i % identity;
-            int base = op.offsets.x + p * op.channels.x + c;
-            float value = loadActivation(base + hidden);
-            storeActivation(op.outputOffset + p * hidden + c, mish(loadActivation(base)) * value);
-        }
+        int i = g * 64 + lane;
+        if (i >= pixels * identity) return;
+        int p = i / identity;
+        int c = 4 * (i % identity);
+        int base = op.offsets.x + p * op.channels.x + c;
+        store4(op.outputOffset + p * hidden + c, mish4(load4(base)) * load4(base + hidden));
         return;
     }
     g -= identityGroups;
-    int partGroups = (pixels * band + 63) / 64;
+    int bandQuartets = band / 4;
+    int partGroups = (pixels * bandQuartets + 63) / 64;
     int part = g / partGroups;
     int item = g % partGroups * 64 + lane;
-    int p = item / band;
+    int p = item / bandQuartets;
     if (p >= pixels) return;
-    int c = identity + part * band + item % band;
+    int c = hidden - 3 * band + part * band + 4 * (item % bandQuartets);
     int x = p % op.w;
     int y = p / op.w % op.h;
-    float value;
+    vec4 value;
     if (part == 0)
         value = bandConv(p, x, y, c, band, 0, 3, 3, 0);
     else if (part == 1)
         value = bandConv(p, x, y, c, band, 1, 11, 1, 9);
     else
         value = bandConv(p, x, y, c, band, 2, 1, 11, 20);
-    float gate = loadActivation(op.offsets.x + p * op.channels.x + c);
-    storeActivation(op.outputOffset + p * hidden + c, mish(gate) * value);
+    store4(op.outputOffset + p * hidden + c, mish4(load4(op.offsets.x + p * op.channels.x + c)) * value);
 }

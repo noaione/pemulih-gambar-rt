@@ -29,10 +29,7 @@ mod options;
 mod plan;
 mod runner;
 #[cfg(feature = "vulkan")]
-mod vulkan;
-
-#[cfg(feature = "vulkan")]
-pub use self::vulkan::Gaterv3VulkanSession;
+pub(super) mod vulkan;
 
 const TILE: i32 = 128;
 const THREADS: i32 = 256;
@@ -158,7 +155,7 @@ impl Gaterv3Session {
             model.weight_bytes,
             "model weights",
         )?;
-        weights.upload(package.section(3))?;
+        weights.upload(&model.weights_fp16(package))?;
         let completed = CudaEvent::new(primary.context, true)?;
 
         let shared = Arc::new(SharedResources {

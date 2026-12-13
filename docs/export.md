@@ -48,6 +48,8 @@ umzi-cli export models/2x_enhancr_da_figsr.safetensors -o output/native/figsr.um
 
 > [!NOTE]
 > Earlier schema 1 SMoSR packages only supported `"mixed"` and `"fp16"`. Re-export the checkpoint to get a schema 2 package if you want `"fp32"` mode.
+>
+> GateRV3 packages are schema 2 since the FP32 mode was added: they store FP32 weights. Schema 1 GateRV3 packages (FP16 weights) still open in every mode, but `"fp32"` then runs with FP16-rounded weights. Re-export for exact FP32 output.
 
 ## Inspect a package
 

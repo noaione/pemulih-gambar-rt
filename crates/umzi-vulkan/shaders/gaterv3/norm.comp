@@ -1,40 +1,27 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
-#include "schedule.glsl"
+#include "common.glsl"
 
-// RMSNorm, optionally fused with the LocalSkip/GlobalSkip residual before it, on FP16
-// storage with four channels per invocation. T invocations share a pixel (the largest
-// power of two up to 64 dividing channels / 4) and reduce through shared memory, so no
-// subgroup size is assumed. Element arithmetic matches norm_fast.comp; only the order
-// of the sum of squares differs.
+// RMSNorm (kind 2), optionally fused with the LocalSkip (5) / GlobalSkip (7) residual before
+// it: the residual goes to offsets.w and the norm to the output. T invocations share a pixel
+// (the largest power of two up to 64 dividing channels / 4) and reduce through shared memory.
 layout(local_size_x = 64) in;
-layout(set = 0, binding = 0, std430) buffer ActivationQuartets { f16vec4 quartets[]; };
 const int MAX_QUARTETS = 8; // per invocation, so at most 2048 channels
 
 shared float partial[64];
 
-vec4 load4(int index) { return vec4(quartets[index / 4]); }
-
-vec4 weight4(int offset, int c) {
-    if (offset < 0) return vec4(0);
-    int base = (offset >> 2) + (c >> 1);
-    return vec4(unpackHalf2x16(packed[base]), unpackHalf2x16(packed[base + 1]));
-}
-
-vec4 rounded4(vec4 v) { return vec4(rounded(v.x), rounded(v.y), rounded(v.z), rounded(v.w)); }
-
 vec4 residual(int p, int c) {
     int index = p * op.outputChannels + c;
     vec4 value = load4(op.offsets.x + index);
-    if (op.kind == 5) { // LocalSkip
+    if (op.kind == 5) {
         int image = p / (op.h * op.w);
         vec4 scale = load4(op.offsets.y + image * op.outputChannels + c);
-        return rounded4(fma(value * scale, weight4(op.weights.x, c), load4(op.offsets.z + index)));
+        return stored4(fma(value * scale, param4(op.weights.x, c), load4(op.offsets.z + index)));
     }
-    if (op.kind == 7) { // GlobalSkip
-        value = vec4(mish(value.x), mish(value.y), mish(value.z), mish(value.w));
-        if (op.offsets.y >= 0) value = fma(value, weight4(op.weights.x, c), load4(op.offsets.y + index));
-        return rounded4(value);
+    if (op.kind == 7) {
+        value = mish4(value);
+        if (op.offsets.y >= 0) value = fma(value, param4(op.weights.x, c), load4(op.offsets.y + index));
+        return stored4(value);
     }
     return value;
 }
@@ -57,12 +44,9 @@ void main() {
         for (int i = 0; i < count; ++i) {
             int c = 4 * (lane % threads + i * threads);
             vec4 value = residual(pixel, c);
-            if (fused) quartets[(op.offsets.w + base + c) / 4] = f16vec4(value);
+            if (fused) store4(op.offsets.w + base + c, value);
             values[i] = value;
-            sum = fma(value.x, value.x, sum);
-            sum = fma(value.y, value.y, sum);
-            sum = fma(value.z, value.z, sum);
-            sum = fma(value.w, value.w, sum);
+            sum += dot(value, value);
         }
     }
     partial[lane] = sum;
@@ -77,7 +61,6 @@ void main() {
     int base = pixel * op.outputChannels;
     for (int i = 0; i < count; ++i) {
         int c = 4 * (lane % threads + i * threads);
-        quartets[(op.outputOffset + base + c) / 4] =
-            f16vec4(fma(values[i] * inverse, weight4(scale, c), weight4(shift, c)));
+        store4(op.outputOffset + base + c, fma(values[i] * inverse, param4(scale, c), param4(shift, c)));
     }
 }

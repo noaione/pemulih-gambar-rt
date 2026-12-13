@@ -13,12 +13,12 @@ thiserror.workspace = true
 umzi-common.workspace = true
 umzi-cuda.workspace = true
 umzi-vulkan = { workspace = true, optional = true }
-half = { workspace = true, optional = true }
+half.workspace = true
 
 [features]
 default = ["vulkan"]
 # The Vulkan backend; its shaders are precompiled (scripts/compile_shaders.py).
-vulkan = ["dep:umzi-vulkan", "dep:half"]
+vulkan = ["dep:umzi-vulkan"]
 
 [lints]
 workspace = true

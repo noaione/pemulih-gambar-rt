@@ -21,7 +21,8 @@ Select `backend="vulkan"` on an InferenceSession. The six ports accept
 `mixed` or `fp32` and use FP32 NCHW host tensors, activations and arithmetic.
 The model package determines weight precision. MoESR dense filters and
 legacy SMoSR schema 1 filters are stored in FP16. Explicit FP16 execution
-and CUDA kernel options are unsupported. The GateRV3 backend is unchanged.
+and CUDA kernel options are unsupported. The GateRV3 backend was unchanged in
+this pass; it later moved onto the shared NHWC runtime ([GateRV3 Vulkan](gaterv3-vulkan.md)).
 
 Use the same Python environment for both reports. With a release build in
 `src/umzi_native`, run the following from the repository root. Substitute the

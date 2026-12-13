@@ -37,50 +37,46 @@ feature there is a compile error.
 
 ## Kernel layout
 
-Activations are NHWC in one arena buffer. One command buffer is recorded per padded input
-shape and replayed with a single submit. The portable FP16 path uses:
+GateRV3 runs on the shared NHWC runtime of the other families
+(`crates/umzi-infer/src/kernels/vulkan/nhwc.rs`, see [Vulkan first pass](vulkan-first-pass.md)).
+The session translates the package schedule into a graph once per padded input shape. Activations
+are NHWC in one arena buffer, one command buffer is recorded per shape and replayed with a single
+submit. FP32, mixed and FP16 precision are all supported:
+
+| Precision | Activations | Weights | Convolution accumulation |
+|---|---|---|---|
+| `fp32` | FP32 | FP32 | FP32 |
+| `mixed` | FP16 | FP16, FP32 convolution biases | FP32 (cooperative matrices when available) |
+| `fp16` | FP16 | FP16 | FP32 by default, FP16 with `fp16_accumulation=1` |
 
 | Op | Kernel | Notes |
 |---|---|---|
-| 3×3 conv, 32→32 | `conv_winograd_reuse.comp` | Winograd F(2,3), on by default on every vendor |
-| Conv with depth ≥ 64 and ≥ 64 outputs, with `VK_KHR_cooperative_matrix` | `conv_coopmat.comp` | 64×64 tiles, four 32-wide subgroups with 2×2 16×16 accumulators, FP32 accumulation |
-| Other 3×3 conv, 1×1 conv with depth ≥ 64 | `conv_gemm.comp` | Implicit GEMM, 8×4 outputs per invocation, channel tile 8–64; depth any multiple of 4 |
-| Shallow 1×1 conv | `projection.comp` | 32×32 tiles |
-| 1×1 conv with `VK_KHR_cooperative_matrix` on NVIDIA | `projection_matrix.comp` | `matrix_projection`, vendor-gated |
-| RMSNorm and fused residual + RMSNorm | `norm_quartet.comp` | Shared-memory reduction, no subgroup size assumed |
-| Local gate | `local_quartet.comp` | Four channels per invocation |
-| Inception gate | `inception_quartet.comp` (bands ≥ 8 channels), else `inception.comp` | Identity and band-convolution work in separate workgroups |
-| 3×3 depthwise conv | `pointwise.comp` | Four channels per invocation |
-| Span, Add, Silu, Concat, Shuffle, ShuffleConcat, LocalSkip, GlobalSkip | `pointwise.comp` | Four channels per invocation |
-| Attention | `attention.comp` | One query per lane, K/V staged in shared memory, online softmax |
+| Convolutions (1×1, 3×3) | shared `common/conv*.comp` | Cooperative-matrix, halo, GEMM and Winograd kernels as in the other families; SiLU after a conv is fused |
+| Pack, Rgb, Span, Add, Silu, Concat, Shuffle, ShuffleConcat, LocalSkip, GlobalSkip, Depthwise, Gate | `gaterv3/ops.comp` | Four channels per invocation; Pack reflects (or replicates) the input to the model alignment and Rgb crops it again |
+| RMSNorm, fused LocalSkip/GlobalSkip + RMSNorm | `gaterv3/norm.comp` | Shared-memory reduction, up to 64 lanes per pixel |
+| Local gate | `gaterv3/local.comp` | Four channels per invocation |
+| Channel scale (mean + projection) | `gaterv3/mean.comp` | FP32 partial sums per 256-pixel chunk, then a projection with four outputs per workgroup |
+| Inception gate | `gaterv3/inception.comp` | Identity and band-convolution work in separate workgroups |
+| Attention | `gaterv3/attention.comp` | One query per lane, K/V staged in shared memory, online softmax |
 
-Cooperative-matrix pipelines need 32-wide subgroups. Where the default differs (AMD reports
-64), they request size 32 through Vulkan 1.3 subgroup size control. Without that, the device
-uses the non-cooperative path. This request path has not run on AMD hardware yet.
+FP32 sessions read the package's FP32 weights (schema 2) with the `FLOAT_WEIGHTS` shader
+variants; schema 1 packages, which store FP16 weights, still open in every precision, and FP32
+sessions then widen their FP16 weights.
 
-The session picks each kernel path from the device's capabilities; the session diagnostics
-list which paths are active. The quartet kernels keep the scalar kernels' arithmetic order, so
-their output is bit-identical. The exception is `norm_quartet.comp`, whose sum of squares is
-reduced in a different order (max |diff| ≤ 1.5e-3 at FP16).
-
-Four `kernel_options` can be set. An unknown name or a value other than 0 or 1 is an error;
-an option that cannot apply to the device or precision is ignored, and the diagnostics show it
-as 0:
+The `kernel_options` are the shared NHWC options. An unknown name or a value other than 0 or 1
+is an error; an option that cannot apply to the device or precision is ignored:
 
 | Option | Default | Effect |
 |---|---|---|
-| `reference` | 0 | Scalar reference kernels only; ignored at FP16 precision |
+| `reference` | 0 | Scalar reference convolutions only |
 | `profile` | 0 | GPU timestamps per op group (see Profiling); ignored without timestamp support |
 | `cooperative_matrix` | 1 | Set to 0 to run the path of GPUs without cooperative matrices |
-| `fp16_accumulation` | 0 | Faster, slightly less precise: FP16 accumulation in the convolutions. With cooperative matrices it also enables halo 3×3 tiles and taller 64-channel tiles; without them it applies to the portable GEMM and input-reuse Winograd kernels. Ignored without FP16 precision and storage |
+| `fp16_accumulation` | 0 | Faster, slightly less precise: FP16 accumulation in the convolutions at FP16 precision |
+| `coopmat_halo` | 1 | Halo 3×3 cooperative-matrix tiles |
 
-Fusion of input-reuse Winograd convolutions with the following Span op is always on (it is
-bit-identical). Sections below that record older experiments use the option names of their
-time: `full_fp16_accumulation`, `coopmat_fp16_accumulation`, `coopmat_halo` and `coopmat_tall`
-are now `fp16_accumulation=1`, `fuse_conv_span` is always on, and the other per-kernel
-switches were removed. See [the macOS experiment](gaterv3-macos.md) for speed and fidelity of
-the portable FP16 accumulation, including a checkerboard stress case below the sample-page
-target.
+The previous GateRV3-only runtime (`shaders/gaterv3/{conv_winograd_reuse,conv_coopmat,norm_quartet,…}.comp`)
+was removed with the port. Sections below that record older experiments describe that runtime
+and use the option names of their time.
 
 ## Profiling
 
@@ -382,6 +378,35 @@ and 106.6 ms after. On NVIDIA without cooperative matrices, portable FP16 accumu
 slower (1.77 vs 2.30 MPx/s). It was faster on Apple, so it stays opt-in. The 264 MiB batch-16
 VRAM in the `fp16_accumulation` host-tiler row is one sample; the GPU-tiler row of the same
 configuration measured 260.
+
+### Shared NHWC runtime with FP32 mode (RTX 3050 Laptop)
+
+GateRV3 on the shared NHWC runtime, host tiler, same protocol and FP32 reference
+(`output/vulkan/compare3/reference` for the original checkpoint, a new
+`output/vulkan/nhwc/idc-reference` for IDC). Output in `output/vulkan/nhwc/`. Packages are
+schema 2 (FP32 weights). The old-runtime rows are the `compare8` run above.
+
+| Checkpoint | Runner | Batch-16 MPx/s | Batch-1 ms/tile | Raw PSNR (dB) | SSIMULACRA2 |
+|---|---|---:|---:|---:|---:|
+| Original | CUDA FP16 (native) | 4.585 | 4.86 | 71.59 | 91.93 |
+| Original | Vulkan FP16, old runtime | 3.600 | 6.71 | 80.55 | 92.23 |
+| Original | Vulkan FP16 `fp16_accumulation=1`, old runtime | 4.086 | 6.29 | 80.41 | 92.22 |
+| Original | Vulkan FP16 | 3.587 | 6.72 | 85.78 | 92.34 |
+| Original | Vulkan FP16 `fp16_accumulation=1` | 4.053 | 6.40 | 85.36 | 92.29 |
+| Original | Vulkan mixed | 3.751 | 6.42 | 85.78 | 92.34 |
+| Original | Vulkan FP32 | 1.547 | 13.86 | 149.70 | 95.00 |
+| IDC | CUDA FP16 (native) | 5.768 | 3.41 | 63.94 | 91.85 |
+| IDC | Vulkan FP16 | 4.551 | 4.30 | 71.74 | 92.04 |
+| IDC | Vulkan FP16 `fp16_accumulation=1` | 5.149 | 4.19 | 70.94 | 92.07 |
+| IDC | Vulkan mixed | 4.691 | 4.45 | 71.74 | 92.04 |
+| IDC | Vulkan FP32 | 2.052 | 8.97 | 136.36 | 94.02 |
+
+An earlier run of the same build measured the original checkpoint with FP16 accumulation
+at 4.128 MPx/s, so the two runtimes are within run-to-run noise in speed. PSNR is about 5 dB higher than the
+old runtime's; the cause was not isolated. Mixed and FP16 give the same output: with FP32 accumulation
+the only difference is the bias precision, and the biases are FP16 values in both. FP32 matches
+Torch FP32 (TF32 off) to about 150 dB on the original checkpoint and 136 dB on IDC. Per-image rows and per-tile latency samples are in each
+run's `report.json`.
 
 ### Even GPU tiling layout, overlap 0 (RTX 3050 Laptop)
 

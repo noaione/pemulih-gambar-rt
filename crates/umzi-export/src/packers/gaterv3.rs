@@ -23,6 +23,8 @@ pub fn is_attention_flag(name: &str) -> bool {
 
 struct Schedule {
     weights: Weights,
+    /// The packed section: every weight in FP32 at twice its FP16-layout byte offset.
+    wide: Vec<u8>,
     shapes: Vec<Shape>,
     ops: Vec<[i32; 11]>,
 }
@@ -35,7 +37,18 @@ impl Schedule {
     fn weight(&mut self, value: Option<&Tensor>, dtype: DType) -> Result<i32> {
         let Some(value) = value else { return Ok(-1) };
         // Round float64 values to float32 first, then to the packed dtype.
-        offset(self.weights.put(value, dtype)?)
+        let start = self.weights.put(value, dtype)?;
+        let values = value
+            .flatten_all()?
+            .to_dtype(DType::F32)?
+            .to_vec1::<f32>()?;
+        let wide = 2 * start;
+        // FP16 entries double in size and FP32 ones fit, so mirrored entries never overlap.
+        debug_assert!(self.wide.len() <= wide);
+        self.wide.resize(wide, 0);
+        self.wide
+            .extend(values.iter().flat_map(|v| v.to_le_bytes()));
+        offset(start)
     }
 
     fn half(&mut self, value: &Tensor) -> Result<i32> {
@@ -454,6 +467,7 @@ pub fn export(model: &mut GateRV3, flags: &State) -> Result<Model> {
     model.eval()?;
     let mut schedule = Schedule {
         weights: Weights::default(),
+        wide: Vec::new(),
         shapes: vec![[128, 128, 3]],
         ops: Vec::new(),
     };
@@ -484,7 +498,15 @@ pub fn export(model: &mut GateRV3, flags: &State) -> Result<Model> {
     Ok(Model {
         family: ModelFamily::GateRV3.id(),
         schema: ModelFamily::GateRV3.expected_schema(),
-        sections: vec![(1, architecture), (2, table), (3, schedule.weights.bytes)],
+        sections: vec![
+            (1, architecture),
+            (2, table),
+            (3, {
+                let mut wide = schedule.wide;
+                wide.resize(2 * schedule.weights.bytes.len(), 0);
+                wide
+            }),
+        ],
     })
 }
 

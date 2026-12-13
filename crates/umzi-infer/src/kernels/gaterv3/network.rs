@@ -1,7 +1,10 @@
 //! GateRV3 model description: schedule ops, tensor geometry, arena layout and fusion-site discovery.
 
+use std::borrow::Cow;
 pub(super) use umzi_common::GateRV3Op as OpKind;
 use umzi_common::binary::BinaryReader;
+
+use half::f16;
 use umzi_common::{Digest, ModelPackage};
 
 use crate::error::{InferError, Result, narrow};
@@ -100,7 +103,7 @@ pub(super) struct ModelFile {
 
 impl ModelFile {
     pub(super) fn parse(package: &ModelPackage) -> Result<Self> {
-        if package.schema != 1 {
+        if !matches!(package.schema, 1 | 2) {
             return Err(InferError::InvalidArgument(
                 "Unsupported GateRV3 model payload version".into(),
             ));
@@ -108,6 +111,12 @@ impl ModelFile {
         let architecture = package.section(1);
         let schedule = package.section(2);
         let weights = package.section(3);
+        // Schema 2 stores FP32 weights at twice the schedule's FP16-layout offsets.
+        let layout_bytes = if package.schema == 2 {
+            weights.len() / 2
+        } else {
+            weights.len()
+        };
         let checkpoint = package.section(4);
         if architecture.len() != 32 || (!checkpoint.is_empty() && checkpoint.len() != 32) {
             return Err(InferError::InvalidArgument(
@@ -138,8 +147,9 @@ impl ModelFile {
         if !(2..=2000).contains(&operations)
             || tensors != operations + 1
             || schedule.len() != tensors * 8 + operations * 44
-            || weights.is_empty()
-            || weights.len() > (256usize << 20)
+            || layout_bytes == 0
+            || layout_bytes > (256usize << 20)
+            || (package.schema == 2 && !weights.len().is_multiple_of(4))
         {
             return Err(InferError::InvalidArgument(
                 "Invalid GateRV3 execution data or weights".into(),
@@ -214,7 +224,7 @@ impl ModelFile {
             last_use: Vec::new(),
             padding_alignment,
             content_digest: package.digest,
-            weight_bytes: weights.len(),
+            weight_bytes: layout_bytes,
             ops,
         };
         let test_tensors = model.tensor_shapes(GateShape {
@@ -226,7 +236,79 @@ impl ModelFile {
         Ok(model)
     }
 
-    fn tensor_shapes(&self, shape: GateShape) -> Result<Vec<TensorGeom>> {
+    /// Weights in the schedule's layout: FP16, except the attention temperatures and the
+    /// output gamma copy that the schedule stores in FP32.
+    pub(super) fn weights_fp16<'a>(&self, package: &'a ModelPackage) -> Cow<'a, [u8]> {
+        let source = package.section(3);
+        if package.schema == 1 {
+            return Cow::Borrowed(source);
+        }
+        let mut out = vec![0u8; self.weight_bytes];
+        for (pair, wide) in out
+            .as_chunks_mut::<2>()
+            .0
+            .iter_mut()
+            .zip(source.as_chunks::<4>().0)
+        {
+            *pair = f16::from_f32(f32::from_le_bytes(*wide)).to_le_bytes();
+        }
+        for (start, end) in self.fp32_entries() {
+            out[start..end].copy_from_slice(&source[2 * start..2 * start + (end - start)]);
+        }
+        Cow::Owned(out)
+    }
+
+    /// Every weight in FP32 at twice its schedule offset (schema 1 FP16 values are widened).
+    pub(super) fn weights_fp32<'a>(&self, package: &'a ModelPackage) -> Cow<'a, [u8]> {
+        let source = package.section(3);
+        if package.schema == 2 {
+            return Cow::Borrowed(source);
+        }
+        let mut out = vec![0u8; 2 * source.len()];
+        for (wide, pair) in out
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(source.as_chunks::<2>().0)
+        {
+            *wide = f16::from_le_bytes(*pair).to_f32().to_le_bytes();
+        }
+        for (start, end) in self.fp32_entries() {
+            let (wide, narrow) = (
+                &mut out[2 * start..2 * start + (end - start)],
+                &source[start..end],
+            );
+            wide.copy_from_slice(narrow);
+        }
+        Cow::Owned(out)
+    }
+
+    /// Byte ranges of the FP32 schedule entries, each up to the next entry (or the end).
+    fn fp32_entries(&self) -> Vec<(usize, usize)> {
+        let mut starts: Vec<usize> = self
+            .ops
+            .iter()
+            .flat_map(|op| op.weight)
+            .filter_map(|w| usize::try_from(w).ok())
+            .collect();
+        starts.sort_unstable();
+        starts.dedup();
+        self.ops
+            .iter()
+            .filter(|op| matches!(op.kind, OpKind::Attention | OpKind::Rgb))
+            .filter_map(|op| usize::try_from(op.weight[0]).ok())
+            .map(|start| {
+                let end = starts
+                    .iter()
+                    .copied()
+                    .find(|&s| s > start)
+                    .unwrap_or(self.weight_bytes);
+                (start, end)
+            })
+            .collect()
+    }
+
+    pub(super) fn tensor_shapes(&self, shape: GateShape) -> Result<Vec<TensorGeom>> {
         let mut tensors = Vec::with_capacity(self.specs.len());
         for spec in &self.specs {
             let h = if spec.level < 0 {

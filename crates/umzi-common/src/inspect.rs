@@ -538,7 +538,7 @@ fn read_gaterv3(
     checkpoint: Option<&[u8]>,
     problems: &mut Vec<String>,
 ) -> Option<GateRV3Metadata> {
-    if schema != ModelFamily::GateRV3.expected_schema() {
+    if schema != 1 && schema != ModelFamily::GateRV3.expected_schema() {
         problems.push("Unsupported GateRV3 model payload version".to_string());
         return None;
     }

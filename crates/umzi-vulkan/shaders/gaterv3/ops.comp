@@ -1,0 +1,137 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+// GateRV3 per-element schedule ops (kinds are GateRV3Op ids), four channels per
+// invocation; Rgb is one output element per invocation, and unfused Silu follows
+// WorkSize::Elements (quartets with FP16 storage, elements otherwise).
+layout(local_size_x = 64) in;
+
+// Reflect padding that falls back to edge replication when the pad exceeds the image.
+int padIndex(int i, int size, int padded) {
+    if (i < size) return i;
+    return padded - size < size ? 2 * size - 2 - i : size - 1;
+}
+
+void main() {
+    int item = 64 * groupIndex() + int(gl_LocalInvocationIndex);
+    if (op.kind == 16) { // Rgb: crop the padded 8-channel output and add gamma * input.
+        int plane = op.h * op.w;
+        if (item >= op.batch * 3 * plane) return;
+        int nc = item / plane;
+        int pixel = item % plane;
+        int n = nc / 3;
+        int c = nc % 3;
+        int src = ((n * op.inputH + pixel / op.w) * op.inputW + pixel % op.w) * op.channels.x + c;
+        rgb[op.outputOffset + item] = fma(paramF32(op.weights.x, c), rgb[op.offsets.y + item],
+                                          loadActivation(op.offsets.x + src));
+        return;
+    }
+#ifndef HALF_STORAGE
+    if (op.kind == 10) { // Unfused Silu, one element per invocation.
+        if (item >= op.batch * op.h * op.w * op.outputChannels) return;
+        float x = loadActivation(op.offsets.x + item);
+        storeActivation(op.outputOffset + item, x * sigmoid(x));
+        return;
+    }
+#endif
+    int perPixel = op.outputChannels / 4;
+    int p = item / perPixel;
+    if (p >= op.batch * op.h * op.w) return;
+    int c = 4 * (item % perPixel);
+    int a = op.offsets.x + p * op.channels.x + c;
+    int b = op.offsets.y + p * op.channels.y + c;
+    vec4 value = vec4(0);
+    switch (op.kind) {
+        case 0: { // Pack: reflection-padded planar RGB into eight channels.
+            if (c == 0) {
+                int x = p % op.w;
+                int y = p / op.w % op.h;
+                int n = p / (op.h * op.w);
+                int plane = op.inputH * op.inputW;
+                int src = op.offsets.x + n * 3 * plane + padIndex(y, op.inputH, op.h) * op.inputW +
+                          padIndex(x, op.inputW, op.w);
+                value = vec4(rgb[src], rgb[src + plane], rgb[src + 2 * plane], 0.0);
+            }
+            break;
+        }
+        case 5: { // LocalSkip
+            int n = p / (op.h * op.w);
+            value = fma(load4(a) * load4(op.offsets.y + n * op.channels.y + c), param4(op.weights.x, c),
+                        load4(op.offsets.z + p * op.channels.z + c));
+            break;
+        }
+        case 7: { // GlobalSkip
+            value = mish4(load4(a));
+            if (op.offsets.y >= 0) value = fma(value, param4(op.weights.x, c), load4(b));
+            break;
+        }
+        case 8: { // Space to depth
+            int index = op.offsets.x + (p / op.w * 2 * op.inputW + (p % op.w) * 2) * op.channels.x + c / 4;
+            int stride = op.inputW * op.channels.x;
+            value = vec4(loadActivation(index), loadActivation(index + op.channels.x), loadActivation(index + stride),
+                         loadActivation(index + stride + op.channels.x));
+            break;
+        }
+        case 9: { // Concat
+            int channel = c;
+            for (int j = 0; j < 4 && op.offsets[j] >= 0; ++j) {
+                if (channel < op.channels[j]) {
+                    value = load4(op.offsets[j] + p * op.channels[j] + channel);
+                    break;
+                }
+                channel -= op.channels[j];
+            }
+            break;
+        }
+        case 10: { // Silu
+            vec4 x = load4(a);
+            value = x * sigmoid4(x);
+            break;
+        }
+        case 11: { // Span
+            vec4 x = load4(a);
+            value = (x + load4(b)) * (sigmoid4(x) - 0.5);
+            break;
+        }
+        case 12: { // Depthwise 3x3 on the last outputChannels input channels
+            int x = p % op.w;
+            int y = p / op.w % op.h;
+            int channel = op.channels.x - op.outputChannels + c;
+            value = param4(op.weights.y, c);
+            for (int dy = -1; dy <= 1; ++dy) {
+                for (int dx = -1; dx <= 1; ++dx) {
+                    if (x + dx < 0 || x + dx >= op.w || y + dy < 0 || y + dy >= op.h) continue;
+                    int tap = (dy + 1) * 3 + dx + 1;
+                    value = fma(load4(op.offsets.x + (p + dy * op.w + dx) * op.channels.x + channel),
+                                param4(op.weights.x, c + tap * op.outputChannels), value);
+                }
+            }
+            break;
+        }
+        case 14: { // Gate: mish(g) * [identity | attention]
+            int identity = op.outputChannels - op.channels.y;
+            vec4 v = c < identity ? load4(a + op.outputChannels) : load4(op.offsets.y + p * op.channels.y + c - identity);
+            value = mish4(load4(a)) * v;
+            break;
+        }
+        case 15: // Add
+            value = load4(a) + load4(b);
+            break;
+        case 17: { // Depth to space followed by a skip
+            int skip = op.channels.y;
+            int half_c = op.outputChannels - skip;
+            if (c >= half_c)
+                value = load4(op.offsets.y + p * skip + c - half_c);
+            else {
+                int row = p / op.w;
+                int src = (row / 2 * op.inputW + (p % op.w) / 2) * op.channels.x;
+                int index = op.offsets.x + src + 4 * c + 2 * (row % 2) + p % 2;
+                value = vec4(loadActivation(index), loadActivation(index + 4), loadActivation(index + 8),
+                             loadActivation(index + 12));
+            }
+            break;
+        }
+    }
+    store4(op.outputOffset + p * op.outputChannels + c, value);
+}

@@ -1,9 +1,10 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
-#include "schedule.glsl"
+#include "common.glsl"
 
-// One workgroup per (image, head, 64 queries); one query per lane. Keys and values are
-// staged 64 tokens at a time in shared memory and folded with an online softmax.
+// Spatial attention with 32-wide heads over [q | k | v] (op.channels.x = 3 * outputChannels).
+// One workgroup per (image, head, 64 queries); one query per lane. Keys and values are staged
+// 64 tokens at a time in shared memory and folded with an online softmax.
 layout(local_size_x = 64) in;
 const int chunk = 64;
 const int headDim = 32;
@@ -12,31 +13,33 @@ shared float values[chunk][headDim];
 
 void main() {
     int tokens = op.h * op.w;
+    int heads = op.outputChannels / headDim;
     int queryBlocks = (tokens + chunk - 1) / chunk;
     int g = groupIndex();
-    int n = g / (queryBlocks * 16);
+    int n = g / (queryBlocks * heads);
     if (n >= op.batch) return;
-    int head = g / queryBlocks % 16;
+    int head = g / queryBlocks % heads;
     int lane = int(gl_LocalInvocationIndex);
     int query = g % queryBlocks * chunk + lane;
     bool inRange = query < tokens;
-    int base = op.offsets.x + n * tokens * 1536 + head * 32;
+    int stride = op.channels.x;
+    int dim = op.outputChannels;
+    int base = op.offsets.x + n * tokens * stride + head * headDim;
 
     float q[headDim];
     float acc[headDim];
     for (int k = 0; k < headDim; ++k) {
-        q[k] = inRange ? loadActivation(base + query * 1536 + k) * 0.1767766952966369 : 0.0;
+        q[k] = inRange ? loadActivation(base + query * stride + k) * 0.1767766952966369 : 0.0;
         acc[k] = 0.0;
     }
     float runningMax = uintBitsToFloat(0xff800000u);
     float denominator = 0.0;
     for (int start = 0; start < tokens; start += chunk) {
         int count = min(tokens - start, chunk);
-        // 64 lanes stage 64×32 keys and values: each lane copies 32 of each, coalesced by row.
         for (int i = lane; i < count * headDim; i += chunk) {
-            int token = base + (start + i / headDim) * 1536 + i % headDim;
-            keys[i / headDim][i % headDim] = loadActivation(token + 512);
-            values[i / headDim][i % headDim] = loadActivation(token + 1024);
+            int token = base + (start + i / headDim) * stride + i % headDim;
+            keys[i / headDim][i % headDim] = loadActivation(token + dim);
+            values[i / headDim][i % headDim] = loadActivation(token + 2 * dim);
         }
         barrier();
         for (int j = 0; j < count; ++j) {
@@ -54,5 +57,5 @@ void main() {
     if (!inRange) return;
     float inverse = 1.0 / denominator;
     for (int k = 0; k < headDim; ++k)
-        storeActivation(op.outputOffset + (n * tokens + query) * 512 + head * 32 + k, acc[k] * inverse);
+        storeActivation(op.outputOffset + (n * tokens + query) * dim + head * headDim + k, acc[k] * inverse);
 }
