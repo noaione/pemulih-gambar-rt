@@ -2,6 +2,7 @@
 #include "../../common/tensor_core.cuh"
 #include "winograd.cuh"
 #include "tail.cuh"
+#include "trunk.cuh"
 
 __device__ __forceinline__ int reflect_index(int idx, int len) {
     if (idx < len) return idx;

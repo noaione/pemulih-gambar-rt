@@ -221,6 +221,13 @@ impl Network {
             (self.take(4 * 8 * 64 * 32 * 2), 1)
         } else if nhwc_half && tail_kind == 2 && cin == 64 && cout == 8 {
             (self.take(9 * 4 * 8 * 16 * 2), 2)
+        } else if nhwc_half
+            && tail_kind == 3
+            && cin >= 32
+            && cin.is_multiple_of(32)
+            && cout == 32
+        {
+            (self.take(cin * cout * 9 * 2), 3)
         } else {
             (0, 0)
         };
@@ -247,13 +254,19 @@ impl Network {
         }
     }
 
-    pub(super) fn build(arch: Architecture, nhwc_half: bool, with_winograd: bool) -> Self {
+    pub(super) fn build(
+        arch: Architecture,
+        nhwc_half: bool,
+        with_winograd: bool,
+        with_direct_rdb: bool,
+    ) -> Self {
         let mut net = Self::default();
         let nf = arch.nf();
         let gc = arch.gc();
         let in_raw = arch.in_nc_internal();
         let in_padded = if nhwc_half { lanes(in_raw) } else { in_raw };
         let out_padded = if nhwc_half { lanes(3) } else { 3 };
+        let rdb_tk = if with_direct_rdb { 3 } else { 0 };
 
         net.conv_first = net.conv(nhwc_half, with_winograd, 0, in_padded, nf);
         net.blocks.reserve(arch.num_blocks);
@@ -261,7 +274,7 @@ impl Network {
             let mut rdbs = [Rdb::default(); 3];
             for rdb in &mut rdbs {
                 for (i, slot) in rdb.convs.iter_mut().enumerate().take(4) {
-                    *slot = net.conv(nhwc_half, with_winograd, 0, nf + i * gc, gc);
+                    *slot = net.conv(nhwc_half, with_winograd, rdb_tk, nf + i * gc, gc);
                 }
                 rdb.convs[4] = net.conv(nhwc_half, with_winograd, 0, nf + 4 * gc, nf);
             }

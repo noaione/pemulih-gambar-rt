@@ -79,9 +79,11 @@ enum KernelFn {
     UpconvNearest2xLeakyF16 = 27,
     HrConv1UnpackF16 = 28,
     HrConv1UnpackF32 = 29,
+    Direct3x3StridedXyF32 = 30,
+    Direct3x3StridedXyF16 = 31,
 }
 
-const KERNEL_NAMES: [&str; 30] = [
+const KERNEL_NAMES: [&str; 32] = [
     "fill_noise_f16",
     "fill_noise_f32",
     "pack_unshuffle_nhwc_f16",
@@ -112,12 +114,14 @@ const KERNEL_NAMES: [&str; 30] = [
     "upconv_nearest2x_leaky_f16",
     "hr_conv1_unpack_f16",
     "hr_conv1_unpack_f32",
+    "direct_3x3_strided_xy_leaky_f32",
+    "direct_3x3_strided_xy_leaky_f16",
 ];
 
 struct SharedResources {
     primary: PrimaryContext,
     _module: CudaModule,
-    functions: [CUfunction; 30],
+    functions: [CUfunction; 32],
     _weights: DeviceBuffer,
     cudnn_shared: Option<CudnnHandleGuard>,
 }
@@ -140,6 +144,7 @@ pub struct EsrganSession {
     rdb_mode: i64,
     winograd_opt: i64,
     tail_opt: i64,
+    direct_rdb_opt: i64,
     rdb_path: RdbPath,
     tail_fused: Vec<bool>,
     workspace_limit: u64,
@@ -188,7 +193,7 @@ impl EsrganSession {
                 "Invalid ESRGAN metadata".into(),
             ));
         }
-        let model = Network::build(arch, false, false);
+        let model = Network::build(arch, false, false, false);
         let data = package.section(3);
         if !package.section(2).is_empty() || data.len() != model.bytes {
             return Err(InferError::InvalidArgument(
@@ -202,6 +207,7 @@ impl EsrganSession {
         let mut rdb_mode = 0i64;
         let mut winograd_opt = 0i64;
         let mut tail_opt = 1i64;
+        let mut direct_rdb_opt = 2i64;
         for (name, &value) in &options.kernel_options {
             match name.as_str() {
                 "workspace_mib" => {
@@ -231,9 +237,17 @@ impl EsrganSession {
                     }
                     tail_opt = value;
                 }
+                "direct_rdb" => {
+                    if !(0..=2).contains(&value) {
+                        return Err(InferError::InvalidArgument(
+                            "ESRGAN option direct_rdb must be 0, 1, or 2".into(),
+                        ));
+                    }
+                    direct_rdb_opt = value;
+                }
                 _ => {
                     return Err(InferError::InvalidArgument(format!(
-                        "Unknown ESRGAN option: {name} (expected workspace_mib, rdb_mode, winograd, or fast_tail)"
+                        "Unknown ESRGAN option: {name} (expected workspace_mib, rdb_mode, winograd, fast_tail, or direct_rdb)"
                     )));
                 }
             }
@@ -244,12 +258,18 @@ impl EsrganSession {
             && rdb_mode == 0
             && arch.num_filters == 64
             && arch.growth_channels == 32;
-        let device_model = Network::build(arch, !fp32, with_winograd);
+        let with_direct_rdb = !fp32
+            && !with_winograd
+            && direct_rdb_opt != 0
+            && rdb_mode == 0
+            && arch.num_filters == 64
+            && arch.growth_channels == 32;
+        let device_model = Network::build(arch, !fp32, with_winograd, with_direct_rdb);
         let primary = PrimaryContext::retain(options.device_id)?;
         let _scope = primary.scope()?;
         let (cubins, ptx) = kernel_images(ModelFamily::ESRGAN);
         let (module, image) = primary.load_kernel_module(cubins, ptx)?;
-        let mut functions = [CUfunction::NULL; 30];
+        let mut functions = [CUfunction::NULL; 32];
         for (i, name) in KERNEL_NAMES.iter().enumerate() {
             functions[i] = module.function(name)?;
         }
@@ -306,6 +326,7 @@ impl EsrganSession {
                         .u32(u32::try_from(rdb_mode).unwrap_or(0))
                         .u32(u32::try_from(winograd_opt).unwrap_or(1))
                         .u32(u32::try_from(tail_opt).unwrap_or(1))
+                        .u32(u32::try_from(direct_rdb_opt).unwrap_or(0))
                         .u64(workspace_limit)
                         .finish(),
                     String::new(),
@@ -341,6 +362,7 @@ impl EsrganSession {
             rdb_mode,
             winograd_opt,
             tail_opt,
+            direct_rdb_opt,
             rdb_path: RdbPath::StridedXyFused,
             tail_fused: Vec::new(),
             workspace_limit,
@@ -393,6 +415,15 @@ impl EsrganSession {
             && !self.use_winograd()
             && self.tail_opt != 0
             && self.arch.num_filters == 64
+    }
+
+    pub(super) const fn use_direct_rdb(&self) -> bool {
+        !self.fp32
+            && !self.use_winograd()
+            && self.direct_rdb_opt != 0
+            && self.rdb_mode == 0
+            && self.arch.num_filters == 64
+            && self.arch.growth_channels == 32
     }
 
     fn cudnn_raw(&self) -> umzi_cuda::sys::cudnn::CudnnHandle {
@@ -643,6 +674,7 @@ impl KernelSession for EsrganSession {
             ("rdb_path", self.rdb_path as i64),
             ("winograd", i64::from(self.use_winograd())),
             ("fast_tail", i64::from(self.use_fast_tail())),
+            ("direct_rdb", if self.use_direct_rdb() { self.direct_rdb_opt } else { 0 }),
         ]
     }
 
@@ -672,6 +704,7 @@ impl KernelSession for EsrganSession {
             rdb_mode: self.rdb_mode,
             winograd_opt: self.winograd_opt,
             tail_opt: self.tail_opt,
+            direct_rdb_opt: self.direct_rdb_opt,
             rdb_path: self.rdb_path,
             tail_fused: Vec::new(),
             workspace_limit: self.workspace_limit,
@@ -736,7 +769,7 @@ mod tests {
     #[ignore]
     fn profile_esrgan_stages() -> Result<()> {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        // 1. Parity check: fast_tail=1 vs fast_tail=0 vs FP32 on smooth test input
+        // 1. Parity check: direct_rdb=1 (f32 acc), direct_rdb=2 (f16 acc) vs cuDNN vs FP32
         for (model_path, h, w, scale) in [
             ("output/native/mjn_2x_1300.ummodel", 256usize, 256usize, 2usize),
             ("output/native/mjn_4x_1300.ummodel", 240usize, 224usize, 4usize),
@@ -754,9 +787,9 @@ mod tests {
                     }
                 }
             }
-            let run_once = |prec: Precision, fast_tail: i64| -> Result<Vec<f32>> {
+            let run_once = |prec: Precision, direct_rdb: i64| -> Result<Vec<f32>> {
                 let mut ko = BTreeMap::new();
-                ko.insert("fast_tail".to_string(), fast_tail);
+                ko.insert("direct_rdb".to_string(), direct_rdb);
                 let opts = SessionOptions {
                     precision: prec,
                     cache_dir: Some(root.join("output/esrgan-cache/fp16")),
@@ -786,30 +819,31 @@ mod tests {
             };
             let fp32_out = run_once(Precision::Fp32, 0)?;
             let cudnn_out = run_once(Precision::Fp16, 0)?;
-            let fast_out = run_once(Precision::Fp16, 1)?;
+            let dir_f32_out = run_once(Precision::Fp16, 1)?;
+            let dir_f16_out = run_once(Precision::Fp16, 2)?;
             let psnr_vs = |a: &[f32], b: &[f32]| -> f64 {
                 let mse = a.iter().zip(b.iter()).map(|(x, y)| { let d = f64::from(x - y); d * d }).sum::<f64>() / (a.len() as f64);
                 if mse.is_finite() && mse > 0.0 { -10.0 * mse.log10() } else if mse == 0.0 { f64::INFINITY } else { 0.0 }
             };
-            let fin = fast_out.iter().filter(|v| v.is_finite()).count();
             println!(
-                "PARITY {model_path}: finite={fin}/{} | fast_tail vs fp32={:.2} dB | cudnn_tail vs fp32={:.2} dB | fast vs cudnn={:.2} dB",
-                fp32_out.len(),
-                psnr_vs(&fp32_out, &fast_out),
+                "PARITY {model_path}: cudnn={:.2}dB | direct_f32={:.2}dB (vs_cudnn={:.2}dB) | direct_f16={:.2}dB (vs_cudnn={:.2}dB)",
                 psnr_vs(&fp32_out, &cudnn_out),
-                psnr_vs(&cudnn_out, &fast_out),
+                psnr_vs(&fp32_out, &dir_f32_out),
+                psnr_vs(&cudnn_out, &dir_f32_out),
+                psnr_vs(&fp32_out, &dir_f16_out),
+                psnr_vs(&cudnn_out, &dir_f16_out),
             );
         }
 
-        // 2. Stage timing comparison: fast_tail=1 vs fast_tail=0
+        // 2. Stage timing comparison: direct_rdb = 0, 1, 2
         for (model_path, h, w) in [
             ("output/native/mjn_2x_1300.ummodel", 256, 256),
             ("output/native/mjn_4x_1300.ummodel", 240, 224),
         ] {
             let pkg = ModelPackage::open(root.join(model_path))?;
-            for fast_tail in [0i64, 1i64] {
+            for direct_rdb in [0i64, 1i64, 2i64] {
                 let mut ko = BTreeMap::new();
-                ko.insert("fast_tail".to_string(), fast_tail);
+                ko.insert("direct_rdb".to_string(), direct_rdb);
                 let opts = SessionOptions {
                     precision: Precision::Fp16,
                     cache_dir: Some(root.join("output/esrgan-cache/fp16")),
@@ -834,71 +868,33 @@ mod tests {
                 let hb = shape.hb;
                 let wb = shape.wb;
                 let nf = sess.arch.num_filters;
-                let mut cur_h = hb;
-                let mut cur_w = wb;
-                let mut cur_ptr = sess.tail_a;
-                let mut other_ptr = sess.tail_b;
-                let mut up_ms = Vec::new();
-                for (st, up) in sess.device_model.upconvs.clone().into_iter().enumerate() {
-                    if fast_tail == 1 {
-                        let um = time_op(&mut sess, iters, |s| {
-                            s.launch_upconv_nearest2x(s.stream.raw(), other_ptr, cur_ptr, up, cur_h, cur_w)
+                let gc = sess.arch.growth_channels;
+                let s_cat = sess.arch.cat_channels() as i32;
+                let rdb = sess.device_model.blocks[0].rdbs[0];
+                let mut c_ms = [0.0f64; 4];
+                for (i, &c) in rdb.convs.iter().enumerate().take(4) {
+                    let dst_off_elem = (i as i32) * gc + nf;
+                    if direct_rdb == 0 {
+                        let off_bytes = (dst_off_elem as u64) * 2;
+                        c_ms[i] = time_op(&mut sess, iters, |s| {
+                            s.conv(s.cat_buf + off_bytes, s.cat_buf, hb, wb, c, plan::PlanKind::StridedXyLeaky, s.weights + c.bias_half as u64)
                         })?;
-                        cur_h *= 2;
-                        cur_w *= 2;
-                        std::mem::swap(&mut cur_ptr, &mut other_ptr);
-                        up_ms.push(um);
                     } else {
-                        let nm = time_op(&mut sess, iters, |s| {
-                            let mut dst = s.tail_b;
-                            let mut src = s.tail_a;
-                            let mut n_arg = 1i32;
-                            let mut ch_arg = cur_h;
-                            let mut cw_arg = cur_w;
-                            let mut nf_arg = nf;
-                            let count = cur_h * cur_w * (nf >> 3);
-                            let mut params: [*mut std::ffi::c_void; 6] = [
-                                (&mut dst as *mut u64).cast(), (&mut src as *mut u64).cast(),
-                                (&mut n_arg as *mut i32).cast(), (&mut ch_arg as *mut i32).cast(),
-                                (&mut cw_arg as *mut i32).cast(), (&mut nf_arg as *mut i32).cast(),
-                            ];
-                            s.launch(s.stream.raw(), KernelFn::Nearest2xNhwc, count, &mut params)
+                        c_ms[i] = time_op(&mut sess, iters, |s| {
+                            s.launch_direct_rdb_conv(s.stream.raw(), c, hb, wb, s_cat, dst_off_elem, direct_rdb == 2)
                         })?;
-                        cur_h *= 2;
-                        cur_w *= 2;
-                        let kind = if sess.tail_fused[st] { plan::PlanKind::FusedLeaky } else { plan::PlanKind::Unfused };
-                        let um = time_op(&mut sess, iters, |s| {
-                            s.conv(s.tail_a, s.tail_b, cur_h, cur_w, up, kind, s.weights + up.bias_half as u64)
-                        })?;
-                        up_ms.push(nm + um);
                     }
                 }
-                let hr0 = sess.device_model.hr_conv0;
-                let hr0_kind = if sess.tail_fused[sess.arch.upsample_stages] { plan::PlanKind::FusedLeaky } else { plan::PlanKind::Unfused };
-                let hr0_ms = time_op(&mut sess, iters, |s| {
-                    s.conv(other_ptr, cur_ptr, cur_h, cur_w, hr0, hr0_kind, s.weights + hr0.bias_half as u64)
-                })?;
-                std::mem::swap(&mut cur_ptr, &mut other_ptr);
-                let hr1 = sess.device_model.hr_conv1;
-                let st_out = sess.stage_out.as_ptr();
-                let hr1_ms = if fast_tail == 1 {
-                    time_op(&mut sess, iters, |s| {
-                        s.launch_hr1_unpack(s.stream.raw(), st_out, cur_ptr, hr1, h * s.arch.scale, w * s.arch.scale, cur_h, cur_w)
-                    })?
-                } else {
-                    time_op(&mut sess, iters, |s| {
-                        s.conv(other_ptr, cur_ptr, cur_h, cur_w, hr1, plan::PlanKind::Unfused, 0)
-                    })?
-                };
                 let graph_ms = time_op(&mut sess, 50, |s| {
                     if let Some(exec) = &s.executable {
                         exec.launch(s.stream.raw())?;
                     }
                     Ok(())
                 })?;
+                let c_sum = 69.0 * c_ms.iter().sum::<f64>();
                 println!(
-                    "BENCH {model_path} fast_tail={fast_tail}: graph={graph_ms:.2}ms | up+n2x={up_ms:.3?} hr0={hr0_ms:.3} hr1={hr1_ms:.3} tail_sum={:.3}ms",
-                    up_ms.iter().sum::<f64>() + hr0_ms + hr1_ms
+                    "BENCH {model_path} direct_rdb={direct_rdb}: graph={graph_ms:.2}ms | 69x(c1..4)={c_sum:.2}ms [{:.3}, {:.3}, {:.3}, {:.3}]",
+                    c_ms[0], c_ms[1], c_ms[2], c_ms[3]
                 );
             }
         }

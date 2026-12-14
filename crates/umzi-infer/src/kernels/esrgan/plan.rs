@@ -80,7 +80,11 @@ impl EsrganSession {
         hasher.update(self.shape.h.to_le_bytes());
         hasher.update(self.shape.w.to_le_bytes());
         hasher.update(self.rdb_mode.to_le_bytes());
-        hasher.update([u8::from(self.use_winograd()), u8::from(self.use_fast_tail())]);
+        hasher.update([
+            u8::from(self.use_winograd()),
+            u8::from(self.use_fast_tail()),
+            u8::from(self.use_direct_rdb()),
+        ]);
         self.plan_key = hasher.finalize().into();
         self.plan_cache.open(dir, "esrgan", &self.plan_key);
     }

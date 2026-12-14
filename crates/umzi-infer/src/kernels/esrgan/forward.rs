@@ -11,6 +11,56 @@ use umzi_cuda::sys::cuda::{CUdeviceptr, CUstream};
 use umzi_cuda::{bind_conv_variant, cudnn_backend_execute, launch_kernel, memcpy_d_to_d_async};
 
 impl EsrganSession {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn launch_direct_rdb_conv(
+        &self,
+        stream: CUstream,
+        filter: Filter,
+        h: i32,
+        w: i32,
+        s_cat: i32,
+        dst_off: i32,
+        half_acc: bool,
+    ) -> Result<()> {
+        let mut cat = self.cat_buf;
+        let mut pw = self.weights + filter.tail_weight as u64;
+        let mut b = self.weights + filter.bias as u64;
+        let mut n_arg = self.shape.n;
+        let mut h_arg = h;
+        let mut w_arg = w;
+        let mut cin_arg = filter.cin as i32;
+        let mut scat_arg = s_cat;
+        let mut doff_arg = dst_off;
+        let mut params: [*mut c_void; 9] = [
+            (&mut cat as *mut u64).cast(),
+            (&mut pw as *mut u64).cast(),
+            (&mut b as *mut u64).cast(),
+            (&mut n_arg as *mut i32).cast(),
+            (&mut h_arg as *mut i32).cast(),
+            (&mut w_arg as *mut i32).cast(),
+            (&mut cin_arg as *mut i32).cast(),
+            (&mut scat_arg as *mut i32).cast(),
+            (&mut doff_arg as *mut i32).cast(),
+        ];
+        let gx = ((w + 15) / 16) as u32;
+        let gy = ((h + 3) / 4) as u32;
+        let gz = self.shape.n as u32;
+        let kernel = if half_acc {
+            KernelFn::Direct3x3StridedXyF16
+        } else {
+            KernelFn::Direct3x3StridedXyF32
+        };
+        launch_kernel(
+            self.shared.functions[kernel as usize],
+            stream,
+            (gx, gy, gz),
+            (128, 1, 1),
+            0,
+            &mut params,
+        )?;
+        Ok(())
+    }
+
     pub(super) fn launch_upconv_nearest2x(
         &self,
         stream: CUstream,
@@ -522,13 +572,28 @@ impl EsrganSession {
             for b_idx in 0..num_blocks {
                 let rrdb = self.device_model.blocks[b_idx];
                 for (rdb_idx, &rdb) in rrdb.rdbs.iter().enumerate() {
-                    for (i, &c) in rdb.convs.iter().enumerate().take(4) {
-                        let cin = nf + (i as i32) * gc;
-                        let dst_off_elem = (i as i32) * gc + nf;
-                        let dst_off_bytes = (dst_off_elem as u64) * 2;
-                        let bias_fused = self.fused_bias_ptr(c);
-                        let bias_f32 = self.weights + c.bias as u64;
-                        match self.rdb_path {
+                    if self.use_direct_rdb() {
+                        let half_acc = self.direct_rdb_opt == 2;
+                        for (i, &c) in rdb.convs.iter().enumerate().take(4) {
+                            let dst_off_elem = (i as i32) * gc + nf;
+                            self.launch_direct_rdb_conv(
+                                stream,
+                                c,
+                                hb,
+                                wb,
+                                s_cat,
+                                dst_off_elem,
+                                half_acc,
+                            )?;
+                        }
+                    } else {
+                        for (i, &c) in rdb.convs.iter().enumerate().take(4) {
+                            let cin = nf + (i as i32) * gc;
+                            let dst_off_elem = (i as i32) * gc + nf;
+                            let dst_off_bytes = (dst_off_elem as u64) * 2;
+                            let bias_fused = self.fused_bias_ptr(c);
+                            let bias_f32 = self.weights + c.bias as u64;
+                            match self.rdb_path {
                             RdbPath::StridedXyFused => {
                                 self.conv(
                                     self.cat_buf + dst_off_bytes,
@@ -650,6 +715,7 @@ impl EsrganSession {
                                     pb,
                                 )?;
                             }
+                        }
                         }
                     }
                     let c5 = rdb.convs[4];

@@ -260,6 +260,8 @@ impl EsrganSession {
                     )?;
                 }
                 chosen_rdb = Some(RdbPath::PackedUnfused);
+            } else if self.use_direct_rdb() {
+                chosen_rdb = Some(RdbPath::StridedXyFused);
             } else {
                 let candidates = match self.rdb_mode {
                     1 => &[

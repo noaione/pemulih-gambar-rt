@@ -146,6 +146,28 @@ pub(super) fn pack_half_weights(src: &Network, dst: &Network, raw: &[u8]) -> Res
                         }
                     }
                 }
+            } else if d.tail_kind == 3 {
+                // Pack RDB conv1..4 (cin multiple of 32, cout == 32) as (cin/32)*3 stages x 3 kx taps x swizzle32(o, chunk).
+                let num_k32 = s.cin / 32;
+                for ks in 0..num_k32 {
+                    for ky in 0..3 {
+                        for kx in 0..3 {
+                            let tap = ky * 3 + kx;
+                            let stage = ks * 3 + ky;
+                            for o in 0..32 {
+                                for i in 0..32 {
+                                    let ci = ks * 32 + i;
+                                    let val = read_f32(in_f, (o * s.cin + ci) * 9 + tap);
+                                    let chunk = i / 8;
+                                    let k_in = i % 8;
+                                    let swz = (o * 4 + (chunk ^ ((o >> 1) & 3))) * 8 + k_in;
+                                    let idx_t = (stage * 3 + kx) * 1024 + swz;
+                                    write_u16(dst_tail, idx_t, checked_half(val)?);
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     }
