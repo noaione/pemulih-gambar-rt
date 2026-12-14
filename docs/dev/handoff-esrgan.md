@@ -1,6 +1,6 @@
 # ESRGAN (RRDBNet) handoff
 
-Status: Architecture detection, `.ummodel` exporter (`crates/umzi-export/src/archs/esrgan.rs` and `packers/esrgan.rs`), native CUDA runtime (`crates/umzi-infer/src/kernels/esrgan/` and `crates/umzi-cuda/cuda/kernels/esrgan/kernels.cu`), Python bindings (`EsrganModel`), parity smoke tests, and initial baseline/native benchmarks (`fp32`, `inductor`, `rtx`, `aji-cuda-fp16`, `native-mixed`, `native-fp16`, and GPU-tiled variants) are complete. Optimization passes beyond the initial cuDNN `strided-xy fused` implementation have not yet been started.
+Status: Architecture detection, `.ummodel` exporter (`crates/umzi-export/src/archs/esrgan.rs` and `packers/esrgan.rs`), native CUDA runtime (`crates/umzi-infer/src/kernels/esrgan/` and `crates/umzi-cuda/cuda/kernels/esrgan/kernels.cu`), Python bindings (`EsrganModel`), parity smoke tests, Pass-1 baselines, optimization passes Steps 1–6 (`c34b5ea`..`bb333dc`), and interleaved head-to-head comparison against `aji-cuda-fp16` (`output/aji`) and ORT TensorRT-RTX (`rtx`) are complete.
 
 ## Workload
 
@@ -88,12 +88,6 @@ C:\Python314\python.exe scripts/benchmark_esrgan.py 4x-1300 native-fp16 --gpu-ti
 C:\Python314\python.exe scripts/benchmark_esrgan.py 2x-2048 native-fp16 --gpu-tiled --native-model output/native/mjn_2x_2048.ummodel --native-cache-dir output/esrgan-cache/fp16
 ```
 
-## Next optimization candidates
-
-1. **Winograd / custom Tensor Core RDB kernels:** `aji_cuda.dll` uses Winograd (`AJI_NATIVE_WINWARPS`) and beats `native-fp16` by ~3.5% on `4x-1300` (`4.87s` vs `5.11s`) and `2x-2048` (`3.03s` vs `3.13s`). Benchmark `rdb_mode=1` and `rdb_mode=2` (packed NHWC allows cuDNN Winograd engines that strided NHWC may skip), and consider custom fused Winograd / Tensor Core RDB 3×3 kernels.
-2. **Selective FP32 accumulation in FP16 mode:** Keep `conv5` and/or tail (`upconv`, `hr_conv0`, `hr_conv1`) or `rrdb_x` accumulator in FP32 to lift `native-fp16` PSNR closer to `native-mixed` without losing Tensor Core throughput on `conv1..4`.
-3. **Fused tail `nearest2x + upconv`:** Eliminate the intermediate `tail_b` write/read between `nearest2x_nhwc` and `upconv` at high spatial resolutions (`480×448`, `960×896`).
-
 ## Optimization log
 
 ### Step 1 (`uint4` vectorized pointwise/residual kernels + `CUDNN_HEUR_MODE_B` tuning)
@@ -172,3 +166,36 @@ C:\Python314\python.exe scripts/benchmark_esrgan.py 2x-2048 native-fp16 --gpu-ti
   - `2x-2048`:
     - `tiled-opt6`: **`2.467 s` (`1.300 MPx/s`, SSIM2 `88.40`)** vs `aji` `3.029 s` (`1.059 MPx/s`, SSIM2 `88.14`).
     - `native-fp16-opt6`: **`2.420 s` (`34.565 ms/tile`, `1.325 MPx/s`, PSNR `60.78 dB`, SSIM2 `88.43`)** vs `rtx` `49.98 ms/tile`, PSNR `55.08 dB`, SSIM2 `87.29`.
+
+## Interleaved `opt6` (`best`) vs `aji-cuda-fp16` & `rtx`
+
+Interleaved re-runs on the final `opt6` build (`--tag best`, starting at `58°C` GPU temp) paired directly per preset against `aji-cuda-fp16` (`AJI_IMG_CUDA`, `AJI_IMG_LOAD_EVEN_TILES`, `tile=256`, `overlap=32`/`48`, identical `24` / `35` / `70` tiles per image confirmed via `aji_img_progress_fn` and `AJI_IMG_PROFILE=1`), alongside saved `rtx` (ORT TensorRT-RTX FP16) baselines.
+
+| Preset | Backend | Total (s) | Throughput (MPx/s) | Batch-1 Tile Latency (ms/tile) | Raw PSNR (dB) | PNG vs FP32 PNG (dB) | PNG vs FP32 .npy (dB) | SSIMULACRA2 | VRAM Δ (MiB) | Peak VRAM (MiB) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **`2x-1300`** *(3 imgs, 72 tiles, `256×256` o32)* | **`native-fp16-tiled-best`** | **2.660** | **1.370** | — | — | **59.69** | **60.15** | **89.81** | **136.0** | 1645.7 |
+| | **`native-fp16-best`** | **2.608** | **1.398** | **36.220** | **58.52** | **59.69** | **60.15** | **89.85** | **136.0** | 1645.7 |
+| | `aji-cuda-fp16` *(C++ `gpu: infer`: 3.230s)* | 3.259 | 1.118 | — | — | 58.47 | 59.31 | 89.38 | 182.5 | **1629.7** |
+| | `rtx` *(ORT TRT-RTX FP16, saved)* | 3.685 | 0.989 | 51.183 | 53.81 | 56.48 | 57.05 | 88.42 | 234.0 | 1873.3 |
+| **`4x-1300`** *(3 imgs, 105 tiles, `240×224` o48)* | **`native-fp16-tiled-best`** | **12.847** | **0.284** | — | — | **53.63** | **53.74** | **86.24** | 322.8 | **1832.5** |
+| | **`native-fp16-best`** | **12.382** | **0.294** | **117.928** | **53.61** | **53.63** | **53.74** | **86.22** | **298.0** | 1866.6 |
+| | `aji-cuda-fp16` *(C++ `gpu: infer`: 15.782s)* | 15.887 | 0.229 | — | — | 53.31 | 53.55 | 85.84 | 412.5 | 1859.7 |
+| | `rtx` *(ORT TRT-RTX FP16, saved)* | 14.915 | 0.244 | 142.047 | 52.35 | 53.01 | 53.24 | 84.77 | 400.0 | 2039.3 |
+| **`2x-2048`** *(1 img, 70 tiles, `256×256` o32)* | **`native-fp16-tiled-best`** | **2.816** | **1.139** | — | — | **60.52** | **60.75** | **88.40** | 155.1 | 1719.7 |
+| | **`native-fp16-best`** | **2.426** | **1.322** | **34.661** | **60.78** | **60.52** | **60.75** | **88.43** | **136.0** | 1677.6 |
+| | `aji-cuda-fp16` *(C++ `gpu: infer`: 3.196s)* | 3.224 | 0.995 | — | — | 59.41 | 60.08 | 88.14 | 200.9 | **1676.5** |
+| | `rtx` *(ORT TRT-RTX FP16, saved)* | 3.498 | 0.917 | 49.978 | 55.08 | 56.85 | 57.29 | 87.29 | 234.0 | 1873.3 |
+
+Measurement notes:
+- `Batch-1 Tile Latency` is measured only via synchronized individual batch-1 tile calls (`native-fp16-best`, `rtx`), never estimated by dividing end-to-end tiled runtime.
+- `Raw PSNR` compares pre-quantization float outputs against `fp32/*.npy` (peak = `1.0`). Because `aji_img_upscale` only outputs `uint8_t` buffers (`output/aji/aji_image.h`), PNG PSNR against `fp32/*.png` and `fp32/*.npy` is included across all backends.
+- Python `ctypes` call overhead for `aji-cuda-fp16` is `<1 ms` (`AJI_IMG_PROFILE=1` `gpu: infer` accounts for ~99% of `aji_img_upscale` time). `native-fp16-tiled-best` beats even AJI's internal `gpu: infer` timer on all three presets (`0.570s` faster on `2x-1300`, `2.935s` faster on `4x-1300`, `0.380s` faster on `2x-2048`), with higher PNG PSNR (`+0.32` to `+1.22 dB`), higher SSIMULACRA2 (`+0.26` to `+0.43`), and lower working-set `VRAM Δ` (`45.8` to `89.7 MiB` less).
+
+## Future optimization candidates
+
+1. **Replace the last 2 cuDNN plans (`stem`, `hr0`) with native Tensor Core kernels:** Only `conv_first` (`stem`) and `hr_conv0` (`hr0`) still use cuDNN (`plans: 101–158 ms` at startup). Replacing `hr_conv0` (`64→64 + LeakyReLU`) and `conv_first` (`3→64` / `12→64`) with custom `trunk.cuh` / `tail.cuh` kernels removes cuDNN graph tuning/plan-cache state altogether.
+2. **Winograd `F(4×4, 3×3)` (or FP32-accumulated `F(2×2, 3×3)`) trunk kernels:** Current `trunk.cuh` executes direct `3×3` convolutions (`9` MMA taps per `K32`). A higher-tile `F(4×4, 3×3)` Winograd kernel with fused transform + strided-xy RDB could reduce trunk arithmetic by `2.25×` once tile reuse amortizes the `__syncthreads()` cost that slowed the Step-2 `winograd.cuh` prototype, while keeping FP32 MMA accumulation where needed to protect FP16 PSNR.
+3. **Barrier reduction & multi-tap weight staging in `trunk.cuh`:** `direct_3x3_strided_xy_leaky_impl` currently synchronizes (`__syncthreads()`) across `9` weight-tap stages per `K32` block because `smem.w` buffers one tap (`2 KB`) at a time. Holding 2–3 taps or increasing warp-level `K` tiling reduces barrier overhead inside the 276 RDB `conv1..4` launches.
+4. **Batched multi-tile scheduling (`batch = 2` / `4`) & dual-stream overlap inside `PageTiler`:** Batch-1 GPU tiling currently leaves a `~390 ms` gap on `2x-2048` (`2.816s` tiled vs `2.426s` per-tile) and `~465 ms` on `4x-1300` (`12.847s` tiled vs `12.382s` per-tile). Given `136–323 MiB` `VRAM Δ` headroom on 4 GiB GPUs, running `batch = 2` / `4` inside `PageTiler` (or overlapping crop/feather/D2H with the next tile batch) can improve SM utilization on `240×224` tiles and shrink end-to-end page overhead.
+5. **High-res `4x` tail fusion (`upconv` + `hr0` + `hr1`):** On `4x-1300`, tail output resolution reaches `960×896` (`tail_sum = 7.36 ms/tile` in Step 4). Unrolling/widening `upconv_nearest2x_leaky_f16` across quadrants to cut per-quadrant `cp_async_wait<0>()` + `__syncthreads()` barriers, or fusing `hr_conv0` directly into `hr_conv1_unpack`, targets `4x` tail DRAM bandwidth directly.
+6. **Optional selective FP32 accumulation in `conv_body` / `hr_conv0` / `hr_conv1`:** Enabling FP32 accumulation selectively in `conv64_res_f32` for `conv_body` or tail `hr_conv1_unpack_f32` (`direct_rdb=2` + selective tail FP32) is an easy accuracy/speed knob if near-`native-mixed` PSNR (`~59–69 dB`) is wanted without touching `conv1..4` `m16n8k16.f16` throughput.
