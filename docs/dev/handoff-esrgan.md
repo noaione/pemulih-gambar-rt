@@ -119,3 +119,15 @@ C:\Python314\python.exe scripts/benchmark_esrgan.py 2x-2048 native-fp16 --gpu-ti
   1. `select_fastest_cudnn_plan` timing noise intermittently picked `eid=1` instead of `eid=7` on `2x` (`128×128`) RDB `conv1..4`, hurting `2x-1300` and `2x-2048`.
   2. Chained cache-miss `28s` plan tuning heats the GPU into power/thermal throttling during subsequent inference (`4x` drifted `140ms -> 165ms`).
   3. Notice `weights.rs` currently allocates Winograd weights even when `winograd=0` (`33.5 MB` -> `92.9 MB` on `2x-2048`).
+
+### Optimization Step 3 (`opt3`: gate Winograd weight alloc, stabilize `time_cudnn_backend_plan`, stage sweep)
+- `network.rs` / `mod.rs`: gated Winograd weight layout behind `with_winograd`, restoring `device_model` weight VRAM from `92.9 MB` back to `33.6 MB` when `winograd=0`.
+- `cudnn_graph.rs`: warmed up candidates twice before probing and scaled repeats (`25` for `<0.25ms`, `12` for `<1ms`, `5` otherwise across `5` samples, median) + bumped `PLAN_SCHEMA = 5`.
+- Stage candidate sweep (`profile_esrgan_stages`):
+  - `up0`, `up1`, `hr0` cuDNN `FusedLeaky` (`eid=1`) beats `Unfused` (`eid=51`) + separate `bias_leakyrelu_nhwc` (`4x` `hr0`: `3.23ms` vs `3.29 + 1.34 = 4.63ms`).
+  - `res` (`46×rdb + 23×rrdb`) takes `10.59ms` (`4x`) / `3.14–4.69ms` (`2x`), and `tail` takes `10.13ms` (`4x`, incl. `n2x=1.04ms`, `hr1=1.92ms`).
+- `opt3` benchmark results (pre-warmed caches, GPU cool at `62°C` start):
+  - `2x-1300`: `tiled-opt3` `1.219s / 1.216s / 1.215s` (`3.650s`, `~1.00 MPx/s`, SSIM2 `88.65–89.89`); `native-fp16-opt3` `1.325s / 1.270s / 1.326s` (`54.45 ms/tile` avg, PSNR `54.79–57.82 dB`).
+  - `4x-1300`: `tiled-opt3` `5.440s / 5.499s / 5.464s` (`16.403s`, `0.221–0.223 MPx/s`, SSIM2 `85.21–86.72`); `native-fp16-opt3` `5.368s / 5.592s / 5.249s` (`154.37 ms/tile` avg, PSNR `49.17–55.79 dB`).
+  - `2x-2048`: `tiled-opt3` `3.339s` (`0.960 MPx/s`, SSIM2 `87.77`, down from `3.455s`); `native-fp16-opt3` `3.503s` (`50.04 ms/tile`, PSNR `57.87 dB`, SSIM2 `87.80`).
+- Next step (`opt4`): fuse `Nearest2x + upconv` into a folded `2×2` LR Tensor Core kernel + fuse `hr_conv1 (64->3) + UnpackRGB`, and measure `PageTiler` per-stage overhead (`graph_ms` `137ms` vs `tiled` `146–155ms`).

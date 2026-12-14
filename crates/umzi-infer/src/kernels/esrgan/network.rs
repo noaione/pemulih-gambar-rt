@@ -190,11 +190,15 @@ impl Network {
         (off, half_off)
     }
 
-    fn conv(&mut self, nhwc_half: bool, cin: usize, cout: usize) -> Filter {
+    fn conv(&mut self, nhwc_half: bool, with_winograd: bool, cin: usize, cout: usize) -> Filter {
         let elem = if nhwc_half { 2 } else { 4 };
         let w_count = cout * cin * 9;
         let w_off = self.take(w_count * elem);
-        let wino_off = if nhwc_half && cin >= 16 && cin.is_multiple_of(16) && matches!(cout, 32 | 64)
+        let wino_off = if nhwc_half
+            && with_winograd
+            && cin >= 16
+            && cin.is_multiple_of(16)
+            && matches!(cout, 32 | 64)
         {
             self.take(cin * cout * 16 * 2)
         } else {
@@ -220,7 +224,7 @@ impl Network {
         }
     }
 
-    pub(super) fn build(arch: Architecture, nhwc_half: bool) -> Self {
+    pub(super) fn build(arch: Architecture, nhwc_half: bool, with_winograd: bool) -> Self {
         let mut net = Self::default();
         let nf = arch.nf();
         let gc = arch.gc();
@@ -228,25 +232,25 @@ impl Network {
         let in_padded = if nhwc_half { lanes(in_raw) } else { in_raw };
         let out_padded = if nhwc_half { lanes(3) } else { 3 };
 
-        net.conv_first = net.conv(nhwc_half, in_padded, nf);
+        net.conv_first = net.conv(nhwc_half, with_winograd, in_padded, nf);
         net.blocks.reserve(arch.num_blocks);
         for _ in 0..arch.num_blocks {
             let mut rdbs = [Rdb::default(); 3];
             for rdb in &mut rdbs {
                 for (i, slot) in rdb.convs.iter_mut().enumerate().take(4) {
-                    *slot = net.conv(nhwc_half, nf + i * gc, gc);
+                    *slot = net.conv(nhwc_half, with_winograd, nf + i * gc, gc);
                 }
-                rdb.convs[4] = net.conv(nhwc_half, nf + 4 * gc, nf);
+                rdb.convs[4] = net.conv(nhwc_half, with_winograd, nf + 4 * gc, nf);
             }
             net.blocks.push(Rrdb { rdbs });
         }
-        net.conv_body = net.conv(nhwc_half, nf, nf);
+        net.conv_body = net.conv(nhwc_half, with_winograd, nf, nf);
         for _ in 0..arch.upsample_stages {
-            let up = net.conv(nhwc_half, nf, nf);
+            let up = net.conv(nhwc_half, with_winograd, nf, nf);
             net.upconvs.push(up);
         }
-        net.hr_conv0 = net.conv(nhwc_half, nf, nf);
-        net.hr_conv1 = net.conv(nhwc_half, nf, out_padded);
+        net.hr_conv0 = net.conv(nhwc_half, with_winograd, nf, nf);
+        net.hr_conv1 = net.conv(nhwc_half, with_winograd, nf, out_padded);
         net
     }
 }

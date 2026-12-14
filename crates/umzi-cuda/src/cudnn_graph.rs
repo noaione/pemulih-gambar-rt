@@ -1193,14 +1193,17 @@ pub fn time_cudnn_backend_plan(
         ))
     };
 
-    // Warm up the candidate once before probing so lazy paging or first-launch overhead
+    // Warm up the candidate twice before probing so lazy paging, clock ramp, or first-launch overhead
     // does not disqualify fast engines or skew the 2x cutoff.
-    if unsafe { (api.backend_execute)(cudnn, plan.raw(), variant.raw()) } != CUDNN_STATUS_SUCCESS {
-        check_cuda(
-            unsafe { (driver.cu_stream_synchronize)(stream) },
-            "cuStreamSynchronize",
-        )?;
-        return Ok(f32::INFINITY);
+    for _ in 0..2 {
+        if unsafe { (api.backend_execute)(cudnn, plan.raw(), variant.raw()) } != CUDNN_STATUS_SUCCESS
+        {
+            check_cuda(
+                unsafe { (driver.cu_stream_synchronize)(stream) },
+                "cuStreamSynchronize",
+            )?;
+            return Ok(f32::INFINITY);
+        }
     }
     check_cuda(
         unsafe { (driver.cu_stream_synchronize)(stream) },
@@ -1214,15 +1217,22 @@ pub fn time_cudnn_backend_plan(
     if first.partial_cmp(&(2.0 * best)) != Some(std::cmp::Ordering::Less) {
         return Ok(first);
     }
-    let mut samples = [0.0f32; 3];
+    let repeats = if first < 0.25 {
+        25
+    } else if first < 1.0 {
+        12
+    } else {
+        5
+    };
+    let mut samples = [0.0f32; 5];
     for sample in &mut samples {
-        let Some(ms) = measure(5)? else {
+        let Some(ms) = measure(repeats)? else {
             return Ok(f32::INFINITY);
         };
         *sample = ms;
     }
     samples.sort_by(|a, b| a.total_cmp(b));
-    Ok(samples[1])
+    Ok(samples[2])
 }
 
 pub fn finalize_cudnn_plan_json(
