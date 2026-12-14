@@ -196,78 +196,56 @@ impl EsrganSession {
             0,
         )?;
 
-        // 2. RDB conv1..4: try strided-xy fused -> strided-x fused -> strided-x unfused -> packed fused -> packed unfused
-        let rdb0 = self.device_model.blocks[0].rdbs[0];
-        let mut chosen_rdb = None;
-        if self.fp32 {
-            // FP32 NCHW: if N == 1, RDB inputs/outputs in cat_buf are contiguous planes!
-            let kind = PlanKind::Unfused;
-            for (i, &c) in rdb0.convs.iter().enumerate().take(4) {
-                let in_ptr = if self.shape.n == 1 {
-                    self.cat_buf
-                } else {
-                    self.packed_in_buf
-                };
-                let out_ptr = if self.shape.n == 1 {
-                    self.cat_buf + (pb * (nf + i * gc) * 4) as u64
-                } else {
-                    self.tmp_gc_buf
-                };
-                self.make_plan(
-                    ConvDims {
-                        h: hb,
-                        w: wb,
-                        cin: nf + i * gc,
-                        cout: gc,
-                    },
-                    kind,
-                    in_ptr,
-                    out_ptr,
-                    self.weights + c.weight as u64,
-                    0,
-                )?;
-            }
-            chosen_rdb = Some(RdbPath::PackedUnfused);
-        } else {
-            let candidates = match self.rdb_mode {
-                1 => &[
-                    (RdbPath::StridedXFused, PlanKind::StridedXLeaky),
-                    (RdbPath::StridedXUnfused, PlanKind::StridedXUnfused),
-                    (RdbPath::PackedFused, PlanKind::FusedLeaky),
-                    (RdbPath::PackedUnfused, PlanKind::Unfused),
-                ][..],
-                2 => &[
-                    (RdbPath::PackedFused, PlanKind::FusedLeaky),
-                    (RdbPath::PackedUnfused, PlanKind::Unfused),
-                ][..],
-                _ => &[
-                    (RdbPath::StridedXyFused, PlanKind::StridedXyLeaky),
-                    (RdbPath::StridedXFused, PlanKind::StridedXLeaky),
-                    (RdbPath::StridedXUnfused, PlanKind::StridedXUnfused),
-                    (RdbPath::PackedFused, PlanKind::FusedLeaky),
-                    (RdbPath::PackedUnfused, PlanKind::Unfused),
-                ][..],
+        // 2. RDB, body shortcut, upconvs, hr_conv0: skipped when Winograd executes them directly.
+        self.tail_fused = vec![false; self.arch.upsample_stages + 1];
+        if self.use_winograd() {
+            self.rdb_path = RdbPath::StridedXyFused;
+            let scale = self.arch.internal_scale();
+            let cur_h = hb * scale;
+            let cur_w = wb * scale;
+            let is_odd_stages = self.arch.upsample_stages % 2 == 1;
+            let hr1_in = if is_odd_stages {
+                self.tail_a
+            } else {
+                self.tail_b
             };
-            for &(path, kind) in candidates {
-                let mut ok = true;
+            let hr1_out = if is_odd_stages {
+                self.tail_b
+            } else {
+                self.tail_a
+            };
+            let hr1 = self.device_model.hr_conv1;
+            self.make_plan(
+                ConvDims {
+                    h: cur_h,
+                    w: cur_w,
+                    cin: nf,
+                    cout: rgb_out_ch,
+                },
+                PlanKind::Unfused,
+                hr1_in,
+                hr1_out,
+                self.weights + hr1.weight as u64,
+                0,
+            )?;
+        } else {
+            let rdb0 = self.device_model.blocks[0].rdbs[0];
+            let mut chosen_rdb = None;
+            if self.fp32 {
+                // FP32 NCHW: if N == 1, RDB inputs/outputs in cat_buf are contiguous planes!
+                let kind = PlanKind::Unfused;
                 for (i, &c) in rdb0.convs.iter().enumerate().take(4) {
-                    let in_ptr = if matches!(
-                        kind,
-                        PlanKind::StridedXyLeaky
-                            | PlanKind::StridedXLeaky
-                            | PlanKind::StridedXUnfused
-                    ) {
+                    let in_ptr = if self.shape.n == 1 {
                         self.cat_buf
                     } else {
                         self.packed_in_buf
                     };
-                    let out_ptr = if kind == PlanKind::StridedXyLeaky {
-                        self.cat_buf + ((nf + i * gc) * elem) as u64
+                    let out_ptr = if self.shape.n == 1 {
+                        self.cat_buf + (pb * (nf + i * gc) * 4) as u64
                     } else {
                         self.tmp_gc_buf
                     };
-                    let b_ptr = self.bias_ptr(c.bias, c.bias_half);
-                    if !self.try_make_plan(
+                    self.make_plan(
                         ConvDims {
                             h: hb,
                             w: wb,
@@ -278,64 +256,154 @@ impl EsrganSession {
                         in_ptr,
                         out_ptr,
                         self.weights + c.weight as u64,
-                        b_ptr,
-                    )? {
-                        ok = false;
+                        0,
+                    )?;
+                }
+                chosen_rdb = Some(RdbPath::PackedUnfused);
+            } else {
+                let candidates = match self.rdb_mode {
+                    1 => &[
+                        (RdbPath::StridedXFused, PlanKind::StridedXLeaky),
+                        (RdbPath::StridedXUnfused, PlanKind::StridedXUnfused),
+                        (RdbPath::PackedFused, PlanKind::FusedLeaky),
+                        (RdbPath::PackedUnfused, PlanKind::Unfused),
+                    ][..],
+                    2 => &[
+                        (RdbPath::PackedFused, PlanKind::FusedLeaky),
+                        (RdbPath::PackedUnfused, PlanKind::Unfused),
+                    ][..],
+                    _ => &[
+                        (RdbPath::StridedXyFused, PlanKind::StridedXyLeaky),
+                        (RdbPath::StridedXFused, PlanKind::StridedXLeaky),
+                        (RdbPath::StridedXUnfused, PlanKind::StridedXUnfused),
+                        (RdbPath::PackedFused, PlanKind::FusedLeaky),
+                        (RdbPath::PackedUnfused, PlanKind::Unfused),
+                    ][..],
+                };
+                for &(path, kind) in candidates {
+                    let mut ok = true;
+                    for (i, &c) in rdb0.convs.iter().enumerate().take(4) {
+                        let in_ptr = if matches!(
+                            kind,
+                            PlanKind::StridedXyLeaky
+                                | PlanKind::StridedXLeaky
+                                | PlanKind::StridedXUnfused
+                        ) {
+                            self.cat_buf
+                        } else {
+                            self.packed_in_buf
+                        };
+                        let out_ptr = if kind == PlanKind::StridedXyLeaky {
+                            self.cat_buf + ((nf + i * gc) * elem) as u64
+                        } else {
+                            self.tmp_gc_buf
+                        };
+                        let b_ptr = self.bias_ptr(c.bias, c.bias_half);
+                        if !self.try_make_plan(
+                            ConvDims {
+                                h: hb,
+                                w: wb,
+                                cin: nf + i * gc,
+                                cout: gc,
+                            },
+                            kind,
+                            in_ptr,
+                            out_ptr,
+                            self.weights + c.weight as u64,
+                            b_ptr,
+                        )? {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if ok {
+                        chosen_rdb = Some(path);
                         break;
                     }
                 }
-                if ok {
-                    chosen_rdb = Some(path);
-                    break;
+            }
+            self.rdb_path = chosen_rdb.ok_or_else(|| {
+                InferError::InvalidArgument(
+                    "No cuDNN convolution plan available for ESRGAN RDB".into(),
+                )
+            })?;
+
+            // 3. RDB conv5 (192 -> 64)
+            let c5 = rdb0.convs[4];
+            self.make_plan(
+                ConvDims {
+                    h: hb,
+                    w: wb,
+                    cin: s_cat,
+                    cout: nf,
+                },
+                PlanKind::Unfused,
+                self.cat_buf,
+                self.conv5_buf,
+                self.weights + c5.weight as u64,
+                0,
+            )?;
+
+            // 4. conv_body (nf -> nf)
+            let cb = self.device_model.conv_body;
+            self.make_plan(
+                ConvDims {
+                    h: hb,
+                    w: wb,
+                    cin: nf,
+                    cout: nf,
+                },
+                PlanKind::Unfused,
+                self.rrdb_buf,
+                self.conv5_buf,
+                self.weights + cb.weight as u64,
+                0,
+            )?;
+
+            // 5. upconvs (at each 2x stage): nearest2x(tail_a -> tail_b), upconv(tail_b -> tail_a)
+            let mut cur_h = hb;
+            let mut cur_w = wb;
+            for (stage, up) in self.device_model.upconvs.clone().into_iter().enumerate() {
+                cur_h *= 2;
+                cur_w *= 2;
+                let (in_buf, out_buf) = (self.tail_b, self.tail_a);
+                let b_ptr = self.bias_ptr(up.bias, up.bias_half);
+                let fused = !self.fp32
+                    && self.try_make_plan(
+                        ConvDims {
+                            h: cur_h,
+                            w: cur_w,
+                            cin: nf,
+                            cout: nf,
+                        },
+                        PlanKind::FusedLeaky,
+                        in_buf,
+                        out_buf,
+                        self.weights + up.weight as u64,
+                        b_ptr,
+                    )?;
+                self.tail_fused[stage] = fused;
+                if !fused {
+                    self.make_plan(
+                        ConvDims {
+                            h: cur_h,
+                            w: cur_w,
+                            cin: nf,
+                            cout: nf,
+                        },
+                        PlanKind::Unfused,
+                        in_buf,
+                        out_buf,
+                        self.weights + up.weight as u64,
+                        0,
+                    )?;
                 }
             }
-        }
-        self.rdb_path = chosen_rdb.ok_or_else(|| {
-            InferError::InvalidArgument("No cuDNN convolution plan available for ESRGAN RDB".into())
-        })?;
 
-        // 3. RDB conv5 (192 -> 64)
-        let c5 = rdb0.convs[4];
-        self.make_plan(
-            ConvDims {
-                h: hb,
-                w: wb,
-                cin: s_cat,
-                cout: nf,
-            },
-            PlanKind::Unfused,
-            self.cat_buf,
-            self.conv5_buf,
-            self.weights + c5.weight as u64,
-            0,
-        )?;
-
-        // 4. conv_body (nf -> nf)
-        let cb = self.device_model.conv_body;
-        self.make_plan(
-            ConvDims {
-                h: hb,
-                w: wb,
-                cin: nf,
-                cout: nf,
-            },
-            PlanKind::Unfused,
-            self.rrdb_buf,
-            self.conv5_buf,
-            self.weights + cb.weight as u64,
-            0,
-        )?;
-
-        // 5. upconvs (at each 2x stage): nearest2x(tail_a -> tail_b), upconv(tail_b -> tail_a)
-        let mut cur_h = hb;
-        let mut cur_w = wb;
-        self.tail_fused = vec![false; self.arch.upsample_stages + 1];
-        for (stage, up) in self.device_model.upconvs.clone().into_iter().enumerate() {
-            cur_h *= 2;
-            cur_w *= 2;
-            let (in_buf, out_buf) = (self.tail_b, self.tail_a);
-            let b_ptr = self.bias_ptr(up.bias, up.bias_half);
-            let fused = !self.fp32
+            let (hr0_in, hr0_out) = (self.tail_a, self.tail_b);
+            let hr0 = self.device_model.hr_conv0;
+            let hr0_bias = self.bias_ptr(hr0.bias, hr0.bias_half);
+            let hr0_fused = !self.fp32
                 && self.try_make_plan(
                     ConvDims {
                         h: cur_h,
@@ -344,13 +412,13 @@ impl EsrganSession {
                         cout: nf,
                     },
                     PlanKind::FusedLeaky,
-                    in_buf,
-                    out_buf,
-                    self.weights + up.weight as u64,
-                    b_ptr,
+                    hr0_in,
+                    hr0_out,
+                    self.weights + hr0.weight as u64,
+                    hr0_bias,
                 )?;
-            self.tail_fused[stage] = fused;
-            if !fused {
+            self.tail_fused[self.arch.upsample_stages] = hr0_fused;
+            if !hr0_fused {
                 self.make_plan(
                     ConvDims {
                         h: cur_h,
@@ -359,63 +427,29 @@ impl EsrganSession {
                         cout: nf,
                     },
                     PlanKind::Unfused,
-                    in_buf,
-                    out_buf,
-                    self.weights + up.weight as u64,
+                    hr0_in,
+                    hr0_out,
+                    self.weights + hr0.weight as u64,
                     0,
                 )?;
             }
-        }
 
-        let (hr0_in, hr0_out) = (self.tail_a, self.tail_b);
-        let hr0 = self.device_model.hr_conv0;
-        let hr0_bias = self.bias_ptr(hr0.bias, hr0.bias_half);
-        let hr0_fused = !self.fp32
-            && self.try_make_plan(
-                ConvDims {
-                    h: cur_h,
-                    w: cur_w,
-                    cin: nf,
-                    cout: nf,
-                },
-                PlanKind::FusedLeaky,
-                hr0_in,
-                hr0_out,
-                self.weights + hr0.weight as u64,
-                hr0_bias,
-            )?;
-        self.tail_fused[self.arch.upsample_stages] = hr0_fused;
-        if !hr0_fused {
+            let hr1 = self.device_model.hr_conv1;
+            let hr1_out = self.tail_a;
             self.make_plan(
                 ConvDims {
                     h: cur_h,
                     w: cur_w,
                     cin: nf,
-                    cout: nf,
+                    cout: rgb_out_ch,
                 },
                 PlanKind::Unfused,
-                hr0_in,
                 hr0_out,
-                self.weights + hr0.weight as u64,
+                hr1_out,
+                self.weights + hr1.weight as u64,
                 0,
             )?;
         }
-
-        let hr1 = self.device_model.hr_conv1;
-        let hr1_out = self.tail_a;
-        self.make_plan(
-            ConvDims {
-                h: cur_h,
-                w: cur_w,
-                cin: nf,
-                cout: rgb_out_ch,
-            },
-            PlanKind::Unfused,
-            hr0_out,
-            hr1_out,
-            self.weights + hr1.weight as u64,
-            0,
-        )?;
 
         self.stream.synchronize()?;
         self.device_used[2] = device_used_bytes()?;

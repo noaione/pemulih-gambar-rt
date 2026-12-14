@@ -55,15 +55,17 @@ __device__ __forceinline__ int swizzle32(int row, int chunk) { return (row * 4 +
 __device__ __forceinline__ int swizzle16(int row, int chunk) { return (row * 2 + (chunk ^ ((row >> 2) & 1))) * 8; }
 
 __device__ __forceinline__ void load_matrix_x4(unsigned (&r)[4], const half* pointer) {
-    asm("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
-        : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
-        : "r"(shared_address(pointer)));
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+                 : "r"(shared_address(pointer))
+                 : "memory");
 }
 
 __device__ __forceinline__ void load_matrix_x2(unsigned (&r)[2], const half* pointer) {
-    asm("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0, %1}, [%2];\n"
-        : "=r"(r[0]), "=r"(r[1])
-        : "r"(shared_address(pointer)));
+    asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0, %1}, [%2];\n"
+                 : "=r"(r[0]), "=r"(r[1])
+                 : "r"(shared_address(pointer))
+                 : "memory");
 }
 
 template<bool HalfAccumulate> struct Accumulator;

@@ -106,3 +106,16 @@ C:\Python314\python.exe scripts/benchmark_esrgan.py 2x-2048 native-fp16 --gpu-ti
   - `4x-1300`: `native-fp16-opt1` `145.31 ms/tile`, `0.239 MPx/s`, PSNR `51.60 dB`, SSIM2 `85.72`; `native-fp16-tiled-opt1` `15.349 s` (`0.237 MPx/s`) vs `aji-cuda-fp16` `14.629 s`, `rtx` `142.05 ms/tile` (`0.244 MPx/s`, `51.82 dB`).
   - `2x-2048`: `native-fp16-opt1` `50.01 ms/tile`, `0.916 MPx/s`, PSNR `58.14 dB`, SSIM2 `87.79`; `native-fp16-tiled-opt1` `3.271 s` (`0.981 MPx/s`) vs `aji-cuda-fp16` `3.029 s`, `rtx` `49.98 ms/tile` (`0.917 MPx/s`, `55.08 dB`).
 - Takeaway: `CUDNN_HEUR_MODE_B` tuning selected unstable/slower engines under load and `85%` of time remains cuDNN non-Winograd `conv1..4` (`eid=7`) + `conv5` + `tail`. Next step: revert `MODE_B` and implement custom Winograd `F(2×2, 3×3)` Tensor Core kernels supporting strided-xy RDB + fused residuals + fused tail.
+
+### Optimization Step 2 (`opt2`: revert `MODE_B`, `volatile` `ldmatrix` fix, opt-in Winograd `F(2×2, 3×3)` prototype)
+- Added `volatile` + `"memory"` clobber to `load_matrix_x4`/`load_matrix_x2` in `crates/umzi-cuda/cuda/common/tensor_core.cuh` (fixed NVRTC/ptxas hoisting `ldmatrix` across `__syncthreads()`).
+- Added opt-in (`winograd=1`, default `0`) Winograd `F(2×2, 3×3)` Tensor Core prototype (`crates/umzi-cuda/cuda/kernels/esrgan/winograd.cuh`); verified synthetic parity (`786432/786432` finite), but prototype (`K_STEP=16`, 4 barriers/K) measured slower (`73.06 ms` 2x, `248.76 ms` 4x) and lower FP16 PSNR (`14.57 dB` vs `22.70 dB` on sawtooth), so kept disabled by default.
+- Reverted `plan.rs` to `[MODE_A, FALLBACK]` (`PLAN_SCHEMA = 4`).
+- `opt2` (`winograd=0`) benchmark results (with cache-miss tuning heat, then isolated cool `4x-1300` cache-hit):
+  - `2x-1300` (`native-fp16-opt2`): `1.326s / 1.251s / 1.231s` (`52.89 ms/tile` avg, PSNR `54.79–57.82 dB`, SSIM2 `88.63–90.01`), `tiled-opt2`: `1.166s / 1.199s / 1.198s` (`3.563s`, `1.014–1.042 MPx/s`).
+  - `4x-1300` (`native-fp16-opt2`): `5.248s / 5.522s / 5.771s` (`157.5 ms/tile` avg), `tiled-opt2`: `16.606s`, `tiled-opt2-cool` (cache hit): `5.130s / 5.253s / 5.201s` (`15.584s`, `0.231–0.237 MPx/s`, SSIM2 `85.21–86.72`).
+  - `2x-2048` (`native-fp16-opt2`): `3.482s` (`49.75 ms/tile`), `tiled-opt2`: `3.455s` (`0.928 MPx/s`, PSNR `58.14 dB`, SSIM2 `87.79`).
+- Root causes identified:
+  1. `select_fastest_cudnn_plan` timing noise intermittently picked `eid=1` instead of `eid=7` on `2x` (`128×128`) RDB `conv1..4`, hurting `2x-1300` and `2x-2048`.
+  2. Chained cache-miss `28s` plan tuning heats the GPU into power/thermal throttling during subsequent inference (`4x` drifted `140ms -> 165ms`).
+  3. Notice `weights.rs` currently allocates Winograd weights even when `winograd=0` (`33.5 MB` -> `92.9 MB` on `2x-2048`).

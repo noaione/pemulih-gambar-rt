@@ -52,6 +52,41 @@ pub(super) fn pack_half_weights(src: &Network, dst: &Network, raw: &[u8]) -> Res
                 }
             }
         }
+        if d.winograd_offset != 0 {
+            let dst_wino = &mut out[d.winograd_offset..];
+            for o in 0..s.cout {
+                for i in 0..s.cin {
+                    let mut g = [[0.0f64; 3]; 3];
+                    for (ky, row) in g.iter_mut().enumerate() {
+                        for (kx, slot) in row.iter_mut().enumerate() {
+                            *slot = f64::from(read_f32(in_f, (o * s.cin + i) * 9 + ky * 3 + kx));
+                        }
+                    }
+                    let mut t = [[0.0f64; 3]; 4];
+                    for c in 0..3 {
+                        t[0][c] = g[0][c];
+                        t[1][c] = 0.5 * (g[0][c] + g[1][c] + g[2][c]);
+                        t[2][c] = 0.5 * (g[0][c] - g[1][c] + g[2][c]);
+                        t[3][c] = g[2][c];
+                    }
+                    let k_outer = i / 16;
+                    let k_inner = i % 16;
+                    for (fy, t_row) in t.iter().enumerate() {
+                        let u = [
+                            t_row[0],
+                            0.5 * (t_row[0] + t_row[1] + t_row[2]),
+                            0.5 * (t_row[0] - t_row[1] + t_row[2]),
+                            t_row[2],
+                        ];
+                        for (fx, &val) in u.iter().enumerate() {
+                            let fr = fy * 4 + fx;
+                            let idx_w = ((k_outer * 16 + fr) * d.cout + o) * 16 + k_inner;
+                            write_u16(dst_wino, idx_w, checked_half(val as f32)?);
+                        }
+                    }
+                }
+            }
+        }
     }
     Ok(out)
 }

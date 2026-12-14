@@ -130,6 +130,7 @@ pub(super) struct Filter {
     pub(super) cin: usize,
     pub(super) cout: usize,
     pub(super) weight: usize,
+    pub(super) winograd_weight: usize,
     pub(super) bias: usize,
     pub(super) bias_half: usize,
 }
@@ -147,6 +148,7 @@ pub(super) struct Rrdb {
 #[derive(Clone, Copy)]
 pub(super) struct NetworkEntry {
     pub(super) offset: usize,
+    pub(super) winograd_offset: usize,
     pub(super) half_offset: usize,
     pub(super) count: usize,
     pub(super) is_conv: bool,
@@ -178,6 +180,7 @@ impl Network {
         let half_off = if with_half { self.take(count * 2) } else { 0 };
         self.entries.push(NetworkEntry {
             offset: off,
+            winograd_offset: 0,
             half_offset: half_off,
             count,
             is_conv: false,
@@ -191,8 +194,15 @@ impl Network {
         let elem = if nhwc_half { 2 } else { 4 };
         let w_count = cout * cin * 9;
         let w_off = self.take(w_count * elem);
+        let wino_off = if nhwc_half && cin >= 16 && cin.is_multiple_of(16) && matches!(cout, 32 | 64)
+        {
+            self.take(cin * cout * 16 * 2)
+        } else {
+            0
+        };
         self.entries.push(NetworkEntry {
             offset: w_off,
+            winograd_offset: wino_off,
             half_offset: 0,
             count: w_count,
             is_conv: true,
@@ -204,6 +214,7 @@ impl Network {
             cin,
             cout,
             weight: w_off,
+            winograd_weight: wino_off,
             bias: b_off,
             bias_half: b_half_off,
         }

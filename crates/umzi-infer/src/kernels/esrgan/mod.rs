@@ -33,7 +33,7 @@ const RGB_OUT_LANES_I32: i32 = 8;
 const THREADS: i32 = 256;
 const DEFAULT_WORKSPACE_MIB: u64 = 512;
 const MAX_WORKSPACE_MIB: u64 = 4096;
-const PLAN_SCHEMA: u32 = 2;
+const PLAN_SCHEMA: u32 = 4;
 
 const fn lanes(count: usize) -> usize {
     (count + 7) & !7
@@ -70,9 +70,15 @@ enum KernelFn {
     UnpackRgbNhwcF16 = 18,
     UnpackRgbNhwcF32 = 19,
     CropNchwF32 = 20,
+    WinogradF2x2Leaky32 = 21,
+    WinogradF2x2RdbRes64 = 22,
+    WinogradF2x2RrdbRes64 = 23,
+    WinogradF2x2Body64 = 24,
+    WinogradF2x2Leaky64 = 25,
+    WinogradF2x2Upconv64 = 26,
 }
 
-const KERNEL_NAMES: [&str; 21] = [
+const KERNEL_NAMES: [&str; 27] = [
     "fill_noise_f16",
     "fill_noise_f32",
     "pack_unshuffle_nhwc_f16",
@@ -94,12 +100,18 @@ const KERNEL_NAMES: [&str; 21] = [
     "unpack_rgb_nhwc_f16",
     "unpack_rgb_nhwc_f32",
     "crop_nchw_f32",
+    "winograd_f2x2_leaky_32",
+    "winograd_f2x2_rdb_res_64",
+    "winograd_f2x2_rrdb_res_64",
+    "winograd_f2x2_body_64",
+    "winograd_f2x2_leaky_64",
+    "winograd_f2x2_upconv_64",
 ];
 
 struct SharedResources {
     primary: PrimaryContext,
     _module: CudaModule,
-    functions: [CUfunction; 21],
+    functions: [CUfunction; 27],
     _weights: DeviceBuffer,
     cudnn_shared: Option<CudnnHandleGuard>,
 }
@@ -120,6 +132,7 @@ pub struct EsrganSession {
     graph: bool,
     pending: bool,
     rdb_mode: i64,
+    winograd_opt: i64,
     rdb_path: RdbPath,
     tail_fused: Vec<bool>,
     workspace_limit: u64,
@@ -180,6 +193,7 @@ impl EsrganSession {
 
         let mut workspace_limit = DEFAULT_WORKSPACE_MIB << 20;
         let mut rdb_mode = 0i64;
+        let mut winograd_opt = 0i64;
         for (name, &value) in &options.kernel_options {
             match name.as_str() {
                 "workspace_mib" => {
@@ -193,9 +207,17 @@ impl EsrganSession {
                     }
                     rdb_mode = value;
                 }
+                "winograd" => {
+                    if !(0..=1).contains(&value) {
+                        return Err(InferError::InvalidArgument(
+                            "ESRGAN option winograd must be 0 or 1".into(),
+                        ));
+                    }
+                    winograd_opt = value;
+                }
                 _ => {
                     return Err(InferError::InvalidArgument(format!(
-                        "Unknown ESRGAN option: {name} (expected workspace_mib or rdb_mode)"
+                        "Unknown ESRGAN option: {name} (expected workspace_mib, rdb_mode, or winograd)"
                     )));
                 }
             }
@@ -206,7 +228,7 @@ impl EsrganSession {
         let _scope = primary.scope()?;
         let (cubins, ptx) = kernel_images(ModelFamily::ESRGAN);
         let (module, image) = primary.load_kernel_module(cubins, ptx)?;
-        let mut functions = [CUfunction::NULL; 21];
+        let mut functions = [CUfunction::NULL; 27];
         for (i, name) in KERNEL_NAMES.iter().enumerate() {
             functions[i] = module.function(name)?;
         }
@@ -261,6 +283,7 @@ impl EsrganSession {
                 Ok(key) => (
                     key.u32(mode)
                         .u32(u32::try_from(rdb_mode).unwrap_or(0))
+                        .u32(u32::try_from(winograd_opt).unwrap_or(1))
                         .u64(workspace_limit)
                         .finish(),
                     String::new(),
@@ -294,6 +317,7 @@ impl EsrganSession {
             graph: options.enable_cuda_graph,
             pending: false,
             rdb_mode,
+            winograd_opt,
             rdb_path: RdbPath::StridedXyFused,
             tail_fused: Vec::new(),
             workspace_limit,
@@ -331,6 +355,14 @@ impl EsrganSession {
             plans: BTreeMap::new(),
             variants: HashMap::new(),
         })
+    }
+
+    pub(super) const fn use_winograd(&self) -> bool {
+        self.fp16
+            && self.winograd_opt != 0
+            && self.rdb_mode == 0
+            && self.arch.num_filters == 64
+            && self.arch.growth_channels == 32
     }
 
     fn cudnn_raw(&self) -> umzi_cuda::sys::cudnn::CudnnHandle {
@@ -543,12 +575,16 @@ impl KernelSession for EsrganSession {
     }
 
     fn kernel_message(&self) -> String {
-        let path_desc = match self.rdb_path {
-            RdbPath::StridedXyFused => "strided-xy fused",
-            RdbPath::StridedXFused => "strided-x fused",
-            RdbPath::StridedXUnfused => "strided-x unfused",
-            RdbPath::PackedFused => "packed fused",
-            RdbPath::PackedUnfused => "packed unfused",
+        let path_desc = if self.use_winograd() {
+            "winograd F2x2+TC"
+        } else {
+            match self.rdb_path {
+                RdbPath::StridedXyFused => "strided-xy fused",
+                RdbPath::StridedXFused => "strided-x fused",
+                RdbPath::StridedXUnfused => "strided-x unfused",
+                RdbPath::PackedFused => "packed fused",
+                RdbPath::PackedUnfused => "packed unfused",
+            }
         };
         let base = if self.fp32 {
             "ESRGAN NCHW FP32"
@@ -575,6 +611,7 @@ impl KernelSession for EsrganSession {
             ),
             ("fp16_fallback_plans", i64::from(self.fp16_fallback_plans)),
             ("rdb_path", self.rdb_path as i64),
+            ("winograd", i64::from(self.use_winograd())),
         ]
     }
 
@@ -602,6 +639,7 @@ impl KernelSession for EsrganSession {
             graph: self.graph,
             pending: false,
             rdb_mode: self.rdb_mode,
+            winograd_opt: self.winograd_opt,
             rdb_path: self.rdb_path,
             tail_fused: Vec::new(),
             workspace_limit: self.workspace_limit,
@@ -665,6 +703,88 @@ mod tests {
     #[test]
     #[ignore]
     fn profile_esrgan_stages() -> Result<()> {
+        // Quick parity check: winograd=1 vs cuDNN=0 vs FP32 on smooth test image
+        {
+            let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+            let pkg = ModelPackage::open(root.join("output/native/mjn_2x_1300.ummodel"))?;
+            let (h, w) = (256usize, 256usize);
+            let mut inp_f32 = vec![0.0f32; 3 * h * w];
+            let mut inp_f16 = vec![half::f16::ZERO; 3 * h * w];
+            for y in 0..h {
+                for x in 0..w {
+                    for c in 0..3 {
+                        let idx = (c * h + y) * w + x;
+                        let val = (((y * 2 + x + c * 40) % 256) as f32) / 255.0;
+                        inp_f32[idx] = val;
+                        inp_f16[idx] = half::f16::from_f32(val);
+                    }
+                }
+            }
+            let run_once = |prec: Precision, wino: i64| -> Result<Vec<f32>> {
+                let mut ko = BTreeMap::new();
+                ko.insert("winograd".to_string(), wino);
+                let opts = SessionOptions {
+                    precision: prec,
+                    cache_dir: Some(root.join("output/esrgan-cache/fp16")),
+                    enable_cuda_graph: true,
+                    kernel_options: ko,
+                    ..Default::default()
+                };
+                let sess = EsrganSession::open(&pkg, &opts)?;
+                let mut sess_box: Box<dyn KernelSession> = Box::new(sess);
+                let shape_in = Shape::nchw(1, 3, h as u32, w as u32);
+                sess_box.prepare_shape(shape_in)?;
+                let out_elems = 3 * (h * 2) * (w * 2);
+                let is_f16 = prec == Precision::Fp16;
+                let mut out_bytes = vec![0u8; out_elems * if is_f16 { 2 } else { 4 }];
+                let in_bytes = if is_f16 {
+                    unsafe {
+                        std::slice::from_raw_parts(inp_f16.as_ptr().cast::<u8>(), inp_f16.len() * 2)
+                    }
+                } else {
+                    unsafe {
+                        std::slice::from_raw_parts(inp_f32.as_ptr().cast::<u8>(), inp_f32.len() * 4)
+                    }
+                };
+                sess_box.run_host(shape_in, in_bytes, &mut out_bytes)?;
+                if is_f16 {
+                    let out_h: &[half::f16] = unsafe {
+                        std::slice::from_raw_parts(out_bytes.as_ptr().cast::<half::f16>(), out_elems)
+                    };
+                    Ok(out_h.iter().map(|v| v.to_f32()).collect())
+                } else {
+                    let out_f: &[f32] = unsafe {
+                        std::slice::from_raw_parts(out_bytes.as_ptr().cast::<f32>(), out_elems)
+                    };
+                    Ok(out_f.to_vec())
+                }
+            };
+            let fp32_out = run_once(Precision::Fp32, 0)?;
+            let cudnn_out = run_once(Precision::Fp16, 0)?;
+            let wino_out = run_once(Precision::Fp16, 1)?;
+            for (label, cand) in [("cudnn_fp16", &cudnn_out), ("wino_fp16", &wino_out)] {
+                let fin = cand.iter().filter(|v| v.is_finite()).count();
+                let mse = fp32_out
+                    .iter()
+                    .zip(cand.iter())
+                    .map(|(a, b)| {
+                        let d = f64::from(a - b);
+                        d * d
+                    })
+                    .sum::<f64>()
+                    / (fp32_out.len() as f64);
+                let psnr = if mse.is_finite() && mse > 0.0 {
+                    -10.0 * mse.log10()
+                } else {
+                    0.0
+                };
+                println!(
+                    "PARITY {label} vs fp32: finite={fin}/{} psnr={psnr:.2} dB",
+                    fp32_out.len()
+                );
+            }
+        }
+
         for (model_path, h, w) in [
             ("output/native/mjn_2x_1300.ummodel", 256, 256),
             ("output/native/mjn_4x_1300.ummodel", 240, 224),
@@ -690,14 +810,13 @@ mod tests {
                 let _scope = sess.shared.primary.scope()?;
                 sess.prepare(shape)?;
             }
-            let pb = shape.body_pixels_i32();
             let hb = shape.hb;
             let wb = shape.wb;
             let nf = sess.arch.num_filters;
             let gc = sess.arch.growth_channels;
             let s_cat = sess.arch.cat_channels() as i32;
             let rdb = sess.device_model.blocks[0].rdbs[0];
-            let iters = 200;
+            let iters = 100;
 
             let stem = sess.device_model.conv_first;
             let stem_ms = time_op(&mut sess, iters, |s| {
@@ -705,112 +824,116 @@ mod tests {
             })?;
             let mut c_ms = [0.0f64; 4];
             for (i, &c) in rdb.convs.iter().enumerate().take(4) {
-                let off = ((i as i32) * gc + nf) as u64 * 2;
-                let bias = sess.weights + c.bias_half as u64;
+                let dst_off = (i as i32) * gc + nf;
                 c_ms[i] = time_op(&mut sess, iters, |s| {
-                    s.conv(
-                        s.cat_buf + off,
+                    s.launch_winograd(
+                        s.stream.raw(),
+                        KernelFn::WinogradF2x2Leaky32,
+                        8,
+                        16,
                         s.cat_buf,
+                        s.cat_buf,
+                        c,
+                        0,
                         hb,
                         wb,
-                        c,
-                        plan::PlanKind::StridedXyLeaky,
-                        bias,
+                        s_cat,
+                        s_cat,
+                        dst_off,
+                        0,
                     )
                 })?;
             }
             let c5 = rdb.convs[4];
-            let c5_ms = time_op(&mut sess, iters, |s| {
-                s.conv(s.conv5_buf, s.cat_buf, hb, wb, c5, plan::PlanKind::Unfused, 0)
+            let c5_rdb_ms = time_op(&mut sess, iters, |s| {
+                s.launch_winograd(
+                    s.stream.raw(),
+                    KernelFn::WinogradF2x2RdbRes64,
+                    8,
+                    16,
+                    0,
+                    s.cat_buf,
+                    c5,
+                    s.cat_buf,
+                    hb,
+                    wb,
+                    s_cat,
+                    s_cat,
+                    0,
+                    s_cat,
+                )
             })?;
-            let rdb_res_ms = time_op(&mut sess, iters, |s| {
-                let stream = s.stream.raw();
-                let mut rx = s.cat_buf;
-                let mut rs = s_cat;
-                let mut cdst = 0u64;
-                let mut cs = s_cat;
-                let mut c5o = s.conv5_buf;
-                let mut c5b = s.weights + c5.bias as u64;
-                let mut nf_arg = nf;
-                let mut pix = pb;
-                let mut params: [*mut std::ffi::c_void; 8] = [
-                    (&mut rx as *mut u64).cast(),
-                    (&mut rs as *mut i32).cast(),
-                    (&mut cdst as *mut u64).cast(),
-                    (&mut cs as *mut i32).cast(),
-                    (&mut c5o as *mut u64).cast(),
-                    (&mut c5b as *mut u64).cast(),
-                    (&mut nf_arg as *mut i32).cast(),
-                    (&mut pix as *mut i32).cast(),
-                ];
-                s.launch(stream, KernelFn::RdbResidualNhwc, (pb * nf) >> 3, &mut params)
-            })?;
-            let rrdb_res_ms = time_op(&mut sess, iters, |s| {
-                let stream = s.stream.raw();
-                let mut rr = s.rrdb_buf;
-                let mut cdst = s.cat_buf;
-                let mut cs = s_cat;
-                let mut rx = s.cat_buf;
-                let mut rs = s_cat;
-                let mut c5o = s.conv5_buf;
-                let mut c5b = s.weights + c5.bias as u64;
-                let mut nf_arg = nf;
-                let mut pix = pb;
-                let mut params: [*mut std::ffi::c_void; 9] = [
-                    (&mut rr as *mut u64).cast(),
-                    (&mut cdst as *mut u64).cast(),
-                    (&mut cs as *mut i32).cast(),
-                    (&mut rx as *mut u64).cast(),
-                    (&mut rs as *mut i32).cast(),
-                    (&mut c5o as *mut u64).cast(),
-                    (&mut c5b as *mut u64).cast(),
-                    (&mut nf_arg as *mut i32).cast(),
-                    (&mut pix as *mut i32).cast(),
-                ];
-                s.launch(stream, KernelFn::RrdbResidualNhwc, (pb * nf) >> 3, &mut params)
+            let c5_rrdb_ms = time_op(&mut sess, iters, |s| {
+                s.launch_winograd(
+                    s.stream.raw(),
+                    KernelFn::WinogradF2x2RrdbRes64,
+                    8,
+                    16,
+                    s.cat_buf,
+                    s.cat_buf,
+                    c5,
+                    s.rrdb_buf,
+                    hb,
+                    wb,
+                    s_cat,
+                    s_cat,
+                    0,
+                    nf,
+                )
             })?;
 
             let mut cur_h = hb;
             let mut cur_w = wb;
             let mut up_ms = Vec::new();
-            let mut n2x_ms = Vec::new();
+            let mut cur_ptr = sess.tail_a;
+            let mut other_ptr = sess.tail_b;
             for up in sess.device_model.upconvs.clone() {
-                let n_ms = time_op(&mut sess, iters, |s| {
-                    let stream = s.stream.raw();
-                    let mut dst = s.tail_b;
-                    let mut src = s.tail_a;
-                    let mut n_arg = 1i32;
-                    let mut ch_arg = cur_h;
-                    let mut cw_arg = cur_w;
-                    let mut nf_arg = nf;
-                    let count = cur_h * cur_w * (nf >> 3);
-                    let mut params: [*mut std::ffi::c_void; 6] = [
-                        (&mut dst as *mut u64).cast(),
-                        (&mut src as *mut u64).cast(),
-                        (&mut n_arg as *mut i32).cast(),
-                        (&mut ch_arg as *mut i32).cast(),
-                        (&mut cw_arg as *mut i32).cast(),
-                        (&mut nf_arg as *mut i32).cast(),
-                    ];
-                    s.launch(stream, KernelFn::Nearest2xNhwc, count, &mut params)
-                })?;
-                n2x_ms.push(n_ms);
                 cur_h *= 2;
                 cur_w *= 2;
-                let b = sess.weights + up.bias_half as u64;
                 let u_ms = time_op(&mut sess, iters, |s| {
-                    s.conv(s.tail_a, s.tail_b, cur_h, cur_w, up, plan::PlanKind::FusedLeaky, b)
+                    s.launch_winograd(
+                        s.stream.raw(),
+                        KernelFn::WinogradF2x2Upconv64,
+                        8,
+                        16,
+                        other_ptr,
+                        cur_ptr,
+                        up,
+                        0,
+                        cur_h,
+                        cur_w,
+                        nf,
+                        nf,
+                        0,
+                        0,
+                    )
                 })?;
+                std::mem::swap(&mut cur_ptr, &mut other_ptr);
                 up_ms.push((cur_h, cur_w, u_ms));
             }
             let hr0 = sess.device_model.hr_conv0;
-            let hr0_b = sess.weights + hr0.bias_half as u64;
             let hr0_ms = time_op(&mut sess, iters, |s| {
-                s.conv(s.tail_b, s.tail_a, cur_h, cur_w, hr0, plan::PlanKind::FusedLeaky, hr0_b)
+                s.launch_winograd(
+                    s.stream.raw(),
+                    KernelFn::WinogradF2x2Leaky64,
+                    8,
+                    16,
+                    other_ptr,
+                    cur_ptr,
+                    hr0,
+                    0,
+                    cur_h,
+                    cur_w,
+                    nf,
+                    nf,
+                    0,
+                    0,
+                )
             })?;
+            std::mem::swap(&mut cur_ptr, &mut other_ptr);
             let hr1 = sess.device_model.hr_conv1;
             let hr1_ms = time_op(&mut sess, iters, |s| {
-                s.conv(s.tail_a, s.tail_b, cur_h, cur_w, hr1, plan::PlanKind::Unfused, 0)
+                s.conv(other_ptr, cur_ptr, cur_h, cur_w, hr1, plan::PlanKind::Unfused, 0)
             })?;
 
             let st_in = sess.stage_in.as_ptr();
@@ -826,25 +949,21 @@ mod tests {
                 s.forward(st_in, st_out, stream)
             })?;
 
-            let rdb_sum = c_ms.iter().sum::<f64>() + c5_ms;
-            let res_sum = 46.0 * rdb_res_ms + 23.0 * rrdb_res_ms;
-            let body_sum = 69.0 * rdb_sum + res_sum;
-            let tail_sum = n2x_ms.iter().sum::<f64>()
-                + up_ms.iter().map(|x| x.2).sum::<f64>()
-                + hr0_ms
-                + hr1_ms;
-            println!("=== {model_path} ({h}x{w}, body {hb}x{wb}) ===");
+            let c_sum = c_ms.iter().sum::<f64>();
+            let body_sum = 69.0 * c_sum + 46.0 * c5_rdb_ms + 23.0 * c5_rrdb_ms;
+            let tail_sum = up_ms.iter().map(|x| x.2).sum::<f64>() + hr0_ms + hr1_ms;
+            println!("=== WINOGRAD {model_path} ({h}x{w}, body {hb}x{wb}) ===");
             println!(
                 "  total graph={graph_ms:.2}ms eager={eager_ms:.2}ms | sum_parts={:.2}ms",
                 stem_ms + body_sum + tail_sum
             );
             println!(
-                "  stem={stem_ms:.3}ms | 69x RDB: c1={:.3} c2={:.3} c3={:.3} c4={:.3} c5={:.3} -> 69*{rdb_sum:.3}={:.2}ms | res={res_sum:.2}ms (rdb={rdb_res_ms:.3} rrdb={rrdb_res_ms:.3})",
-                c_ms[0], c_ms[1], c_ms[2], c_ms[3], c5_ms, 69.0 * rdb_sum
+                "  stem={stem_ms:.3}ms | 69x RDB: c1={:.3} c2={:.3} c3={:.3} c4={:.3} c5_rdb={c5_rdb_ms:.3} c5_rrdb={c5_rrdb_ms:.3} -> body={body_sum:.2}ms",
+                c_ms[0], c_ms[1], c_ms[2], c_ms[3]
             );
             println!(
-                "  tail={tail_sum:.2}ms: n2x={:?} up={:?} hr0={hr0_ms:.3} hr1={hr1_ms:.3}",
-                n2x_ms, up_ms
+                "  tail={tail_sum:.2}ms: up={:?} hr0={hr0_ms:.3} hr1={hr1_ms:.3}",
+                up_ms
             );
         }
         Ok(())
