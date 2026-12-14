@@ -9,7 +9,7 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 CHANGELOG_FILE = ROOT_DIR / "CHANGELOG.md"
 CHANGELOG_GENERATED_FILE = ROOT_DIR / "CHANGELOG-GENERATED.md"
 
-INNER_DESC = """The following release notes are automatically generated.
+INNER_DESC_TEMPLATE = """The following release notes are automatically generated.
 
 For the complete changelog, visit [here](https://github.com/noaione/umzi-native/blob/master/CHANGELOG.md).
 If you encounter any problems, please report them on the [issues](https://github.com/noaione/umzi-native/issues) page.
@@ -23,11 +23,10 @@ If you encounter any problems, please report them on the [issues](https://github
 ### Installing
 
 ```powershell
-python -m pip install --extra-index-url https://pypi.serik.at/simple/ umzi-native
+{install_cmd}
 ```
 
-## Changelog
-"""
+## Changelog"""
 
 OUTER_DESC_TEMPLATE = """---
 
@@ -51,29 +50,71 @@ def parse_version(raw_ref: str) -> str:
     return raw_ref.removeprefix("v")
 
 
-def extract_changelog(changelog_text: str, version: str) -> str:
+def _extract_section(changelog_text: str, heading_prefix: str) -> str | None:
     lines: list[str] = []
     started = False
     for line in changelog_text.splitlines():
-        if line.startswith("## [") and started:
+        if line.startswith("## ") and started:
             break
-        if line.startswith(f"## [{version}]"):
-            lines.append(INNER_DESC.rstrip("\n"))
+        if line.startswith(heading_prefix):
             started = True
             continue
         if started:
             lines.append(line)
 
-    extracted = "\n".join(lines).strip()
-    if not extracted:
-        extracted = f"{INNER_DESC}\nNo changelog found for version {version}"
-    return extracted
+    if not started:
+        return None
+    body = "\n".join(lines).strip()
+    return body or None
 
 
-def build_release_notes(version: str, attest_url: str | None = None) -> str:
+def extract_changelog(
+    changelog_text: str,
+    version: str,
+    *,
+    wheel_version: str | None = None,
+    prerelease: bool = False,
+) -> str:
+    install_target = wheel_version or version
+    if prerelease:
+        install_cmd = (
+            "python -m pip install --pre --extra-index-url https://pypi.serik.at/simple/ "
+            f'"umzi-native=={install_target}"'
+        )
+    else:
+        install_cmd = "python -m pip install --extra-index-url https://pypi.serik.at/simple/ umzi-native"
+    inner_desc = INNER_DESC_TEMPLATE.format(install_cmd=install_cmd)
+
+    headings = [f"## [{version}]"]
+    if wheel_version and wheel_version != version:
+        headings.append(f"## [{wheel_version}]")
+    if prerelease:
+        headings.append("## Unreleased")
+
+    for heading in headings:
+        body = _extract_section(changelog_text, heading)
+        if body is not None:
+            return f"{inner_desc}\n\n{body}"
+
+    return f"{inner_desc}\n\nNo changelog found for version {version}"
+
+
+def build_release_notes(
+    version: str,
+    attest_url: str | None = None,
+    *,
+    wheel_version: str | None = None,
+    prerelease: bool = False,
+) -> str:
+    effective_wheel_version = wheel_version or version
     changelog_text = CHANGELOG_FILE.read_text(encoding="utf-8")
-    notes = extract_changelog(changelog_text, version)
-    notes += "\n\n" + OUTER_DESC_TEMPLATE.format(version=version).rstrip("\n") + "\n"
+    notes = extract_changelog(
+        changelog_text,
+        version,
+        wheel_version=effective_wheel_version,
+        prerelease=prerelease,
+    )
+    notes += "\n\n" + OUTER_DESC_TEMPLATE.format(version=effective_wheel_version).rstrip("\n") + "\n"
     if attest_url:
         notes += f"\n---\n\n**Attestation URL**: {attest_url}\n"
     return notes
@@ -90,6 +131,16 @@ def main() -> None:
         "--version",
         help="Git tag or version string (defaults to VERSION environment variable)",
     )
+    parser.add_argument(
+        "--wheel-version",
+        help="PEP 440 wheel version for artifact filenames (defaults to WHEEL_VERSION or --version)",
+    )
+    parser.add_argument(
+        "--prerelease",
+        action="store_true",
+        default=os.getenv("PRERELEASE", "").strip().lower() in {"1", "true", "yes"},
+        help="Format notes for a pre-release and fall back to Unreleased changelog entries",
+    )
     args = parser.parse_args()
 
     raw_version = args.version or os.getenv("VERSION")
@@ -97,7 +148,14 @@ def main() -> None:
         raise ValueError("No git tag found in VERSION environment variable or --version")
 
     version = parse_version(raw_version)
-    notes = build_release_notes(version, os.getenv("ATTEST_URL"))
+    raw_wheel_version = args.wheel_version or os.getenv("WHEEL_VERSION")
+    wheel_version = parse_version(raw_wheel_version) if raw_wheel_version else None
+    notes = build_release_notes(
+        version,
+        os.getenv("ATTEST_URL"),
+        wheel_version=wheel_version,
+        prerelease=args.prerelease,
+    )
 
     if args.dry_run:
         print(notes, end="")
