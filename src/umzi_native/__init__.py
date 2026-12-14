@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from ._native import (
+    EsrganModel,
     FiGSRModel,
     GateRV2Model,
     GateRV3Model,
@@ -23,6 +24,7 @@ from ._native import (
 )
 
 __all__ = [
+    "EsrganModel",
     "FiGSRModel",
     "GFISRv2Model",
     "GateRV2Model",

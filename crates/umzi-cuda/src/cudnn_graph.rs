@@ -217,13 +217,19 @@ pub struct ConvShape {
     pub kw: i32,
 }
 
-/// Fused convolution + SiLU epilogue mode for [`CudnnConvGraph`].
+/// Fused convolution epilogue mode for [`CudnnConvGraph`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SiluFusion {
     #[default]
     None,
     BiasFree,
     WithBias {
+        float_bias: bool,
+    },
+    LeakyReluWithBias {
+        float_bias: bool,
+    },
+    BiasOnly {
         float_bias: bool,
     },
 }
@@ -253,6 +259,15 @@ pub struct CudnnConvRun {
 
 impl CudnnConvGraph {
     pub fn new(handle: CudnnHandle, spec: &ConvGraphSpec) -> Result<Self> {
+        Self::new_strided(handle, spec, None, None)
+    }
+
+    pub fn new_strided(
+        handle: CudnnHandle,
+        spec: &ConvGraphSpec,
+        x_stride_w: Option<i64>,
+        y_stride_w: Option<i64>,
+    ) -> Result<Self> {
         let ConvGraphSpec {
             shape,
             groups,
@@ -272,14 +287,15 @@ impl CudnnConvGraph {
             kw,
         } = shape;
         let mut descriptors = Vec::new();
-        let make_tensor = |descriptors: &mut Vec<CudnnDescriptor>,
-                           uid: i64,
-                           tn: i64,
-                           tc: i64,
-                           th: i64,
-                           tw: i64,
-                           dtype: c_int,
-                           is_virtual: bool|
+        let make_tensor_strided = |descriptors: &mut Vec<CudnnDescriptor>,
+                                   uid: i64,
+                                   tn: i64,
+                                   tc: i64,
+                                   th: i64,
+                                   tw: i64,
+                                   dtype: c_int,
+                                   is_virtual: bool,
+                                   stride_w_override: Option<i64>|
          -> Result<CudnnBackendDescriptor> {
             let desc = CudnnDescriptor::new(CUDNN_BACKEND_TENSOR_DESCRIPTOR)?;
             let alignment: i64 = 16;
@@ -287,7 +303,8 @@ impl CudnnConvGraph {
             let strides = if layout == CUDNN_TENSOR_NCHW {
                 [tc * th * tw, th * tw, tw, 1]
             } else {
-                [th * tw * tc, 1, tw * tc, tc]
+                let sw = stride_w_override.unwrap_or(tc);
+                [th * tw * sw, 1, tw * sw, sw]
             };
             let virt: u8 = u8::from(is_virtual);
             unsafe {
@@ -333,8 +350,19 @@ impl CudnnConvGraph {
             descriptors.push(desc);
             Ok(raw)
         };
+        let make_tensor = |descriptors: &mut Vec<CudnnDescriptor>,
+                           uid: i64,
+                           tn: i64,
+                           tc: i64,
+                           th: i64,
+                           tw: i64,
+                           dtype: c_int,
+                           is_virtual: bool|
+         -> Result<CudnnBackendDescriptor> {
+            make_tensor_strided(descriptors, uid, tn, tc, th, tw, dtype, is_virtual, None)
+        };
 
-        let x = make_tensor(
+        let x = make_tensor_strided(
             &mut descriptors,
             1,
             n.into(),
@@ -343,6 +371,7 @@ impl CudnnConvGraph {
             w.into(),
             io_type,
             false,
+            x_stride_w,
         )?;
         let filter = make_tensor(
             &mut descriptors,
@@ -358,7 +387,7 @@ impl CudnnConvGraph {
             SiluFusion::BiasFree => 4,
             _ => 3,
         };
-        let y = make_tensor(
+        let y = make_tensor_strided(
             &mut descriptors,
             y_uid,
             n.into(),
@@ -367,6 +396,7 @@ impl CudnnConvGraph {
             w.into(),
             io_type,
             fused_silu,
+            if fused_silu { None } else { y_stride_w },
         )?;
 
         let compute = if io_type == CUDNN_DATA_HALF && fp16_compute {
@@ -538,7 +568,9 @@ impl CudnnConvGraph {
                 descriptors.push(pw_op);
                 2
             }
-            SiluFusion::WithBias { float_bias } => {
+            SiluFusion::WithBias { float_bias }
+            | SiluFusion::LeakyReluWithBias { float_bias } => {
+                let is_leaky = matches!(silu, SiluFusion::LeakyReluWithBias { .. });
                 let bias_type = if float_bias {
                     CUDNN_DATA_FLOAT
                 } else {
@@ -556,7 +588,7 @@ impl CudnnConvGraph {
                 )?;
                 let bias =
                     make_tensor(&mut descriptors, 5, 1, cout.into(), 1, 1, bias_type, false)?;
-                let result = make_tensor(
+                let result = make_tensor_strided(
                     &mut descriptors,
                     6,
                     n.into(),
@@ -565,6 +597,7 @@ impl CudnnConvGraph {
                     w.into(),
                     io_type,
                     false,
+                    y_stride_w,
                 )?;
 
                 let mut make_pw = |pw_mode: c_int,
@@ -594,6 +627,14 @@ impl CudnnConvGraph {
                                 CUDNN_TYPE_FLOAT,
                                 1,
                                 (&beta as *const f32).cast(),
+                            )?;
+                        } else if pw_mode == CUDNN_POINTWISE_RELU_FWD {
+                            let slope: f32 = 0.2;
+                            pw.set_raw(
+                                CUDNN_ATTR_POINTWISE_RELU_LOWER_CLIP_SLOPE,
+                                CUDNN_TYPE_FLOAT,
+                                1,
+                                (&slope as *const f32).cast(),
                             )?;
                         }
                     }
@@ -637,8 +678,89 @@ impl CudnnConvGraph {
                 };
 
                 ops[1] = make_pw(CUDNN_POINTWISE_ADD, y, biased, Some(bias))?;
-                ops[2] = make_pw(CUDNN_POINTWISE_SWISH_FWD, biased, result, None)?;
+                ops[2] = make_pw(
+                    if is_leaky {
+                        CUDNN_POINTWISE_RELU_FWD
+                    } else {
+                        CUDNN_POINTWISE_SWISH_FWD
+                    },
+                    biased,
+                    result,
+                    None,
+                )?;
                 3
+            }
+            SiluFusion::BiasOnly { float_bias } => {
+                let bias_type = if float_bias {
+                    CUDNN_DATA_FLOAT
+                } else {
+                    io_type
+                };
+                let bias =
+                    make_tensor(&mut descriptors, 5, 1, cout.into(), 1, 1, bias_type, false)?;
+                let result = make_tensor_strided(
+                    &mut descriptors,
+                    6,
+                    n.into(),
+                    cout.into(),
+                    h.into(),
+                    w.into(),
+                    io_type,
+                    false,
+                    y_stride_w,
+                )?;
+                let pw = CudnnDescriptor::new(CUDNN_BACKEND_POINTWISE_DESCRIPTOR)?;
+                let add_mode = CUDNN_POINTWISE_ADD;
+                let math = CUDNN_DATA_FLOAT;
+                unsafe {
+                    pw.set_raw(
+                        CUDNN_ATTR_POINTWISE_MODE,
+                        CUDNN_TYPE_POINTWISE_MODE,
+                        1,
+                        (&add_mode as *const c_int).cast(),
+                    )?;
+                    pw.set_raw(
+                        CUDNN_ATTR_POINTWISE_MATH_PREC,
+                        CUDNN_TYPE_DATA_TYPE,
+                        1,
+                        (&math as *const c_int).cast(),
+                    )?;
+                }
+                pw.finalize()?;
+                let pw_raw = pw.raw();
+                descriptors.push(pw);
+
+                let pw_op = CudnnDescriptor::new(CUDNN_BACKEND_OPERATION_POINTWISE_DESCRIPTOR)?;
+                unsafe {
+                    pw_op.set_raw(
+                        CUDNN_ATTR_OPERATION_POINTWISE_PW_DESCRIPTOR,
+                        CUDNN_TYPE_BACKEND_DESCRIPTOR,
+                        1,
+                        (&pw_raw as *const CudnnBackendDescriptor).cast(),
+                    )?;
+                    pw_op.set_raw(
+                        CUDNN_ATTR_OPERATION_POINTWISE_XDESC,
+                        CUDNN_TYPE_BACKEND_DESCRIPTOR,
+                        1,
+                        (&y as *const CudnnBackendDescriptor).cast(),
+                    )?;
+                    pw_op.set_raw(
+                        CUDNN_ATTR_OPERATION_POINTWISE_YDESC,
+                        CUDNN_TYPE_BACKEND_DESCRIPTOR,
+                        1,
+                        (&result as *const CudnnBackendDescriptor).cast(),
+                    )?;
+                    pw_op.set_raw(
+                        CUDNN_ATTR_OPERATION_POINTWISE_BDESC,
+                        CUDNN_TYPE_BACKEND_DESCRIPTOR,
+                        1,
+                        (&bias as *const CudnnBackendDescriptor).cast(),
+                    )?;
+                }
+                pw_op.finalize()?;
+                ops[1] = pw_op.raw();
+                descriptors.push(pw_op);
+                2
             }
         };
         let graph = CudnnDescriptor::new(CUDNN_BACKEND_OPERATIONGRAPH_DESCRIPTOR)?;

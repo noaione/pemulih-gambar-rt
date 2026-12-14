@@ -43,7 +43,8 @@ type Exporter = fn(&checkpoint::State, &checkpoint::State) -> Result<Model>;
 
 /// The Resselt architectures with a native kernel, in Resselt's registry
 /// order: the name, its `detect` condition, and the exporter.
-const FAMILIES: [(&str, Detect, Exporter); 7] = [
+const FAMILIES: [(&str, Detect, Exporter); 8] = [
+    ("esrgan", archs::esrgan::detect, esrgan),
     ("figsr", archs::figsr::detect, figsr),
     ("gaterv2", archs::gaterv2::detect, gaterv2),
     ("gaterv3", archs::gaterv3::detect, gaterv3),
@@ -55,6 +56,11 @@ const FAMILIES: [(&str, Detect, Exporter); 7] = [
 
 // Each exporter loads the model as Resselt does (`load`, then a strict
 // `load_state_dict`) and packs it as the Python packer does.
+
+fn esrgan(state: &checkpoint::State, _flags: &checkpoint::State) -> Result<Model> {
+    let model = archs::esrgan::load(state)?;
+    packers::esrgan::export(&model)
+}
 
 fn figsr(state: &checkpoint::State, _flags: &checkpoint::State) -> Result<Model> {
     let sd = torch::StateDict::new(state);

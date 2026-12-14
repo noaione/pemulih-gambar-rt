@@ -1,0 +1,457 @@
+//! Per-shape buffer layout, staging, workspace allocation, and graph capture setup for ESRGAN.
+
+use super::network::EsrganShape;
+use super::plan::PlanKind;
+use super::{EsrganSession, KernelFn, PLAN_SCHEMA, lanes};
+use crate::error::{InferError, Result, narrow};
+use crate::kernels::{ConvDims, ensure_staging};
+use std::time::Instant;
+use umzi_common::ModelFamily;
+use umzi_cuda::{
+    CudaError, CudaGraphExec, CudaPlanCache, DeviceBuffer, device_used_bytes, memset_d8_async,
+    require_device_memory,
+};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum RdbPath {
+    StridedXyFused = 0,
+    StridedXFused = 1,
+    StridedXUnfused = 2,
+    PackedFused = 3,
+    PackedUnfused = 4,
+}
+
+impl EsrganSession {
+    pub(super) fn buffer_sizes(&self, shape: EsrganShape) -> (usize, usize) {
+        let elem = if self.fp32 { 4 } else { 2 };
+        let pb = shape.body_pixels();
+        let iscale = self.arch.internal_scale() as usize;
+        let po = pb * iscale * iscale;
+        let nf = self.arch.nf();
+        let gc = self.arch.gc();
+        let s_cat = self.arch.cat_channels();
+        let in_ch = if self.fp32 {
+            self.arch.in_nc_internal()
+        } else {
+            lanes(self.arch.in_nc_internal())
+        };
+        let rgb_out_ch = if self.fp32 { 3 } else { lanes(3) };
+
+        // Buffer A holds rgb_buf initially, then tail ping-pong A (`po * nf` or `po * rgb_out_ch`).
+        let tail_a = (po * nf).max(po * rgb_out_ch).max(pb * in_ch) * elem;
+        // Buffer B holds body activations (`fea`, `rrdb_x`, `cat_buf`, `conv5_out`, `conv_tmp`)
+        // OR tail ping-pong B (`po * nf`).
+        // In packed mode we also need `packed_in` of size `pb * (nf + 3 * gc)`.
+        let body_ch = 3 * nf + s_cat + gc + (nf + 3 * gc);
+        let tail_b = (po * nf).max(pb * body_ch) * elem;
+        (tail_a, tail_b)
+    }
+
+    pub(super) fn release_shape(&mut self) {
+        self.executable = None;
+        self.variants.clear();
+        self.plans.clear();
+        self.plan_cache = CudaPlanCache::new(ModelFamily::ESRGAN.id(), PLAN_SCHEMA, true);
+        let ctx = self.shared.primary.context;
+        self.stage_in = DeviceBuffer::empty(ctx);
+        self.stage_out = DeviceBuffer::empty(ctx);
+        self.scratch = DeviceBuffer::empty(ctx);
+        self.arena = DeviceBuffer::empty(ctx);
+        self.rgb_buf = 0;
+        self.fea_buf = 0;
+        self.rrdb_buf = 0;
+        self.cat_buf = 0;
+        self.conv5_buf = 0;
+        self.tmp_gc_buf = 0;
+        self.packed_in_buf = 0;
+        self.tail_a = 0;
+        self.tail_b = 0;
+        self.shape = EsrganShape::default();
+        self.activation_bytes = 0;
+        self.workspace_bytes = 0;
+        self.peak_workspace_bytes = 0;
+        self.setup_ms = [0.0; 4];
+        self.device_used = [0; 4];
+        self.timed_plans = 0;
+        self.fp16_fallback_plans = 0;
+    }
+
+    pub(super) fn ensure_staging(&mut self) -> Result<()> {
+        let in_bytes = self.shape.rgb_in_bytes(self.fp16);
+        let out_bytes = self.shape.rgb_out_bytes(self.arch.scale, self.fp16);
+        ensure_staging(
+            &self.shared.primary,
+            &mut self.stage_in,
+            &mut self.stage_out,
+            (in_bytes, out_bytes),
+            [
+                "ESRGAN staging buffers",
+                "ESRGAN staging input",
+                "ESRGAN staging output",
+            ],
+        )
+    }
+
+    pub(super) fn prepare(&mut self, requested: EsrganShape) -> Result<()> {
+        if self.shape == requested {
+            return Ok(());
+        }
+        self.wait()?;
+        self.release_shape();
+        let res = self.prepare_inner(requested);
+        if res.is_err() {
+            let _ = self.stream.synchronize();
+            self.release_shape();
+        }
+        res
+    }
+
+    fn bias_ptr(&self, offset_f32: usize, offset_f16: usize) -> umzi_cuda::sys::cuda::CUdeviceptr {
+        self.weights
+            + if self.fp16 {
+                offset_f16 as u64
+            } else {
+                offset_f32 as u64
+            }
+    }
+
+    fn prepare_inner(&mut self, requested: EsrganShape) -> Result<()> {
+        let ctx = self.shared.primary.context;
+        let dev = self.shared.primary.device;
+
+        let t0 = Instant::now();
+        self.device_used[0] = device_used_bytes()?;
+        self.shape = requested;
+        let elem = if self.fp32 { 4 } else { 2 };
+        let pb = requested.body_pixels();
+        let nf = self.arch.nf();
+        let gc = self.arch.gc();
+        let s_cat = self.arch.cat_channels();
+        let in_ch = if self.fp32 {
+            self.arch.in_nc_internal()
+        } else {
+            lanes(self.arch.in_nc_internal())
+        };
+        let rgb_out_ch = if self.fp32 { 3 } else { lanes(3) };
+
+        let (tail_a_bytes, tail_b_bytes) = self.buffer_sizes(requested);
+        let activation_bytes = tail_a_bytes + tail_b_bytes;
+        let stage_bytes = if self.graph {
+            requested.rgb_in_bytes(self.fp16)
+                + requested.rgb_out_bytes(self.arch.scale, self.fp16)
+        } else {
+            0
+        };
+        require_device_memory(activation_bytes + stage_bytes, "ESRGAN shape buffers", dev)?;
+        self.arena = DeviceBuffer::alloc(ctx, dev, activation_bytes, "ESRGAN arena buffer")?;
+        self.activation_bytes = activation_bytes;
+
+        let arena_ptr = self.arena.as_ptr();
+        self.tail_a = arena_ptr;
+        self.tail_b = arena_ptr + tail_a_bytes as u64;
+        self.rgb_buf = self.tail_a;
+        self.fea_buf = self.tail_b;
+        self.rrdb_buf = self.fea_buf + (pb * nf * elem) as u64;
+        self.conv5_buf = self.rrdb_buf + (pb * nf * elem) as u64;
+        self.cat_buf = self.conv5_buf + (pb * nf * elem) as u64;
+        self.tmp_gc_buf = self.cat_buf + (pb * s_cat * elem) as u64;
+        self.packed_in_buf = self.tmp_gc_buf + (pb * gc * elem) as u64;
+
+        self.device_used[1] = device_used_bytes()?;
+        self.setup_ms[0] = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let t1 = Instant::now();
+        let stream_raw = self.stream.raw();
+        self.bind_stream(stream_raw)?;
+        let mut a_ptr = arena_ptr;
+        let total_elems = narrow(activation_bytes / elem, "ESRGAN arena element count")?;
+        self.elementwise(
+            stream_raw,
+            if self.fp32 {
+                KernelFn::FillNoiseF32
+            } else {
+                KernelFn::FillNoiseF16
+            },
+            total_elems,
+            &mut [(&mut a_ptr as *mut u64).cast()],
+        )?;
+
+        self.load_plan_cache();
+        let hb = self.shape.hb;
+        let wb = self.shape.wb;
+
+        // 1. Stem: conv_first
+        let stem = self.device_model.conv_first;
+        self.make_plan(
+            ConvDims {
+                h: hb,
+                w: wb,
+                cin: in_ch,
+                cout: nf,
+            },
+            PlanKind::Unfused,
+            self.rgb_buf,
+            self.fea_buf,
+            self.weights + stem.weight as u64,
+            0,
+        )?;
+
+        // 2. RDB conv1..4: try strided-xy fused -> strided-x fused -> strided-x unfused -> packed fused -> packed unfused
+        let rdb0 = self.device_model.blocks[0].rdbs[0];
+        let mut chosen_rdb = None;
+        if self.fp32 {
+            // FP32 NCHW: if N == 1, RDB inputs/outputs in cat_buf are contiguous planes!
+            let kind = PlanKind::Unfused;
+            for (i, &c) in rdb0.convs.iter().enumerate().take(4) {
+                let in_ptr = if self.shape.n == 1 {
+                    self.cat_buf
+                } else {
+                    self.packed_in_buf
+                };
+                let out_ptr = if self.shape.n == 1 {
+                    self.cat_buf + (pb * (nf + i * gc) * 4) as u64
+                } else {
+                    self.tmp_gc_buf
+                };
+                self.make_plan(
+                    ConvDims {
+                        h: hb,
+                        w: wb,
+                        cin: nf + i * gc,
+                        cout: gc,
+                    },
+                    kind,
+                    in_ptr,
+                    out_ptr,
+                    self.weights + c.weight as u64,
+                    0,
+                )?;
+            }
+            chosen_rdb = Some(RdbPath::PackedUnfused);
+        } else {
+            let candidates = match self.rdb_mode {
+                1 => &[
+                    (RdbPath::StridedXFused, PlanKind::StridedXLeaky),
+                    (RdbPath::StridedXUnfused, PlanKind::StridedXUnfused),
+                    (RdbPath::PackedFused, PlanKind::FusedLeaky),
+                    (RdbPath::PackedUnfused, PlanKind::Unfused),
+                ][..],
+                2 => &[
+                    (RdbPath::PackedFused, PlanKind::FusedLeaky),
+                    (RdbPath::PackedUnfused, PlanKind::Unfused),
+                ][..],
+                _ => &[
+                    (RdbPath::StridedXyFused, PlanKind::StridedXyLeaky),
+                    (RdbPath::StridedXFused, PlanKind::StridedXLeaky),
+                    (RdbPath::StridedXUnfused, PlanKind::StridedXUnfused),
+                    (RdbPath::PackedFused, PlanKind::FusedLeaky),
+                    (RdbPath::PackedUnfused, PlanKind::Unfused),
+                ][..],
+            };
+            for &(path, kind) in candidates {
+                let mut ok = true;
+                for (i, &c) in rdb0.convs.iter().enumerate().take(4) {
+                    let in_ptr = if matches!(
+                        kind,
+                        PlanKind::StridedXyLeaky
+                            | PlanKind::StridedXLeaky
+                            | PlanKind::StridedXUnfused
+                    ) {
+                        self.cat_buf
+                    } else {
+                        self.packed_in_buf
+                    };
+                    let out_ptr = if kind == PlanKind::StridedXyLeaky {
+                        self.cat_buf + ((nf + i * gc) * elem) as u64
+                    } else {
+                        self.tmp_gc_buf
+                    };
+                    let b_ptr = self.bias_ptr(c.bias, c.bias_half);
+                    if !self.try_make_plan(
+                        ConvDims {
+                            h: hb,
+                            w: wb,
+                            cin: nf + i * gc,
+                            cout: gc,
+                        },
+                        kind,
+                        in_ptr,
+                        out_ptr,
+                        self.weights + c.weight as u64,
+                        b_ptr,
+                    )? {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok {
+                    chosen_rdb = Some(path);
+                    break;
+                }
+            }
+        }
+        self.rdb_path = chosen_rdb.ok_or_else(|| {
+            InferError::InvalidArgument("No cuDNN convolution plan available for ESRGAN RDB".into())
+        })?;
+
+        // 3. RDB conv5 (192 -> 64)
+        let c5 = rdb0.convs[4];
+        self.make_plan(
+            ConvDims {
+                h: hb,
+                w: wb,
+                cin: s_cat,
+                cout: nf,
+            },
+            PlanKind::Unfused,
+            self.cat_buf,
+            self.conv5_buf,
+            self.weights + c5.weight as u64,
+            0,
+        )?;
+
+        // 4. conv_body (nf -> nf)
+        let cb = self.device_model.conv_body;
+        self.make_plan(
+            ConvDims {
+                h: hb,
+                w: wb,
+                cin: nf,
+                cout: nf,
+            },
+            PlanKind::Unfused,
+            self.rrdb_buf,
+            self.conv5_buf,
+            self.weights + cb.weight as u64,
+            0,
+        )?;
+
+        // 5. upconvs (at each 2x stage): nearest2x(tail_a -> tail_b), upconv(tail_b -> tail_a)
+        let mut cur_h = hb;
+        let mut cur_w = wb;
+        self.tail_fused = vec![false; self.arch.upsample_stages + 1];
+        for (stage, up) in self.device_model.upconvs.clone().into_iter().enumerate() {
+            cur_h *= 2;
+            cur_w *= 2;
+            let (in_buf, out_buf) = (self.tail_b, self.tail_a);
+            let b_ptr = self.bias_ptr(up.bias, up.bias_half);
+            let fused = !self.fp32
+                && self.try_make_plan(
+                    ConvDims {
+                        h: cur_h,
+                        w: cur_w,
+                        cin: nf,
+                        cout: nf,
+                    },
+                    PlanKind::FusedLeaky,
+                    in_buf,
+                    out_buf,
+                    self.weights + up.weight as u64,
+                    b_ptr,
+                )?;
+            self.tail_fused[stage] = fused;
+            if !fused {
+                self.make_plan(
+                    ConvDims {
+                        h: cur_h,
+                        w: cur_w,
+                        cin: nf,
+                        cout: nf,
+                    },
+                    PlanKind::Unfused,
+                    in_buf,
+                    out_buf,
+                    self.weights + up.weight as u64,
+                    0,
+                )?;
+            }
+        }
+
+        let (hr0_in, hr0_out) = (self.tail_a, self.tail_b);
+        let hr0 = self.device_model.hr_conv0;
+        let hr0_bias = self.bias_ptr(hr0.bias, hr0.bias_half);
+        let hr0_fused = !self.fp32
+            && self.try_make_plan(
+                ConvDims {
+                    h: cur_h,
+                    w: cur_w,
+                    cin: nf,
+                    cout: nf,
+                },
+                PlanKind::FusedLeaky,
+                hr0_in,
+                hr0_out,
+                self.weights + hr0.weight as u64,
+                hr0_bias,
+            )?;
+        self.tail_fused[self.arch.upsample_stages] = hr0_fused;
+        if !hr0_fused {
+            self.make_plan(
+                ConvDims {
+                    h: cur_h,
+                    w: cur_w,
+                    cin: nf,
+                    cout: nf,
+                },
+                PlanKind::Unfused,
+                hr0_in,
+                hr0_out,
+                self.weights + hr0.weight as u64,
+                0,
+            )?;
+        }
+
+        let hr1 = self.device_model.hr_conv1;
+        let hr1_out = self.tail_a;
+        self.make_plan(
+            ConvDims {
+                h: cur_h,
+                w: cur_w,
+                cin: nf,
+                cout: rgb_out_ch,
+            },
+            PlanKind::Unfused,
+            hr0_out,
+            hr1_out,
+            self.weights + hr1.weight as u64,
+            0,
+        )?;
+
+        self.stream.synchronize()?;
+        self.device_used[2] = device_used_bytes()?;
+        self.scratch = DeviceBuffer::empty(ctx);
+        if self.workspace_bytes > 0
+            && !self
+                .scratch
+                .ensure_scratch(stream_raw, self.workspace_bytes)?
+        {
+            return Err(InferError::Cuda(CudaError::OutOfMemory {
+                operation: "ESRGAN cuDNN workspace",
+            }));
+        }
+        let plan_key = self.plan_key;
+        self.plan_cache.save(&plan_key);
+        self.setup_ms[1] = t1.elapsed().as_secs_f64() * 1000.0;
+
+        if self.graph {
+            let t2 = Instant::now();
+            self.ensure_staging()?;
+            let st_in = self.stage_in.as_ptr();
+            let st_out = self.stage_out.as_ptr();
+            memset_d8_async(st_in, 0, requested.rgb_in_bytes(self.fp16), stream_raw)?;
+            self.forward(st_in, st_out, stream_raw)?;
+            self.stream.synchronize()?;
+            self.setup_ms[2] = t2.elapsed().as_secs_f64() * 1000.0;
+
+            let t3 = Instant::now();
+            let exec = CudaGraphExec::capture(ctx, stream_raw, || {
+                self.forward(st_in, st_out, stream_raw)
+                    .map_err(|e| CudaError::Unsupported(e.to_string()))
+            })?;
+            self.executable = Some(exec);
+            self.setup_ms[3] = t3.elapsed().as_secs_f64() * 1000.0;
+        }
+        self.device_used[3] = device_used_bytes()?;
+        Ok(())
+    }
+}

@@ -7,9 +7,10 @@ use sha2::{Digest as Sha2Digest, Sha256};
 use crate::binary::BinaryReader;
 use crate::model::ModelFamily;
 use crate::schema::{
-    FIGSR_CONFIG, GATERV2_MAX_LEVELS, GFISRV2_CONFIG, GateRV3Op, MOESR_CONFIG, MosrLayoutSpec,
-    MosrUpsampler, SMOSR_CONFIG, SMOSR_FILTERS, figsr_parameter_sizes, gaterv2_parameter_counts,
-    gfisrv2_parameter_sizes, moesr_parameter_sizes, mosr_parameter_sizes,
+    EsrganLayoutSpec, FIGSR_CONFIG, GATERV2_MAX_LEVELS, GFISRV2_CONFIG, GateRV3Op, MOESR_CONFIG,
+    MosrLayoutSpec, MosrUpsampler, SMOSR_CONFIG, SMOSR_FILTERS, esrgan_parameter_sizes,
+    figsr_parameter_sizes, gaterv2_parameter_counts, gfisrv2_parameter_sizes,
+    moesr_parameter_sizes, mosr_parameter_sizes,
 };
 
 const MAGIC: &[u8; 8] = b"UMZINPKG";
@@ -32,6 +33,7 @@ const GFISRV2_ARCHITECTURE_SIZE: usize = 28;
 const SMOSR_ARCHITECTURE_SIZE: usize = 32;
 const FIGSR_ARCHITECTURE_SIZE: usize = 44;
 const MOSR_ARCHITECTURE_SIZE: usize = 40;
+const ESRGAN_ARCHITECTURE_SIZE: usize = 36;
 
 #[derive(Debug)]
 pub enum InspectError {
@@ -170,6 +172,21 @@ pub struct MoSRMetadata {
     pub checkpoint: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EsrganMetadata {
+    pub input_channels: u32,
+    pub output_channels: u32,
+    pub scale: u32,
+    pub shuffle_factor: u32,
+    pub num_blocks: u32,
+    pub num_filters: u32,
+    pub growth_channels: u32,
+    pub upsample_stages: u32,
+    pub flags: u32,
+    pub weight_bytes: u64,
+    pub checkpoint: String,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum ModelPayload {
     GateRV3(GateRV3Metadata),
@@ -179,6 +196,7 @@ pub enum ModelPayload {
     SMoSR(SMoSRMetadata),
     FiGSR(FiGSRMetadata),
     MoSR(MoSRMetadata),
+    ESRGAN(EsrganMetadata),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -500,6 +518,15 @@ pub fn inspect_model(path: impl AsRef<Path>) -> Result<PackageModelInfo, Inspect
             &mut problems,
         )
         .map(ModelPayload::MoSR),
+        Some(ModelFamily::ESRGAN) => read_esrgan(
+            schema,
+            architecture.as_deref(),
+            schedule.as_deref(),
+            weight_bytes,
+            checkpoint.as_deref(),
+            &mut problems,
+        )
+        .map(ModelPayload::ESRGAN),
     };
 
     Ok(PackageModelInfo {
@@ -1034,6 +1061,88 @@ fn read_mosr(
         kernel_size,
         upsampler: upsampler_str.to_string(),
         dysample_groups,
+        flags,
+        weight_bytes,
+        checkpoint: hex_lower(ckpt),
+    })
+}
+
+fn read_esrgan(
+    schema: u32,
+    architecture: Option<&[u8]>,
+    table: Option<&[u8]>,
+    weight_bytes: u64,
+    checkpoint: Option<&[u8]>,
+    problems: &mut Vec<String>,
+) -> Option<EsrganMetadata> {
+    if schema != ModelFamily::ESRGAN.expected_schema() {
+        problems.push("Unsupported ESRGAN model payload version".to_string());
+        return None;
+    }
+    let Some(arch) = architecture else {
+        problems.push("Invalid ESRGAN model metadata size".to_string());
+        return None;
+    };
+    let Some(ckpt) = checkpoint else {
+        problems.push("Invalid ESRGAN model metadata size".to_string());
+        return None;
+    };
+    if arch.len() != ESRGAN_ARCHITECTURE_SIZE || ckpt.len() != DIGEST_SIZE {
+        problems.push("Invalid ESRGAN model metadata size".to_string());
+        return None;
+    }
+    let vals = read_u32s(arch)?;
+    let (
+        input_channels,
+        output_channels,
+        scale,
+        shuffle_factor,
+        num_blocks,
+        num_filters,
+        growth_channels,
+        upsample_stages,
+        flags,
+    ) = (
+        vals[0], vals[1], vals[2], vals[3], vals[4], vals[5], vals[6], vals[7], vals[8],
+    );
+    let valid = (input_channels, output_channels) == (3, 3)
+        && matches!(shuffle_factor, 1 | 2 | 4)
+        && (0..=3).contains(&upsample_stages)
+        && scale.checked_mul(shuffle_factor) == Some(1u32 << upsample_stages)
+        && (1..=64).contains(&num_blocks)
+        && (16..=256).contains(&num_filters)
+        && num_filters.is_multiple_of(8)
+        && (8..=128).contains(&growth_channels)
+        && growth_channels.is_multiple_of(8)
+        && flags == 0;
+    if !valid {
+        problems.push("Unsupported ESRGAN model architecture".to_string());
+        return None;
+    }
+    let expected = esrgan_parameter_sizes(&EsrganLayoutSpec {
+        input_channels,
+        output_channels,
+        scale,
+        shuffle_factor,
+        num_blocks,
+        num_filters,
+        growth_channels,
+        upsample_stages,
+    })
+    .and_then(|s| sum_aligned_256(&s));
+    if table.is_some() || expected != Some(weight_bytes) {
+        problems.push("Invalid ESRGAN weight layout".to_string());
+        return None;
+    }
+    Some(EsrganMetadata {
+        input_channels,
+        output_channels,
+        scale,
+        shuffle_factor,
+        num_blocks,
+        num_filters,
+        growth_channels,
+        upsample_stages,
         flags,
         weight_bytes,
         checkpoint: hex_lower(ckpt),

@@ -405,3 +405,63 @@ pub fn mosr_parameter_sizes(spec: &MosrLayoutSpec) -> Option<Vec<u64>> {
     }
     Some(sizes)
 }
+
+/// Architecture fields that determine the ESRGAN parameter layout.
+#[derive(Debug, Clone, Copy)]
+pub struct EsrganLayoutSpec {
+    pub input_channels: u32,
+    pub output_channels: u32,
+    pub scale: u32,
+    pub shuffle_factor: u32,
+    pub num_blocks: u32,
+    pub num_filters: u32,
+    pub growth_channels: u32,
+    pub upsample_stages: u32,
+}
+
+pub fn esrgan_parameter_sizes(spec: &EsrganLayoutSpec) -> Option<Vec<u64>> {
+    let EsrganLayoutSpec {
+        input_channels,
+        output_channels,
+        scale,
+        shuffle_factor,
+        num_blocks,
+        num_filters,
+        growth_channels,
+        upsample_stages,
+    } = *spec;
+    let internal_scale = 1u32.checked_shl(upsample_stages)?;
+    if scale.checked_mul(shuffle_factor)? != internal_scale {
+        return None;
+    }
+    let in_nc = u64::from(input_channels) * u64::from(shuffle_factor) * u64::from(shuffle_factor);
+    let out_nc = u64::from(output_channels);
+    let nf = u64::from(num_filters);
+    let gc = u64::from(growth_channels);
+
+    let push_conv = |dst: &mut Vec<u64>, inputs: u64, outputs: u64| {
+        dst.push(outputs * inputs * 9 * 4);
+        dst.push(outputs * 4);
+    };
+
+    let mut rdb = Vec::with_capacity(10);
+    for i in 0..4u64 {
+        push_conv(&mut rdb, nf + i * gc, gc);
+    }
+    push_conv(&mut rdb, nf + 4 * gc, nf);
+
+    let mut sizes = Vec::new();
+    push_conv(&mut sizes, in_nc, nf);
+    for _ in 0..num_blocks {
+        for _ in 0..3 {
+            sizes.extend_from_slice(&rdb);
+        }
+    }
+    push_conv(&mut sizes, nf, nf);
+    for _ in 0..upsample_stages {
+        push_conv(&mut sizes, nf, nf);
+    }
+    push_conv(&mut sizes, nf, nf);
+    push_conv(&mut sizes, nf, out_nc);
+    Some(sizes)
+}

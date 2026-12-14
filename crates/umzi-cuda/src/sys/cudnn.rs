@@ -42,6 +42,7 @@ pub const CUDNN_FMA_MATH: c_int = 3;
 
 // cudnnPointwiseMode_t
 pub const CUDNN_POINTWISE_ADD: c_int = 0;
+pub const CUDNN_POINTWISE_RELU_FWD: c_int = 100;
 pub const CUDNN_POINTWISE_SWISH_FWD: c_int = 106;
 
 // cudnnBackendHeurMode_t
@@ -84,6 +85,7 @@ pub const CUDNN_TYPE_CHAR: c_int = 24;
 // cudnnBackendAttributeName_t
 pub const CUDNN_ATTR_POINTWISE_MODE: c_int = 0;
 pub const CUDNN_ATTR_POINTWISE_MATH_PREC: c_int = 1;
+pub const CUDNN_ATTR_POINTWISE_RELU_LOWER_CLIP_SLOPE: c_int = 5;
 pub const CUDNN_ATTR_POINTWISE_SWISH_BETA: c_int = 8;
 
 pub const CUDNN_ATTR_CONVOLUTION_COMP_TYPE: c_int = 100;

@@ -13,6 +13,7 @@ pub fn kernel_images(family: ModelFamily) -> (&'static [KernelImage], &'static [
         ModelFamily::SMoSR => (SMOSR_CUBINS, SMOSR_PTX),
         ModelFamily::FiGSR => (FIGSR_CUBINS, FIGSR_PTX),
         ModelFamily::MoSR => (MOSR_CUBINS, MOSR_PTX),
+        ModelFamily::ESRGAN => (ESRGAN_CUBINS, ESRGAN_PTX),
     }
 }
 

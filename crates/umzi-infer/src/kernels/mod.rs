@@ -1,3 +1,4 @@
+pub mod esrgan;
 pub mod figsr;
 pub mod gaterv2;
 pub mod gaterv3;
@@ -29,6 +30,7 @@ pub fn open_kernel(
         ModelFamily::FiGSR => Ok(Box::new(figsr::FigsrSession::open(package, options)?)),
         ModelFamily::MoESR => Ok(Box::new(moesr::MoesrSession::open(package, options)?)),
         ModelFamily::MoSR => Ok(Box::new(mosr::MosrSession::open(package, options)?)),
+        ModelFamily::ESRGAN => Ok(Box::new(esrgan::EsrganSession::open(package, options)?)),
         ModelFamily::GFISRv2 => Ok(Box::new(gfisrv2::Gfisrv2Session::open(package, options)?)),
         ModelFamily::GateRV2 => Ok(Box::new(gaterv2::Gaterv2Session::open(package, options)?)),
         ModelFamily::GateRV3 => Ok(Box::new(gaterv3::Gaterv3Session::open(package, options)?)),
@@ -44,6 +46,9 @@ fn open_vulkan(package: &ModelPackage, options: &SessionOptions) -> Result<Box<d
         ModelFamily::FiGSR => figsr::vulkan::open(package, options),
         ModelFamily::MoESR => moesr::vulkan::open(package, options),
         ModelFamily::MoSR => mosr::vulkan::open(package, options),
+        ModelFamily::ESRGAN => Err(InferError::InvalidArgument(
+            "Vulkan kernel is not implemented for ESRGAN".into(),
+        )),
         ModelFamily::GFISRv2 => gfisrv2::vulkan::open(package, options),
     }
 }
@@ -56,8 +61,8 @@ fn open_vulkan(_: &ModelPackage, _: &SessionOptions) -> Result<Box<dyn KernelSes
 }
 
 /// Whether [`open_kernel`] has a Vulkan kernel for `family` in this build.
-pub fn vulkan_supports(_family: ModelFamily) -> bool {
-    cfg!(feature = "vulkan")
+pub fn vulkan_supports(family: ModelFamily) -> bool {
+    cfg!(feature = "vulkan") && family != ModelFamily::ESRGAN
 }
 
 /// Spatial size and channel counts of one convolution in a kernel's forward pass.

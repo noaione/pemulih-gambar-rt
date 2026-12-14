@@ -1,0 +1,95 @@
+# ESRGAN (RRDBNet) handoff
+
+Status: Architecture detection, `.ummodel` exporter (`crates/umzi-export/src/archs/esrgan.rs` and `packers/esrgan.rs`), native CUDA runtime (`crates/umzi-infer/src/kernels/esrgan/` and `crates/umzi-cuda/cuda/kernels/esrgan/kernels.cu`), Python bindings (`EsrganModel`), parity smoke tests, and initial baseline/native benchmarks (`fp32`, `inductor`, `rtx`, `aji-cuda-fp16`, `native-mixed`, `native-fp16`, and GPU-tiled variants) are complete. Optimization passes beyond the initial cuDNN `strided-xy fused` implementation have not yet been started.
+
+## Workload
+
+- `2x-1300`: `models/mjn/2x_MangaJaNai_1300p_V1_ESRGAN_75k.pth` (SHA-256 `15ca3c0f75f97f7bf52065bf7c9b8d602de94ce9e3b078ac58793855eed18589`), `samples/mscale/` (`lb-page-003.png`, `lb-page-004.png`, `lb-page-005.png`, all 900×1350), batch 1, tile 256, overlap 32, even tiling (`256×256`, 24 tiles/image), centered overlap.
+- `4x-1300`: `models/mjn/4x_MangaJaNai_1300p_V1_ESRGAN_75k.pth` (SHA-256 `eacf8210543446f3573d4ea1625f6fc11a3b2a5e18b38978873944be146417a8`), `samples/mscale/` (900×1350), batch 1, tile 256, overlap 48, even tiling (16 px bucket → `240×224`, 35 tiles/image), centered overlap.
+- `2x-2048`: `models/mjn/2x_MangaJaNai_2048p_V1_ESRGAN_95k.pth` (SHA-256 `146cd009b9589203a8444fe0aa7195709bb5b9fdeaca3808b7fbbd5538f94c41`), `samples/mscale-big/` (`watanare-test.png`, 1500×2138), batch 1, tile 256, overlap 32, even tiling (`256×256`, 70 tiles), centered overlap.
+- Targets: beat ORT TensorRT-RTX FP16 on speed and fidelity, and target matching/beating `output/aji` (`aji-cuda-fp16`).
+
+## Checkpoint and architecture
+
+Resselt 1.4.1 loads all three checkpoints as `resselt.archs.esrgan.arch.RRDBNet`:
+
+| Checkpoint | Net scale | Shuffle factor | Internal scale | Blocks (`num_blocks`) | Filters (`nf`) | Growth (`gc`) | Tensors |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `2x_MangaJaNai_1300p_V1_ESRGAN_75k.pth` | 2 | 2 | 4 | 23 | 64 | 32 | 702 |
+| `4x_MangaJaNai_1300p_V1_ESRGAN_75k.pth` | 4 | 1 | 4 | 23 | 64 | 32 | 702 |
+| `2x_MangaJaNai_2048p_V1_ESRGAN_95k.pth` | 2 | 2 | 4 | 23 | 64 | 32 | 702 |
+
+Each `RRDB` has 3 `ResidualDenseBlock_5C` modules (`conv1..4`: `nf + k*gc -> gc` + `LeakyReLU(0.2)`, `conv5`: `nf + 4*gc -> nf`, residual `0.2 * conv5 + x`) with outer residual `0.2 * RDB3 + x`. The trunk ends with `conv_body` + `fea` shortcut, followed by `upsample_stages` nearest-2× + 3×3 conv + `LeakyReLU(0.2)` stages, `hr_conv0` + `LeakyReLU(0.2)`, and `hr_conv1`. When `shuffle_factor > 1`, input is reflect-padded to a multiple of `shuffle_factor`, pixel-unshuffled to `3 * sf^2` channels, and output is cropped to `H * scale × W * scale`.
+
+## Package and native design
+
+- **Package format:** Family `8` (`esrgan`), schema `1`. Section 1 stores 9 `uint32`s (`input_channels, output_channels, scale, shuffle_factor, num_blocks, num_filters, growth_channels, upsample_stages, flags`). Section 3 stores FP32 OIHW weights and biases on 256-byte boundaries. Section 4 stores the checkpoint SHA-256.
+- **Native FP32 (`precision="fp32"`):** NCHW layout, strict FP32 cuDNN plans, FP32 pointwise kernels and I/O.
+- **Native mixed (`precision="mixed"`):** NHWC FP16 activations and weights with FP32 convolution accumulation (`fp16_compute=false`), FP32 biases (`float_bias=true`), FP32 pointwise residuals (`* 0.2 + x`), and FP32 RGB I/O.
+- **Native FP16 (`precision="fp16"`):** NHWC FP16 activations and weights with FP16 convolution accumulation (`fp16_compute=true`, per-shape fallback to FP32 accumulation only if no FP16-compute plan exists), FP16 bias for fused cuDNN plans (`float_bias=false`), FP32 pointwise residuals (`rdb_residual_nhwc`, `rrdb_residual_nhwc`, `body_shortcut_nhwc`, `unpack_rgb_nhwc`), and FP16 RGB I/O.
+- **Zero-copy RDB (`strided-xy fused`):** `CudnnConvGraph::new_strided` runs `conv1..4` with fused `Conv + Bias + LeakyReLU(0.2)` (`SiluFusion::LeakyReluWithBias`) reading directly from and writing directly into the `[N, hb, wb, nf + 4*gc]` (`stride_w = 192`) NHWC concatenation buffer, eliminating all dense concatenation copies. `rdb_mode` option supports `0` (auto/strided-xy), `1` (strided-x + copy), `2` (packed). `workspace_mib` (default 512) and disk plan caching (`esrgan_<key>.umplan`, `plan_schema=1`) are active.
+
+## Initial measurements (Pass 1, before optimization)
+
+Measured on NVIDIA GeForce RTX 3050 Laptop GPU (4 GiB, driver 610.62), Python 3.14.5, Torch 2.15.0+cu132, CUDA 13.2, cuDNN 9.26 (`92600`), Resselt 1.4.1, ONNX 1.23.2, ONNX Runtime 1.31.1, `onnxruntime-ep-nv-tensorrt-rtx` 0.5.0. All ORT TensorRT-RTX runs disabled telemetry and fallback, registered the provider via EP device API, and verified exclusive `NvTensorRTRTXExecutionProvider` placement. Reports and renders live in `output/esrgan-baselines/<preset>/batch-1/`.
+
+Note: `aji-cuda-fp16` and `native-*-tiled` time the whole GPU-tiled page (`aji_img_upscale` / `InferenceSession.run_tiled` with uint8 host I/O); the remaining backends time per-tile forward passes (`batch_inference_seconds`, excluding host page tiling; `native-mixed`/`native-fp16` include per-tile NumPy host transfers).
+
+### `2x-1300` (`samples/mscale`, 3 images, 72 × `256×256` tiles total)
+
+| Backend | Total s | Median ms/img | Avg ms/tile | Input MPx/s | Pooled PSNR (dB) | Mean / Min SSIMULACRA2 | Device peak MiB (above bg) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `fp32` (reference) | 12.166 | 4025.8 | 168.97 | 0.300 | — | — | 2049.4 (+272.0) |
+| `inductor` (FP16) | 6.043 | 2018.7 | 83.94 | 0.603 | 66.20 | 90.01 / 89.58 | 1763.1 |
+| `rtx` (TRT-RTX FP16) | 3.685 | 1232.1 | 51.18 | 0.989 | 53.73 | 88.42 / 87.51 | 1873.3 (+234.0) |
+| `aji-cuda-fp16` (GPU tiled) | 3.271 | 1089.2 | — | 1.114 | — | 89.38 / 88.83 | 1771.3 (+118.0) |
+| `native-mixed` | 4.377 | 1456.7 | 60.79 | 0.833 | **68.51** | **90.12 / 89.69** | 1066.0 (+110.0) |
+| `native-mixed-tiled` | 4.600 | 1585.3 | — | 0.792 | — | 90.10 / 89.70 | 1066.2 (+110.0) |
+| `native-fp16` | 3.315 | 1089.7 | **46.04** | 1.100 | 55.79 | 89.29 / 88.63 | 1062.0 (+106.0) |
+| `native-fp16-tiled` | 3.293 | **1085.1** | — | 1.107 | — | 89.24 / 88.65 | 1062.2 (+106.0) |
+
+### `4x-1300` (`samples/mscale`, 3 images, 105 × `240×224` tiles total)
+
+| Backend | Total s | Median ms/img | Avg ms/tile | Input MPx/s | Pooled PSNR (dB) | Mean / Min SSIMULACRA2 | Device peak MiB (above bg) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `fp32` (reference) | 64.531 | 21293.1 | 614.58 | 0.056 | — | — | 2725.4 (+948.0) |
+| `inductor` (FP16) | 25.492 | 8518.0 | 242.78 | 0.143 | 58.71 | 87.09 / 86.60 | 2115.3 (+476.0) |
+| `rtx` (TRT-RTX FP16) | 14.915 | 4976.1 | 142.05 | 0.244 | 51.82 | 84.77 / 83.87 | 2039.3 (+400.0) |
+| `aji-cuda-fp16` (GPU tiled) | 14.629 | 4869.4 | — | 0.249 | — | 85.84 / 85.35 | 1156.8 (+388.1) |
+| `native-mixed` | 19.156 | 6384.9 | 182.44 | 0.190 | **58.96** | **87.12 / 86.53** | 1218.0 (+262.0) |
+| `native-mixed-tiled` | 19.204 | 6381.2 | — | 0.190 | — | 87.09 / 86.52 | 1218.2 (+262.0) |
+| `native-fp16` | 15.148 | 5044.2 | 144.27 | 0.241 | 52.16 | 85.78 / 85.32 | 1214.1 (+258.1) |
+| `native-fp16-tiled` | 15.329 | 5111.7 | — | 0.238 | — | 85.86 / 85.37 | 1214.2 (+258.0) |
+
+### `2x-2048` (`samples/mscale-big`, 1 image, 70 × `256×256` tiles)
+
+| Backend | Total s | Avg ms/tile | Input MPx/s | PSNR (dB) | SSIMULACRA2 | Device peak MiB (above bg) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `fp32` (reference) | 12.417 | 177.39 | 0.258 | — | — | 2049.4 (+272.0) |
+| `inductor` (FP16) | 5.541 | 79.16 | 0.579 | 67.01 | 88.90 | 1781.3 (+142.0) |
+| `rtx` (TRT-RTX FP16) | 3.498 | 49.98 | 0.917 | 55.08 | 87.29 | 1873.3 (+234.0) |
+| `aji-cuda-fp16` (GPU tiled) | 3.029 | — | 1.059 | — | 88.14 | 940.8 (+132.0) |
+| `native-mixed` | 4.174 | 59.62 | 0.768 | **69.33** | 88.85 | 1080.1 (+124.0) |
+| `native-mixed-tiled` | 4.147 | — | 0.773 | — | 88.83 | 1066.2 (+110.0) |
+| `native-fp16` | 3.198 | 45.69 | 1.003 | 57.87 | 87.80 | 1076.1 (+120.0) |
+| `native-fp16-tiled` | 3.135 | — | 1.023 | — | 87.77 | 1062.2 (+106.0) |
+
+## Verification commands
+
+```powershell
+# Export .ummodel packages
+.\target\release\umzi-cli.exe export models/mjn/2x_MangaJaNai_1300p_V1_ESRGAN_75k.pth -o output/native/mjn_2x_1300.ummodel --kernel esrgan
+.\target\release\umzi-cli.exe export models/mjn/4x_MangaJaNai_1300p_V1_ESRGAN_75k.pth -o output/native/mjn_4x_1300.ummodel --kernel esrgan
+.\target\release\umzi-cli.exe export models/mjn/2x_MangaJaNai_2048p_V1_ESRGAN_95k.pth -o output/native/mjn_2x_2048.ummodel --kernel esrgan
+
+# Run baselines and native benchmarks
+C:\Python314\python.exe scripts/benchmark_esrgan.py 2x-1300 native-fp16 --gpu-tiled --native-model output/native/mjn_2x_1300.ummodel --native-cache-dir output/esrgan-cache/fp16
+C:\Python314\python.exe scripts/benchmark_esrgan.py 4x-1300 native-fp16 --gpu-tiled --native-model output/native/mjn_4x_1300.ummodel --native-cache-dir output/esrgan-cache/fp16
+C:\Python314\python.exe scripts/benchmark_esrgan.py 2x-2048 native-fp16 --gpu-tiled --native-model output/native/mjn_2x_2048.ummodel --native-cache-dir output/esrgan-cache/fp16
+```
+
+## Next optimization candidates
+
+1. **Winograd / custom Tensor Core RDB kernels:** `aji_cuda.dll` uses Winograd (`AJI_NATIVE_WINWARPS`) and beats `native-fp16` by ~3.5% on `4x-1300` (`4.87s` vs `5.11s`) and `2x-2048` (`3.03s` vs `3.13s`). Benchmark `rdb_mode=1` and `rdb_mode=2` (packed NHWC allows cuDNN Winograd engines that strided NHWC may skip), and consider custom fused Winograd / Tensor Core RDB 3×3 kernels.
+2. **Selective FP32 accumulation in FP16 mode:** Keep `conv5` and/or tail (`upconv`, `hr_conv0`, `hr_conv1`) or `rrdb_x` accumulator in FP32 to lift `native-fp16` PSNR closer to `native-mixed` without losing Tensor Core throughput on `conv1..4`.
+3. **Fused tail `nearest2x + upconv`:** Eliminate the intermediate `tail_b` write/read between `nearest2x_nhwc` and `upconv` at high spatial resolutions (`480×448`, `960×896`).
