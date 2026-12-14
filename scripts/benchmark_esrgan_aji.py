@@ -8,6 +8,7 @@ import json
 import os
 import statistics
 import time
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -15,7 +16,7 @@ import numpy as np
 import torch
 from benchmark import ROOT
 from benchmark_architectures import ssimulacra2
-from benchmark_esrgan import PRESETS, digest, plan_even_grid
+from benchmark_esrgan import PRESETS, digest, plan_even_grid, png_psnr_metrics
 from PIL import Image
 from reference.checkpoint import load_checkpoint
 from reference.nvml import Nvml, NvmlSampler
@@ -97,17 +98,27 @@ def main() -> None:
     parser.add_argument("preset", choices=sorted(PRESETS))
     parser.add_argument("--backend", choices=("cuda", "tensorrt"), default="cuda")
     parser.add_argument("--dtype", choices=("fp16", "fp32"), default="fp16")
+    parser.add_argument("--tile", type=int)
+    parser.add_argument("--overlap", type=int)
+    parser.add_argument("--tag")
+    parser.add_argument("--fp32-dir", type=Path)
     parser.add_argument("--output", type=Path, default=ROOT / "output/esrgan-baselines")
     args = parser.parse_args()
 
     preset = PRESETS[args.preset]
+    if args.tile is not None:
+        preset = replace(preset, tile=args.tile)
+    if args.overlap is not None:
+        preset = replace(preset, overlap=args.overlap)
     checkpoint = ROOT / "models" / preset.checkpoint
     inputs_dir = ROOT / "samples" / preset.samples
     paths = sorted(p for p in inputs_dir.iterdir() if p.is_file() and p.suffix.lower() == ".png")
 
     base = args.output.resolve() / args.preset / "batch-1"
-    directory = base / f"aji-{args.backend}-{args.dtype}"
+    dir_name = f"aji-{args.backend}-{args.dtype}-{args.tag}" if args.tag else f"aji-{args.backend}-{args.dtype}"
+    directory = base / dir_name
     directory.mkdir(parents=True, exist_ok=True)
+    fp32_dir = args.fp32_dir.resolve() if args.fp32_dir else (base / "fp32")
 
     onnx_path = directory / f"{args.preset}-{args.dtype}-dyn.onnx"
     export_dynamic_onnx(checkpoint, onnx_path, torch.float16 if args.dtype == "fp16" else torch.float32)
@@ -221,7 +232,8 @@ def main() -> None:
                 raise RuntimeError(f"aji_img_upscale failed ({rc}): {msg.decode(errors='replace') if msg else ''}")
             png = directory / f"{path.stem}.png"
             Image.fromarray(out, "RGB").save(png)
-            ssim2 = ssimulacra2(base / "fp32" / png.name, png)
+            ssim2 = ssimulacra2(fp32_dir / png.name, png)
+            png_psnr = png_psnr_metrics(fp32_dir, path.stem, png)
             vram = mem.report(background["used_mib"])
             row = {
                 "image": path.name,
@@ -233,6 +245,7 @@ def main() -> None:
                 "page_ms": elapsed * 1000,
                 "input_mpx_per_second": h * w / elapsed / 1e6,
                 "ssimulacra2": ssim2,
+                **png_psnr,
                 "vram": vram,
             }
             report["pages"].append(row)

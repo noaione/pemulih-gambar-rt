@@ -191,6 +191,30 @@ Measurement notes:
 - `Raw PSNR` compares pre-quantization float outputs against `fp32/*.npy` (peak = `1.0`). Because `aji_img_upscale` only outputs `uint8_t` buffers (`output/aji/aji_image.h`), PNG PSNR against `fp32/*.png` and `fp32/*.npy` is included across all backends.
 - Python `ctypes` call overhead for `aji-cuda-fp16` is `<1 ms` (`AJI_IMG_PROFILE=1` `gpu: infer` accounts for ~99% of `aji_img_upscale` time). `native-fp16-tiled-best` beats even AJI's internal `gpu: infer` timer on all three presets (`0.570s` faster on `2x-1300`, `2.935s` faster on `4x-1300`, `0.380s` faster on `2x-2048`), with higher PNG PSNR (`+0.32` to `+1.22 dB`), higher SSIMULACRA2 (`+0.26` to `+0.43`), and lower working-set `VRAM Δ` (`45.8` to `89.7 MiB` less).
 
+## Large-tile sweep (`tile=768`, `overlap=64`/`96`)
+
+Interleaved re-runs (`--tile 768`, proportional `2×` overlap `64` for `2x-*` and `96` for `4x-1300`, outputs under `output/esrgan-baselines-768/`) compared against matching `tile=768` Torch CUDA `fp32` references (important on `2x-*` because `shuffle_factor=2` zero-padded border RF shifts dense-screentone FP32 outputs by `28.4–36.8 dB` between `tile=256` and `tile=768`). (Note: `tile=1024` fits on `2x-1300`/`2x-2048` in `umzi-native` and on all 3 presets in `aji-cuda-fp16`, while `4x-1300` at `tile=1024` exceeds 4 GiB due to two full-resolution `[4H, 4W, 64]` HR tail ping-pong buffers.)
+
+| Preset | Backend | Total (s) | Throughput (MPx/s) | Batch-1 Tile Latency (ms/tile) | Raw PSNR (dB) | PNG vs FP32 PNG (dB) | PNG vs FP32 .npy (dB) | SSIMULACRA2 | VRAM Δ (MiB) | Peak VRAM (MiB) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **`2x-1300`** *(3 imgs, 12 tiles, `720×496` o64)* | **`native-fp16-tiled-t768`** | **2.251** | **1.619** | — | — | **59.89** | **60.35** | **89.81** | 436.0 | 1148.3 |
+| | **`native-fp16-t768`** | **2.155** | **1.691** | **179.581** | **58.84** | **59.89** | **60.35** | **89.81** | 436.0 | 1148.3 |
+| | `aji-cuda-fp16-t768` *(C++ `gpu: infer`: 2.827s)* | 2.845 | 1.281 | — | — | 58.36 | 59.20 | 89.35 | **368.5** | **1018.3** |
+| | `rtx-t768` *(ORT TRT-RTX FP16)* | 2.843 | 1.282 | 236.882 | 53.75 | 56.43 | 57.01 | 88.44 | 570.0 | 1282.3 |
+| **`4x-1300`** *(3 imgs, 12 tiles, `736×512` o96)* | **`native-fp16-tiled-t768`** | **9.376** | **0.389** | — | — | **54.09** | **54.21** | **86.30** | 1584.0 | 2296.3 |
+| | **`native-fp16-t768`** | **9.082** | **0.401** | **756.818** | **54.22** | **54.09** | **54.21** | **86.28** | 1584.0 | 2296.3 |
+| | `aji-cuda-fp16-t768` *(C++ `gpu: infer`: 12.139s)* | 12.200 | 0.299 | — | — | 53.26 | 53.49 | 85.84 | **1134.5** | **1784.3** |
+| | `rtx-t768` *(ORT TRT-RTX FP16)* | — | — | — | — | — | — | — | — | OOM (`570 MB`) |
+| **`2x-2048`** *(1 img, 9 tiles, `768×544` o64)* | **`native-fp16-tiled-t768`** | **1.853** | **1.731** | — | — | **60.41** | **60.65** | **88.49** | 494.0 | 1206.3 |
+| | **`native-fp16-t768`** | **1.959** | **1.637** | **217.649** | **60.64** | **60.41** | **60.65** | **88.50** | 494.0 | 1206.3 |
+| | `aji-cuda-fp16-t768` *(C++ `gpu: infer`: 2.477s)* | 2.492 | 1.287 | — | — | 59.31 | 59.98 | 88.24 | **404.5** | **1054.3** |
+| | `rtx-t768` *(ORT TRT-RTX FP16)* | 2.489 | 1.289 | 276.542 | 54.99 | 56.76 | 57.20 | 87.23 | 634.0 | 1346.3 |
+
+Takeaways at `tile=768`:
+- `native-fp16-tiled-t768` speeds up **+18% on `2x-1300`** (`2.660s → 2.251s`), **+37% on `4x-1300`** (`12.847s → 9.376s`, cutting `3.47s`), and **+52% on `2x-2048`** (`2.816s → 1.853s`) over `tile=256`.
+- `native-fp16-tiled-t768` beats `aji-cuda-fp16-t768` (wall and `gpu: infer`) on every preset (`2.251s` vs `2.827s`, `9.376s` vs `12.139s`, `1.853s` vs `2.477s`), while `rtx` OOMs during engine creation on `4x-1300`.
+- `aji-cuda-fp16` uses lower `VRAM Δ` (`1134.5 MiB` vs `1584.0 MiB` on `4x-1300`), pointing to HR tail strip/sub-tile memory reuse as an easy future VRAM optimization for `4x` large tiles.
+
 ## Future optimization candidates
 
 1. **Replace the last 2 cuDNN plans (`stem`, `hr0`) with native Tensor Core kernels:** Only `conv_first` (`stem`) and `hr_conv0` (`hr0`) still use cuDNN (`plans: 101–158 ms` at startup). Replacing `hr_conv0` (`64→64 + LeakyReLU`) and `conv_first` (`3→64` / `12→64`) with custom `trunk.cuh` / `tail.cuh` kernels removes cuDNN graph tuning/plan-cache state altogether.

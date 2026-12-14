@@ -233,6 +233,23 @@ def timed_even_page(
     }, output
 
 
+def png_psnr_metrics(fp32_dir: Path, stem: str, candidate_png: Path) -> dict[str, float | None]:
+    """Compute 8-bit PNG PSNR against saved FP32 PNG and raw float32 .npy outputs."""
+    with Image.open(candidate_png) as im:
+        cand = np.transpose(np.asarray(im.convert("RGB"), dtype=np.float32) / 255.0, (2, 0, 1))[None, ...]
+    metrics: dict[str, float | None] = {}
+    ref_png = fp32_dir / f"{stem}.png"
+    if ref_png.is_file():
+        with Image.open(ref_png) as im:
+            ref = np.transpose(np.asarray(im.convert("RGB"), dtype=np.float32) / 255.0, (2, 0, 1))[None, ...]
+        metrics["psnr_vs_fp32_png_db"] = comparison(cand, ref)["psnr_db"]
+    ref_npy = fp32_dir / f"{stem}.npy"
+    if ref_npy.is_file():
+        raw = np.clip(np.load(ref_npy, mmap_mode="r"), 0.0, 1.0)
+        metrics["psnr_vs_fp32_npy_db"] = comparison(cand, raw)["psnr_db"]
+    return metrics
+
+
 @torch.inference_mode()
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
@@ -245,6 +262,11 @@ def main() -> None:
     parser.add_argument("--native-model", type=Path)
     parser.add_argument("--native-cache-dir", type=Path)
     parser.add_argument("--tag")
+    parser.add_argument(
+        "--fp32-dir",
+        type=Path,
+        help="Optional completed FP32 reference directory (validates checkpoint and inputs when tile differs).",
+    )
     parser.add_argument("--gpu-tiled", action="store_true", help="Benchmark native GPU run_tiled end-to-end")
     parser.add_argument(
         "--kernel-option",
@@ -344,10 +366,20 @@ def main() -> None:
         background = nvml.read()
         report["vram"]["before_backend_setup"] = background
 
+        fp32_dir = args.fp32_dir.resolve() if args.fp32_dir else (base / "fp32")
         if not reference:
-            prev = json.loads((base / "fp32" / "report.json").read_text(encoding="utf-8"))
-            if prev["status"] != "complete" or prev["config"] != signature:
-                raise ValueError("Completed FP32 reference must match checkpoint, inputs, and tiling")
+            prev = json.loads((fp32_dir / "report.json").read_text(encoding="utf-8"))
+            if args.fp32_dir is None:
+                if prev["status"] != "complete" or prev["config"] != signature:
+                    raise ValueError("Completed FP32 reference must match checkpoint, inputs, and tiling")
+            else:
+                prev_cfg = prev["config"]
+                if (
+                    prev["status"] != "complete"
+                    or prev_cfg.get("checkpoint_sha256") != signature["checkpoint_sha256"]
+                    or prev_cfg.get("images") != signature["images"]
+                ):
+                    raise ValueError("External FP32 reference must match checkpoint and input images")
 
         runners: dict[tuple[int, int, int], Any] = {}
         if args.backend in RTX_BACKENDS:
@@ -513,7 +545,8 @@ def main() -> None:
                     elapsed = time.perf_counter() - t_s
                 png = directory / f"{path.stem}.png"
                 Image.fromarray(out_u8, "RGB").save(png)
-                ssim2 = ssimulacra2(base / "fp32" / png.name, png)
+                ssim2 = ssimulacra2(fp32_dir / png.name, png)
+                png_psnr = png_psnr_metrics(fp32_dir, path.stem, png)
                 vram = memory.report(background["used_mib"])
                 vram["peak_above_setup_background_mib"] = vram.pop("peak_above_pre_context_background_mib")
                 row = {
@@ -526,6 +559,7 @@ def main() -> None:
                     "page_ms": elapsed * 1000,
                     "input_mpx_per_second": h * w / elapsed / 1e6,
                     "ssimulacra2": ssim2,
+                    **png_psnr,
                     "vram": vram,
                 }
                 report["pages"].append(row)
@@ -609,12 +643,13 @@ def main() -> None:
                     raise ValueError(f"Non-finite FP32 page {path.name}")
                 np.save(directory / f"{path.stem}.npy", output.numpy())
             else:
-                raw = np.load(base / "fp32" / f"{path.stem}.npy", mmap_mode="r")
+                raw = np.load(fp32_dir / f"{path.stem}.npy", mmap_mode="r")
                 row.update(comparison(output.numpy(), raw))
             if reference or row["finite"]:
                 image_tensor(output).save(png)
             if not reference and row["finite"]:
-                row["ssimulacra2"] = ssimulacra2(base / "fp32" / png.name, png)
+                row["ssimulacra2"] = ssimulacra2(fp32_dir / png.name, png)
+                row.update(png_psnr_metrics(fp32_dir, path.stem, png))
             report["pages"].append(row)
             print(
                 f"  {path.name}: {row['batch_inference_seconds']:.3f}s"
