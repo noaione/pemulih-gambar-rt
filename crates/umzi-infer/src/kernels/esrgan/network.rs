@@ -228,6 +228,13 @@ impl Network {
             && cout == 32
         {
             (self.take(cin * cout * 9 * 2), 3)
+        } else if nhwc_half
+            && tail_kind == 4
+            && cin >= 32
+            && cin.is_multiple_of(32)
+            && cout == 64
+        {
+            (self.take(cin * cout * 9 * 2), 4)
         } else {
             (0, 0)
         };
@@ -259,6 +266,7 @@ impl Network {
         nhwc_half: bool,
         with_winograd: bool,
         with_direct_rdb: bool,
+        with_direct_c5: bool,
     ) -> Self {
         let mut net = Self::default();
         let nf = arch.nf();
@@ -267,6 +275,7 @@ impl Network {
         let in_padded = if nhwc_half { lanes(in_raw) } else { in_raw };
         let out_padded = if nhwc_half { lanes(3) } else { 3 };
         let rdb_tk = if with_direct_rdb { 3 } else { 0 };
+        let c5_tk = if with_direct_c5 { 4 } else { 0 };
 
         net.conv_first = net.conv(nhwc_half, with_winograd, 0, in_padded, nf);
         net.blocks.reserve(arch.num_blocks);
@@ -276,11 +285,11 @@ impl Network {
                 for (i, slot) in rdb.convs.iter_mut().enumerate().take(4) {
                     *slot = net.conv(nhwc_half, with_winograd, rdb_tk, nf + i * gc, gc);
                 }
-                rdb.convs[4] = net.conv(nhwc_half, with_winograd, 0, nf + 4 * gc, nf);
+                rdb.convs[4] = net.conv(nhwc_half, with_winograd, c5_tk, nf + 4 * gc, nf);
             }
             net.blocks.push(Rrdb { rdbs });
         }
-        net.conv_body = net.conv(nhwc_half, with_winograd, 0, nf, nf);
+        net.conv_body = net.conv(nhwc_half, with_winograd, c5_tk, nf, nf);
         for _ in 0..arch.upsample_stages {
             let up = net.conv(nhwc_half, with_winograd, 1, nf, nf);
             net.upconvs.push(up);

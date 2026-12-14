@@ -1,8 +1,8 @@
-// 2D-halo Direct 3x3 StridedXyLeaky Tensor Core kernel for RDB conv1..4 (cout = 32).
-//
-// Reads cat_buf[N, H, W, s_cat] at channel offset 0 (cin in {64, 96, 128, 160}),
-// computes 3x3 conv + bias + LeakyReLU(0.2), and writes to cat_buf[N, H, W, dst_off..dst_off+32].
-// Each CTA computes a 4x16 spatial tile (64 pixels, 4 warps = 128 threads, M=16 per warp, N=32).
+// 2D-halo Direct 3x3 Tensor Core kernels for ESRGAN trunk:
+// 1. `direct_3x3_strided_xy_leaky_{f32,f16}`: RDB conv1..4 (cin multiple of 32, cout = 32)
+//    using 8x16 spatial tiles (128 pixels/CTA, 4 warps, 2 M16 tiles/warp).
+// 2. `conv64_res_{f32,f16}`: fused Conv3x3(cin->64) + bias + scale * conv + residual (+ optional RRDB)
+//    for RDB conv5 (192->64) and conv_body (64->64), eliminating conv5_buf DRAM traffic and 70 launches.
 
 template<bool HalfAccumulate>
 __device__ __forceinline__ void direct_3x3_strided_xy_leaky_impl(
@@ -15,14 +15,14 @@ __device__ __forceinline__ void direct_3x3_strided_xy_leaky_impl(
     int cin,
     int s_cat,
     int dst_off) {
-    constexpr int TILE_H = 4;
+    constexpr int TILE_H = 8;
     constexpr int TILE_W = 16;
     constexpr int SMEM_W = TILE_W + 2; // 18
-    constexpr int SMEM_PIX = (TILE_H + 2) * SMEM_W; // 108
+    constexpr int SMEM_PIX = (TILE_H + 2) * SMEM_W; // 180
 
     __shared__ struct {
-        half x[2][SMEM_PIX * 32]; // 2 x 6,912 B = 13,824 B (align 16 -> multiple of 16)
-        half w[2][3 * 32 * 32];   // 2 x 6,144 B = 12,288 B (3 kx taps of [32][32] pre-swizzled)
+        half x[2][SMEM_PIX * 32]; // 2 x 11,520 B = 23,040 B
+        half w[2][32 * 32];       // 2 x 2,048 B  = 4,096 B (1 tap at a time)
     } smem;
 
     const int tid = threadIdx.x;
@@ -35,7 +35,7 @@ __device__ __forceinline__ void direct_3x3_strided_xy_leaky_impl(
 
     const half* batch_cat = cat_buf + size_t(batch) * h * w * s_cat;
     const int num_k32 = cin >> 5;
-    const int total_stages = num_k32 * 3;
+    const int total_taps = num_k32 * 9;
 
     auto load_x_stage = [&](int ks, int x_buf) {
         const int k_base = ks * 32;
@@ -54,67 +54,68 @@ __device__ __forceinline__ void direct_3x3_strided_xy_leaky_impl(
         }
     };
 
-    auto load_w_stage = [&](int stage, int w_buf) {
-        const half* w_src = w_packed + size_t(stage) * (3 * 1024);
-        for (int idx = tid; idx < (3 * 1024) / 8; idx += 128) {
-            copy_async_always(&smem.w[w_buf][idx * 8], w_src + idx * 8);
-        }
+    auto load_w_tap = [&](int stage_tap, int w_buf) {
+        const half* w_src = w_packed + size_t(stage_tap) * 1024;
+        copy_async_always(&smem.w[w_buf][tid * 8], w_src + tid * 8);
     };
 
-    // Prologue: load x[0] and w[0]
     load_x_stage(0, 0);
-    load_w_stage(0, 0);
+    load_w_tap(0, 0);
     cp_async_commit();
     cp_async_wait<0>();
     __syncthreads();
 
-    Accumulator<HalfAccumulate> acc[4]; // N = 32 = 4 x n8
+    Accumulator<HalfAccumulate> acc[2][4]; // 2 M16 rows x 4 n8 tiles = 32 cout
     const int m = lane & 15;
 
     for (int ks = 0; ks < num_k32; ++ks) {
         const int x_buf = ks & 1;
 #pragma unroll
-        for (int ky = 0; ky < 3; ++ky) {
-            const int stage = ks * 3 + ky;
-            const int cur_w_buf = stage & 1;
-            const int next_stage = stage + 1;
+        for (int tap = 0; tap < 9; ++tap) {
+            const int ky = tap / 3;
+            const int kx = tap - ky * 3;
+            const int stage_tap = ks * 9 + tap;
+            const int cur_w_buf = stage_tap & 1;
+            const int next_stage = stage_tap + 1;
 
-            // At ky == 0: commit next weight stage first (older group) then x[ks+1] (newer group)
-            // so cp_async_wait<1>() completes w[stage+1] while keeping x[ks+1] streaming.
-            if (next_stage < total_stages) {
-                load_w_stage(next_stage, next_stage & 1);
+            if (next_stage < total_taps) {
+                load_w_tap(next_stage, next_stage & 1);
                 cp_async_commit();
             }
-            if (ky == 0 && ks + 1 < num_k32) {
+            if (tap == 6 && ks + 1 < num_k32) {
                 load_x_stage(ks + 1, (ks + 1) & 1);
                 cp_async_commit();
             }
 
-            const int sy = warp_id + ky;
-#pragma unroll
-            for (int kx = 0; kx < 3; ++kx) {
-                const int pix_a = sy * SMEM_W + m + kx;
-                const half* w_tap = &smem.w[cur_w_buf][kx * 1024];
-#pragma unroll
-                for (int kk = 0; kk < 2; ++kk) {
-                    const int c4 = kk * 2 + (lane >> 4);
-                    unsigned a[4];
-                    load_matrix_x4(a, &smem.x[x_buf][pix_a * 32 + (c4 ^ (pix_a & 3)) * 8]);
+            const int sy0 = warp_id * 2 + ky;
+            const int pix_a0 = sy0 * SMEM_W + m + kx;
+            const int pix_a1 = (sy0 + 1) * SMEM_W + m + kx;
 
-                    const int w_chunk = kk * 2 + ((lane >> 3) & 1);
 #pragma unroll
-                    for (int p = 0; p < 2; ++p) {
-                        unsigned b[4];
-                        const int row = p * 16 + (lane >> 4) * 8 + (lane & 7);
-                        load_matrix_x4(b, w_tap + swizzle32(row, w_chunk));
-                        acc[p * 2 + 0].mma(a, b[0], b[1]);
-                        acc[p * 2 + 1].mma(a, b[2], b[3]);
-                    }
-                }
+            for (int kk = 0; kk < 2; ++kk) {
+                const int c4 = kk * 2 + (lane >> 4);
+                unsigned a0[4], a1[4];
+                load_matrix_x4(a0, &smem.x[x_buf][pix_a0 * 32 + (c4 ^ (pix_a0 & 3)) * 8]);
+                load_matrix_x4(a1, &smem.x[x_buf][pix_a1 * 32 + (c4 ^ (pix_a1 & 3)) * 8]);
+
+                const int w_chunk = kk * 2 + ((lane >> 3) & 1);
+                unsigned b0[4], b1[4];
+                load_matrix_x4(b0, &smem.w[cur_w_buf][swizzle32((lane >> 4) * 8 + (lane & 7), w_chunk)]);
+                load_matrix_x4(b1, &smem.w[cur_w_buf][swizzle32(16 + (lane >> 4) * 8 + (lane & 7), w_chunk)]);
+
+                acc[0][0].mma(a0, b0[0], b0[1]);
+                acc[0][1].mma(a0, b0[2], b0[3]);
+                acc[0][2].mma(a0, b1[0], b1[1]);
+                acc[0][3].mma(a0, b1[2], b1[3]);
+
+                acc[1][0].mma(a1, b0[0], b0[1]);
+                acc[1][1].mma(a1, b0[2], b0[3]);
+                acc[1][2].mma(a1, b1[0], b1[1]);
+                acc[1][3].mma(a1, b1[2], b1[3]);
             }
 
-            if (next_stage < total_stages) {
-                if (ky == 0 && ks + 1 < num_k32) {
+            if (next_stage < total_taps) {
+                if (tap == 6 && ks + 1 < num_k32) {
                     cp_async_wait<1>();
                 } else {
                     cp_async_wait<0>();
@@ -126,24 +127,197 @@ __device__ __forceinline__ void direct_3x3_strided_xy_leaky_impl(
 
     half* batch_dst = cat_buf + size_t(batch) * h * w * s_cat + dst_off;
 #pragma unroll
-    for (int half_row = 0; half_row < 2; ++half_row) {
-        const int col = (lane >> 2) + 8 * half_row;
-        const int gy = by0 + warp_id;
-        const int gx = bx0 + col;
-        if (gy < h && gx < w) {
-            half* dst_px = batch_dst + (size_t(gy) * w + gx) * s_cat;
+    for (int m_tile = 0; m_tile < 2; ++m_tile) {
+        const int gy = by0 + warp_id * 2 + m_tile;
+        if (gy >= h) continue;
 #pragma unroll
-            for (int g = 0; g < 4; ++g) {
-                const int out_c = g * 8 + (lane & 3) * 2;
-                const float2 b_pair = *reinterpret_cast<const float2*>(bias + out_c);
-                float2 v = acc[g].pair(half_row);
-                v.x += b_pair.x;
-                v.y += b_pair.y;
-                v.x = v.x >= 0.f ? v.x : v.x * 0.2f;
-                v.y = v.y >= 0.f ? v.y : v.y * 0.2f;
-                const half2 h2 = __floats2half2_rn(v.x, v.y);
-                *reinterpret_cast<unsigned*>(dst_px + out_c) =
-                    *reinterpret_cast<const unsigned*>(&h2);
+        for (int half_row = 0; half_row < 2; ++half_row) {
+            const int col = (lane >> 2) + 8 * half_row;
+            const int gx = bx0 + col;
+            if (gx < w) {
+                half* dst_px = batch_dst + (size_t(gy) * w + gx) * s_cat;
+#pragma unroll
+                for (int g = 0; g < 4; ++g) {
+                    const int out_c = g * 8 + (lane & 3) * 2;
+                    const float2 b_pair = *reinterpret_cast<const float2*>(bias + out_c);
+                    float2 v = acc[m_tile][g].pair(half_row);
+                    v.x += b_pair.x;
+                    v.y += b_pair.y;
+                    v.x = v.x >= 0.f ? v.x : v.x * 0.2f;
+                    v.y = v.y >= 0.f ? v.y : v.y * 0.2f;
+                    const half2 h2 = __floats2half2_rn(v.x, v.y);
+                    *reinterpret_cast<unsigned*>(dst_px + out_c) =
+                        *reinterpret_cast<const unsigned*>(&h2);
+                }
+            }
+        }
+    }
+}
+
+template<bool HalfAccumulate>
+__device__ __forceinline__ void conv64_res_impl(
+    const half* __restrict__ src,
+    const half* __restrict__ res_in,
+    half* __restrict__ dst,
+    half* __restrict__ rrdb_buf,
+    const half* __restrict__ w_packed,
+    const float* __restrict__ bias,
+    int n,
+    int h,
+    int w,
+    int cin,
+    int src_stride,
+    int res_stride,
+    int dst_stride,
+    float conv_scale) {
+    constexpr int TILE_H = 8;
+    constexpr int TILE_W = 16;
+    constexpr int SMEM_W = TILE_W + 2; // 18
+    constexpr int SMEM_PIX = (TILE_H + 2) * SMEM_W; // 180
+
+    __shared__ struct {
+        half x[2][SMEM_PIX * 32]; // 2 x 11,520 B = 23,040 B
+        half w[2][64 * 32];       // 2 x 4,096 B  = 8,192 B (1 tap at a time)
+    } smem;
+
+    const int tid = threadIdx.x;
+    const int warp_id = tid >> 5;
+    const int lane = tid & 31;
+    const int bx0 = blockIdx.x * TILE_W;
+    const int by0 = blockIdx.y * TILE_H;
+    const int batch = blockIdx.z;
+    if (batch >= n) return;
+
+    const half* batch_src = src + size_t(batch) * h * w * src_stride;
+    const int num_k32 = cin >> 5;
+    const int total_taps = num_k32 * 9;
+
+    auto load_x_stage = [&](int ks, int x_buf) {
+        const int k_base = ks * 32;
+        for (int idx = tid; idx < SMEM_PIX * 4; idx += 128) {
+            const int pix = idx >> 2;
+            const int sy = pix / SMEM_W;
+            const int sx = pix - sy * SMEM_W;
+            const int c4 = idx & 3;
+            const int gy = by0 + sy - 1;
+            const int gx = bx0 + sx - 1;
+            const bool valid = (gy >= 0 && gy < h && gx >= 0 && gx < w);
+            const half* gptr =
+                valid ? (batch_src + (size_t(gy) * w + gx) * src_stride + k_base + c4 * 8) : batch_src;
+            half* sptr = &smem.x[x_buf][pix * 32 + (c4 ^ (pix & 3)) * 8];
+            copy_async(sptr, gptr, valid);
+        }
+    };
+
+    auto load_w_tap = [&](int stage_tap, int w_buf) {
+        const half* w_src = w_packed + size_t(stage_tap) * 2048;
+        copy_async_always(&smem.w[w_buf][tid * 8], w_src + tid * 8);
+        copy_async_always(&smem.w[w_buf][(tid + 128) * 8], w_src + (tid + 128) * 8);
+    };
+
+    load_x_stage(0, 0);
+    load_w_tap(0, 0);
+    cp_async_commit();
+    cp_async_wait<0>();
+    __syncthreads();
+
+    Accumulator<HalfAccumulate> acc[2][8]; // 2 M16 rows x 8 n8 tiles = 64 cout
+    const int m = lane & 15;
+
+    for (int ks = 0; ks < num_k32; ++ks) {
+        const int x_buf = ks & 1;
+#pragma unroll
+        for (int tap = 0; tap < 9; ++tap) {
+            const int ky = tap / 3;
+            const int kx = tap - ky * 3;
+            const int stage_tap = ks * 9 + tap;
+            const int cur_w_buf = stage_tap & 1;
+            const int next_stage = stage_tap + 1;
+
+            if (next_stage < total_taps) {
+                load_w_tap(next_stage, next_stage & 1);
+                cp_async_commit();
+            }
+            if (tap == 6 && ks + 1 < num_k32) {
+                load_x_stage(ks + 1, (ks + 1) & 1);
+                cp_async_commit();
+            }
+
+            const int sy0 = warp_id * 2 + ky;
+            const int pix_a0 = sy0 * SMEM_W + m + kx;
+            const int pix_a1 = (sy0 + 1) * SMEM_W + m + kx;
+
+#pragma unroll
+            for (int kk = 0; kk < 2; ++kk) {
+                const int c4 = kk * 2 + (lane >> 4);
+                unsigned a0[4], a1[4];
+                load_matrix_x4(a0, &smem.x[x_buf][pix_a0 * 32 + (c4 ^ (pix_a0 & 3)) * 8]);
+                load_matrix_x4(a1, &smem.x[x_buf][pix_a1 * 32 + (c4 ^ (pix_a1 & 3)) * 8]);
+
+                const int w_chunk = kk * 2 + ((lane >> 3) & 1);
+#pragma unroll
+                for (int p = 0; p < 4; ++p) {
+                    unsigned b[4];
+                    const int row = p * 16 + (lane >> 4) * 8 + (lane & 7);
+                    load_matrix_x4(b, &smem.w[cur_w_buf][swizzle32(row, w_chunk)]);
+                    acc[0][p * 2 + 0].mma(a0, b[0], b[1]);
+                    acc[0][p * 2 + 1].mma(a0, b[2], b[3]);
+                    acc[1][p * 2 + 0].mma(a1, b[0], b[1]);
+                    acc[1][p * 2 + 1].mma(a1, b[2], b[3]);
+                }
+            }
+
+            if (next_stage < total_taps) {
+                if (tap == 6 && ks + 1 < num_k32) {
+                    cp_async_wait<1>();
+                } else {
+                    cp_async_wait<0>();
+                }
+                __syncthreads();
+            }
+        }
+    }
+
+    const size_t pix_stride_n = size_t(batch) * h * w;
+    const half* batch_res = res_in + pix_stride_n * res_stride;
+    half* batch_dst = dst != nullptr ? (dst + pix_stride_n * dst_stride) : nullptr;
+    half* batch_rrdb = rrdb_buf != nullptr ? (rrdb_buf + pix_stride_n * 64) : nullptr;
+
+#pragma unroll
+    for (int m_tile = 0; m_tile < 2; ++m_tile) {
+        const int gy = by0 + warp_id * 2 + m_tile;
+        if (gy >= h) continue;
+#pragma unroll
+        for (int half_row = 0; half_row < 2; ++half_row) {
+            const int col = (lane >> 2) + 8 * half_row;
+            const int gx = bx0 + col;
+            if (gx < w) {
+                const size_t px_idx = size_t(gy) * w + gx;
+                const half* res_px = batch_res + px_idx * res_stride;
+                half* dst_px = batch_dst != nullptr ? (batch_dst + px_idx * dst_stride) : nullptr;
+                half* rrdb_px = batch_rrdb != nullptr ? (batch_rrdb + px_idx * 64) : nullptr;
+#pragma unroll
+                for (int g = 0; g < 8; ++g) {
+                    const int out_c = g * 8 + (lane & 3) * 2;
+                    const float2 b_pair = *reinterpret_cast<const float2*>(bias + out_c);
+                    const float2 r_pair = __half22float2(*reinterpret_cast<const half2*>(res_px + out_c));
+                    float2 v = acc[m_tile][g].pair(half_row);
+                    const float y0 = (v.x + b_pair.x) * conv_scale + r_pair.x;
+                    const float y1 = (v.y + b_pair.y) * conv_scale + r_pair.y;
+                    if (rrdb_px == nullptr) {
+                        const half2 h2 = __floats2half2_rn(y0, y1);
+                        *reinterpret_cast<unsigned*>(dst_px + out_c) =
+                            *reinterpret_cast<const unsigned*>(&h2);
+                    } else {
+                        const float2 rr = __half22float2(*reinterpret_cast<const half2*>(rrdb_px + out_c));
+                        const half2 h2 = __floats2half2_rn(rr.x + 0.2f * y0, rr.y + 0.2f * y1);
+                        const unsigned packed = *reinterpret_cast<const unsigned*>(&h2);
+                        *reinterpret_cast<unsigned*>(rrdb_px + out_c) = packed;
+                        if (dst_px != nullptr) {
+                            *reinterpret_cast<unsigned*>(dst_px + out_c) = packed;
+                        }
+                    }
+                }
             }
         }
     }
@@ -173,4 +347,40 @@ extern "C" __global__ void direct_3x3_strided_xy_leaky_f16(
     int s_cat,
     int dst_off) {
     direct_3x3_strided_xy_leaky_impl<true>(cat_buf, w_packed, bias, n, h, w, cin, s_cat, dst_off);
+}
+
+extern "C" __global__ void conv64_res_f32(
+    const half* __restrict__ src,
+    const half* __restrict__ res_in,
+    half* __restrict__ dst,
+    half* __restrict__ rrdb_buf,
+    const half* __restrict__ w_packed,
+    const float* __restrict__ bias,
+    int n,
+    int h,
+    int w,
+    int cin,
+    int src_stride,
+    int res_stride,
+    int dst_stride,
+    float conv_scale) {
+    conv64_res_impl<false>(src, res_in, dst, rrdb_buf, w_packed, bias, n, h, w, cin, src_stride, res_stride, dst_stride, conv_scale);
+}
+
+extern "C" __global__ void conv64_res_f16(
+    const half* __restrict__ src,
+    const half* __restrict__ res_in,
+    half* __restrict__ dst,
+    half* __restrict__ rrdb_buf,
+    const half* __restrict__ w_packed,
+    const float* __restrict__ bias,
+    int n,
+    int h,
+    int w,
+    int cin,
+    int src_stride,
+    int res_stride,
+    int dst_stride,
+    float conv_scale) {
+    conv64_res_impl<true>(src, res_in, dst, rrdb_buf, w_packed, bias, n, h, w, cin, src_stride, res_stride, dst_stride, conv_scale);
 }

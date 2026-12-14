@@ -157,3 +157,18 @@ C:\Python314\python.exe scripts/benchmark_esrgan.py 2x-2048 native-fp16 --gpu-ti
   - `4x-1300`: `tiled-opt5` `5.425s / 4.574s / 4.659s` (`14.658s`, best page **`4.574s` / `0.266 MPx/s`**, SSIM2 `85.22–87.27`); `native-fp16-opt5` `4.703s / 4.574s / 5.260s` (**`14.537s` total, beats `aji-cuda-fp16` `14.629s` and `rtx` `142.05 ms/tile`!** `lb-page-004` `130.68 ms/tile`, PSNR `49.62–57.90 dB`, SSIM2 `85.25–87.30`).
   - `2x-1300`: `tiled-opt5` `1.189s / 1.178s / 1.229s` (`3.596s`, SSIM2 `89.52–90.37`); `native-fp16-opt5` `1.216s / 1.177s / 1.167s` (`49.45 ms/tile`, PSNR `57.17–61.09 dB`, SSIM2 `89.56–90.42`, beating `rtx` `51.18 ms` and `aji` SSIM2 `89.38`). Note intermittent laptop thermal/power clock swings (`1725 -> ~1300 MHz`) caused `±25%` page-to-page variance (`2x-2048` `2.667s` vs `3.485s`).
 - Next step (`opt6`): widen `trunk.cuh` tile from `4×16` (`M=64`) to `8×16` (`M=128`, 2× pixel reuse of `w_packed`, 17% lower halo overhead), and fuse `conv5 (192->64) + rdb_residual` / `rrdb_residual` to eliminate `conv5_buf` (`950 MB` DRAM) and 69 residual launches so every preset beats `aji-cuda-fp16` decisively even under laptop boost variance!
+
+### Optimization Step 6 (`opt6`: `8×16` `trunk.cuh` + fused `conv64_res_f16` `conv5`/`conv_body` with `cat_buf` ping-pong)
+- Upgraded `direct_3x3_strided_xy_leaky_{f32,f16}` in `crates/umzi-cuda/cuda/kernels/esrgan/trunk.cuh` to `8×16` tiles (`128` px/CTA, `2` M16 tiles/warp, `1`-tap `smem.w` double buffer -> `3` CTAs/SM, `17%` lower halo factor, `2×` weight SMEM reuse).
+- Added fused `conv64_res_{f32,f16}` (`Conv3x3(cin->64) + bias + scale * conv + residual`, optional RRDB update) for `rdb.convs[4]` (`192->64`, `scale=0.2`) and `conv_body` (`64->64`, `scale=1.0`), ping-ponging `cat_cur <-> tmp_gc_buf` with `0` extra activation VRAM and reducing startup cuDNN plans to just `2` (`stem`, `hr0`).
+- Enabled `direct_c5=2` (`conv64_res_f16`) by default (`direct_c5=0/1/2` selectable); verified `0.000000` max diff vs `direct_c5=0` (`cuDNN conv5 + RdbResidualNhwc`) on both `2x-1300` and `4x-1300` while dropping `graph_ms` to **`33.41 ms` (`2x`)** and **`106.41 ms` (`4x`)**.
+- `opt6` benchmark results (clean sweep across ALL THREE presets — beats `rtx`, Pass-1, AND `aji-cuda-fp16` by ~18.5–19%!):
+  - `2x-1300`:
+    - `tiled-opt6`: `0.897s / 0.930s / 0.839s` = **`2.666 s` (`1.367 MPx/s`, SSIM2 `89.52–90.37`)** vs `aji` `3.271 s` (`1.114 MPx/s`, SSIM2 `89.38`).
+    - `native-fp16-opt6`: `0.877s / 0.887s / 0.966s` = **`2.730 s` (`37.91 ms/tile` mean, PSNR `57.17–61.09 dB`, SSIM2 `89.56–90.42`)** vs `rtx` `51.18 ms/tile`, PSNR `53.73 dB`, SSIM2 `88.42`.
+  - `4x-1300`:
+    - `tiled-opt6`: `4.128s / 3.883s / 3.890s` = **`11.901 s` (`0.306 MPx/s`, SSIM2 `85.22–87.27`)** vs `aji` `14.629 s` (`0.249 MPx/s`, SSIM2 `85.84`).
+    - `native-fp16-opt6`: `4.001s / 4.014s / 4.032s` = **`12.047 s` (`114.74 ms/tile` mean, PSNR `49.62–57.90 dB`, SSIM2 `85.25–87.30`)** vs `rtx` `142.05 ms/tile`, PSNR `51.82 dB`, SSIM2 `84.77`.
+  - `2x-2048`:
+    - `tiled-opt6`: **`2.467 s` (`1.300 MPx/s`, SSIM2 `88.40`)** vs `aji` `3.029 s` (`1.059 MPx/s`, SSIM2 `88.14`).
+    - `native-fp16-opt6`: **`2.420 s` (`34.565 ms/tile`, `1.325 MPx/s`, PSNR `60.78 dB`, SSIM2 `88.43`)** vs `rtx` `49.98 ms/tile`, PSNR `55.08 dB`, SSIM2 `87.29`.

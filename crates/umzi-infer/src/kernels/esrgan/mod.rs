@@ -81,9 +81,11 @@ enum KernelFn {
     HrConv1UnpackF32 = 29,
     Direct3x3StridedXyF32 = 30,
     Direct3x3StridedXyF16 = 31,
+    Conv64ResF32 = 32,
+    Conv64ResF16 = 33,
 }
 
-const KERNEL_NAMES: [&str; 32] = [
+const KERNEL_NAMES: [&str; 34] = [
     "fill_noise_f16",
     "fill_noise_f32",
     "pack_unshuffle_nhwc_f16",
@@ -116,12 +118,14 @@ const KERNEL_NAMES: [&str; 32] = [
     "hr_conv1_unpack_f32",
     "direct_3x3_strided_xy_leaky_f32",
     "direct_3x3_strided_xy_leaky_f16",
+    "conv64_res_f32",
+    "conv64_res_f16",
 ];
 
 struct SharedResources {
     primary: PrimaryContext,
     _module: CudaModule,
-    functions: [CUfunction; 32],
+    functions: [CUfunction; 34],
     _weights: DeviceBuffer,
     cudnn_shared: Option<CudnnHandleGuard>,
 }
@@ -145,6 +149,7 @@ pub struct EsrganSession {
     winograd_opt: i64,
     tail_opt: i64,
     direct_rdb_opt: i64,
+    direct_c5_opt: i64,
     rdb_path: RdbPath,
     tail_fused: Vec<bool>,
     workspace_limit: u64,
@@ -193,7 +198,7 @@ impl EsrganSession {
                 "Invalid ESRGAN metadata".into(),
             ));
         }
-        let model = Network::build(arch, false, false, false);
+        let model = Network::build(arch, false, false, false, false);
         let data = package.section(3);
         if !package.section(2).is_empty() || data.len() != model.bytes {
             return Err(InferError::InvalidArgument(
@@ -208,6 +213,7 @@ impl EsrganSession {
         let mut winograd_opt = 0i64;
         let mut tail_opt = 1i64;
         let mut direct_rdb_opt = 2i64;
+        let mut direct_c5_opt = 2i64;
         for (name, &value) in &options.kernel_options {
             match name.as_str() {
                 "workspace_mib" => {
@@ -245,9 +251,17 @@ impl EsrganSession {
                     }
                     direct_rdb_opt = value;
                 }
+                "direct_c5" => {
+                    if !(0..=2).contains(&value) {
+                        return Err(InferError::InvalidArgument(
+                            "ESRGAN option direct_c5 must be 0, 1, or 2".into(),
+                        ));
+                    }
+                    direct_c5_opt = value;
+                }
                 _ => {
                     return Err(InferError::InvalidArgument(format!(
-                        "Unknown ESRGAN option: {name} (expected workspace_mib, rdb_mode, winograd, fast_tail, or direct_rdb)"
+                        "Unknown ESRGAN option: {name} (expected workspace_mib, rdb_mode, winograd, fast_tail, direct_rdb, or direct_c5)"
                     )));
                 }
             }
@@ -264,12 +278,13 @@ impl EsrganSession {
             && rdb_mode == 0
             && arch.num_filters == 64
             && arch.growth_channels == 32;
-        let device_model = Network::build(arch, !fp32, with_winograd, with_direct_rdb);
+        let with_direct_c5 = with_direct_rdb && direct_c5_opt != 0;
+        let device_model = Network::build(arch, !fp32, with_winograd, with_direct_rdb, with_direct_c5);
         let primary = PrimaryContext::retain(options.device_id)?;
         let _scope = primary.scope()?;
         let (cubins, ptx) = kernel_images(ModelFamily::ESRGAN);
         let (module, image) = primary.load_kernel_module(cubins, ptx)?;
-        let mut functions = [CUfunction::NULL; 32];
+        let mut functions = [CUfunction::NULL; 34];
         for (i, name) in KERNEL_NAMES.iter().enumerate() {
             functions[i] = module.function(name)?;
         }
@@ -327,6 +342,7 @@ impl EsrganSession {
                         .u32(u32::try_from(winograd_opt).unwrap_or(1))
                         .u32(u32::try_from(tail_opt).unwrap_or(1))
                         .u32(u32::try_from(direct_rdb_opt).unwrap_or(0))
+                        .u32(u32::try_from(direct_c5_opt).unwrap_or(0))
                         .u64(workspace_limit)
                         .finish(),
                     String::new(),
@@ -363,6 +379,7 @@ impl EsrganSession {
             winograd_opt,
             tail_opt,
             direct_rdb_opt,
+            direct_c5_opt,
             rdb_path: RdbPath::StridedXyFused,
             tail_fused: Vec::new(),
             workspace_limit,
@@ -424,6 +441,10 @@ impl EsrganSession {
             && self.rdb_mode == 0
             && self.arch.num_filters == 64
             && self.arch.growth_channels == 32
+    }
+
+    pub(super) const fn use_direct_c5(&self) -> bool {
+        self.use_direct_rdb() && self.direct_c5_opt != 0
     }
 
     fn cudnn_raw(&self) -> umzi_cuda::sys::cudnn::CudnnHandle {
@@ -675,6 +696,7 @@ impl KernelSession for EsrganSession {
             ("winograd", i64::from(self.use_winograd())),
             ("fast_tail", i64::from(self.use_fast_tail())),
             ("direct_rdb", if self.use_direct_rdb() { self.direct_rdb_opt } else { 0 }),
+            ("direct_c5", if self.use_direct_c5() { self.direct_c5_opt } else { 0 }),
         ]
     }
 
@@ -705,6 +727,7 @@ impl KernelSession for EsrganSession {
             winograd_opt: self.winograd_opt,
             tail_opt: self.tail_opt,
             direct_rdb_opt: self.direct_rdb_opt,
+            direct_c5_opt: self.direct_c5_opt,
             rdb_path: self.rdb_path,
             tail_fused: Vec::new(),
             workspace_limit: self.workspace_limit,
@@ -787,9 +810,10 @@ mod tests {
                     }
                 }
             }
-            let run_once = |prec: Precision, direct_rdb: i64| -> Result<Vec<f32>> {
+            let run_once = |prec: Precision, direct_rdb: i64, direct_c5: i64| -> Result<Vec<f32>> {
                 let mut ko = BTreeMap::new();
                 ko.insert("direct_rdb".to_string(), direct_rdb);
+                ko.insert("direct_c5".to_string(), direct_c5);
                 let opts = SessionOptions {
                     precision: prec,
                     cache_dir: Some(root.join("output/esrgan-cache/fp16")),
@@ -797,7 +821,9 @@ mod tests {
                     kernel_options: ko,
                     ..Default::default()
                 };
-                let mut sess_box: Box<dyn KernelSession> = Box::new(EsrganSession::open(&pkg, &opts)?);
+                let sess = EsrganSession::open(&pkg, &opts)?;
+                println!("  run_once rdb={direct_rdb} c5={direct_c5} -> diag={:?}", sess.diagnostics());
+                let mut sess_box: Box<dyn KernelSession> = Box::new(sess);
                 let shape_in = Shape::nchw(1, 3, h as u32, w as u32);
                 sess_box.prepare_shape(shape_in)?;
                 let out_elems = 3 * (h * scale) * (w * scale);
@@ -817,33 +843,35 @@ mod tests {
                     Ok(out_f.to_vec())
                 }
             };
-            let fp32_out = run_once(Precision::Fp32, 0)?;
-            let cudnn_out = run_once(Precision::Fp16, 0)?;
-            let dir_f32_out = run_once(Precision::Fp16, 1)?;
-            let dir_f16_out = run_once(Precision::Fp16, 2)?;
+            let fp32_out = run_once(Precision::Fp32, 0, 0)?;
+            let rdb2_c0 = run_once(Precision::Fp16, 2, 0)?;
+            let rdb2_c1 = run_once(Precision::Fp16, 2, 1)?;
+            let rdb2_c2 = run_once(Precision::Fp16, 2, 2)?;
             let psnr_vs = |a: &[f32], b: &[f32]| -> f64 {
                 let mse = a.iter().zip(b.iter()).map(|(x, y)| { let d = f64::from(x - y); d * d }).sum::<f64>() / (a.len() as f64);
                 if mse.is_finite() && mse > 0.0 { -10.0 * mse.log10() } else if mse == 0.0 { f64::INFINITY } else { 0.0 }
             };
             println!(
-                "PARITY {model_path}: cudnn={:.2}dB | direct_f32={:.2}dB (vs_cudnn={:.2}dB) | direct_f16={:.2}dB (vs_cudnn={:.2}dB)",
-                psnr_vs(&fp32_out, &cudnn_out),
-                psnr_vs(&fp32_out, &dir_f32_out),
-                psnr_vs(&cudnn_out, &dir_f32_out),
-                psnr_vs(&fp32_out, &dir_f16_out),
-                psnr_vs(&cudnn_out, &dir_f16_out),
+                "PARITY {model_path}: rdb2_c0={:.2}dB | rdb2_c5_f32={:.2}dB (vs_c0={:.2}dB) | rdb2_c5_f16={:.2}dB (vs_c0={:.2}dB) | maxdiff_c0_c2={:.6}",
+                psnr_vs(&fp32_out, &rdb2_c0),
+                psnr_vs(&fp32_out, &rdb2_c1),
+                psnr_vs(&rdb2_c0, &rdb2_c1),
+                psnr_vs(&fp32_out, &rdb2_c2),
+                psnr_vs(&rdb2_c0, &rdb2_c2),
+                rdb2_c0.iter().zip(rdb2_c2.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max),
             );
         }
 
-        // 2. Stage timing comparison: direct_rdb = 0, 1, 2
+        // 2. Stage timing comparison: 8x16 direct_rdb=2 with direct_c5 = 0, 1, 2
         for (model_path, h, w) in [
             ("output/native/mjn_2x_1300.ummodel", 256, 256),
             ("output/native/mjn_4x_1300.ummodel", 240, 224),
         ] {
             let pkg = ModelPackage::open(root.join(model_path))?;
-            for direct_rdb in [0i64, 1i64, 2i64] {
+            for direct_c5 in [0i64, 1i64, 2i64] {
                 let mut ko = BTreeMap::new();
-                ko.insert("direct_rdb".to_string(), direct_rdb);
+                ko.insert("direct_rdb".to_string(), 2);
+                ko.insert("direct_c5".to_string(), direct_c5);
                 let opts = SessionOptions {
                     precision: Precision::Fp16,
                     cache_dir: Some(root.join("output/esrgan-cache/fp16")),
@@ -874,17 +902,20 @@ mod tests {
                 let mut c_ms = [0.0f64; 4];
                 for (i, &c) in rdb.convs.iter().enumerate().take(4) {
                     let dst_off_elem = (i as i32) * gc + nf;
-                    if direct_rdb == 0 {
-                        let off_bytes = (dst_off_elem as u64) * 2;
-                        c_ms[i] = time_op(&mut sess, iters, |s| {
-                            s.conv(s.cat_buf + off_bytes, s.cat_buf, hb, wb, c, plan::PlanKind::StridedXyLeaky, s.weights + c.bias_half as u64)
-                        })?;
-                    } else {
-                        c_ms[i] = time_op(&mut sess, iters, |s| {
-                            s.launch_direct_rdb_conv(s.stream.raw(), c, hb, wb, s_cat, dst_off_elem, direct_rdb == 2)
-                        })?;
-                    }
+                    c_ms[i] = time_op(&mut sess, iters, |s| {
+                        s.launch_direct_rdb_conv(s.stream.raw(), s.cat_buf, c, hb, wb, s_cat, dst_off_elem, true)
+                    })?;
                 }
+                let c5 = rdb.convs[4];
+                let c5_ms = if direct_c5 == 0 {
+                    time_op(&mut sess, iters, |s| {
+                        s.conv(s.conv5_buf, s.cat_buf, hb, wb, c5, plan::PlanKind::Unfused, 0)
+                    })?
+                } else {
+                    time_op(&mut sess, iters, |s| {
+                        s.launch_conv64_res(s.stream.raw(), s.cat_buf, s.cat_buf, s.tmp_gc_buf, 0, c5, hb, wb, s_cat, s_cat, s_cat, 0.2, direct_c5 == 2)
+                    })?
+                };
                 let graph_ms = time_op(&mut sess, 50, |s| {
                     if let Some(exec) = &s.executable {
                         exec.launch(s.stream.raw())?;
@@ -893,8 +924,8 @@ mod tests {
                 })?;
                 let c_sum = 69.0 * c_ms.iter().sum::<f64>();
                 println!(
-                    "BENCH {model_path} direct_rdb={direct_rdb}: graph={graph_ms:.2}ms | 69x(c1..4)={c_sum:.2}ms [{:.3}, {:.3}, {:.3}, {:.3}]",
-                    c_ms[0], c_ms[1], c_ms[2], c_ms[3]
+                    "BENCH {model_path} 8x16+c5={direct_c5}: graph={graph_ms:.2}ms | 69x(c1..4)={c_sum:.2}ms {c_ms:.3?} | c5_only={c5_ms:.3}ms (69x={:.2}ms)",
+                    69.0 * c5_ms
                 );
             }
         }

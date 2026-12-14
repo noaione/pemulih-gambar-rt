@@ -15,6 +15,7 @@ impl EsrganSession {
     pub(super) fn launch_direct_rdb_conv(
         &self,
         stream: CUstream,
+        cat_buf: CUdeviceptr,
         filter: Filter,
         h: i32,
         w: i32,
@@ -22,7 +23,7 @@ impl EsrganSession {
         dst_off: i32,
         half_acc: bool,
     ) -> Result<()> {
-        let mut cat = self.cat_buf;
+        let mut cat = cat_buf;
         let mut pw = self.weights + filter.tail_weight as u64;
         let mut b = self.weights + filter.bias as u64;
         let mut n_arg = self.shape.n;
@@ -43,12 +44,78 @@ impl EsrganSession {
             (&mut doff_arg as *mut i32).cast(),
         ];
         let gx = ((w + 15) / 16) as u32;
-        let gy = ((h + 3) / 4) as u32;
+        let gy = ((h + 7) / 8) as u32;
         let gz = self.shape.n as u32;
         let kernel = if half_acc {
             KernelFn::Direct3x3StridedXyF16
         } else {
             KernelFn::Direct3x3StridedXyF32
+        };
+        launch_kernel(
+            self.shared.functions[kernel as usize],
+            stream,
+            (gx, gy, gz),
+            (128, 1, 1),
+            0,
+            &mut params,
+        )?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn launch_conv64_res(
+        &self,
+        stream: CUstream,
+        src: CUdeviceptr,
+        res_in: CUdeviceptr,
+        dst: CUdeviceptr,
+        rrdb_buf: CUdeviceptr,
+        filter: Filter,
+        h: i32,
+        w: i32,
+        src_stride: i32,
+        res_stride: i32,
+        dst_stride: i32,
+        conv_scale: f32,
+        half_acc: bool,
+    ) -> Result<()> {
+        let mut s = src;
+        let mut ri = res_in;
+        let mut d = dst;
+        let mut rr = rrdb_buf;
+        let mut pw = self.weights + filter.tail_weight as u64;
+        let mut b = self.weights + filter.bias as u64;
+        let mut n_arg = self.shape.n;
+        let mut h_arg = h;
+        let mut w_arg = w;
+        let mut cin_arg = filter.cin as i32;
+        let mut ss = src_stride;
+        let mut rs = res_stride;
+        let mut ds = dst_stride;
+        let mut sc = conv_scale;
+        let mut params: [*mut c_void; 14] = [
+            (&mut s as *mut u64).cast(),
+            (&mut ri as *mut u64).cast(),
+            (&mut d as *mut u64).cast(),
+            (&mut rr as *mut u64).cast(),
+            (&mut pw as *mut u64).cast(),
+            (&mut b as *mut u64).cast(),
+            (&mut n_arg as *mut i32).cast(),
+            (&mut h_arg as *mut i32).cast(),
+            (&mut w_arg as *mut i32).cast(),
+            (&mut cin_arg as *mut i32).cast(),
+            (&mut ss as *mut i32).cast(),
+            (&mut rs as *mut i32).cast(),
+            (&mut ds as *mut i32).cast(),
+            (&mut sc as *mut f32).cast(),
+        ];
+        let gx = ((w + 15) / 16) as u32;
+        let gy = ((h + 7) / 8) as u32;
+        let gz = self.shape.n as u32;
+        let kernel = if half_acc {
+            KernelFn::Conv64ResF16
+        } else {
+            KernelFn::Conv64ResF32
         };
         launch_kernel(
             self.shared.functions[kernel as usize],
@@ -569,6 +636,10 @@ impl EsrganSession {
             )?;
             other_ptr
         } else {
+            let mut cat_cur = self.cat_buf;
+            let mut cat_alt = self.tmp_gc_buf;
+            let direct_c5 = self.use_direct_c5();
+            let c5_half = self.direct_c5_opt == 2;
             for b_idx in 0..num_blocks {
                 let rrdb = self.device_model.blocks[b_idx];
                 for (rdb_idx, &rdb) in rrdb.rdbs.iter().enumerate() {
@@ -578,6 +649,7 @@ impl EsrganSession {
                             let dst_off_elem = (i as i32) * gc + nf;
                             self.launch_direct_rdb_conv(
                                 stream,
+                                cat_cur,
                                 c,
                                 hb,
                                 wb,
@@ -719,95 +791,156 @@ impl EsrganSession {
                         }
                     }
                     let c5 = rdb.convs[4];
-                    self.conv(
-                        self.conv5_buf,
-                        self.cat_buf,
-                        hb,
-                        wb,
-                        c5,
-                        PlanKind::Unfused,
-                        0,
-                    )?;
-                    let mut c5_bias = self.weights + c5.bias as u64;
-                    if rdb_idx < 2 {
-                        let mut rx = self.cat_buf;
-                        let mut rs = s_cat;
-                        let mut cdst = 0u64;
-                        let mut cs = s_cat;
-                        let mut c5o = self.conv5_buf;
-                        let mut nf_arg = nf;
-                        let mut pix = pb;
-                        let mut params: [*mut c_void; 8] = [
-                            (&mut rx as *mut u64).cast(),
-                            (&mut rs as *mut i32).cast(),
-                            (&mut cdst as *mut u64).cast(),
-                            (&mut cs as *mut i32).cast(),
-                            (&mut c5o as *mut u64).cast(),
-                            (&mut c5_bias as *mut u64).cast(),
-                            (&mut nf_arg as *mut i32).cast(),
-                            (&mut pix as *mut i32).cast(),
-                        ];
-                        self.launch(stream, KernelFn::RdbResidualNhwc, (pb * nf) >> 3, &mut params)?;
-                    } else {
-                        let mut rr = self.rrdb_buf;
-                        let mut cdst = if b_idx + 1 < num_blocks {
-                            self.cat_buf
+                    if direct_c5 {
+                        if rdb_idx < 2 {
+                            self.launch_conv64_res(
+                                stream,
+                                cat_cur,
+                                cat_cur,
+                                cat_alt,
+                                0,
+                                c5,
+                                hb,
+                                wb,
+                                s_cat,
+                                s_cat,
+                                s_cat,
+                                0.2,
+                                c5_half,
+                            )?;
                         } else {
-                            0
-                        };
-                        let mut cs = s_cat;
-                        let mut rx = self.cat_buf;
-                        let mut rs = s_cat;
-                        let mut c5o = self.conv5_buf;
-                        let mut nf_arg = nf;
-                        let mut pix = pb;
-                        let mut params: [*mut c_void; 9] = [
-                            (&mut rr as *mut u64).cast(),
-                            (&mut cdst as *mut u64).cast(),
-                            (&mut cs as *mut i32).cast(),
-                            (&mut rx as *mut u64).cast(),
-                            (&mut rs as *mut i32).cast(),
-                            (&mut c5o as *mut u64).cast(),
-                            (&mut c5_bias as *mut u64).cast(),
-                            (&mut nf_arg as *mut i32).cast(),
-                            (&mut pix as *mut i32).cast(),
-                        ];
-                        self.launch(
-                            stream,
-                            KernelFn::RrdbResidualNhwc,
-                            (pb * nf) >> 3,
-                            &mut params,
+                            let cdst = if b_idx + 1 < num_blocks { cat_alt } else { 0 };
+                            self.launch_conv64_res(
+                                stream,
+                                cat_cur,
+                                cat_cur,
+                                cdst,
+                                self.rrdb_buf,
+                                c5,
+                                hb,
+                                wb,
+                                s_cat,
+                                s_cat,
+                                s_cat,
+                                0.2,
+                                c5_half,
+                            )?;
+                        }
+                        std::mem::swap(&mut cat_cur, &mut cat_alt);
+                    } else {
+                        self.conv(
+                            self.conv5_buf,
+                            cat_cur,
+                            hb,
+                            wb,
+                            c5,
+                            PlanKind::Unfused,
+                            0,
                         )?;
+                        let mut c5_bias = self.weights + c5.bias as u64;
+                        if rdb_idx < 2 {
+                            let mut rx = cat_cur;
+                            let mut rs = s_cat;
+                            let mut cdst = 0u64;
+                            let mut cs = s_cat;
+                            let mut c5o = self.conv5_buf;
+                            let mut nf_arg = nf;
+                            let mut pix = pb;
+                            let mut params: [*mut c_void; 8] = [
+                                (&mut rx as *mut u64).cast(),
+                                (&mut rs as *mut i32).cast(),
+                                (&mut cdst as *mut u64).cast(),
+                                (&mut cs as *mut i32).cast(),
+                                (&mut c5o as *mut u64).cast(),
+                                (&mut c5_bias as *mut u64).cast(),
+                                (&mut nf_arg as *mut i32).cast(),
+                                (&mut pix as *mut i32).cast(),
+                            ];
+                            self.launch(
+                                stream,
+                                KernelFn::RdbResidualNhwc,
+                                (pb * nf) >> 3,
+                                &mut params,
+                            )?;
+                        } else {
+                            let mut rr = self.rrdb_buf;
+                            let mut cdst = if b_idx + 1 < num_blocks {
+                                cat_cur
+                            } else {
+                                0
+                            };
+                            let mut cs = s_cat;
+                            let mut rx = cat_cur;
+                            let mut rs = s_cat;
+                            let mut c5o = self.conv5_buf;
+                            let mut nf_arg = nf;
+                            let mut pix = pb;
+                            let mut params: [*mut c_void; 9] = [
+                                (&mut rr as *mut u64).cast(),
+                                (&mut cdst as *mut u64).cast(),
+                                (&mut cs as *mut i32).cast(),
+                                (&mut rx as *mut u64).cast(),
+                                (&mut rs as *mut i32).cast(),
+                                (&mut c5o as *mut u64).cast(),
+                                (&mut c5_bias as *mut u64).cast(),
+                                (&mut nf_arg as *mut i32).cast(),
+                                (&mut pix as *mut i32).cast(),
+                            ];
+                            self.launch(
+                                stream,
+                                KernelFn::RrdbResidualNhwc,
+                                (pb * nf) >> 3,
+                                &mut params,
+                            )?;
+                        }
                     }
                 }
             }
 
             // 5. conv_body + shortcut -> tail_a
-            self.conv(
-                self.conv5_buf,
-                self.rrdb_buf,
-                hb,
-                wb,
-                cb,
-                PlanKind::Unfused,
-                0,
-            )?;
-            {
-                let mut dst = self.tail_a;
-                let mut fea = self.fea_buf;
-                let mut cbo = self.conv5_buf;
-                let mut cbb = self.weights + cb.bias as u64;
-                let mut nf_arg = nf;
-                let mut pix = pb;
-                let mut params: [*mut c_void; 6] = [
-                    (&mut dst as *mut u64).cast(),
-                    (&mut fea as *mut u64).cast(),
-                    (&mut cbo as *mut u64).cast(),
-                    (&mut cbb as *mut u64).cast(),
-                    (&mut nf_arg as *mut i32).cast(),
-                    (&mut pix as *mut i32).cast(),
-                ];
-                self.launch(stream, KernelFn::BodyShortcutNhwc, (pb * nf) >> 3, &mut params)?;
+            if direct_c5 {
+                self.launch_conv64_res(
+                    stream,
+                    self.rrdb_buf,
+                    self.fea_buf,
+                    self.tail_a,
+                    0,
+                    cb,
+                    hb,
+                    wb,
+                    nf,
+                    nf,
+                    nf,
+                    1.0,
+                    c5_half,
+                )?;
+            } else {
+                self.conv(
+                    self.conv5_buf,
+                    self.rrdb_buf,
+                    hb,
+                    wb,
+                    cb,
+                    PlanKind::Unfused,
+                    0,
+                )?;
+                {
+                    let mut dst = self.tail_a;
+                    let mut fea = self.fea_buf;
+                    let mut cbo = self.conv5_buf;
+                    let mut cbb = self.weights + cb.bias as u64;
+                    let mut nf_arg = nf;
+                    let mut pix = pb;
+                    let mut params: [*mut c_void; 6] = [
+                        (&mut dst as *mut u64).cast(),
+                        (&mut fea as *mut u64).cast(),
+                        (&mut cbo as *mut u64).cast(),
+                        (&mut cbb as *mut u64).cast(),
+                        (&mut nf_arg as *mut i32).cast(),
+                        (&mut pix as *mut i32).cast(),
+                    ];
+                    self.launch(stream, KernelFn::BodyShortcutNhwc, (pb * nf) >> 3, &mut params)?;
+                }
             }
 
             // 6. Upsample stages

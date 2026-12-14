@@ -84,6 +84,7 @@ impl EsrganSession {
             u8::from(self.use_winograd()),
             u8::from(self.use_fast_tail()),
             u8::from(self.use_direct_rdb()),
+            u8::from(self.use_direct_c5()),
         ]);
         self.plan_key = hasher.finalize().into();
         self.plan_cache.open(dir, "esrgan", &self.plan_key);

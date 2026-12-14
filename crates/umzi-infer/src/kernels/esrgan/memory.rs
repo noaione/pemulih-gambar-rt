@@ -330,37 +330,39 @@ impl EsrganSession {
                 )
             })?;
 
-            // 3. RDB conv5 (192 -> 64)
-            let c5 = rdb0.convs[4];
-            self.make_plan(
-                ConvDims {
-                    h: hb,
-                    w: wb,
-                    cin: s_cat,
-                    cout: nf,
-                },
-                PlanKind::Unfused,
-                self.cat_buf,
-                self.conv5_buf,
-                self.weights + c5.weight as u64,
-                0,
-            )?;
+            if !self.use_direct_c5() {
+                // 3. RDB conv5 (192 -> 64)
+                let c5 = rdb0.convs[4];
+                self.make_plan(
+                    ConvDims {
+                        h: hb,
+                        w: wb,
+                        cin: s_cat,
+                        cout: nf,
+                    },
+                    PlanKind::Unfused,
+                    self.cat_buf,
+                    self.conv5_buf,
+                    self.weights + c5.weight as u64,
+                    0,
+                )?;
 
-            // 4. conv_body (nf -> nf)
-            let cb = self.device_model.conv_body;
-            self.make_plan(
-                ConvDims {
-                    h: hb,
-                    w: wb,
-                    cin: nf,
-                    cout: nf,
-                },
-                PlanKind::Unfused,
-                self.rrdb_buf,
-                self.conv5_buf,
-                self.weights + cb.weight as u64,
-                0,
-            )?;
+                // 4. conv_body (nf -> nf)
+                let cb = self.device_model.conv_body;
+                self.make_plan(
+                    ConvDims {
+                        h: hb,
+                        w: wb,
+                        cin: nf,
+                        cout: nf,
+                    },
+                    PlanKind::Unfused,
+                    self.rrdb_buf,
+                    self.conv5_buf,
+                    self.weights + cb.weight as u64,
+                    0,
+                )?;
+            }
 
             // 5. upconvs: skipped when use_fast_tail() runs fused Nearest2x + Conv3x3(2x2 LR) + LeakyReLU.
             let mut cur_h = hb;
