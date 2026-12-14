@@ -1,6 +1,7 @@
 #include <cuda_fp16.h>
 #include "../../common/tensor_core.cuh"
 #include "winograd.cuh"
+#include "tail.cuh"
 
 __device__ __forceinline__ int reflect_index(int idx, int len) {
     if (idx < len) return idx;

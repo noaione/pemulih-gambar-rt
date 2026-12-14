@@ -11,6 +11,96 @@ use umzi_cuda::sys::cuda::{CUdeviceptr, CUstream};
 use umzi_cuda::{bind_conv_variant, cudnn_backend_execute, launch_kernel, memcpy_d_to_d_async};
 
 impl EsrganSession {
+    pub(super) fn launch_upconv_nearest2x(
+        &self,
+        stream: CUstream,
+        dst: CUdeviceptr,
+        src: CUdeviceptr,
+        filter: Filter,
+        h: i32,
+        w: i32,
+    ) -> Result<()> {
+        let mut d = dst;
+        let mut s = src;
+        let mut tw = self.weights + filter.tail_weight as u64;
+        let mut b = self.weights + filter.bias as u64;
+        let mut n_arg = self.shape.n;
+        let mut h_arg = h;
+        let mut w_arg = w;
+        let mut params: [*mut c_void; 7] = [
+            (&mut d as *mut u64).cast(),
+            (&mut s as *mut u64).cast(),
+            (&mut tw as *mut u64).cast(),
+            (&mut b as *mut u64).cast(),
+            (&mut n_arg as *mut i32).cast(),
+            (&mut h_arg as *mut i32).cast(),
+            (&mut w_arg as *mut i32).cast(),
+        ];
+        let gx = ((w + 7) / 8) as u32;
+        let gy = ((h + 7) / 8) as u32;
+        let gz = self.shape.n as u32;
+        launch_kernel(
+            self.shared.functions[KernelFn::UpconvNearest2xLeakyF16 as usize],
+            stream,
+            (gx, gy, gz),
+            (128, 1, 1),
+            0,
+            &mut params,
+        )?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn launch_hr1_unpack(
+        &self,
+        stream: CUstream,
+        out: CUdeviceptr,
+        src: CUdeviceptr,
+        filter: Filter,
+        out_h: i32,
+        out_w: i32,
+        full_h: i32,
+        full_w: i32,
+    ) -> Result<()> {
+        let mut o = out;
+        let mut s = src;
+        let mut tw = self.weights + filter.tail_weight as u64;
+        let mut b = self.weights + filter.bias as u64;
+        let mut n_arg = self.shape.n;
+        let mut oh_arg = out_h;
+        let mut ow_arg = out_w;
+        let mut fh_arg = full_h;
+        let mut fw_arg = full_w;
+        let mut params: [*mut c_void; 9] = [
+            (&mut o as *mut u64).cast(),
+            (&mut s as *mut u64).cast(),
+            (&mut tw as *mut u64).cast(),
+            (&mut b as *mut u64).cast(),
+            (&mut n_arg as *mut i32).cast(),
+            (&mut oh_arg as *mut i32).cast(),
+            (&mut ow_arg as *mut i32).cast(),
+            (&mut fh_arg as *mut i32).cast(),
+            (&mut fw_arg as *mut i32).cast(),
+        ];
+        let gx = ((out_w + 15) / 16) as u32;
+        let gy = ((out_h + 3) / 4) as u32;
+        let gz = self.shape.n as u32;
+        let kernel = if self.fp16 {
+            KernelFn::HrConv1UnpackF16
+        } else {
+            KernelFn::HrConv1UnpackF32
+        };
+        launch_kernel(
+            self.shared.functions[kernel as usize],
+            stream,
+            (gx, gy, gz),
+            (128, 1, 1),
+            0,
+            &mut params,
+        )?;
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn launch_winograd(
         &self,
@@ -656,7 +746,17 @@ impl EsrganSession {
 
             // 6. Upsample stages
             let upconvs = self.device_model.upconvs.clone();
+            let fast_tail = self.use_fast_tail();
+            let mut cur_ptr = self.tail_a;
+            let mut other_ptr = self.tail_b;
             for (stage, up) in upconvs.into_iter().enumerate() {
+                if fast_tail {
+                    self.launch_upconv_nearest2x(stream, other_ptr, cur_ptr, up, cur_h, cur_w)?;
+                    cur_h *= 2;
+                    cur_w *= 2;
+                    std::mem::swap(&mut cur_ptr, &mut other_ptr);
+                    continue;
+                }
                 {
                     let mut dst = self.tail_b;
                     let mut src = self.tail_a;
@@ -715,8 +815,8 @@ impl EsrganSession {
             let hr0_idx = self.arch.upsample_stages;
             if self.tail_fused[hr0_idx] {
                 self.conv(
-                    self.tail_b,
-                    self.tail_a,
+                    other_ptr,
+                    cur_ptr,
                     cur_h,
                     cur_w,
                     hr0,
@@ -725,8 +825,8 @@ impl EsrganSession {
                 )?;
             } else {
                 self.conv(
-                    self.tail_b,
-                    self.tail_a,
+                    other_ptr,
+                    cur_ptr,
                     cur_h,
                     cur_w,
                     hr0,
@@ -735,8 +835,8 @@ impl EsrganSession {
                 )?;
                 self.bias_leakyrelu_nhwc(
                     stream,
-                    self.tail_b,
-                    self.tail_b,
+                    other_ptr,
+                    other_ptr,
                     self.weights + hr0.bias as u64,
                     nf,
                     0,
@@ -745,18 +845,32 @@ impl EsrganSession {
                     n * cur_h * cur_w,
                 )?;
             }
+            std::mem::swap(&mut cur_ptr, &mut other_ptr);
 
-            // 8. hr_conv1 -> tail_a
+            // 8. hr_conv1 -> output directly when fast_tail is enabled
+            if fast_tail {
+                self.launch_hr1_unpack(
+                    stream,
+                    output,
+                    cur_ptr,
+                    hr1,
+                    h * self.arch.scale,
+                    w * self.arch.scale,
+                    cur_h,
+                    cur_w,
+                )?;
+                return Ok(());
+            }
             self.conv(
-                self.tail_a,
-                self.tail_b,
+                other_ptr,
+                cur_ptr,
                 cur_h,
                 cur_w,
                 hr1,
                 PlanKind::Unfused,
                 0,
             )?;
-            self.tail_a
+            other_ptr
         };
 
         // 9. Unpack + bias + crop -> NCHW RGB output

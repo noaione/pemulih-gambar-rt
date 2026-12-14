@@ -87,6 +87,67 @@ pub(super) fn pack_half_weights(src: &Network, dst: &Network, raw: &[u8]) -> Res
                 }
             }
         }
+        if d.tail_offset != 0 {
+            let dst_tail = &mut out[d.tail_offset..];
+            if d.tail_kind == 1 {
+                // Fold Nearest2x + Conv3x3(64->64) into 4 quadrants x 4 LR 2x2 taps,
+                // stored as 8 K32 stages (tap*2 + ko_half) pre-swizzled via swizzle32.
+                for dy in 0..2i32 {
+                    for dx in 0..2i32 {
+                        let q = (dy * 2 + dx) as usize;
+                        for ty in 0..2i32 {
+                            for tx in 0..2i32 {
+                                let tap = (ty * 2 + tx) as usize;
+                                for o in 0..64 {
+                                    for i in 0..64 {
+                                        let mut acc = 0.0f64;
+                                        for ky in 0..3i32 {
+                                            if (dy + ky - 1).div_euclid(2) != dy - 1 + ty {
+                                                continue;
+                                            }
+                                            for kx in 0..3i32 {
+                                                if (dx + kx - 1).div_euclid(2) != dx - 1 + tx {
+                                                    continue;
+                                                }
+                                                let w_idx = (o * 64 + i) * 9
+                                                    + (ky as usize) * 3
+                                                    + (kx as usize);
+                                                acc += f64::from(read_f32(in_f, w_idx));
+                                            }
+                                        }
+                                        let ko_half = i / 32;
+                                        let rem = i % 32;
+                                        let chunk = rem / 8;
+                                        let k_in = rem % 8;
+                                        let swz = (o * 4 + (chunk ^ ((o >> 1) & 3))) * 8 + k_in;
+                                        let stage = tap * 2 + ko_half;
+                                        let idx_t = (q * 8 + stage) * 2048 + swz;
+                                        write_u16(dst_tail, idx_t, checked_half(acc as f32)?);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if d.tail_kind == 2 {
+                // Pack hr_conv1 (64 -> 3 padded to 8) as 9 taps x 4 K16 chunks x swizzle16(o, chunk).
+                for tap in 0..9 {
+                    for ko in 0..4 {
+                        for o in 0..3 {
+                            for i in 0..16 {
+                                let ci = ko * 16 + i;
+                                let val = read_f32(in_f, (o * 64 + ci) * 9 + tap);
+                                let chunk = i / 8;
+                                let k_in = i % 8;
+                                let swz = (o * 2 + (chunk ^ ((o >> 2) & 1))) * 8 + k_in;
+                                let idx_t = (tap * 4 + ko) * 128 + swz;
+                                write_u16(dst_tail, idx_t, checked_half(val)?);
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
     Ok(out)
 }

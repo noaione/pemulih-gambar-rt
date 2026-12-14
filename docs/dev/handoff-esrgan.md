@@ -131,3 +131,17 @@ C:\Python314\python.exe scripts/benchmark_esrgan.py 2x-2048 native-fp16 --gpu-ti
   - `4x-1300`: `tiled-opt3` `5.440s / 5.499s / 5.464s` (`16.403s`, `0.221–0.223 MPx/s`, SSIM2 `85.21–86.72`); `native-fp16-opt3` `5.368s / 5.592s / 5.249s` (`154.37 ms/tile` avg, PSNR `49.17–55.79 dB`).
   - `2x-2048`: `tiled-opt3` `3.339s` (`0.960 MPx/s`, SSIM2 `87.77`, down from `3.455s`); `native-fp16-opt3` `3.503s` (`50.04 ms/tile`, PSNR `57.87 dB`, SSIM2 `87.80`).
 - Next step (`opt4`): fuse `Nearest2x + upconv` into a folded `2×2` LR Tensor Core kernel + fuse `hr_conv1 (64->3) + UnpackRGB`, and measure `PageTiler` per-stage overhead (`graph_ms` `137ms` vs `tiled` `146–155ms`).
+
+### Optimization Step 4 (`opt4`: fused Tensor Core `upconv_nearest2x_leaky_f16` + `hr_conv1_unpack_f16`/`f32`)
+- Added `crates/umzi-cuda/cuda/kernels/esrgan/tail.cuh` and wired via `network.rs`, `weights.rs`, `memory.rs`, `forward.rs`, `mod.rs` (`fast_tail=1` default, `PLAN_SCHEMA = 6`, skipping 3 cuDNN tail plans `up0`, `up1`, `hr1`):
+  - `upconv_nearest2x_leaky_f16`: folds `Nearest2x + Conv3x3(64->64) + Bias + LeakyReLU(0.2)` in FP64 weights at pack time into 4 quadrants × 4 `2×2` LR taps using `m16n8k16.f32` (`swizzle32` + `cp.async`), eliminating intermediate `nearest2x_nhwc` DRAM traffic and reducing MACs 2.25×.
+  - `hr_conv1_unpack_f16` / `f32`: fuses `hr_conv1(64->3)` + bias + planar NCHW crop/unpack using `m16n8k16.f32`, eliminating `tail_a` intermediate write and `unpack_rgb_nhwc`.
+- Parity & stage timing (`profile_esrgan_stages`):
+  - `2x-1300`: `fast vs cudnn = 60.98 dB`, `fast_tail vs fp32 = 22.70 dB`. `up+n2x`: `1.445ms -> 0.892ms`; `hr1`: `0.570ms (+ unpack) -> 0.254ms`; `tail_sum`: `2.944ms -> 2.063ms`.
+  - `4x-1300`: `fast vs cudnn = 61.65 dB`, `fast_tail vs fp32 = 15.34 dB`. `up+n2x`: `4.789ms -> 3.043ms`; `hr1`: `1.778ms (+ unpack) -> 0.918ms`; `tail_sum`: `9.670ms -> 7.360ms`.
+- `opt4` benchmark results (vs saved `rtx` / `aji-cuda-fp16`):
+  - `2x-1300`: `tiled-opt4` `1.205s / 1.175s / 1.219s` (`3.599s`, `1.00–1.034 MPx/s`, SSIM2 `89.48–90.46`); `native-fp16-opt4` `1.229s / 1.234s / 1.236s` (`51.38 ms/tile`, PSNR `57.18–61.09 dB`, SSIM2 `89.55–90.37` — beats both `rtx` `88.42` and `aji` `89.38`!).
+  - `4x-1300`: `tiled-opt4` `5.378s / 5.367s / 5.384s` (`16.129s`, `0.226 MPx/s`, SSIM2 `85.43–87.26`); `native-fp16-opt4` `5.283s / 5.468s / 4.990s` (`149.91 ms/tile`, best page `142.56 ms/tile`, PSNR `49.59–57.93 dB`, SSIM2 `85.32–87.27` — beats `rtx` `84.77` and `aji` `85.84`!).
+  - `2x-2048`: `tiled-opt4` `3.087s` (`1.039 MPx/s`, SSIM2 `88.50`, down from `3.339s` `opt3`); `native-fp16-opt4` `3.103s` (`44.33 ms/tile`, PSNR `60.78 dB`, SSIM2 `88.59` — beats `rtx` `49.98 ms`/`87.29` & `aji` SSIM2 `88.14`, within `58 ms` of `aji`'s `3.029s`!).
+- Next step (`opt5`): close the remaining gap & overtake `aji-cuda-fp16` across all 3 presets by attacking:
+  1. `res` (`10.6 ms` on `4x`, `3.2–4.7 ms` on `2x`) + `conv5` (`38 ms` on `4x`, `12.5 ms` on `2x`) and/or `conv1..4` (`81 ms` on `4x`, `29 ms` on `2x`) — check `PageTiler` overhead AND test custom `F(4×4, 3×3)` / `m16n8k16.f16` / cuDNN `BinaryAdd` fusion / `HalfAccumulate` tuning!

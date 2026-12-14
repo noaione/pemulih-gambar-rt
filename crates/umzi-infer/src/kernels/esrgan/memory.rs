@@ -360,12 +360,19 @@ impl EsrganSession {
                 0,
             )?;
 
-            // 5. upconvs (at each 2x stage): nearest2x(tail_a -> tail_b), upconv(tail_b -> tail_a)
+            // 5. upconvs: skipped when use_fast_tail() runs fused Nearest2x + Conv3x3(2x2 LR) + LeakyReLU.
             let mut cur_h = hb;
             let mut cur_w = wb;
+            let fast_tail = self.use_fast_tail();
+            let mut cur_ptr = self.tail_a;
+            let mut other_ptr = self.tail_b;
             for (stage, up) in self.device_model.upconvs.clone().into_iter().enumerate() {
                 cur_h *= 2;
                 cur_w *= 2;
+                if fast_tail {
+                    std::mem::swap(&mut cur_ptr, &mut other_ptr);
+                    continue;
+                }
                 let (in_buf, out_buf) = (self.tail_b, self.tail_a);
                 let b_ptr = self.bias_ptr(up.bias, up.bias_half);
                 let fused = !self.fp32
@@ -400,7 +407,7 @@ impl EsrganSession {
                 }
             }
 
-            let (hr0_in, hr0_out) = (self.tail_a, self.tail_b);
+            let (hr0_in, hr0_out) = (cur_ptr, other_ptr);
             let hr0 = self.device_model.hr_conv0;
             let hr0_bias = self.bias_ptr(hr0.bias, hr0.bias_half);
             let hr0_fused = !self.fp32
@@ -434,21 +441,23 @@ impl EsrganSession {
                 )?;
             }
 
-            let hr1 = self.device_model.hr_conv1;
-            let hr1_out = self.tail_a;
-            self.make_plan(
-                ConvDims {
-                    h: cur_h,
-                    w: cur_w,
-                    cin: nf,
-                    cout: rgb_out_ch,
-                },
-                PlanKind::Unfused,
-                hr0_out,
-                hr1_out,
-                self.weights + hr1.weight as u64,
-                0,
-            )?;
+            if !fast_tail {
+                let hr1 = self.device_model.hr_conv1;
+                let hr1_out = hr0_in;
+                self.make_plan(
+                    ConvDims {
+                        h: cur_h,
+                        w: cur_w,
+                        cin: nf,
+                        cout: rgb_out_ch,
+                    },
+                    PlanKind::Unfused,
+                    hr0_out,
+                    hr1_out,
+                    self.weights + hr1.weight as u64,
+                    0,
+                )?;
+            }
         }
 
         self.stream.synchronize()?;
