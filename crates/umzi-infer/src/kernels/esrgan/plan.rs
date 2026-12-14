@@ -6,7 +6,8 @@ use crate::kernels::ConvDims;
 use sha2::{Digest as Sha2Digest, Sha256};
 use umzi_cuda::sys::cuda::CUdeviceptr;
 use umzi_cuda::sys::cudnn::{
-    CUDNN_DATA_FLOAT, CUDNN_DATA_HALF, CUDNN_TENSOR_NCHW, CUDNN_TENSOR_NHWC,
+    CUDNN_DATA_FLOAT, CUDNN_DATA_HALF, CUDNN_HEUR_MODE_A, CUDNN_HEUR_MODE_B,
+    CUDNN_HEUR_MODE_FALLBACK, CUDNN_TENSOR_NCHW, CUDNN_TENSOR_NHWC,
 };
 use umzi_cuda::{
     ConvGraphSpec, ConvShape, CudnnBackendPlan, CudnnConvGraph, CudnnConvRun, JsonPlanChoice,
@@ -189,12 +190,14 @@ impl EsrganSession {
             )?)
         };
 
+        let modes = [CUDNN_HEUR_MODE_A, CUDNN_HEUR_MODE_B, CUDNN_HEUR_MODE_FALLBACK];
         let mut graph = make_graph(half_compute)?;
-        let mut candidates = graph.candidates_matching(cudnn, limit, 0, |_, _| true, true)?;
+        let mut candidates =
+            graph.candidates_with_modes(cudnn, &modes, limit, 0, |_, _| true, true)?;
         if candidates.is_empty() && half_compute {
             half_compute = false;
             graph = make_graph(false)?;
-            candidates = graph.candidates_matching(cudnn, limit, 0, |_, _| true, true)?;
+            candidates = graph.candidates_with_modes(cudnn, &modes, limit, 0, |_, _| true, true)?;
             if !candidates.is_empty() {
                 self.fp16_fallback_plans += 1;
             }

@@ -93,3 +93,16 @@ C:\Python314\python.exe scripts/benchmark_esrgan.py 2x-2048 native-fp16 --gpu-ti
 1. **Winograd / custom Tensor Core RDB kernels:** `aji_cuda.dll` uses Winograd (`AJI_NATIVE_WINWARPS`) and beats `native-fp16` by ~3.5% on `4x-1300` (`4.87s` vs `5.11s`) and `2x-2048` (`3.03s` vs `3.13s`). Benchmark `rdb_mode=1` and `rdb_mode=2` (packed NHWC allows cuDNN Winograd engines that strided NHWC may skip), and consider custom fused Winograd / Tensor Core RDB 3×3 kernels.
 2. **Selective FP32 accumulation in FP16 mode:** Keep `conv5` and/or tail (`upconv`, `hr_conv0`, `hr_conv1`) or `rrdb_x` accumulator in FP32 to lift `native-fp16` PSNR closer to `native-mixed` without losing Tensor Core throughput on `conv1..4`.
 3. **Fused tail `nearest2x + upconv`:** Eliminate the intermediate `tail_b` write/read between `nearest2x_nhwc` and `upconv` at high spatial resolutions (`480×448`, `960×896`).
+
+## Optimization log
+
+### Step 1 (`uint4` vectorized pointwise/residual kernels + `CUDNN_HEUR_MODE_B` tuning)
+
+- Probed `rdb_mode=0/1/2` (`mjn_2x_1300` `256×256`: `44.32 ms` / `49.00 ms` / `63.85 ms`; `mjn_4x_1300` `240×224`: `145.64 ms` / `151.37 ms` / `183.05 ms`), confirming zero-copy `strided-xy fused` (`rdb_mode=0`) avoids massive concat copy overhead even though cuDNN `CONV_FORWARD` (`eid=47`) is faster per conv when packed (`0.0487 ms` vs `0.0683 ms` on `2x c1`, `0.1413 ms` vs `0.1882 ms` on `4x c1`).
+- Stage CUDA-event breakdown (`mjn_4x_1300` `240×224`) showed `69× RDB` convs take ~85% of runtime (`~118 ms`, with `conv1..4` using implicit GEMM `eid=7` instead of Winograd), residuals ~7% (`~10 ms`), and tail ~7% (`~9.9 ms`).
+- Vectorized `add_bias_nhwc`, `bias_leakyrelu_nhwc`, `rdb_residual_nhwc`, `rrdb_residual_nhwc`, `body_shortcut_nhwc` (`uint4` + `float4`) and `unpack_rgb_nhwc_*` (1 thread/pixel `uint2`), and enabled `CUDNN_HEUR_MODE_B` co-search in `plan.rs` (`PLAN_SCHEMA = 2`).
+- Result (`--tag opt1` vs `rtx` / `aji-cuda-fp16` / Pass-1):
+  - `2x-1300`: `native-fp16-opt1` `46.63 ms/tile`, `1.086 MPx/s`, PSNR `56.17 dB`, SSIM2 `89.25`; `native-fp16-tiled-opt1` `3.434 s` (`1.062 MPx/s`) vs `aji-cuda-fp16` `3.271 s`, `rtx` `51.18 ms/tile` (`0.989 MPx/s`, `53.73 dB`).
+  - `4x-1300`: `native-fp16-opt1` `145.31 ms/tile`, `0.239 MPx/s`, PSNR `51.60 dB`, SSIM2 `85.72`; `native-fp16-tiled-opt1` `15.349 s` (`0.237 MPx/s`) vs `aji-cuda-fp16` `14.629 s`, `rtx` `142.05 ms/tile` (`0.244 MPx/s`, `51.82 dB`).
+  - `2x-2048`: `native-fp16-opt1` `50.01 ms/tile`, `0.916 MPx/s`, PSNR `58.14 dB`, SSIM2 `87.79`; `native-fp16-tiled-opt1` `3.271 s` (`0.981 MPx/s`) vs `aji-cuda-fp16` `3.029 s`, `rtx` `49.98 ms/tile` (`0.917 MPx/s`, `55.08 dB`).
+- Takeaway: `CUDNN_HEUR_MODE_B` tuning selected unstable/slower engines under load and `85%` of time remains cuDNN non-Winograd `conv1..4` (`eid=7`) + `conv5` + `tail`. Next step: revert `MODE_B` and implement custom Winograd `F(2×2, 3×3)` Tensor Core kernels supporting strided-xy RDB + fused residuals + fused tail.

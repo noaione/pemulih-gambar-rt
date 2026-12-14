@@ -912,6 +912,28 @@ impl CudnnConvGraph {
         handle: CudnnHandle,
         limit: usize,
         max_results: usize,
+        accept: F,
+        stop_before_fallback: bool,
+    ) -> Result<Vec<CudnnCandidate>>
+    where
+        F: FnMut(&CudnnDescriptor, usize) -> bool,
+    {
+        self.candidates_with_modes(
+            handle,
+            &[CUDNN_HEUR_MODE_A, CUDNN_HEUR_MODE_FALLBACK],
+            limit,
+            max_results,
+            accept,
+            stop_before_fallback,
+        )
+    }
+
+    pub fn candidates_with_modes<F>(
+        &self,
+        handle: CudnnHandle,
+        modes: &[c_int],
+        limit: usize,
+        max_results: usize,
         mut accept: F,
         stop_before_fallback: bool,
     ) -> Result<Vec<CudnnCandidate>>
@@ -923,7 +945,7 @@ impl CudnnConvGraph {
             return Ok(result);
         };
         let api = CudaRuntime::cudnn()?;
-        for mode in [CUDNN_HEUR_MODE_A, CUDNN_HEUR_MODE_FALLBACK] {
+        for &mode in modes {
             if mode == CUDNN_HEUR_MODE_FALLBACK
                 && !result.is_empty()
                 && (max_results > 0 || stop_before_fallback)

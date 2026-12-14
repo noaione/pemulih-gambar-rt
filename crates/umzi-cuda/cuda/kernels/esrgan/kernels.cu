@@ -84,15 +84,24 @@ extern "C" __global__ void pack_unshuffle_nchw_f32(float* out, const float* in, 
     out[idx] = in[((size_t(batch) * 3 + c) * h + sy) * w + sx];
 }
 
-extern "C" __global__ void add_bias_nhwc(half* buf, const float* bias, int channels, int total_half2) {
+extern "C" __global__ void add_bias_nhwc(half* buf, const float* bias, int channels, int total_vec8) {
     const int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= total_half2) return;
-    const int c2 = (idx % (channels >> 1)) << 1;
-    half2* vec = reinterpret_cast<half2*>(buf);
-    float2 v = __half22float2(vec[idx]);
-    v.x += bias[c2];
-    v.y += bias[c2 + 1];
-    vec[idx] = __floats2half2_rn(v.x, v.y);
+    if (idx >= total_vec8) return;
+    const int c = (idx % (channels >> 3)) << 3;
+    uint4* vec = reinterpret_cast<uint4*>(buf);
+    uint4 raw = vec[idx];
+    half2* h2 = reinterpret_cast<half2*>(&raw);
+    const float4 b0 = *reinterpret_cast<const float4*>(bias + c);
+    const float4 b1 = *reinterpret_cast<const float4*>(bias + c + 4);
+    float2 v0 = __half22float2(h2[0]);
+    float2 v1 = __half22float2(h2[1]);
+    float2 v2 = __half22float2(h2[2]);
+    float2 v3 = __half22float2(h2[3]);
+    h2[0] = __floats2half2_rn(v0.x + b0.x, v0.y + b0.y);
+    h2[1] = __floats2half2_rn(v1.x + b0.z, v1.y + b0.w);
+    h2[2] = __floats2half2_rn(v2.x + b1.x, v2.y + b1.y);
+    h2[3] = __floats2half2_rn(v3.x + b1.z, v3.y + b1.w);
+    vec[idx] = raw;
 }
 
 extern "C" __global__ void add_bias_nchw_f32(float* buf, const float* bias, int channels, int hw, int total) {
@@ -102,23 +111,40 @@ extern "C" __global__ void add_bias_nchw_f32(float* buf, const float* bias, int 
     buf[idx] += bias[c];
 }
 
+__device__ __forceinline__ float leaky_relu_02(float v) {
+    return v >= 0.0f ? v : 0.2f * v;
+}
+
 extern "C" __global__ void bias_leakyrelu_nhwc(half* dst, const half* src, const float* bias, int dst_stride,
                                                int dst_offset, int src_stride, int channels, int pixels) {
-    const int vec_ch = channels >> 1;
+    const int vec_ch = channels >> 3;
     const int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= pixels * vec_ch) return;
     const int p = idx / vec_ch;
-    const int c2 = (idx - p * vec_ch) << 1;
-    const half2* src_h2 = reinterpret_cast<const half2*>(src + size_t(p) * src_stride + c2);
-    half2* dst_h2 = reinterpret_cast<half2*>(dst + size_t(p) * dst_stride + dst_offset + c2);
-    float2 v = __half22float2(*src_h2);
+    const int c = (idx - p * vec_ch) << 3;
+    uint4 raw = *reinterpret_cast<const uint4*>(src + size_t(p) * src_stride + c);
+    half2* h2 = reinterpret_cast<half2*>(&raw);
+    float2 v0 = __half22float2(h2[0]);
+    float2 v1 = __half22float2(h2[1]);
+    float2 v2 = __half22float2(h2[2]);
+    float2 v3 = __half22float2(h2[3]);
     if (bias != nullptr) {
-        v.x += bias[c2];
-        v.y += bias[c2 + 1];
+        const float4 b0 = *reinterpret_cast<const float4*>(bias + c);
+        const float4 b1 = *reinterpret_cast<const float4*>(bias + c + 4);
+        v0.x += b0.x;
+        v0.y += b0.y;
+        v1.x += b0.z;
+        v1.y += b0.w;
+        v2.x += b1.x;
+        v2.y += b1.y;
+        v3.x += b1.z;
+        v3.y += b1.w;
     }
-    v.x = v.x >= 0.0f ? v.x : 0.2f * v.x;
-    v.y = v.y >= 0.0f ? v.y : 0.2f * v.y;
-    *dst_h2 = __floats2half2_rn(v.x, v.y);
+    h2[0] = __floats2half2_rn(leaky_relu_02(v0.x), leaky_relu_02(v0.y));
+    h2[1] = __floats2half2_rn(leaky_relu_02(v1.x), leaky_relu_02(v1.y));
+    h2[2] = __floats2half2_rn(leaky_relu_02(v2.x), leaky_relu_02(v2.y));
+    h2[3] = __floats2half2_rn(leaky_relu_02(v3.x), leaky_relu_02(v3.y));
+    *reinterpret_cast<uint4*>(dst + size_t(p) * dst_stride + dst_offset + c) = raw;
 }
 
 extern "C" __global__ void bias_leakyrelu_nchw_f32(float* buf, const float* bias, int channels, int hw, int total) {
@@ -143,51 +169,100 @@ extern "C" __global__ void copy_strided_nhwc(half* dst, int dst_stride, int dst_
 
 extern "C" __global__ void rdb_residual_nhwc(half* rdb_x, int rdb_stride, half* cat_dst, int cat_stride,
                                              const half* conv5_out, const float* conv5_bias, int nf, int pixels) {
-    const int vec_ch = nf >> 1;
+    const int vec_ch = nf >> 3;
     const int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= pixels * vec_ch) return;
     const int p = idx / vec_ch;
-    const int c2 = (idx - p * vec_ch) << 1;
-    half2* r_h2 = reinterpret_cast<half2*>(rdb_x + size_t(p) * rdb_stride + c2);
-    const half2* c5_h2 = reinterpret_cast<const half2*>(conv5_out + size_t(p) * nf + c2);
-    float2 rx = __half22float2(*r_h2);
-    float2 c5 = __half22float2(*c5_h2);
+    const int c = (idx - p * vec_ch) << 3;
+    uint4* r_u4 = reinterpret_cast<uint4*>(rdb_x + size_t(p) * rdb_stride + c);
+    const uint4 r_raw = *r_u4;
+    const uint4 c5_raw = *reinterpret_cast<const uint4*>(conv5_out + size_t(p) * nf + c);
+    const half2* r_h2 = reinterpret_cast<const half2*>(&r_raw);
+    const half2* c5_h2 = reinterpret_cast<const half2*>(&c5_raw);
+    float2 rx0 = __half22float2(r_h2[0]);
+    float2 rx1 = __half22float2(r_h2[1]);
+    float2 rx2 = __half22float2(r_h2[2]);
+    float2 rx3 = __half22float2(r_h2[3]);
+    float2 c0 = __half22float2(c5_h2[0]);
+    float2 c1 = __half22float2(c5_h2[1]);
+    float2 c2 = __half22float2(c5_h2[2]);
+    float2 c3 = __half22float2(c5_h2[3]);
     if (conv5_bias != nullptr) {
-        c5.x += conv5_bias[c2];
-        c5.y += conv5_bias[c2 + 1];
+        const float4 b0 = *reinterpret_cast<const float4*>(conv5_bias + c);
+        const float4 b1 = *reinterpret_cast<const float4*>(conv5_bias + c + 4);
+        c0.x += b0.x;
+        c0.y += b0.y;
+        c1.x += b0.z;
+        c1.y += b0.w;
+        c2.x += b1.x;
+        c2.y += b1.y;
+        c3.x += b1.z;
+        c3.y += b1.w;
     }
-    const float2 out = make_float2(rx.x + 0.2f * c5.x, rx.y + 0.2f * c5.y);
-    const half2 packed = __floats2half2_rn(out.x, out.y);
-    *r_h2 = packed;
+    uint4 out_raw;
+    half2* out_h2 = reinterpret_cast<half2*>(&out_raw);
+    out_h2[0] = __floats2half2_rn(fmaf(0.2f, c0.x, rx0.x), fmaf(0.2f, c0.y, rx0.y));
+    out_h2[1] = __floats2half2_rn(fmaf(0.2f, c1.x, rx1.x), fmaf(0.2f, c1.y, rx1.y));
+    out_h2[2] = __floats2half2_rn(fmaf(0.2f, c2.x, rx2.x), fmaf(0.2f, c2.y, rx2.y));
+    out_h2[3] = __floats2half2_rn(fmaf(0.2f, c3.x, rx3.x), fmaf(0.2f, c3.y, rx3.y));
+    *r_u4 = out_raw;
     if (cat_dst != nullptr) {
-        *reinterpret_cast<half2*>(cat_dst + size_t(p) * cat_stride + c2) = packed;
+        *reinterpret_cast<uint4*>(cat_dst + size_t(p) * cat_stride + c) = out_raw;
     }
 }
 
 extern "C" __global__ void rrdb_residual_nhwc(half* rrdb_x, half* cat_dst, int cat_stride, const half* rdb_x,
                                               int rdb_stride, const half* conv5_out, const float* conv5_bias, int nf,
                                               int pixels) {
-    const int vec_ch = nf >> 1;
+    const int vec_ch = nf >> 3;
     const int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= pixels * vec_ch) return;
     const int p = idx / vec_ch;
-    const int c2 = (idx - p * vec_ch) << 1;
-    half2* rr_h2 = reinterpret_cast<half2*>(rrdb_x + size_t(p) * nf + c2);
-    const half2* r_h2 = reinterpret_cast<const half2*>(rdb_x + size_t(p) * rdb_stride + c2);
-    const half2* c5_h2 = reinterpret_cast<const half2*>(conv5_out + size_t(p) * nf + c2);
-    float2 rrx = __half22float2(*rr_h2);
-    float2 rx = __half22float2(*r_h2);
-    float2 c5 = __half22float2(*c5_h2);
+    const int c = (idx - p * vec_ch) << 3;
+    uint4* rr_u4 = reinterpret_cast<uint4*>(rrdb_x + size_t(p) * nf + c);
+    const uint4 rr_raw = *rr_u4;
+    const uint4 r_raw = *reinterpret_cast<const uint4*>(rdb_x + size_t(p) * rdb_stride + c);
+    const uint4 c5_raw = *reinterpret_cast<const uint4*>(conv5_out + size_t(p) * nf + c);
+    const half2* rr_h2 = reinterpret_cast<const half2*>(&rr_raw);
+    const half2* r_h2 = reinterpret_cast<const half2*>(&r_raw);
+    const half2* c5_h2 = reinterpret_cast<const half2*>(&c5_raw);
+    float2 rrx0 = __half22float2(rr_h2[0]);
+    float2 rrx1 = __half22float2(rr_h2[1]);
+    float2 rrx2 = __half22float2(rr_h2[2]);
+    float2 rrx3 = __half22float2(rr_h2[3]);
+    float2 rx0 = __half22float2(r_h2[0]);
+    float2 rx1 = __half22float2(r_h2[1]);
+    float2 rx2 = __half22float2(r_h2[2]);
+    float2 rx3 = __half22float2(r_h2[3]);
+    float2 c0 = __half22float2(c5_h2[0]);
+    float2 c1 = __half22float2(c5_h2[1]);
+    float2 c2 = __half22float2(c5_h2[2]);
+    float2 c3 = __half22float2(c5_h2[3]);
     if (conv5_bias != nullptr) {
-        c5.x += conv5_bias[c2];
-        c5.y += conv5_bias[c2 + 1];
+        const float4 b0 = *reinterpret_cast<const float4*>(conv5_bias + c);
+        const float4 b1 = *reinterpret_cast<const float4*>(conv5_bias + c + 4);
+        c0.x += b0.x;
+        c0.y += b0.y;
+        c1.x += b0.z;
+        c1.y += b0.w;
+        c2.x += b1.x;
+        c2.y += b1.y;
+        c3.x += b1.z;
+        c3.y += b1.w;
     }
-    const float2 rdb3 = make_float2(rx.x + 0.2f * c5.x, rx.y + 0.2f * c5.y);
-    const float2 out = make_float2(rrx.x + 0.2f * rdb3.x, rrx.y + 0.2f * rdb3.y);
-    const half2 packed = __floats2half2_rn(out.x, out.y);
-    *rr_h2 = packed;
+    uint4 out_raw;
+    half2* out_h2 = reinterpret_cast<half2*>(&out_raw);
+    out_h2[0] = __floats2half2_rn(fmaf(0.2f, fmaf(0.2f, c0.x, rx0.x), rrx0.x),
+                                   fmaf(0.2f, fmaf(0.2f, c0.y, rx0.y), rrx0.y));
+    out_h2[1] = __floats2half2_rn(fmaf(0.2f, fmaf(0.2f, c1.x, rx1.x), rrx1.x),
+                                   fmaf(0.2f, fmaf(0.2f, c1.y, rx1.y), rrx1.y));
+    out_h2[2] = __floats2half2_rn(fmaf(0.2f, fmaf(0.2f, c2.x, rx2.x), rrx2.x),
+                                   fmaf(0.2f, fmaf(0.2f, c2.y, rx2.y), rrx2.y));
+    out_h2[3] = __floats2half2_rn(fmaf(0.2f, fmaf(0.2f, c3.x, rx3.x), rrx3.x),
+                                   fmaf(0.2f, fmaf(0.2f, c3.y, rx3.y), rrx3.y));
+    *rr_u4 = out_raw;
     if (cat_dst != nullptr) {
-        *reinterpret_cast<half2*>(cat_dst + size_t(p) * cat_stride + c2) = packed;
+        *reinterpret_cast<uint4*>(cat_dst + size_t(p) * cat_stride + c) = out_raw;
     }
 }
 
@@ -210,20 +285,42 @@ extern "C" __global__ void rrdb_residual_nchw_f32(float* rrdb_x, const float* rd
 
 extern "C" __global__ void body_shortcut_nhwc(half* dst, const half* fea, const half* conv_body_out,
                                               const float* conv_body_bias, int nf, int pixels) {
-    const int vec_ch = nf >> 1;
+    const int vec_ch = nf >> 3;
     const int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= pixels * vec_ch) return;
     const int p = idx / vec_ch;
-    const int c2 = (idx - p * vec_ch) << 1;
-    const half2* f_h2 = reinterpret_cast<const half2*>(fea + size_t(p) * nf + c2);
-    const half2* b_h2 = reinterpret_cast<const half2*>(conv_body_out + size_t(p) * nf + c2);
-    float2 f = __half22float2(*f_h2);
-    float2 b = __half22float2(*b_h2);
+    const int c = (idx - p * vec_ch) << 3;
+    const uint4 f_raw = *reinterpret_cast<const uint4*>(fea + size_t(p) * nf + c);
+    const uint4 b_raw = *reinterpret_cast<const uint4*>(conv_body_out + size_t(p) * nf + c);
+    const half2* f_h2 = reinterpret_cast<const half2*>(&f_raw);
+    const half2* b_h2 = reinterpret_cast<const half2*>(&b_raw);
+    float2 f0 = __half22float2(f_h2[0]);
+    float2 f1 = __half22float2(f_h2[1]);
+    float2 f2 = __half22float2(f_h2[2]);
+    float2 f3 = __half22float2(f_h2[3]);
+    float2 d0 = __half22float2(b_h2[0]);
+    float2 d1 = __half22float2(b_h2[1]);
+    float2 d2 = __half22float2(b_h2[2]);
+    float2 d3 = __half22float2(b_h2[3]);
     if (conv_body_bias != nullptr) {
-        b.x += conv_body_bias[c2];
-        b.y += conv_body_bias[c2 + 1];
+        const float4 cb0 = *reinterpret_cast<const float4*>(conv_body_bias + c);
+        const float4 cb1 = *reinterpret_cast<const float4*>(conv_body_bias + c + 4);
+        d0.x += cb0.x;
+        d0.y += cb0.y;
+        d1.x += cb0.z;
+        d1.y += cb0.w;
+        d2.x += cb1.x;
+        d2.y += cb1.y;
+        d3.x += cb1.z;
+        d3.y += cb1.w;
     }
-    *reinterpret_cast<half2*>(dst + size_t(p) * nf + c2) = __floats2half2_rn(f.x + b.x, f.y + b.y);
+    uint4 out_raw;
+    half2* out_h2 = reinterpret_cast<half2*>(&out_raw);
+    out_h2[0] = __floats2half2_rn(f0.x + d0.x, f0.y + d0.y);
+    out_h2[1] = __floats2half2_rn(f1.x + d1.x, f1.y + d1.y);
+    out_h2[2] = __floats2half2_rn(f2.x + d2.x, f2.y + d2.y);
+    out_h2[3] = __floats2half2_rn(f3.x + d3.x, f3.y + d3.y);
+    *reinterpret_cast<uint4*>(dst + size_t(p) * nf + c) = out_raw;
 }
 
 extern "C" __global__ void body_shortcut_nchw_f32(float* dst, const float* fea, const float* conv_body_out,
@@ -271,21 +368,33 @@ __device__ void unpack_rgb_nhwc_impl(T* out, const half* src, const float* bias,
                                        int full_h, int full_w, int rgb_lanes) {
     const int idx = blockIdx.x * blockDim.x + threadIdx.x;
     const int hw_out = out_h * out_w;
-    const int total = n * 3 * hw_out;
+    const int total = n * hw_out;
     if (idx >= total) return;
     const int p = idx % hw_out;
     const int ox = p % out_w;
     const int oy = p / out_w;
-    const int plane = idx / hw_out;
-    const int c = plane % 3;
-    const int batch = plane / 3;
+    const int batch = idx / hw_out;
     const size_t src_pix = (size_t(batch) * full_h + oy) * full_w + ox;
-    float v = __half2float(src[src_pix * rgb_lanes + c]);
-    if (bias != nullptr) v += bias[c];
+    const uint2 raw = *reinterpret_cast<const uint2*>(src + src_pix * rgb_lanes);
+    const half2* h2 = reinterpret_cast<const half2*>(&raw);
+    const float2 rg = __half22float2(h2[0]);
+    float r = rg.x;
+    float g = rg.y;
+    float b = __half2float(__low2half(h2[1]));
+    if (bias != nullptr) {
+        r += bias[0];
+        g += bias[1];
+        b += bias[2];
+    }
+    const size_t out_base = size_t(batch) * 3 * hw_out + p;
     if constexpr (sizeof(T) == 2) {
-        out[idx] = __float2half_rn(v);
+        out[out_base] = __float2half_rn(r);
+        out[out_base + hw_out] = __float2half_rn(g);
+        out[out_base + size_t(hw_out) * 2] = __float2half_rn(b);
     } else {
-        out[idx] = v;
+        out[out_base] = r;
+        out[out_base + hw_out] = g;
+        out[out_base + size_t(hw_out) * 2] = b;
     }
 }
 

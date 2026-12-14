@@ -246,7 +246,21 @@ def main() -> None:
     parser.add_argument("--native-cache-dir", type=Path)
     parser.add_argument("--tag")
     parser.add_argument("--gpu-tiled", action="store_true", help="Benchmark native GPU run_tiled end-to-end")
+    parser.add_argument(
+        "--kernel-option",
+        action="append",
+        default=[],
+        metavar="KEY=VAL",
+        help="Pass a native kernel option (e.g. rdb_mode=1). Repeatable.",
+    )
     args = parser.parse_args()
+
+    kernel_options: dict[str, int] = {}
+    for entry in args.kernel_option:
+        name, sep, val = entry.partition("=")
+        if not name or not sep:
+            parser.error(f"Expected KEY=VAL for --kernel-option, got {entry!r}")
+        kernel_options[name] = int(val)
 
     preset = PRESETS[args.preset]
     if args.tile is not None:
@@ -464,6 +478,7 @@ def main() -> None:
                 device_id=0,
                 precision=precision,
                 cache_dir=args.native_cache_dir,
+                kernel_options=kernel_options,
             )
             sess = stack.enter_context(InferenceSession(args.native_model, opts))
             with Image.open(paths[0]) as im0:
@@ -552,6 +567,7 @@ def main() -> None:
                         device_id=0,
                         precision=precision,
                         cache_dir=args.native_cache_dir,
+                        kernel_options=kernel_options,
                     )
                     sess = stack.enter_context(InferenceSession(args.native_model, opts))
                     sess.prepare((count, 3, th, tw))

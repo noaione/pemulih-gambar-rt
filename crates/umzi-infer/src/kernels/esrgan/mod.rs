@@ -33,7 +33,7 @@ const RGB_OUT_LANES_I32: i32 = 8;
 const THREADS: i32 = 256;
 const DEFAULT_WORKSPACE_MIB: u64 = 512;
 const MAX_WORKSPACE_MIB: u64 = 4096;
-const PLAN_SCHEMA: u32 = 1;
+const PLAN_SCHEMA: u32 = 2;
 
 const fn lanes(count: usize) -> usize {
     (count + 7) & !7
@@ -636,5 +636,217 @@ impl KernelSession for EsrganSession {
             plans: BTreeMap::new(),
             variants: HashMap::new(),
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    fn time_op<F: FnMut(&mut EsrganSession) -> Result<()>>(
+        sess: &mut EsrganSession,
+        iters: usize,
+        mut f: F,
+    ) -> Result<f64> {
+        let _scope = sess.shared.primary.scope()?;
+        let stream = sess.stream.raw();
+        sess.bind_stream(stream)?;
+        f(sess)?;
+        sess.timing[0].record(stream)?;
+        for _ in 0..iters {
+            f(sess)?;
+        }
+        sess.timing[1].record(stream)?;
+        sess.timing[1].synchronize()?;
+        Ok(f64::from(sess.timing[1].elapsed_ms_since(&sess.timing[0])?) / (iters as f64))
+    }
+
+    #[test]
+    #[ignore]
+    fn profile_esrgan_stages() -> Result<()> {
+        for (model_path, h, w) in [
+            ("output/native/mjn_2x_1300.ummodel", 256, 256),
+            ("output/native/mjn_4x_1300.ummodel", 240, 224),
+        ] {
+            let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+            let pkg = ModelPackage::open(root.join(model_path))?;
+            let opts = SessionOptions {
+                precision: Precision::Fp16,
+                cache_dir: Some(root.join("output/esrgan-cache/fp16")),
+                enable_cuda_graph: true,
+                ..Default::default()
+            };
+            let mut sess = EsrganSession::open(&pkg, &opts)?;
+            let sf = sess.arch.shuffle_factor;
+            let shape = EsrganShape {
+                n: 1,
+                h,
+                w,
+                hb: (h + sf - 1) / sf,
+                wb: (w + sf - 1) / sf,
+            };
+            {
+                let _scope = sess.shared.primary.scope()?;
+                sess.prepare(shape)?;
+            }
+            let pb = shape.body_pixels_i32();
+            let hb = shape.hb;
+            let wb = shape.wb;
+            let nf = sess.arch.num_filters;
+            let gc = sess.arch.growth_channels;
+            let s_cat = sess.arch.cat_channels() as i32;
+            let rdb = sess.device_model.blocks[0].rdbs[0];
+            let iters = 200;
+
+            let stem = sess.device_model.conv_first;
+            let stem_ms = time_op(&mut sess, iters, |s| {
+                s.conv(s.fea_buf, s.rgb_buf, hb, wb, stem, plan::PlanKind::Unfused, 0)
+            })?;
+            let mut c_ms = [0.0f64; 4];
+            for (i, &c) in rdb.convs.iter().enumerate().take(4) {
+                let off = ((i as i32) * gc + nf) as u64 * 2;
+                let bias = sess.weights + c.bias_half as u64;
+                c_ms[i] = time_op(&mut sess, iters, |s| {
+                    s.conv(
+                        s.cat_buf + off,
+                        s.cat_buf,
+                        hb,
+                        wb,
+                        c,
+                        plan::PlanKind::StridedXyLeaky,
+                        bias,
+                    )
+                })?;
+            }
+            let c5 = rdb.convs[4];
+            let c5_ms = time_op(&mut sess, iters, |s| {
+                s.conv(s.conv5_buf, s.cat_buf, hb, wb, c5, plan::PlanKind::Unfused, 0)
+            })?;
+            let rdb_res_ms = time_op(&mut sess, iters, |s| {
+                let stream = s.stream.raw();
+                let mut rx = s.cat_buf;
+                let mut rs = s_cat;
+                let mut cdst = 0u64;
+                let mut cs = s_cat;
+                let mut c5o = s.conv5_buf;
+                let mut c5b = s.weights + c5.bias as u64;
+                let mut nf_arg = nf;
+                let mut pix = pb;
+                let mut params: [*mut std::ffi::c_void; 8] = [
+                    (&mut rx as *mut u64).cast(),
+                    (&mut rs as *mut i32).cast(),
+                    (&mut cdst as *mut u64).cast(),
+                    (&mut cs as *mut i32).cast(),
+                    (&mut c5o as *mut u64).cast(),
+                    (&mut c5b as *mut u64).cast(),
+                    (&mut nf_arg as *mut i32).cast(),
+                    (&mut pix as *mut i32).cast(),
+                ];
+                s.launch(stream, KernelFn::RdbResidualNhwc, (pb * nf) >> 3, &mut params)
+            })?;
+            let rrdb_res_ms = time_op(&mut sess, iters, |s| {
+                let stream = s.stream.raw();
+                let mut rr = s.rrdb_buf;
+                let mut cdst = s.cat_buf;
+                let mut cs = s_cat;
+                let mut rx = s.cat_buf;
+                let mut rs = s_cat;
+                let mut c5o = s.conv5_buf;
+                let mut c5b = s.weights + c5.bias as u64;
+                let mut nf_arg = nf;
+                let mut pix = pb;
+                let mut params: [*mut std::ffi::c_void; 9] = [
+                    (&mut rr as *mut u64).cast(),
+                    (&mut cdst as *mut u64).cast(),
+                    (&mut cs as *mut i32).cast(),
+                    (&mut rx as *mut u64).cast(),
+                    (&mut rs as *mut i32).cast(),
+                    (&mut c5o as *mut u64).cast(),
+                    (&mut c5b as *mut u64).cast(),
+                    (&mut nf_arg as *mut i32).cast(),
+                    (&mut pix as *mut i32).cast(),
+                ];
+                s.launch(stream, KernelFn::RrdbResidualNhwc, (pb * nf) >> 3, &mut params)
+            })?;
+
+            let mut cur_h = hb;
+            let mut cur_w = wb;
+            let mut up_ms = Vec::new();
+            let mut n2x_ms = Vec::new();
+            for up in sess.device_model.upconvs.clone() {
+                let n_ms = time_op(&mut sess, iters, |s| {
+                    let stream = s.stream.raw();
+                    let mut dst = s.tail_b;
+                    let mut src = s.tail_a;
+                    let mut n_arg = 1i32;
+                    let mut ch_arg = cur_h;
+                    let mut cw_arg = cur_w;
+                    let mut nf_arg = nf;
+                    let count = cur_h * cur_w * (nf >> 3);
+                    let mut params: [*mut std::ffi::c_void; 6] = [
+                        (&mut dst as *mut u64).cast(),
+                        (&mut src as *mut u64).cast(),
+                        (&mut n_arg as *mut i32).cast(),
+                        (&mut ch_arg as *mut i32).cast(),
+                        (&mut cw_arg as *mut i32).cast(),
+                        (&mut nf_arg as *mut i32).cast(),
+                    ];
+                    s.launch(stream, KernelFn::Nearest2xNhwc, count, &mut params)
+                })?;
+                n2x_ms.push(n_ms);
+                cur_h *= 2;
+                cur_w *= 2;
+                let b = sess.weights + up.bias_half as u64;
+                let u_ms = time_op(&mut sess, iters, |s| {
+                    s.conv(s.tail_a, s.tail_b, cur_h, cur_w, up, plan::PlanKind::FusedLeaky, b)
+                })?;
+                up_ms.push((cur_h, cur_w, u_ms));
+            }
+            let hr0 = sess.device_model.hr_conv0;
+            let hr0_b = sess.weights + hr0.bias_half as u64;
+            let hr0_ms = time_op(&mut sess, iters, |s| {
+                s.conv(s.tail_b, s.tail_a, cur_h, cur_w, hr0, plan::PlanKind::FusedLeaky, hr0_b)
+            })?;
+            let hr1 = sess.device_model.hr_conv1;
+            let hr1_ms = time_op(&mut sess, iters, |s| {
+                s.conv(s.tail_a, s.tail_b, cur_h, cur_w, hr1, plan::PlanKind::Unfused, 0)
+            })?;
+
+            let st_in = sess.stage_in.as_ptr();
+            let st_out = sess.stage_out.as_ptr();
+            let graph_ms = time_op(&mut sess, 50, |s| {
+                if let Some(exec) = &s.executable {
+                    exec.launch(s.stream.raw())?;
+                }
+                Ok(())
+            })?;
+            let eager_ms = time_op(&mut sess, 20, |s| {
+                let stream = s.stream.raw();
+                s.forward(st_in, st_out, stream)
+            })?;
+
+            let rdb_sum = c_ms.iter().sum::<f64>() + c5_ms;
+            let res_sum = 46.0 * rdb_res_ms + 23.0 * rrdb_res_ms;
+            let body_sum = 69.0 * rdb_sum + res_sum;
+            let tail_sum = n2x_ms.iter().sum::<f64>()
+                + up_ms.iter().map(|x| x.2).sum::<f64>()
+                + hr0_ms
+                + hr1_ms;
+            println!("=== {model_path} ({h}x{w}, body {hb}x{wb}) ===");
+            println!(
+                "  total graph={graph_ms:.2}ms eager={eager_ms:.2}ms | sum_parts={:.2}ms",
+                stem_ms + body_sum + tail_sum
+            );
+            println!(
+                "  stem={stem_ms:.3}ms | 69x RDB: c1={:.3} c2={:.3} c3={:.3} c4={:.3} c5={:.3} -> 69*{rdb_sum:.3}={:.2}ms | res={res_sum:.2}ms (rdb={rdb_res_ms:.3} rrdb={rrdb_res_ms:.3})",
+                c_ms[0], c_ms[1], c_ms[2], c_ms[3], c5_ms, 69.0 * rdb_sum
+            );
+            println!(
+                "  tail={tail_sum:.2}ms: n2x={:?} up={:?} hr0={hr0_ms:.3} hr1={hr1_ms:.3}",
+                n2x_ms, up_ms
+            );
+        }
+        Ok(())
     }
 }

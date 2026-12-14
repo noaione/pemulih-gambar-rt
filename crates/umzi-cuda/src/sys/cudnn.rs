@@ -46,6 +46,7 @@ pub const CUDNN_POINTWISE_RELU_FWD: c_int = 100;
 pub const CUDNN_POINTWISE_SWISH_FWD: c_int = 106;
 
 // cudnnBackendHeurMode_t
+pub const CUDNN_HEUR_MODE_B: c_int = 1;
 pub const CUDNN_HEUR_MODE_FALLBACK: c_int = 2;
 pub const CUDNN_HEUR_MODE_A: c_int = 3;
 

@@ -127,7 +127,7 @@ impl EsrganSession {
         let mut ss = src_stride;
         let mut ch = channels;
         let mut pix = pixels;
-        let count = pixels * (channels >> 1);
+        let count = pixels * (channels >> 3);
         let mut params: [*mut c_void; 8] = [
             (&mut d as *mut u64).cast(),
             (&mut s as *mut u64).cast(),
@@ -216,7 +216,7 @@ impl EsrganSession {
             self.elementwise(
                 stream,
                 KernelFn::AddBiasNhwc,
-                (pb * nf) / 2,
+                (pb * nf) >> 3,
                 &mut [(&mut buf as *mut u64).cast(), (&mut b as *mut u64).cast(), (&mut ch as *mut i32).cast()],
             )?;
         }
@@ -389,7 +389,7 @@ impl EsrganSession {
                         (&mut nf_arg as *mut i32).cast(),
                         (&mut pix as *mut i32).cast(),
                     ];
-                    self.launch(stream, KernelFn::RdbResidualNhwc, (pb * nf) / 2, &mut params)?;
+                    self.launch(stream, KernelFn::RdbResidualNhwc, (pb * nf) >> 3, &mut params)?;
                 } else {
                     let mut rr = self.rrdb_buf;
                     let mut cdst = if b_idx + 1 < num_blocks {
@@ -414,7 +414,7 @@ impl EsrganSession {
                         (&mut nf_arg as *mut i32).cast(),
                         (&mut pix as *mut i32).cast(),
                     ];
-                    self.launch(stream, KernelFn::RrdbResidualNhwc, (pb * nf) / 2, &mut params)?;
+                    self.launch(stream, KernelFn::RrdbResidualNhwc, (pb * nf) >> 3, &mut params)?;
                 }
             }
         }
@@ -445,7 +445,7 @@ impl EsrganSession {
                 (&mut nf_arg as *mut i32).cast(),
                 (&mut pix as *mut i32).cast(),
             ];
-            self.launch(stream, KernelFn::BodyShortcutNhwc, (pb * nf) / 2, &mut params)?;
+            self.launch(stream, KernelFn::BodyShortcutNhwc, (pb * nf) >> 3, &mut params)?;
         }
 
         // 6. Upsample stages
@@ -566,7 +566,7 @@ impl EsrganSession {
             let mut fh_arg = cur_h;
             let mut fw_arg = cur_w;
             let mut lanes_arg = RGB_OUT_LANES_I32;
-            let count = n * 3 * oh_arg * ow_arg;
+            let count = n * oh_arg * ow_arg;
             let mut params: [*mut c_void; 9] = [
                 (&mut out as *mut u64).cast(),
                 (&mut src as *mut u64).cast(),
