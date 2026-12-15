@@ -2,28 +2,27 @@
 
 use umzi_common::Shape;
 use umzi_cuda::DeviceBuffer;
+use umzi_cuda::sys::cuda::CUdeviceptr;
 
-use super::{CONTEXT_PIXELS, FEATURES, SCALE, SmosrSession, TABLE_BYTES};
+use super::{CONTEXT_PIXELS, FEATURES, SCALE, SmosrSession};
 use crate::error::{InferError, Result};
 use crate::kernels::ensure_staging;
 
-const RGB_OFFSET: usize = 0;
-const SAVED_OFFSET: usize = 16;
-const STATE_OFFSET: usize = SAVED_OFFSET + FEATURES as usize;
-const ACTIVATED_OFFSET: usize = STATE_OFFSET + FEATURES as usize;
-const PROJECTION_OFFSET: usize = ACTIVATED_OFFSET + FEATURES as usize;
-pub(super) const ARENA_CHANNELS: usize = PROJECTION_OFFSET + 2 * (FEATURES as usize);
-
-pub(super) const BUFFER_OFFSETS: [usize; 8] = [
-    ACTIVATED_OFFSET,  // RgbInput
-    RGB_OFFSET,        // RgbSkip
-    SAVED_OFFSET,      // Saved
-    STATE_OFFSET,      // State
-    PROJECTION_OFFSET, // Hidden
-    ACTIVATED_OFFSET,  // Activated
-    PROJECTION_OFFSET, // Projection
-    SAVED_OFFSET,      // Joined
+/// Arena channels of the FP32 path.
+const FULL_OFFSETS: [usize; 8] = [
+    112, // RgbInput
+    0,   // RgbSkip
+    16,  // Saved
+    64,  // State
+    160, // Hidden
+    112, // Activated
+    160, // Projection
+    16,  // Joined
 ];
+const FULL_CHANNELS: usize = 256;
+
+/// The Tensor Core path fuses the projection and concatenation away.
+const HALF_CHANNELS: usize = 208;
 
 #[derive(Clone, Copy)]
 pub(super) enum Buffer {
@@ -105,14 +104,19 @@ impl SmosrSession {
         shape.pixels() * 3 * if self.fp16 { 2 } else { 4 }
     }
 
-    pub(super) const fn persistent_bytes(&self) -> usize {
-        self.net.bytes
-            + if self.fp16 { TABLE_BYTES } else { 0 }
-            + if self.fuse_silu && self.fp16 {
-                self.net.blocks.len() * 2 * (FEATURES as usize) * 2
+    pub(super) const fn arena_bytes(&self, padded: SmosrShape) -> usize {
+        padded.pixels()
+            * if self.fp32 {
+                FULL_CHANNELS * 4
             } else {
-                0
+                HALF_CHANNELS * 2
             }
+    }
+
+    /// Both paths place the buffers they use at the same channel offsets.
+    pub(super) fn buffer(&self, buffer: Buffer) -> CUdeviceptr {
+        let lane_bytes = self.shape.padded().pixels() * if self.fp32 { 4 } else { 2 };
+        self.arena.as_ptr() + (lane_bytes * FULL_OFFSETS[buffer as usize]) as u64
     }
 
     pub(super) fn release_shape(&mut self) {
@@ -124,11 +128,9 @@ impl SmosrSession {
         self.stage_in = DeviceBuffer::empty(ctx);
         self.stage_out = DeviceBuffer::empty(ctx);
         self.workspace = DeviceBuffer::empty(ctx);
-        self.buffers = [0; 8];
         self.shape = SmosrShape::default();
         self.activation_bytes = 0;
         self.workspace_bytes = 0;
-        self.timed_candidates = 0;
         self.setup_ms = [0.0; 4];
         self.device_used = [0; 4];
     }

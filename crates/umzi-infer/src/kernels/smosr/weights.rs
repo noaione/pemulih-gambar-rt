@@ -1,80 +1,94 @@
-//! Weight packing, FP16/FP32 conversion and fused-bias addressing.
+//! Weight layout conversion for the FP32 cuDNN path and the FP16 Tensor Core path.
 
 use umzi_cuda::float_to_half;
-use umzi_cuda::sys::cuda::CUdeviceptr;
 
+use super::FEATURES;
 use super::network::{Filter, Network};
-use super::{FEATURES, SmosrSession, TABLE_BYTES};
 use crate::error::{InferError, Result};
 
 impl Network {
-    pub(super) fn device_weights(
+    pub(super) fn filters(&self) -> impl Iterator<Item = Filter> {
+        [self.rgb, self.first_skip]
+            .into_iter()
+            .chain(self.blocks.into_iter().flatten())
+            .chain([self.end, self.tail])
+    }
+
+    /// FP32 OIHW weights for cuDNN.
+    pub(super) fn full_weights(&self, source: &Network, data: &[u8]) -> Vec<u8> {
+        let mut result = vec![0u8; self.bytes];
+        for (from, to) in source.filters().zip(self.filters()) {
+            let taps = (to.k * to.k) as usize;
+            let cin = to.cin as usize;
+            for out in 0..to.cout as usize {
+                for in_c in 0..cin {
+                    for tap in 0..taps {
+                        let src = from.weight + ((out * taps + tap) * cin + in_c) * 4;
+                        let dst = to.weight + ((out * cin + in_c) * taps + tap) * 4;
+                        result[dst..dst + 4].copy_from_slice(&data[src..src + 4]);
+                    }
+                }
+            }
+            copy_bias(&mut result, to, data, from);
+        }
+        result
+    }
+
+    /// FP16 weights for the Tensor Core kernels: OHWI for 1x1 filters, and
+    /// `[tap][16 input channels][output channel][8 swizzled halves]` for 3x3 filters.
+    pub(super) fn half_weights(
         &self,
         source: &Network,
         data: &[u8],
-        fp32: bool,
+        half_source: bool,
     ) -> Result<Vec<u8>> {
         let mut result = vec![0u8; self.bytes];
-        let mut convert = |from: Filter, to: Filter| -> Result<()> {
-            if fp32 {
-                let taps = (to.k * to.k) as usize;
-                let cout = to.cout as usize;
-                let cin = to.cin as usize;
-                for out in 0..cout {
+        for (from, to) in source.filters().zip(self.filters()) {
+            let taps = (to.k * to.k) as usize;
+            let (cin, cout) = (to.cin as usize, to.cout as usize);
+            for out in 0..cout {
+                for tap in 0..taps {
                     for in_c in 0..cin {
-                        for tap in 0..taps {
-                            let src = (out * taps + tap) * cin + in_c;
-                            let dst = (out * cin + in_c) * taps + tap;
-                            let src_off = from.weight + src * 4;
-                            let dst_off = to.weight + dst * 4;
-                            result[dst_off..dst_off + 4]
-                                .copy_from_slice(&data[src_off..src_off + 4]);
+                        // The tail kernel reads the body before the RGB shortcut.
+                        let from_c = match (to.cin, in_c) {
+                            (64, 0..48) => in_c + 12,
+                            (64, 48..60) => in_c - FEATURES as usize,
+                            _ => in_c,
+                        };
+                        if from_c >= from.cin as usize {
+                            continue;
                         }
+                        let src = (out * taps + tap) * from.cin as usize + from_c;
+                        let half = if half_source {
+                            let at = from.weight + src * 2;
+                            u16::from_le_bytes([data[at], data[at + 1]])
+                        } else {
+                            let at = from.weight + src * 4;
+                            float_to_half(f32::from_le_bytes(std::array::from_fn(|i| data[at + i])))
+                        };
+                        if (half & 0x7fff) >= 0x7c00 {
+                            return Err(InferError::InvalidArgument(
+                                "SMoSR weights exceed the finite FP16 range".into(),
+                            ));
+                        }
+                        let dst = if to.k == 1 {
+                            out * cin + in_c
+                        } else {
+                            let chunk = (in_c / 8 % 2) ^ (out >> 2 & 1);
+                            ((tap * cin / 16 + in_c / 16) * cout + out) * 16 + chunk * 8 + in_c % 8
+                        };
+                        let at = to.weight + dst * 2;
+                        result[at..at + 2].copy_from_slice(&half.to_le_bytes());
                     }
                 }
-            } else {
-                for i in 0..to.elements() {
-                    let src_off = from.weight + i * 4;
-                    let value = f32::from_le_bytes(std::array::from_fn(|i| data[src_off + i]));
-                    let half = float_to_half(value);
-                    if (half & 0x7fff) >= 0x7c00 {
-                        return Err(InferError::InvalidArgument(
-                            "SMoSR weights exceed the finite FP16 range".into(),
-                        ));
-                    }
-                    let dst_off = to.weight + i * 2;
-                    result[dst_off..dst_off + 2].copy_from_slice(&half.to_le_bytes());
-                }
             }
-            let bias_bytes = (to.cout as usize) * 4;
-            result[to.bias..to.bias + bias_bytes]
-                .copy_from_slice(&data[from.bias..from.bias + bias_bytes]);
-            Ok(())
-        };
-
-        convert(source.rgb, self.rgb)?;
-        convert(source.first_skip, self.first_skip)?;
-        for i in 0..self.blocks.len() {
-            for j in 0..self.blocks[i].len() {
-                convert(source.blocks[i][j], self.blocks[i][j])?;
-            }
+            copy_bias(&mut result, to, data, from);
         }
-        convert(source.end, self.end)?;
-        convert(source.tail, self.tail)?;
         Ok(result)
     }
 }
 
-impl SmosrSession {
-    pub(super) fn fused_bias(&self, block: usize, convolution: usize) -> CUdeviceptr {
-        if !self.fuse_silu {
-            return 0;
-        }
-        let base = self.shared.weights.as_ptr();
-        if !self.fp16 {
-            return base + self.net.blocks[block][convolution].bias as u64;
-        }
-        base + (self.net.bytes + TABLE_BYTES + (block * 2 + convolution) * (FEATURES as usize) * 2)
-            as u64
-    }
+fn copy_bias(result: &mut [u8], to: Filter, data: &[u8], from: Filter) {
+    let bytes = (to.cout as usize) * 4;
+    result[to.bias..to.bias + bytes].copy_from_slice(&data[from.bias..from.bias + bytes]);
 }

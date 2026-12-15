@@ -106,7 +106,7 @@ Pass a `umzi.SessionOptions(...)` instance to `InferenceSession` to configure pr
 | `precision` | `"mixed"` | `"mixed"` (FP32 NumPy I/O, half-precision weights/ops where supported), `"fp16"` (FP16 NumPy I/O), or `"fp32"` (GateRV3, GFISRv2, SMoSR, FiGSR, MoSR, and DAT2 only). |
 | `backend` | `"cuda"` | `"cuda"`, `"vulkan"` (see [Vulkan backend](vulkan.md)), or `"auto"`. `"auto"` tries CUDA when the session opens and falls back to Vulkan if CUDA cannot open the model (no NVIDIA driver, device or CUDA libraries, or an option CUDA lacks) and the model has a Vulkan kernel. On macOS it opens Vulkan directly. `session.get_backend()` returns the backend that opened; `get_session_info()` and `repr(session)` also report it (see below). `kernel_options` go to whichever backend opens, so options for the other one raise an error. |
 | `device_id` | `0` | GPU index: a CUDA device (respects `CUDA_VISIBLE_DEVICES`), or a `vulkan_devices()` index on Vulkan, including after an `"auto"` fallback. |
-| `cache_dir` | `None` | Writable directory for saving tuned GPU algorithm choices (`.umplan` files) so subsequent runs skip tuning. Used by GateRV3, GateRV2, MoESR, MoSR, GFISRv2 (`mixed`/`fp16`), SMoSR (`fuse_silu=1` or `tune_convolutions=1`), FiGSR (`tune_convolutions=1`), and DAT2. CUDA Graphs are still captured per process. Vulkan sessions of every supported family also keep their compiled pipelines there (`vulkan_<driver cache UUID>_<shader hash>.umpipeline`), so later sessions skip SPIR-V compilation; GPU drivers keep their own shader caches as well. |
+| `cache_dir` | `None` | Writable directory for saving tuned GPU algorithm choices (`.umplan` files) so subsequent runs skip tuning. Used by GateRV3, GateRV2, MoESR, MoSR, GFISRv2 (`mixed`/`fp16`), FiGSR (`tune_convolutions=1`), and DAT2. CUDA Graphs are still captured per process. Vulkan sessions of every supported family also keep their compiled pipelines there (`vulkan_<driver cache UUID>_<shader hash>.umpipeline`), so later sessions skip SPIR-V compilation; GPU drivers keep their own shader caches as well. |
 | `enable_cuda_graph` | `True` | Captures the forward pass into a CUDA Graph and replays it to reduce CPU launch overhead. Set `False` to submit kernels directly. |
 | `kernel_options` | `{}` | Dictionary of `name: int` switches specific to the model family (see below). Unknown names or invalid values raise `RuntimeError`. |
 | `dll_dirs` | `()` | Directories searched in order to load CUDA dependencies (`cublasLt`, `cudnn`, and `cufft` for GFISRv2/FiGSR) before opening the session. Leave empty if PyTorch or `PATH` already loaded them. |
@@ -271,19 +271,9 @@ More detail: [GFISRv2 measurements](dev/handoff-gfisrv2.md).
 
 | Option | Default | Values | Precision scope | What it does |
 | --- | ---: | --- | --- | --- |
-| `tune_convolutions` | `0` | `0` or `1` | `"mixed"`, `"fp16"` | `1` times zero-workspace cuDNN plans from heuristic A for body convolutions during `prepare()` instead of picking the first supported plan, and caches selections under `cache_dir` (`smosr-conv_<key>.umplan`). Adds cold setup time and can slightly alter rounding. |
-| `fp16_accumulation` | `0` | `0` or `1` | `"mixed"` only | Allows FP16 accumulation in body convolutions instead of FP32 accumulation. |
-| `fuse_silu` | `0` | `0` or `1` | `"mixed"`, `"fp16"` | Fuses eligible block convolutions with SiLU via cuDNN graphs and caches choices under `cache_dir` (`smosr-silu_<key>.umplan`). |
+| `fp16_accumulation` | `0` | `0` or `1` | `"mixed"` only | Allows FP16 accumulation in body convolutions instead of FP32 accumulation. `"fp16"` always does this. |
 
-- **Diagnostics (`get_session_info()["diagnostics"]`):** `timed_candidates`, plus `fused_silu_shapes` when `fuse_silu=1`.
-
-```python
-options = umzi.SessionOptions(
-    precision="mixed",
-    cache_dir=Path("output/cache/smosr"),
-    kernel_options={"tune_convolutions": 1, "fuse_silu": 1},
-)
-```
+`tune_convolutions` and `fuse_silu` are still accepted but no longer do anything: `"mixed"` and `"fp16"` run fused convolution kernels that need no cuDNN plans, tuning, or `cache_dir`.
 
 More detail: [SMoSR measurements](dev/handoff-smosr.md).
 

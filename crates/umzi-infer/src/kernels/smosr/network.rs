@@ -30,6 +30,11 @@ pub(super) struct Network {
 
 impl Network {
     pub(super) fn new(element_bytes: usize) -> Self {
+        Self::with_rgb_lanes(element_bytes, 8)
+    }
+
+    /// `rgb_lanes` is the padded input width of the first block's convolution.
+    pub(super) fn with_rgb_lanes(element_bytes: usize, rgb_lanes: i32) -> Self {
         let mut net = Self {
             rgb: Filter {
                 cin: 8,
@@ -67,7 +72,7 @@ impl Network {
         pack(&mut net.rgb);
         pack(&mut net.first_skip);
         for (i, block) in net.blocks.iter_mut().enumerate() {
-            let cin0 = if i != 0 { FEATURES } else { 8 };
+            let cin0 = if i != 0 { FEATURES } else { rgb_lanes };
             *block = [
                 Filter {
                     cin: cin0,

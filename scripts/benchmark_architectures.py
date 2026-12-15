@@ -805,7 +805,7 @@ def main() -> None:
     parser.add_argument("--input", type=Path, help="Override the family's default sample directory")
     parser.add_argument("--output", type=Path, default=ROOT / "output/architecture-baselines")
     parser.add_argument("--native-model", type=Path, help="Exported native .ummodel")
-    parser.add_argument("--native-cache-dir", type=Path, help="SMoSR native plan cache directory")
+    parser.add_argument("--native-cache-dir", type=Path, help="Native plan cache directory")
     parser.add_argument("--tag", "--native-tag", help="Suffix for a named benchmark run")
     parser.add_argument("--tune-convolutions", action="store_true", help="Time the dominant native convolution plans")
     parser.add_argument("--figsr-fp32-nchw", action="store_true", help="Use NCHW for FiGSR FP32 body convolutions")
@@ -822,12 +822,6 @@ def main() -> None:
     )
     parser.add_argument(
         "--mixed-fp16-accumulation", action="store_true", help="Use FP16 accumulation in SMoSR mixed body convolutions"
-    )
-    parser.add_argument(
-        "--fuse-silu",
-        "--fp16-fuse-silu",
-        action="store_true",
-        help="Fuse SMoSR mixed or FP16 convolutions with bias and SiLU",
     )
     parser.add_argument(
         "--vulkan-device",
@@ -901,20 +895,17 @@ def main() -> None:
         )
     ):
         parser.error("Native baselines require a supported family and --native-model")
-    if (
-        args.family not in ("gaterv2", "moesr", "smosr", "gfisrv2", "mosr", "mosr-l", "mosr-t")
-        and args.native_cache_dir
-    ):
-        parser.error("--native-cache-dir requires GateRV2, MoESR, SMoSR, GFISRv2, or MoSR")
-    if args.family != "smosr" and (args.mixed_fp16_accumulation or args.fuse_silu):
-        parser.error("The FP16 accumulation and SiLU fusion options require SMoSR")
+    if args.family not in ("gaterv2", "moesr", "gfisrv2", "mosr", "mosr-l", "mosr-t") and args.native_cache_dir:
+        parser.error("--native-cache-dir requires GateRV2, MoESR, GFISRv2, or MoSR")
+    if args.family != "smosr" and args.mixed_fp16_accumulation:
+        parser.error("--mixed-fp16-accumulation requires SMoSR")
     if args.tag is not None:
         if not native and args.backend not in (*RTX_BACKENDS, *WEBGPU_BACKENDS):
             parser.error("--tag requires a native, TensorRT-RTX, or WebGPU backend")
         if not re.fullmatch(r"[a-zA-Z0-9_-]+", args.tag):
             parser.error("--tag requires a name using letters, digits, underscores, or hyphens")
-    if args.tune_convolutions and (not native or (args.family == "smosr" and args.backend == "native-fp32")):
-        parser.error("--tune-convolutions requires native FiGSR or native mixed or FP16 SMoSR")
+    if args.tune_convolutions and (not native or args.family == "smosr"):
+        parser.error("--tune-convolutions requires a native backend with cuDNN tuning")
     if args.figsr_fp32_nchw and (args.family != "figsr" or args.backend != "native-fp32"):
         parser.error("--figsr-fp32-nchw requires native FiGSR FP32")
     if args.figsr_mixed_fp16_expand and (args.family != "figsr" or args.backend != "native-mixed"):
@@ -925,8 +916,6 @@ def main() -> None:
         parser.error("--figsr-fuse-expand-gate requires native FiGSR mixed or FP16 precision")
     if args.mixed_fp16_accumulation and args.backend != "native-mixed":
         parser.error("--mixed-fp16-accumulation requires the native mixed backend")
-    if args.fuse_silu and args.backend not in ("native-mixed", "native-fp16"):
-        parser.error("--fuse-silu requires the native mixed or FP16 backend")
     os.environ["NVIDIA_TF32_OVERRIDE"] = "0"
     torch.set_num_threads(2)
     torch.backends.cuda.matmul.allow_tf32 = False
@@ -1052,8 +1041,6 @@ def main() -> None:
                 kernel_options["fuse_expand_gate"] = 1
             if args.mixed_fp16_accumulation:
                 kernel_options["fp16_accumulation"] = 1
-            if args.fuse_silu:
-                kernel_options["fuse_silu"] = 1
             if vulkan:
                 kernel_options.update(vulkan_options)
             report["native"] = {

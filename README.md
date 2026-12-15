@@ -10,7 +10,7 @@ Native GPU inference runtime for [Umzi](https://github.com/umzi2) image restorat
 | **GateRV2** | 1× | `mixed`, `fp16` | Tuned cuBLASLt/cuDNN plans with optional fast cold start |
 | **MoESR** | 4× | `mixed`, `fp16` | Custom fused tensor-core gate and depthwise kernels |
 | **GFISRv2** | 4× | `fp32`, `mixed`, `fp16` | Requires cuFFT 12 at runtime |
-| **SMoSR** | 2× | `fp32`, `mixed`, `fp16` | Direct pixel shuffle with optional SiLU fusion and CUDA Graphs |
+| **SMoSR** | 2× | `fp32`, `mixed`, `fp16` | Direct pixel shuffle with fused Tensor Core convolutions and CUDA Graphs |
 | **FiGSR** | 2× | `fp32`, `mixed`, `fp16` | Direct pixel shuffle with Fourier branch; requires cuFFT 12 at runtime |
 | **MoSR** | 2×/4× | `fp32`, `mixed`, `fp16` | `mosr`, `mosr-l` and `mosr-t` with `gps` and `dys` (DySample) tails |
 | **DAT2** | 4× | `fp32`, `mixed`, `fp16` | CUDA-only; dual-aggregation attention with custom half/FP32 kernels and cuDNN/cuBLASLt plans |

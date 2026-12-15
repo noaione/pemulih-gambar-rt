@@ -7,26 +7,22 @@ mod plan;
 mod weights;
 
 use std::collections::{BTreeMap, HashMap};
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use umzi_common::binary::BinaryReader;
 use umzi_common::model::{Dtype, IoDesc, TensorDesc};
-use umzi_common::{
-    Digest, ModelFamily, ModelInfo, ModelPackage, Precision, Shape, TilingConstraints,
-};
+use umzi_common::{ModelFamily, ModelInfo, ModelPackage, Precision, Shape, TilingConstraints};
 use umzi_cuda::kernels::kernel_images;
 use umzi_cuda::sys::cuda::{CUdeviceptr, CUfunction, CUstream};
 use umzi_cuda::{
     CudaEvent, CudaGraphExec, CudaModule, CudaStream, CudnnBackendPlan, CudnnDescriptor,
-    CudnnHandleGuard, DeviceBuffer, PrimaryContext, device_vram_info, float_to_half,
-    hash_plan_environment, launch_kernel,
+    CudnnHandleGuard, DeviceBuffer, PrimaryContext, device_vram_info,
 };
 
-use self::forward::{KERNEL_NAMES, KernelFn};
-use self::memory::{ARENA_CHANNELS, SmosrShape, checked_shape};
+use self::forward::{KERNEL_NAMES, KERNELS};
+use self::memory::{SmosrShape, checked_shape};
 use self::network::Network;
-use crate::error::{InferError, Result, narrow};
+use crate::error::{InferError, Result};
 use crate::kernel::KernelSession;
 use crate::kernels::drain_on_failure;
 use crate::session::{CacheStatus, MemoryInfo, SessionInfo, SessionOptions};
@@ -34,10 +30,6 @@ use crate::session::{CacheStatus, MemoryInfo, SessionInfo, SessionOptions};
 const SCALE: i32 = 2;
 const CONTEXT_PIXELS: i32 = 2;
 const FEATURES: i32 = 48;
-const HALF_VALUES: usize = 1 << 16;
-const TABLE_BYTES: usize = 2 * HALF_VALUES * std::mem::size_of::<u16>();
-const FUSED_PLAN_SCHEMA: u32 = 1;
-const FUSED_PLAN_FILE_LIMIT: usize = 256 * 1024;
 const CONFIGURATION: [u32; 8] = [
     3,
     3,
@@ -52,9 +44,10 @@ const CONFIGURATION: [u32; 8] = [
 struct SharedResources {
     primary: PrimaryContext,
     _module: CudaModule,
-    _cudnn: CudnnHandleGuard,
+    /// Only the FP32 path runs cuDNN convolutions.
+    cudnn: Option<CudnnHandleGuard>,
     weights: DeviceBuffer,
-    functions: [CUfunction; 13],
+    functions: [CUfunction; KERNELS],
 }
 
 // SAFETY: only the cuDNN/cuBLASLt handles here are `!Sync`. They are used solely by
@@ -67,7 +60,6 @@ pub struct SmosrSession {
     cudnn: Option<CudnnHandleGuard>,
     stream: CudaStream,
     complete: CudaEvent,
-    timing: Option<[CudaEvent; 2]>,
     net: Network,
     fp16: bool,
     fp32: bool,
@@ -78,22 +70,14 @@ pub struct SmosrSession {
     stage_in: DeviceBuffer,
     stage_out: DeviceBuffer,
     workspace: DeviceBuffer,
-    buffers: [CUdeviceptr; 8],
     shape: SmosrShape,
     activation_bytes: usize,
     workspace_bytes: usize,
-    tune_convolutions: bool,
     fp16_accumulation: bool,
-    fuse_silu: bool,
-    cache_dir: Option<PathBuf>,
-    cache_environment: Digest,
-    cache_status: CacheStatus,
-    cache_diagnostic: String,
     warnings: Vec<String>,
-    timed_candidates: i64,
     setup_ms: [f64; 4],
     device_used: [u64; 4],
-    plans: BTreeMap<[i32; 4], CudnnBackendPlan>,
+    plans: BTreeMap<[i32; 3], CudnnBackendPlan>,
     variants: HashMap<[CUdeviceptr; 3], CudnnDescriptor>,
 }
 
@@ -112,7 +96,11 @@ impl SmosrSession {
             ));
         }
         let source = Network::new(if package.schema == 1 { 2 } else { 4 });
-        let net = Network::new(if fp32 { 4 } else { 2 });
+        let net = if fp32 {
+            Network::new(4)
+        } else {
+            Network::with_rgb_lanes(2, 16)
+        };
 
         let mut arch = BinaryReader::new(package.section(1));
         for expected in CONFIGURATION {
@@ -133,12 +121,8 @@ impl SmosrSession {
             ));
         }
 
-        let mut tune_convolutions = false;
         let mut fp16_accumulation = false;
-        let mut fuse_silu = false;
-        let mut tune_set = false;
-        let mut acc_set = false;
-        let mut fuse_set = false;
+        let mut warnings = Vec::new();
         for (name, &value) in &options.kernel_options {
             if value != 0 && value != 1 {
                 return Err(InferError::InvalidArgument(
@@ -146,149 +130,52 @@ impl SmosrSession {
                 ));
             }
             match name.as_str() {
-                "tune_convolutions" if !tune_set => {
-                    tune_convolutions = value != 0;
-                    tune_set = true;
+                "fp16_accumulation" if fp16 || fp32 => {
+                    if value != 0 {
+                        warnings.push(
+                            "Disabled SMoSR fp16_accumulation: requires mixed precision".into(),
+                        );
+                    }
                 }
-                "fp16_accumulation" if !acc_set => {
-                    fp16_accumulation = value != 0;
-                    acc_set = true;
-                }
-                "fuse_silu" if !fuse_set => {
-                    fuse_silu = value != 0;
-                    fuse_set = true;
+                "fp16_accumulation" => fp16_accumulation = value != 0,
+                // Accepted for callers written against the earlier cuDNN path.
+                "tune_convolutions" | "fuse_silu" => {
+                    if value != 0 {
+                        warnings.push(format!("SMoSR {name} no longer has an effect"));
+                    }
                 }
                 _ => {
                     return Err(InferError::InvalidArgument(format!(
-                        "Invalid or duplicate SMoSR kernel option: {name}"
+                        "Invalid SMoSR kernel option: {name}"
                     )));
                 }
             }
         }
 
-        let mut warnings = Vec::new();
-        if fp32 && tune_convolutions {
-            warnings
-                .push("Disabled SMoSR tune_convolutions: requires mixed or FP16 precision".into());
-            tune_convolutions = false;
-        }
-        if (fp16 || fp32) && fp16_accumulation {
-            warnings.push("Disabled SMoSR fp16_accumulation: requires mixed precision".into());
-            fp16_accumulation = false;
-        }
-        if fuse_silu && fp32 {
-            warnings.push("Disabled SMoSR fuse_silu: requires mixed or FP16 precision".into());
-            fuse_silu = false;
-        }
-
         let primary = PrimaryContext::retain(options.device_id)?;
         let _scope = primary.scope()?;
         let (cubins, ptx) = kernel_images(ModelFamily::SMoSR);
-        let (module, image) = primary.load_kernel_module(cubins, ptx)?;
-        let mut functions = [CUfunction::NULL; 13];
+        let (module, _) = primary.load_kernel_module(cubins, ptx)?;
+        let mut functions = [CUfunction::NULL; KERNELS];
         for (idx, name) in KERNEL_NAMES.iter().enumerate() {
             functions[idx] = module.function(name)?;
         }
 
-        let mut cache_dir = None;
-        let mut cache_environment = [0u8; 32];
-        let mut cache_status = CacheStatus::Disabled;
-        let mut cache_diagnostic = String::new();
-        if (fuse_silu || tune_convolutions)
-            && let Some(dir) = &options.cache_dir
-        {
-            match std::path::absolute(dir).and_then(|abs| {
-                std::fs::create_dir_all(&abs)?;
-                Ok(abs)
-            }) {
-                Ok(abs) => match hash_plan_environment(
-                    ModelFamily::SMoSR.id(),
-                    FUSED_PLAN_SCHEMA,
-                    &package.digest,
-                    image,
-                    primary.device,
-                ) {
-                    Ok(env_hash) => {
-                        cache_dir = Some(abs);
-                        cache_environment = env_hash;
-                        cache_status = CacheStatus::Miss;
-                    }
-                    Err(e) => {
-                        cache_status = CacheStatus::Unavailable;
-                        cache_diagnostic = e.to_string();
-                    }
-                },
-                Err(e) => {
-                    cache_status = CacheStatus::Unavailable;
-                    cache_diagnostic = e.to_string();
-                }
-            }
-        }
-
         let stream = CudaStream::new_non_blocking(primary.context)?;
         let complete = CudaEvent::new(primary.context, true)?;
-        let timing = if tune_convolutions || fuse_silu {
-            Some([
-                CudaEvent::new(primary.context, false)?,
-                CudaEvent::new(primary.context, false)?,
-            ])
+        let cudnn = fp32.then(CudnnHandleGuard::create).transpose()?;
+        let weights = DeviceBuffer::alloc_unchecked(primary.context, net.bytes, "SMoSR weights")?;
+        weights.upload(&if fp32 {
+            net.full_weights(&source, data)
         } else {
-            None
-        };
-        let cudnn_guard = CudnnHandleGuard::create()?;
-
-        let persistent_bytes = net.bytes
-            + if fp16 { TABLE_BYTES } else { 0 }
-            + if fuse_silu && fp16 {
-                net.blocks.len() * 2 * (FEATURES as usize) * 2
-            } else {
-                0
-            };
-        let weights =
-            DeviceBuffer::alloc_unchecked(primary.context, persistent_bytes, "SMoSR weights")?;
-        if package.schema == 2 {
-            let packed = net.device_weights(&source, data, fp32)?;
-            weights.upload(&packed)?;
-        } else {
-            weights.upload(data)?;
-        }
-
-        if fuse_silu && fp16 {
-            let mut biases = Vec::with_capacity(source.blocks.len() * 2 * (FEATURES as usize) * 2);
-            for block in &source.blocks {
-                for conv in &block[..2] {
-                    for i in 0..(FEATURES as usize) {
-                        let off = conv.bias + i * 4;
-                        let val = f32::from_le_bytes(std::array::from_fn(|i| data[off + i]));
-                        biases.extend_from_slice(&float_to_half(val).to_le_bytes());
-                    }
-                }
-            }
-            let offset = net.bytes + TABLE_BYTES;
-            weights.upload_at(offset, &biases)?;
-        }
-
-        if fp16 {
-            let mut table_ptr = weights.as_ptr() + net.bytes as u64;
-            let threads = 256u32;
-            let blocks = narrow::<usize, u32>(HALF_VALUES, "SMoSR table size")?.div_ceil(threads);
-            let mut params = [(&mut table_ptr as *mut CUdeviceptr).cast()];
-            launch_kernel(
-                functions[KernelFn::InitActivations as usize],
-                stream.raw(),
-                (blocks, 1, 1),
-                (threads, 1, 1),
-                0,
-                &mut params,
-            )?;
-            stream.synchronize()?;
-        }
+            net.half_weights(&source, data, package.schema == 1)?
+        })?;
 
         let context = primary.context;
         let shared = Arc::new(SharedResources {
             primary,
             _module: module,
-            _cudnn: cudnn_guard,
+            cudnn,
             weights,
             functions,
         });
@@ -298,7 +185,6 @@ impl SmosrSession {
             cudnn: None,
             stream,
             complete,
-            timing,
             net,
             fp16,
             fp32,
@@ -309,19 +195,11 @@ impl SmosrSession {
             stage_in: DeviceBuffer::empty(context),
             stage_out: DeviceBuffer::empty(context),
             workspace: DeviceBuffer::empty(context),
-            buffers: [0; 8],
             shape: SmosrShape::default(),
             activation_bytes: 0,
             workspace_bytes: 0,
-            tune_convolutions,
             fp16_accumulation,
-            fuse_silu,
-            cache_dir,
-            cache_environment,
-            cache_status,
-            cache_diagnostic,
             warnings,
-            timed_candidates: 0,
             setup_ms: [0.0; 4],
             device_used: [0; 4],
             plans: BTreeMap::new(),
@@ -329,8 +207,12 @@ impl SmosrSession {
         })
     }
 
-    fn cudnn_raw(&self) -> umzi_cuda::sys::cudnn::CudnnHandle {
-        self.cudnn.as_ref().unwrap_or(&self.shared._cudnn).raw()
+    fn cudnn_raw(&self) -> Result<umzi_cuda::sys::cudnn::CudnnHandle> {
+        self.cudnn
+            .as_ref()
+            .or(self.shared.cudnn.as_ref())
+            .map(CudnnHandleGuard::raw)
+            .ok_or_else(|| InferError::InvalidArgument("SMoSR session has no cuDNN handle".into()))
     }
 
     fn wait(&mut self) -> Result<()> {
@@ -340,10 +222,6 @@ impl SmosrSession {
         self.complete.synchronize()?;
         self.pending = false;
         Ok(())
-    }
-
-    fn fusing(&self) -> bool {
-        self.fuse_silu && (self.plans.is_empty() || self.plans.keys().any(|k| k[3] != 0))
     }
 }
 
@@ -449,9 +327,10 @@ impl KernelSession for SmosrSession {
         let padded = input.padded();
         let _scope = self.shared.primary.scope()?;
         let vram = device_vram_info(self.shared.primary.device)?;
-        let lane_bytes = (padded.pixels() as u64) * if self.fp32 { 4 } else { 2 };
         let workspace = if self.shape == input {
             self.workspace_bytes as u64
+        } else if !self.fp32 {
+            0
         } else {
             ((vram.free_bytes / 2).min(256usize << 20)) as u64
         };
@@ -462,8 +341,8 @@ impl KernelSession for SmosrSession {
         };
         Ok(MemoryInfo {
             buffer_bytes: [
-                self.persistent_bytes() as u64,
-                lane_bytes * (ARENA_CHANNELS as u64),
+                self.net.bytes as u64,
+                self.arena_bytes(padded) as u64,
                 workspace,
                 io_bytes,
             ],
@@ -475,13 +354,13 @@ impl KernelSession for SmosrSession {
     fn prepare_shape(&mut self, request: Shape) -> Result<()> {
         let _scope = self.shared.primary.scope()?;
         let shape = checked_shape(request)?;
-        self.prepare_with_fallback(shape)
+        self.prepare(shape)
     }
 
     fn run_host(&mut self, request: Shape, input: &[u8], output: &mut [u8]) -> Result<()> {
         let _scope = self.shared.primary.scope()?;
         let shape = checked_shape(request)?;
-        self.prepare_with_fallback(shape)?;
+        self.prepare(shape)?;
         self.wait()?;
         self.ensure_staging()?;
         let bytes = self.rgb_bytes(self.shape);
@@ -501,17 +380,17 @@ impl KernelSession for SmosrSession {
     ) -> Result<()> {
         let _scope = self.shared.primary.scope()?;
         let shape = checked_shape(request)?;
-        self.prepare_with_fallback(shape)?;
+        self.prepare(shape)?;
         let res = self.enqueue_after_pending(input, output, stream);
         drain_on_failure(res, stream, &mut self.pending, &mut self.warnings)
     }
 
     fn session_info(&self) -> SessionInfo {
         SessionInfo {
-            cache_status: self.cache_status,
+            cache_status: CacheStatus::Disabled,
             prepared_input: (self.shape.n != 0).then(|| self.shape.padded().nchw()),
             buffer_bytes: [
-                self.persistent_bytes() as u64,
+                self.net.bytes as u64,
                 if self.shape.n != 0 {
                     self.activation_bytes as u64
                 } else {
@@ -543,22 +422,16 @@ impl KernelSession for SmosrSession {
     }
 
     fn cache_message(&self) -> &str {
-        &self.cache_diagnostic
+        ""
     }
 
     fn kernel_message(&self) -> String {
-        let base = if self.fusing() && self.fp16_accumulation {
-            "SMoSR NHWC mixed precision with FP16 body accumulation and convolution and SiLU fusion"
-        } else if self.fusing() && !self.fp16 {
-            "SMoSR NHWC mixed precision with convolution and SiLU fusion"
-        } else if self.fp16_accumulation {
-            "SMoSR NHWC mixed precision with FP16 accumulation in body convolutions"
-        } else if self.fusing() {
-            "SMoSR NHWC FP16 with convolution and SiLU fusion"
-        } else if self.fp32 {
+        let base = if self.fp32 {
             "SMoSR NCHW FP32"
         } else if self.fp16 {
             "SMoSR NHWC FP16"
+        } else if self.fp16_accumulation {
+            "SMoSR NHWC mixed precision with FP16 accumulation"
         } else {
             "SMoSR NHWC mixed precision"
         };
@@ -570,35 +443,20 @@ impl KernelSession for SmosrSession {
     }
 
     fn diagnostics(&self) -> Vec<(&'static str, i64)> {
-        let mut out = vec![("timed_candidates", self.timed_candidates)];
-        if self.fuse_silu {
-            let count =
-                i64::try_from(self.plans.keys().filter(|k| k[3] != 0).count()).unwrap_or(i64::MAX);
-            out.push(("fused_silu_shapes", count));
-        }
-        out
+        Vec::new()
     }
 
     fn clone_shared(&self) -> Option<Box<dyn KernelSession>> {
         let _scope = self.shared.primary.scope().ok()?;
         let ctx = self.shared.primary.context;
-        let cudnn = CudnnHandleGuard::create().ok()?;
+        let cudnn = self.fp32.then(CudnnHandleGuard::create).transpose().ok()?;
         let stream = CudaStream::new_non_blocking(ctx).ok()?;
         let complete = CudaEvent::new(ctx, true).ok()?;
-        let timing = if self.tune_convolutions || self.fuse_silu {
-            Some([
-                CudaEvent::new(ctx, false).ok()?,
-                CudaEvent::new(ctx, false).ok()?,
-            ])
-        } else {
-            None
-        };
         Some(Box::new(Self {
             shared: Arc::clone(&self.shared),
-            cudnn: Some(cudnn),
+            cudnn,
             stream,
             complete,
-            timing,
             net: self.net.clone(),
             fp16: self.fp16,
             fp32: self.fp32,
@@ -609,19 +467,11 @@ impl KernelSession for SmosrSession {
             stage_in: DeviceBuffer::empty(ctx),
             stage_out: DeviceBuffer::empty(ctx),
             workspace: DeviceBuffer::empty(ctx),
-            buffers: [0; 8],
             shape: SmosrShape::default(),
             activation_bytes: 0,
             workspace_bytes: 0,
-            tune_convolutions: self.tune_convolutions,
             fp16_accumulation: self.fp16_accumulation,
-            fuse_silu: self.fuse_silu,
-            cache_dir: self.cache_dir.clone(),
-            cache_environment: self.cache_environment,
-            cache_status: self.cache_status,
-            cache_diagnostic: self.cache_diagnostic.clone(),
             warnings: self.warnings.clone(),
-            timed_candidates: 0,
             setup_ms: [0.0; 4],
             device_used: [0; 4],
             plans: BTreeMap::new(),
@@ -632,3 +482,98 @@ impl KernelSession for SmosrSession {
 
 #[cfg(feature = "vulkan")]
 pub(super) mod vulkan;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn half_weights_match_across_package_schemas() {
+        let (full, half) = (Network::new(4), Network::new(2));
+        let mut v2 = vec![0u8; full.bytes];
+        let mut v1 = vec![0u8; half.bytes];
+        for (a, b) in full.filters().zip(half.filters()) {
+            for i in 0..a.elements() {
+                let value = half::f16::from_bits((i % 0x7c00) as u16);
+                v2[a.weight + i * 4..][..4].copy_from_slice(&value.to_f32().to_le_bytes());
+                v1[b.weight + i * 2..][..2].copy_from_slice(&value.to_le_bytes());
+            }
+        }
+        let net = Network::with_rgb_lanes(2, 16);
+        let packed = net.half_weights(&full, &v2, false).unwrap();
+        assert!(packed == net.half_weights(&half, &v1, true).unwrap());
+
+        // Output 5, tap 4, input 9 of the first 48-to-48 convolution.
+        let filter = net.blocks[0][1];
+        let at = filter.weight + (((4 * 3) * 48 + 5) * 16 + 1) * 2;
+        let expected = ((5 * 9 + 4) * 48 + 9) as u16;
+        assert_eq!(u16::from_le_bytes([packed[at], packed[at + 1]]), expected);
+    }
+
+    #[test]
+    #[ignore = "needs a CUDA device and output/native/smosr_2x.ummodel"]
+    fn tensor_core_paths_match_fp32() -> Result<()> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let package = ModelPackage::open(root.join("output/native/smosr_2x.ummodel"))?;
+        let open = |precision, accumulate: i32| {
+            let mut options = SessionOptions {
+                precision,
+                ..Default::default()
+            };
+            if accumulate != 0 {
+                options
+                    .kernel_options
+                    .insert("fp16_accumulation".into(), accumulate.into());
+            }
+            SmosrSession::open(&package, &options)
+        };
+        let mut full = open(Precision::Fp32, 0)?;
+        let mut sessions = [
+            (open(Precision::Mixed, 0)?, false, 66.0),
+            (open(Precision::Mixed, 1)?, false, 60.0),
+            (open(Precision::Fp16, 0)?, true, 58.0),
+        ];
+        for (n, h, w) in [(1, 256, 256), (2, 97, 131), (1, 3, 3), (3, 20, 47)] {
+            let values: Vec<f32> = (0..n * 3 * h * w)
+                .map(|i| {
+                    let (x, y) = (i % w, i / w % h);
+                    ((x as f32 * 0.11).sin() * (y as f32 * 0.07).cos() + (i / (w * h)) as f32 * 0.1)
+                        * 0.3
+                        + 0.4
+                })
+                .collect();
+            let shape = Shape::nchw(n as u32, 3, h as u32, w as u32);
+            let f32s = |v: &[f32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+            let mut reference = vec![0u8; values.len() * 16];
+            full.run_host(shape, &f32s(&values), &mut reference)?;
+            for (session, is_half, floor) in &mut sessions {
+                let input = if *is_half {
+                    let halves = values.iter().map(|&x| half::f16::from_f32(x));
+                    halves.flat_map(half::f16::to_le_bytes).collect()
+                } else {
+                    f32s(&values)
+                };
+                let mut output = vec![0u8; input.len() * 4];
+                session.run_host(shape, &input, &mut output)?;
+                let width = if *is_half { 2 } else { 4 };
+                let error: f64 = output
+                    .chunks_exact(width)
+                    .zip(reference.chunks_exact(4))
+                    .map(|(a, b)| {
+                        let a = if *is_half {
+                            half::f16::from_le_bytes([a[0], a[1]]).to_f32()
+                        } else {
+                            f32::from_le_bytes([a[0], a[1], a[2], a[3]])
+                        };
+                        f64::from(a - f32::from_le_bytes([b[0], b[1], b[2], b[3]])).powi(2)
+                    })
+                    .sum();
+                let psnr = -10.0 * (error / (values.len() * 4) as f64).log10();
+                println!("{n}x{h}x{w} {}: {psnr:.2} dB", session.kernel_message());
+                assert!(psnr > *floor, "{psnr} dB");
+            }
+        }
+        Ok(())
+    }
+}
