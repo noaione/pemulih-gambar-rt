@@ -1,7 +1,7 @@
 //! Forward pass for the NHWC FP16/mixed ESRGAN path.
 
 use super::memory::RdbPath;
-use super::network::Filter;
+use super::network::{Filter, tail_strips};
 use super::plan::PlanKind;
 use super::{EsrganSession, KernelFn, RGB_OUT_LANES_I32, THREADS, lanes_i32};
 use crate::error::Result;
@@ -141,7 +141,7 @@ impl EsrganSession {
         let mut s = src;
         let mut tw = self.weights + filter.tail_weight as u64;
         let mut b = self.weights + filter.bias as u64;
-        let mut n_arg = self.shape.n;
+        let mut n_arg = 1i32;
         let mut h_arg = h;
         let mut w_arg = w;
         let mut params: [*mut c_void; 7] = [
@@ -155,11 +155,10 @@ impl EsrganSession {
         ];
         let gx = ((w + 7) / 8) as u32;
         let gy = ((h + 7) / 8) as u32;
-        let gz = self.shape.n as u32;
         launch_kernel(
             self.shared.functions[KernelFn::UpconvNearest2xLeakyF16 as usize],
             stream,
-            (gx, gy, gz),
+            (gx, gy, 1),
             (128, 1, 1),
             0,
             &mut params,
@@ -174,6 +173,8 @@ impl EsrganSession {
         out: CUdeviceptr,
         src: CUdeviceptr,
         filter: Filter,
+        src_row: i32,
+        rows: i32,
         out_h: i32,
         out_w: i32,
         full_h: i32,
@@ -183,25 +184,26 @@ impl EsrganSession {
         let mut s = src;
         let mut tw = self.weights + filter.tail_weight as u64;
         let mut b = self.weights + filter.bias as u64;
-        let mut n_arg = self.shape.n;
+        let mut sr_arg = src_row;
+        let mut rows_arg = rows;
         let mut oh_arg = out_h;
         let mut ow_arg = out_w;
         let mut fh_arg = full_h;
         let mut fw_arg = full_w;
-        let mut params: [*mut c_void; 9] = [
+        let mut params: [*mut c_void; 10] = [
             (&mut o as *mut u64).cast(),
             (&mut s as *mut u64).cast(),
             (&mut tw as *mut u64).cast(),
             (&mut b as *mut u64).cast(),
-            (&mut n_arg as *mut i32).cast(),
+            (&mut sr_arg as *mut i32).cast(),
+            (&mut rows_arg as *mut i32).cast(),
             (&mut oh_arg as *mut i32).cast(),
             (&mut ow_arg as *mut i32).cast(),
             (&mut fh_arg as *mut i32).cast(),
             (&mut fw_arg as *mut i32).cast(),
         ];
         let gx = ((out_w + 15) / 16) as u32;
-        let gy = ((out_h + 3) / 4) as u32;
-        let gz = self.shape.n as u32;
+        let gy = ((rows + 3) / 4) as u32;
         let kernel = if self.fp16 {
             KernelFn::HrConv1UnpackF16
         } else {
@@ -210,7 +212,7 @@ impl EsrganSession {
         launch_kernel(
             self.shared.functions[kernel as usize],
             stream,
-            (gx, gy, gz),
+            (gx, gy, 1),
             (128, 1, 1),
             0,
             &mut params,
@@ -497,6 +499,8 @@ impl EsrganSession {
         let cb = self.device_model.conv_body;
         let hr0 = self.device_model.hr_conv0;
         let hr1 = self.device_model.hr_conv1;
+        let fast_tail = self.use_fast_tail();
+        let body_out = if fast_tail { self.fea_buf } else { self.tail_a };
         let mut cur_h = hb;
         let mut cur_w = wb;
         let tail_src = if self.use_winograd() {
@@ -897,13 +901,13 @@ impl EsrganSession {
                 }
             }
 
-            // 5. conv_body + shortcut -> tail_a
+            // 5. conv_body + shortcut -> body_out
             if direct_c5 {
                 self.launch_conv64_res(
                     stream,
                     self.rrdb_buf,
                     self.fea_buf,
-                    self.tail_a,
+                    body_out,
                     0,
                     cb,
                     hb,
@@ -925,7 +929,7 @@ impl EsrganSession {
                     0,
                 )?;
                 {
-                    let mut dst = self.tail_a;
+                    let mut dst = body_out;
                     let mut fea = self.fea_buf;
                     let mut cbo = self.conv5_buf;
                     let mut cbb = self.weights + cb.bias as u64;
@@ -943,19 +947,15 @@ impl EsrganSession {
                 }
             }
 
+            if fast_tail {
+                return self.forward_tail_strips(output, stream);
+            }
+
             // 6. Upsample stages
             let upconvs = self.device_model.upconvs.clone();
-            let fast_tail = self.use_fast_tail();
             let mut cur_ptr = self.tail_a;
             let mut other_ptr = self.tail_b;
             for (stage, up) in upconvs.into_iter().enumerate() {
-                if fast_tail {
-                    self.launch_upconv_nearest2x(stream, other_ptr, cur_ptr, up, cur_h, cur_w)?;
-                    cur_h *= 2;
-                    cur_w *= 2;
-                    std::mem::swap(&mut cur_ptr, &mut other_ptr);
-                    continue;
-                }
                 {
                     let mut dst = self.tail_b;
                     let mut src = self.tail_a;
@@ -1046,20 +1046,6 @@ impl EsrganSession {
             }
             std::mem::swap(&mut cur_ptr, &mut other_ptr);
 
-            // 8. hr_conv1 -> output directly when fast_tail is enabled
-            if fast_tail {
-                self.launch_hr1_unpack(
-                    stream,
-                    output,
-                    cur_ptr,
-                    hr1,
-                    h * self.arch.scale,
-                    w * self.arch.scale,
-                    cur_h,
-                    cur_w,
-                )?;
-                return Ok(());
-            }
             self.conv(
                 other_ptr,
                 cur_ptr,
@@ -1105,6 +1091,63 @@ impl EsrganSession {
                 count,
                 &mut params,
             )?;
+        }
+        Ok(())
+    }
+
+    /// Upsampling and HR convolutions over short strips of the body output in `fea_buf`, so the
+    /// full-resolution features never exist at once. Strips overlap by their halo.
+    fn forward_tail_strips(&mut self, output: CUdeviceptr, stream: CUstream) -> Result<()> {
+        let scale = self.arch.internal_scale();
+        let (hb, wb, window) = (self.shape.hb, self.shape.wb, self.tail_window);
+        let out_h = self.shape.h * self.arch.scale;
+        let out_w = self.shape.w * self.arch.scale;
+        let out_elem = if self.fp16 { 2 } else { 4 };
+        let body_row = (wb * self.arch.num_filters) as u64 * 2;
+        let upconvs = self.device_model.upconvs.clone();
+        let hr0 = self.device_model.hr_conv0;
+        let hr1 = self.device_model.hr_conv1;
+        let fused = self.tail_fused[self.arch.upsample_stages];
+        for batch in 0..self.shape.n {
+            for strip in tail_strips(hb, window) {
+                let mut src = self.fea_buf + (batch * hb + strip.start) as u64 * body_row;
+                let (mut dst, mut spare) = (self.tail_a, self.tail_b);
+                let (mut h, mut w) = (window, wb);
+                for &up in &upconvs {
+                    self.launch_upconv_nearest2x(stream, dst, src, up, h, w)?;
+                    (src, dst, spare) = (dst, spare, dst);
+                    h *= 2;
+                    w *= 2;
+                }
+                if fused {
+                    let bias = self.fused_bias_ptr(hr0);
+                    self.conv(dst, src, h, w, hr0, PlanKind::StripLeaky, bias)?;
+                } else {
+                    self.conv(dst, src, h, w, hr0, PlanKind::StripUnfused, 0)?;
+                    let nf = self.arch.num_filters;
+                    let bias = self.weights + hr0.bias as u64;
+                    self.bias_leakyrelu_nhwc(stream, dst, dst, bias, nf, 0, nf, nf, h * w)?;
+                }
+                // Reflection padding can leave the last body rows outside the output.
+                let from = strip.from * scale;
+                let rows = (strip.to * scale).min(out_h) - from;
+                if rows > 0 {
+                    let first = (i64::from(batch) * 3 * i64::from(out_h) + i64::from(from))
+                        * i64::from(out_w);
+                    self.launch_hr1_unpack(
+                        stream,
+                        output + first as u64 * out_elem,
+                        dst,
+                        hr1,
+                        (strip.from - strip.start) * scale,
+                        rows,
+                        out_h,
+                        out_w,
+                        h,
+                        w,
+                    )?;
+                }
+            }
         }
         Ok(())
     }

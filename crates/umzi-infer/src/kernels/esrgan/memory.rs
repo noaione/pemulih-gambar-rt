@@ -21,8 +21,26 @@ pub(super) enum RdbPath {
     PackedUnfused = 4,
 }
 
+/// Shortest tail strip; its halo adds about 14% to the tail.
+const MIN_STRIP_ROWS: i32 = 32;
+
+/// Byte offsets into the activation arena.
+pub(super) struct ArenaLayout {
+    rgb: usize,
+    fea: usize,
+    rrdb: usize,
+    cat: usize,
+    conv5: usize,
+    tmp_gc: usize,
+    packed_in: usize,
+    tail_a: usize,
+    tail_b: usize,
+    window: i32,
+    pub(super) bytes: usize,
+}
+
 impl EsrganSession {
-    pub(super) fn buffer_sizes(&self, shape: EsrganShape) -> (usize, usize) {
+    pub(super) fn arena_layout(&self, shape: EsrganShape) -> ArenaLayout {
         let elem = if self.fp32 { 4 } else { 2 };
         let pb = shape.body_pixels();
         let iscale = self.arch.internal_scale() as usize;
@@ -30,21 +48,68 @@ impl EsrganSession {
         let nf = self.arch.nf();
         let gc = self.arch.gc();
         let s_cat = self.arch.cat_channels();
+        let packed = nf + 3 * gc;
+
+        if self.use_fast_tail() {
+            // The body output replaces `fea`; everything after it is free for the tail strips.
+            let fea = 0;
+            let rrdb = fea + pb * nf * elem;
+            let cat = rrdb + pb * nf * elem;
+            let tmp_gc = cat + pb * s_cat * elem;
+            let packed_in = tmp_gc + pb * gc * elem;
+            let conv5 = packed_in + pb * packed * elem;
+            let body = if self.use_direct_c5() {
+                conv5
+            } else {
+                conv5 + pb * nf * elem
+            };
+            let row = shape.wb as usize * iscale * iscale * nf * elem;
+            let fit = ((body - rrdb) / (2 * row)) as i32 / 8 * 8;
+            let window = fit.max(MIN_STRIP_ROWS).min(shape.hb);
+            let strip = window as usize * row;
+            return ArenaLayout {
+                rgb: cat,
+                fea,
+                rrdb,
+                cat,
+                conv5,
+                tmp_gc,
+                packed_in,
+                tail_a: rrdb,
+                tail_b: rrdb + strip,
+                window,
+                bytes: body.max(rrdb + 2 * strip),
+            };
+        }
+
         let in_ch = if self.fp32 {
             self.arch.in_nc_internal()
         } else {
             lanes(self.arch.in_nc_internal())
         };
         let rgb_out_ch = if self.fp32 { 3 } else { lanes(3) };
-
         // Buffer A holds rgb_buf initially, then tail ping-pong A (`po * nf` or `po * rgb_out_ch`).
-        let tail_a = (po * nf).max(po * rgb_out_ch).max(pb * in_ch) * elem;
-        // Buffer B holds body activations (`fea`, `rrdb_x`, `cat_buf`, `conv5_out`, `conv_tmp`)
-        // OR tail ping-pong B (`po * nf`).
-        // In packed mode we also need `packed_in` of size `pb * (nf + 3 * gc)`.
-        let body_ch = 3 * nf + s_cat + gc + (nf + 3 * gc);
-        let tail_b = (po * nf).max(pb * body_ch) * elem;
-        (tail_a, tail_b)
+        // Buffer B holds body activations OR tail ping-pong B (`po * nf`).
+        let tail_b = (po * nf).max(po * rgb_out_ch).max(pb * in_ch) * elem;
+        let fea = tail_b;
+        let rrdb = fea + pb * nf * elem;
+        let conv5 = rrdb + pb * nf * elem;
+        let cat = conv5 + pb * nf * elem;
+        let tmp_gc = cat + pb * s_cat * elem;
+        let packed_in = tmp_gc + pb * gc * elem;
+        ArenaLayout {
+            rgb: 0,
+            fea,
+            rrdb,
+            cat,
+            conv5,
+            tmp_gc,
+            packed_in,
+            tail_a: 0,
+            tail_b,
+            window: shape.hb,
+            bytes: (packed_in + pb * packed * elem).max(tail_b + po * nf * elem),
+        }
     }
 
     pub(super) fn release_shape(&mut self) {
@@ -66,6 +131,7 @@ impl EsrganSession {
         self.packed_in_buf = 0;
         self.tail_a = 0;
         self.tail_b = 0;
+        self.tail_window = 0;
         self.shape = EsrganShape::default();
         self.activation_bytes = 0;
         self.workspace_bytes = 0;
@@ -134,8 +200,8 @@ impl EsrganSession {
         };
         let rgb_out_ch = if self.fp32 { 3 } else { lanes(3) };
 
-        let (tail_a_bytes, tail_b_bytes) = self.buffer_sizes(requested);
-        let activation_bytes = tail_a_bytes + tail_b_bytes;
+        let layout = self.arena_layout(requested);
+        let activation_bytes = layout.bytes;
         let stage_bytes = if self.graph {
             requested.rgb_in_bytes(self.fp16)
                 + requested.rgb_out_bytes(self.arch.scale, self.fp16)
@@ -147,15 +213,16 @@ impl EsrganSession {
         self.activation_bytes = activation_bytes;
 
         let arena_ptr = self.arena.as_ptr();
-        self.tail_a = arena_ptr;
-        self.tail_b = arena_ptr + tail_a_bytes as u64;
-        self.rgb_buf = self.tail_a;
-        self.fea_buf = self.tail_b;
-        self.rrdb_buf = self.fea_buf + (pb * nf * elem) as u64;
-        self.conv5_buf = self.rrdb_buf + (pb * nf * elem) as u64;
-        self.cat_buf = self.conv5_buf + (pb * nf * elem) as u64;
-        self.tmp_gc_buf = self.cat_buf + (pb * s_cat * elem) as u64;
-        self.packed_in_buf = self.tmp_gc_buf + (pb * gc * elem) as u64;
+        self.rgb_buf = arena_ptr + layout.rgb as u64;
+        self.fea_buf = arena_ptr + layout.fea as u64;
+        self.rrdb_buf = arena_ptr + layout.rrdb as u64;
+        self.cat_buf = arena_ptr + layout.cat as u64;
+        self.conv5_buf = arena_ptr + layout.conv5 as u64;
+        self.tmp_gc_buf = arena_ptr + layout.tmp_gc as u64;
+        self.packed_in_buf = arena_ptr + layout.packed_in as u64;
+        self.tail_a = arena_ptr + layout.tail_a as u64;
+        self.tail_b = arena_ptr + layout.tail_b as u64;
+        self.tail_window = layout.window;
 
         self.device_used[1] = device_used_bytes()?;
         self.setup_ms[0] = t0.elapsed().as_secs_f64() * 1000.0;
@@ -365,7 +432,7 @@ impl EsrganSession {
             }
 
             // 5. upconvs: skipped when use_fast_tail() runs fused Nearest2x + Conv3x3(2x2 LR) + LeakyReLU.
-            let mut cur_h = hb;
+            let mut cur_h = self.tail_window;
             let mut cur_w = wb;
             let fast_tail = self.use_fast_tail();
             let mut cur_ptr = self.tail_a;
@@ -412,6 +479,11 @@ impl EsrganSession {
             }
 
             let (hr0_in, hr0_out) = (cur_ptr, other_ptr);
+            let (leaky, unfused) = if fast_tail {
+                (PlanKind::StripLeaky, PlanKind::StripUnfused)
+            } else {
+                (PlanKind::FusedLeaky, PlanKind::Unfused)
+            };
             let hr0 = self.device_model.hr_conv0;
             let hr0_bias = self.bias_ptr(hr0.bias, hr0.bias_half);
             let hr0_fused = !self.fp32
@@ -422,7 +494,7 @@ impl EsrganSession {
                         cin: nf,
                         cout: nf,
                     },
-                    PlanKind::FusedLeaky,
+                    leaky,
                     hr0_in,
                     hr0_out,
                     self.weights + hr0.weight as u64,
@@ -437,7 +509,7 @@ impl EsrganSession {
                         cin: nf,
                         cout: nf,
                     },
-                    PlanKind::Unfused,
+                    unfused,
                     hr0_in,
                     hr0_out,
                     self.weights + hr0.weight as u64,

@@ -23,14 +23,24 @@ pub(super) enum PlanKind {
     StridedXyLeaky = 2,
     StridedXLeaky = 3,
     StridedXUnfused = 4,
+    /// Single-image plans for one tail strip.
+    StripLeaky = 5,
+    StripUnfused = 6,
 }
 
 impl PlanKind {
     pub(super) const fn is_fused(self) -> bool {
         matches!(
             self,
-            Self::FusedLeaky | Self::StridedXyLeaky | Self::StridedXLeaky
+            Self::FusedLeaky | Self::StridedXyLeaky | Self::StridedXLeaky | Self::StripLeaky
         )
+    }
+
+    const fn batch(self, n: i32) -> i32 {
+        match self {
+            Self::StripLeaky | Self::StripUnfused => 1,
+            _ => n,
+        }
     }
 
     pub(super) const fn x_stride(self, cat_ch: i64) -> Option<i64> {
@@ -176,7 +186,7 @@ impl EsrganSession {
                 cudnn,
                 &ConvGraphSpec {
                     shape: ConvShape {
-                        n: self.shape.n,
+                        n: kind.batch(self.shape.n),
                         h,
                         w,
                         cin: cin_i32,

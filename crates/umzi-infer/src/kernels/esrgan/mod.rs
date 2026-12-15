@@ -167,6 +167,8 @@ pub struct EsrganSession {
     packed_in_buf: CUdeviceptr,
     tail_a: CUdeviceptr,
     tail_b: CUdeviceptr,
+    /// Body rows per tail pass; the whole body unless the fused tail runs in strips.
+    tail_window: i32,
     shape: EsrganShape,
     activation_bytes: usize,
     workspace_bytes: usize,
@@ -397,6 +399,7 @@ impl EsrganSession {
             packed_in_buf: 0,
             tail_a: 0,
             tail_b: 0,
+            tail_window: 0,
             shape: EsrganShape::default(),
             activation_bytes: 0,
             workspace_bytes: 0,
@@ -562,8 +565,7 @@ impl KernelSession for EsrganSession {
         let concrete = self.checked_shape(request)?;
         let _scope = self.shared.primary.scope()?;
         let vram = device_vram_info(self.shared.primary.device)?;
-        let (tail_a, tail_b) = self.buffer_sizes(concrete);
-        let act_bytes = (tail_a + tail_b) as u64;
+        let act_bytes = self.arena_layout(concrete).bytes as u64;
         Ok(MemoryInfo {
             buffer_bytes: [
                 self.device_model.bytes as u64,
@@ -745,6 +747,7 @@ impl KernelSession for EsrganSession {
             packed_in_buf: 0,
             tail_a: 0,
             tail_b: 0,
+            tail_window: 0,
             shape: EsrganShape::default(),
             activation_bytes: 0,
             workspace_bytes: 0,
@@ -767,8 +770,35 @@ impl KernelSession for EsrganSession {
 
 #[cfg(test)]
 mod tests {
+    use super::network::{TailStrip, tail_strips};
     use super::*;
     use std::path::Path;
+
+    #[test]
+    fn tail_strips_cover_every_row_with_halo() {
+        assert_eq!(
+            tail_strips(40, 40),
+            [TailStrip {
+                start: 0,
+                from: 0,
+                to: 40
+            }]
+        );
+        for rows in 1..300 {
+            for window in (5..=rows).chain([rows]) {
+                let mut next = 0;
+                for strip in tail_strips(rows, window) {
+                    let end = strip.start + window;
+                    assert_eq!(strip.from, next);
+                    assert!(strip.to > strip.from && strip.start >= 0 && end <= rows);
+                    assert!(strip.start == 0 || strip.from - strip.start >= 2);
+                    assert!(end == rows || end - strip.to >= 2);
+                    next = strip.to;
+                }
+                assert_eq!(next, rows);
+            }
+        }
+    }
 
     fn time_op<F: FnMut(&mut EsrganSession) -> Result<()>>(
         sess: &mut EsrganSession,

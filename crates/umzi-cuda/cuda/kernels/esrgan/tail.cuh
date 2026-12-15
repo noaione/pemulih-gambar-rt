@@ -4,7 +4,7 @@
 //    into 4 quadrants x 4 taps of 2x2 LR convolutions on [N, H, W, 64] -> [N, 2*H, 2*W, 64],
 //    eliminating intermediate 2x nearest upsampling memory traffic and reducing MACs 2.25x.
 // 2. `hr_conv1_unpack_f16` / `hr_conv1_unpack_f32`: fuses Conv3x3(64 -> 3) + Bias + planar NCHW
-//    crop/unpack directly to [N, 3, out_h, out_w], eliminating `tail_a` write and `unpack_rgb`.
+//    crop/unpack, writing `rows` rows of one [3, out_h, out_w] image from source row `src_row` on.
 
 extern "C" __global__ void upconv_nearest2x_leaky_f16(
     half* __restrict__ dst,
@@ -148,7 +148,8 @@ __device__ __forceinline__ void hr_conv1_unpack_impl(
     const half* __restrict__ src,
     const half* __restrict__ w_hr1,
     const float* __restrict__ bias,
-    int n,
+    int src_row,
+    int rows,
     int out_h,
     int out_w,
     int full_h,
@@ -168,20 +169,17 @@ __device__ __forceinline__ void hr_conv1_unpack_impl(
     const int lane = tid & 31;
     const int bx0 = blockIdx.x * TILE_W;
     const int by0 = blockIdx.y * TILE_H;
-    const int batch = blockIdx.z;
-    if (batch >= n) return;
 
-    const half* src_batch = src + size_t(batch) * full_h * full_w * 64;
     for (int idx = tid; idx < SMEM_PIX * 8; idx += 128) {
         const int pix = idx >> 3;
         const int sy = pix / SMEM_W;
         const int sx = pix - sy * SMEM_W;
         const int k8 = idx & 7;
-        const int gy = by0 + sy - 1;
+        const int gy = src_row + by0 + sy - 1;
         const int gx = bx0 + sx - 1;
         const bool valid = (gy >= 0 && gy < full_h && gx >= 0 && gx < full_w);
         const half* gptr =
-            valid ? (src_batch + (size_t(gy) * full_w + gx) * 64 + k8 * 8) : src_batch;
+            valid ? (src + (size_t(gy) * full_w + gx) * 64 + k8 * 8) : src;
         half* sptr = &smem.x[pix * 64 + (k8 ^ (pix & 7)) * 8];
         copy_async(sptr, gptr, valid);
     }
@@ -247,7 +245,6 @@ __device__ __forceinline__ void hr_conv1_unpack_impl(
     __syncthreads();
 
     const size_t hw_out = size_t(out_h) * out_w;
-    T* out_batch = out + size_t(batch) * 3 * hw_out;
     for (int idx = tid; idx < 3 * 64; idx += 128) {
         const int c = idx >> 6;
         const int local_pix = idx & 63;
@@ -255,8 +252,8 @@ __device__ __forceinline__ void hr_conv1_unpack_impl(
         const int lx = local_pix & 15;
         const int gy = by0 + ly;
         const int gx = bx0 + lx;
-        if (gy < out_h && gx < out_w) {
-            out_batch[size_t(c) * hw_out + size_t(gy) * out_w + gx] = smem_out[idx];
+        if (gy < rows && gx < out_w) {
+            out[size_t(c) * hw_out + size_t(gy) * out_w + gx] = smem_out[idx];
         }
     }
 }
@@ -266,12 +263,13 @@ extern "C" __global__ void hr_conv1_unpack_f16(
     const half* __restrict__ src,
     const half* __restrict__ w_hr1,
     const float* __restrict__ bias,
-    int n,
+    int src_row,
+    int rows,
     int out_h,
     int out_w,
     int full_h,
     int full_w) {
-    hr_conv1_unpack_impl<half>(out, src, w_hr1, bias, n, out_h, out_w, full_h, full_w);
+    hr_conv1_unpack_impl<half>(out, src, w_hr1, bias, src_row, rows, out_h, out_w, full_h, full_w);
 }
 
 extern "C" __global__ void hr_conv1_unpack_f32(
@@ -279,10 +277,11 @@ extern "C" __global__ void hr_conv1_unpack_f32(
     const half* __restrict__ src,
     const half* __restrict__ w_hr1,
     const float* __restrict__ bias,
-    int n,
+    int src_row,
+    int rows,
     int out_h,
     int out_w,
     int full_h,
     int full_w) {
-    hr_conv1_unpack_impl<float>(out, src, w_hr1, bias, n, out_h, out_w, full_h, full_w);
+    hr_conv1_unpack_impl<float>(out, src, w_hr1, bias, src_row, rows, out_h, out_w, full_h, full_w);
 }

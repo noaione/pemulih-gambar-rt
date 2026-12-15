@@ -125,6 +125,35 @@ impl EsrganShape {
     }
 }
 
+/// Body rows on each side of a tail strip that the tail convolutions can reach.
+const STRIP_HALO: i32 = 2;
+
+/// One pass of the tail over body rows `start..start + window`, emitting `from..to`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct TailStrip {
+    pub(super) start: i32,
+    pub(super) from: i32,
+    pub(super) to: i32,
+}
+
+/// Splits `rows` body rows into windows of equal height, so one convolution plan serves all.
+pub(super) fn tail_strips(rows: i32, window: i32) -> Vec<TailStrip> {
+    debug_assert!(window == rows || window > 2 * STRIP_HALO);
+    let mut strips = Vec::new();
+    let mut from = 0;
+    while from < rows {
+        let start = (from - STRIP_HALO).clamp(0, rows - window);
+        let to = if start + window == rows {
+            rows
+        } else {
+            start + window - STRIP_HALO
+        };
+        strips.push(TailStrip { start, from, to });
+        from = to;
+    }
+    strips
+}
+
 #[derive(Clone, Copy, Default)]
 pub(super) struct Filter {
     pub(super) cin: usize,
