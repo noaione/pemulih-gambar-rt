@@ -4,8 +4,9 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyTuple};
 use umzi_common::{
-    EsrganMetadata, FiGSRMetadata, GFISRv2Metadata, GateRV2Metadata, GateRV3Metadata, InspectError,
-    MoESRMetadata, MoSRMetadata, ModelPayload, ModelSectionInfo, SMoSRMetadata, inspect_model,
+    Dat2Metadata, EsrganMetadata, FiGSRMetadata, GFISRv2Metadata, GateRV2Metadata, GateRV3Metadata,
+    InspectError, MoESRMetadata, MoSRMetadata, ModelPayload, ModelSectionInfo, SMoSRMetadata,
+    inspect_model,
 };
 
 pub(crate) fn to_py_path(py: Python<'_>, path: &Path) -> PyResult<Py<PyAny>> {
@@ -298,6 +299,25 @@ model_class! {
     repr(scale, shuffle_factor, num_blocks, num_filters, growth_channels, upsample_stages, weight_bytes)
 }
 
+model_class! {
+    Dat2Model {
+        input_channels: u32,
+        output_channels: u32,
+        scale: u32,
+        embed_dim: u32,
+        residual_groups: u32,
+        depth: u32,
+        heads: u32,
+        split_h: u32,
+        split_w: u32,
+        hidden_channels: u32,
+        feature_channels: u32,
+        weight_bytes: u64,
+        checkpoint: String,
+    }
+    repr(scale, embed_dim, residual_groups, depth, heads, split_h, split_w, weight_bytes)
+}
+
 #[pyclass(module = "umzi_native._native", frozen)]
 pub struct ModelInfo {
     path: Py<PyAny>,
@@ -523,6 +543,25 @@ fn convert_esrgan(py: Python<'_>, m: EsrganMetadata) -> PyResult<Py<PyAny>> {
     Ok(Py::new(py, obj)?.into_any())
 }
 
+fn convert_dat2(py: Python<'_>, m: Dat2Metadata) -> PyResult<Py<PyAny>> {
+    let obj = Dat2Model {
+        input_channels: m.input_channels,
+        output_channels: m.output_channels,
+        scale: m.scale,
+        embed_dim: m.embed_dim,
+        residual_groups: m.residual_groups,
+        depth: m.depth,
+        heads: m.heads,
+        split_h: m.split_h,
+        split_w: m.split_w,
+        hidden_channels: m.hidden_channels,
+        feature_channels: m.feature_channels,
+        weight_bytes: m.weight_bytes,
+        checkpoint: m.checkpoint,
+    };
+    Ok(Py::new(py, obj)?.into_any())
+}
+
 #[pyfunction]
 pub(crate) fn peek_model(py: Python<'_>, path: PathBuf) -> PyResult<ModelInfo> {
     let info = inspect_model(&path).map_err(|err| match err {
@@ -546,6 +585,7 @@ pub(crate) fn peek_model(py: Python<'_>, path: PathBuf) -> PyResult<ModelInfo> {
         Some(ModelPayload::FiGSR(m)) => Some(convert_figsr(py, m)?),
         Some(ModelPayload::MoSR(m)) => Some(convert_mosr(py, m)?),
         Some(ModelPayload::ESRGAN(m)) => Some(convert_esrgan(py, m)?),
+        Some(ModelPayload::Dat2(m)) => Some(convert_dat2(py, m)?),
     };
     let problems = PyTuple::new(py, info.problems)?.unbind();
     Ok(ModelInfo {

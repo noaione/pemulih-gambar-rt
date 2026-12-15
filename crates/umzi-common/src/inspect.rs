@@ -7,10 +7,11 @@ use sha2::{Digest as Sha2Digest, Sha256};
 use crate::binary::BinaryReader;
 use crate::model::ModelFamily;
 use crate::schema::{
-    EsrganLayoutSpec, FIGSR_CONFIG, GATERV2_MAX_LEVELS, GFISRV2_CONFIG, GateRV3Op, MOESR_CONFIG,
-    MosrLayoutSpec, MosrUpsampler, SMOSR_CONFIG, SMOSR_FILTERS, esrgan_parameter_sizes,
-    figsr_parameter_sizes, gaterv2_parameter_counts, gfisrv2_parameter_sizes,
-    moesr_parameter_sizes, mosr_parameter_sizes,
+    DAT2_ARCHITECTURE_SIZE, DAT2_CONFIG, EsrganLayoutSpec, FIGSR_CONFIG, GATERV2_MAX_LEVELS,
+    GFISRV2_CONFIG, GateRV3Op, MOESR_CONFIG, MosrLayoutSpec, MosrUpsampler, SMOSR_CONFIG,
+    SMOSR_FILTERS, dat2_parameter_sizes, esrgan_parameter_sizes, figsr_parameter_sizes,
+    gaterv2_parameter_counts, gfisrv2_parameter_sizes, moesr_parameter_sizes,
+    mosr_parameter_sizes,
 };
 
 const MAGIC: &[u8; 8] = b"UMZINPKG";
@@ -187,6 +188,23 @@ pub struct EsrganMetadata {
     pub checkpoint: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Dat2Metadata {
+    pub input_channels: u32,
+    pub output_channels: u32,
+    pub scale: u32,
+    pub embed_dim: u32,
+    pub residual_groups: u32,
+    pub depth: u32,
+    pub heads: u32,
+    pub split_h: u32,
+    pub split_w: u32,
+    pub hidden_channels: u32,
+    pub feature_channels: u32,
+    pub weight_bytes: u64,
+    pub checkpoint: String,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum ModelPayload {
     GateRV3(GateRV3Metadata),
@@ -197,6 +215,7 @@ pub enum ModelPayload {
     FiGSR(FiGSRMetadata),
     MoSR(MoSRMetadata),
     ESRGAN(EsrganMetadata),
+    Dat2(Dat2Metadata),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -527,6 +546,15 @@ pub fn inspect_model(path: impl AsRef<Path>) -> Result<PackageModelInfo, Inspect
             &mut problems,
         )
         .map(ModelPayload::ESRGAN),
+        Some(ModelFamily::DAT2) => read_dat2(
+            schema,
+            architecture.as_deref(),
+            schedule.as_deref(),
+            weight_bytes,
+            checkpoint.as_deref(),
+            &mut problems,
+        )
+        .map(ModelPayload::Dat2),
     };
 
     Ok(PackageModelInfo {
@@ -1147,6 +1175,49 @@ fn read_esrgan(
         weight_bytes,
         checkpoint: hex_lower(ckpt),
     })
+}
+
+fn read_dat2(
+    schema: u32,
+    architecture: Option<&[u8]>,
+    table: Option<&[u8]>,
+    weight_bytes: u64,
+    checkpoint: Option<&[u8]>,
+    problems: &mut Vec<String>,
+) -> Option<Dat2Metadata> {
+    if schema != ModelFamily::DAT2.expected_schema() {
+        problems.push("Unsupported DAT2 model payload version".to_string());
+        return None;
+    }
+    let expected_arch: Vec<u8> = DAT2_CONFIG.iter().flat_map(|v| v.to_le_bytes()).collect();
+    if architecture
+        .is_none_or(|a| a.len() != DAT2_ARCHITECTURE_SIZE || a != expected_arch.as_slice())
+        || checkpoint.is_none_or(|c| c.len() != DIGEST_SIZE)
+    {
+        problems.push("Unsupported DAT2 model architecture or checkpoint metadata".to_string());
+        return None;
+    }
+    let checkpoint = checkpoint?;
+    let expected = sum_aligned_256(&dat2_parameter_sizes());
+    if table.is_none() && expected == Some(weight_bytes) {
+        return Some(Dat2Metadata {
+            input_channels: DAT2_CONFIG[0],
+            output_channels: DAT2_CONFIG[1],
+            scale: DAT2_CONFIG[2],
+            embed_dim: DAT2_CONFIG[3],
+            residual_groups: DAT2_CONFIG[4],
+            depth: DAT2_CONFIG[5],
+            heads: DAT2_CONFIG[6],
+            split_h: DAT2_CONFIG[7],
+            split_w: DAT2_CONFIG[8],
+            hidden_channels: DAT2_CONFIG[9],
+            feature_channels: DAT2_CONFIG[10],
+            weight_bytes,
+            checkpoint: hex_lower(checkpoint),
+        });
+    }
+    problems.push("Invalid DAT2 weight layout".to_string());
+    None
 }
 
 #[cfg(test)]

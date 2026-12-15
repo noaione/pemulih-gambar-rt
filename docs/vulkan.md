@@ -1,9 +1,9 @@
 # Vulkan backend
 
-Every model family (GateRV3, GateRV2, MoESR, MoSR, GFISRv2, SMoSR and FiGSR) also runs on
-Vulkan, in `"fp32"`, `"mixed"` and `"fp16"`. It needs no CUDA libraries, so it covers GPUs and
-systems that CUDA does not: AMD, Intel, NVIDIA without the CUDA libraries, and macOS through
-MoltenVK. On NVIDIA GPUs with the CUDA libraries, the CUDA backend is usually faster.
+GateRV3, GateRV2, MoESR, MoSR, GFISRv2, SMoSR and FiGSR also run on Vulkan, in `"fp32"`,
+`"mixed"` and `"fp16"`. ESRGAN and DAT2 are CUDA-only. Vulkan needs no CUDA libraries, so it
+covers GPUs and systems that CUDA does not: AMD, Intel, NVIDIA without the CUDA libraries, and
+macOS through MoltenVK. On NVIDIA GPUs with the CUDA libraries, the CUDA backend is usually faster.
 
 ## Requirements
 

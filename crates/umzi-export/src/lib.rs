@@ -43,7 +43,7 @@ type Exporter = fn(&checkpoint::State, &checkpoint::State) -> Result<Model>;
 
 /// The Resselt architectures with a native kernel, in Resselt's registry
 /// order: the name, its `detect` condition, and the exporter.
-const FAMILIES: [(&str, Detect, Exporter); 8] = [
+const FAMILIES: [(&str, Detect, Exporter); 9] = [
     ("esrgan", archs::esrgan::detect, esrgan),
     ("figsr", archs::figsr::detect, figsr),
     ("gaterv2", archs::gaterv2::detect, gaterv2),
@@ -52,6 +52,7 @@ const FAMILIES: [(&str, Detect, Exporter); 8] = [
     ("moesr", archs::moesr::detect, moesr),
     ("mosr", archs::mosr::detect, mosr),
     ("smosr", archs::smosr::detect, smosr),
+    ("dat2", archs::dat2::detect, dat2),
 ];
 
 // Each exporter loads the model as Resselt does (`load`, then a strict
@@ -109,6 +110,13 @@ fn smosr(state: &checkpoint::State, _flags: &checkpoint::State) -> Result<Model>
     let mut model = archs::smosr::load(&sd)?;
     sd.finish()?;
     packers::smosr::export(&mut model)
+}
+
+fn dat2(state: &checkpoint::State, _flags: &checkpoint::State) -> Result<Model> {
+    let sd = torch::StateDict::new(state);
+    let model = archs::dat2::load(&sd)?;
+    sd.finish()?;
+    packers::dat2::export(&model)
 }
 
 pub(crate) fn unsupported(message: impl Into<String>) -> ExportError {

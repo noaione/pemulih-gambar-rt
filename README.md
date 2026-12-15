@@ -13,8 +13,9 @@ Native GPU inference runtime for [Umzi](https://github.com/umzi2) image restorat
 | **SMoSR** | 2× | `fp32`, `mixed`, `fp16` | Direct pixel shuffle with optional SiLU fusion and CUDA Graphs |
 | **FiGSR** | 2× | `fp32`, `mixed`, `fp16` | Direct pixel shuffle with Fourier branch; requires cuFFT 12 at runtime |
 | **MoSR** | 2×/4× | `fp32`, `mixed`, `fp16` | `mosr`, `mosr-l` and `mosr-t` with `gps` and `dys` (DySample) tails |
+| **DAT2** | 4× | `fp32`, `mixed`, `fp16` | CUDA-only; dual-aggregation attention with custom half/FP32 kernels and cuDNN/cuBLASLt plans |
 
-On Vulkan backend, all precision modes are supported for every family.
+On Vulkan backend, all precision modes are supported for every family except ESRGAN and DAT2 (CUDA-only).
 
 See [Exporting checkpoints](docs/export.md) for the exact checkpoint topologies accepted by the exporter.
 
@@ -112,7 +113,7 @@ Design notes, handoffs and benchmark results live in [`docs/dev/`](docs/dev/).
 - [Built-in model exporter design](docs/dev/umzi-model-exporter-plan.md)
 - [GateRV2, MoESR, and GFISRv2 expansion & RTX 3050 summary](docs/dev/umzi-native-architecture-expansion.md#final-timing-and-fidelity-summary-rtx-3050-laptop)
 - [Architecture baselines](docs/dev/umzi-native-architecture-baselines.md)
-- Model handoffs: [GateRV2](docs/dev/handoff-gaterv2.md) · [MoESR](docs/dev/handoff-moesr.md) · [GFISRv2](docs/dev/handoff-gfisrv2.md) · [SMoSR](docs/dev/handoff-smosr.md) · [FiGSR](docs/dev/handoff-figsr.md) · [MoSR](docs/dev/handoff-mosr.md)
+- Model handoffs: [GateRV2](docs/dev/handoff-gaterv2.md) · [MoESR](docs/dev/handoff-moesr.md) · [GFISRv2](docs/dev/handoff-gfisrv2.md) · [SMoSR](docs/dev/handoff-smosr.md) · [FiGSR](docs/dev/handoff-figsr.md) · [MoSR](docs/dev/handoff-mosr.md) · [DAT2](docs/dev/handoff-dat2.md)
 - Vulkan: [GateRV3 Vulkan notes & benchmarks](docs/dev/gaterv3-vulkan.md) · [First pass for the other families](docs/dev/vulkan-first-pass.md) · [macOS](docs/dev/gaterv3-macos.md)
 - GateRV3 notes: [Python/IDC notes](docs/dev/gaterv3-python.md) · [Native build & verification](docs/dev/gaterv3-native.md) · [Optimization notes](docs/dev/gaterv3-native-optimization.md) · [Baseline](docs/dev/gaterv3-baseline.md) · [Manga tiling](docs/dev/gaterv3-manga-tiling.md) · [Refactor plan](docs/dev/gaterv3-native-refactor.md)
 

@@ -11,10 +11,11 @@ pub enum ModelFamily {
     FiGSR = 6,
     MoSR = 7,
     ESRGAN = 8,
+    DAT2 = 9,
 }
 
 impl ModelFamily {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::GateRV3,
         Self::GFISRv2,
         Self::GateRV2,
@@ -23,6 +24,7 @@ impl ModelFamily {
         Self::FiGSR,
         Self::MoSR,
         Self::ESRGAN,
+        Self::DAT2,
     ];
 
     pub fn from_id(id: u32) -> Result<Self> {
@@ -35,6 +37,7 @@ impl ModelFamily {
             6 => Ok(Self::FiGSR),
             7 => Ok(Self::MoSR),
             8 => Ok(Self::ESRGAN),
+            9 => Ok(Self::DAT2),
             _ => Err(CommonError::InvalidFormat(format!(
                 "Umzi kernel family is unavailable: {id}"
             ))),
@@ -55,6 +58,7 @@ impl ModelFamily {
             Self::FiGSR => "figsr",
             Self::MoSR => "mosr",
             Self::ESRGAN => "esrgan",
+            Self::DAT2 => "dat2",
         }
     }
 

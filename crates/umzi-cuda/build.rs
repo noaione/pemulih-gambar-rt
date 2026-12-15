@@ -8,7 +8,7 @@ use std::ptr;
 use libloading::Library;
 
 // Kernel name -> Fast math
-const KERNEL_FAMILIES: [(&str, bool); 8] = [
+const KERNEL_FAMILIES: [(&str, bool); 9] = [
     ("gaterv3", true),
     ("gaterv2", false),
     ("moesr", false),
@@ -17,6 +17,7 @@ const KERNEL_FAMILIES: [(&str, bool); 8] = [
     ("figsr", false),
     ("mosr", false),
     ("esrgan", false),
+    ("dat2", false),
 ];
 
 const DEFAULT_CUBIN_TARGETS: [&str; 4] = ["sm_75", "sm_86", "sm_89", "sm_120"];

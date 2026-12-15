@@ -21,7 +21,7 @@ The exporter detects the architecture automatically on CPU (no PyTorch or CUDA r
 
 ## Supported checkpoints and topologies
 
-`gaterv3`, `gaterv2`, and `mosr` accept compatible architecture configurations (within their supported channel and depth limits). `moesr`, `gfisrv2`, `smosr`, and `figsr` currently target the specific checkpoint topologies below and reject checkpoints with different layer counts or channel sizes.
+`gaterv3`, `gaterv2`, and `mosr` accept compatible architecture configurations (within their supported channel and depth limits). `moesr`, `gfisrv2`, `smosr`, `figsr`, and `dat2` currently target the specific checkpoint topologies below and reject checkpoints with different layer counts or channel sizes.
 
 | Family (`--kernel`) | Reference checkpoint | Scale | Topology / constraints |
 | --- | --- | ---: | --- |
@@ -33,6 +33,7 @@ The exporter detects the architecture automatically on CPU (no PyTorch or CUDA r
 | `gfisrv2` | `4x_wtp_MangaScale_GfisrV2.pth` | 4× | MangaScale topology (48 channels, 24 blocks, direct shuffle) |
 | `smosr` | `2x_enhancr_da_smosr_v1.safetensors` | 2× | 48 channels, 6 blocks (2+3+1), direct 2× shuffle |
 | `figsr` | `2x_enhancr_da_figsr.safetensors` | 2× | 32 channels, 24 blocks (2×12), direct 2× shuffle |
+| `dat2` | `4x_IllustrationJaNai_V3detail_DAT2_28k_bf16.safetensors` | 4× | Fixed DAT2 topology: 180 embed dim, 6 groups × 6 blocks, 6 heads, split 8×32, SGFN 360, feature 64 |
 
 Examples:
 
@@ -44,6 +45,7 @@ umzi-cli export models/4x_umzi_digital_art_mosr_v2.pth -o output/native/mosr.umm
 umzi-cli export models/4x_wtp_MangaScale_GfisrV2.pth -o output/native/gfisrv2.ummodel --kernel gfisrv2
 umzi-cli export models/2x_enhancr_da_smosr_v1.safetensors -o output/native/smosr.ummodel --kernel smosr
 umzi-cli export models/2x_enhancr_da_figsr.safetensors -o output/native/figsr.ummodel --kernel figsr
+umzi-cli export models/illustjanai/4x_IllustrationJaNai_V3detail_DAT2_28k_bf16.safetensors -o output/native/illustjanai_dat2_4x.ummodel --kernel dat2
 ```
 
 > [!NOTE]

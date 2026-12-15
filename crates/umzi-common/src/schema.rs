@@ -9,6 +9,101 @@ pub const GFISRV2_CONFIG: [u32; 7] = [3, 3, 4, 48, 24, 128, 30];
 pub const SMOSR_CONFIG: [u32; 8] = [3, 3, 2, 2, 48, 2, 3, 1];
 pub const FIGSR_CONFIG: [u32; 11] = [3, 3, 2, 4, 2, 32, 12, 80, 8, 13, 17];
 
+/// DAT2 architecture: input channels, output channels, scale, embed dim,
+/// residual groups, depth per group, heads, split height, split width,
+/// SGFN hidden channels, and reconstruction feature channels.
+pub const DAT2_CONFIG: [u32; 11] = [3, 3, 4, 180, 6, 6, 6, 8, 32, 360, 64];
+pub const DAT2_ARCHITECTURE_SIZE: usize = 44;
+
+const DAT2_DIM: usize = 180;
+const DAT2_PAD: usize = 192;
+const DAT2_HEADS: usize = 6;
+const DAT2_HEAD_DIM: usize = 30;
+const DAT2_HEAD_SLOT: usize = 32;
+const DAT2_QKV: usize = 3 * DAT2_PAD;
+const DAT2_HIDDEN: usize = 2 * DAT2_PAD;
+const DAT2_GROUPS: usize = 6;
+const DAT2_DEPTH: usize = 6;
+const DAT2_FEAT: usize = 64;
+const DAT2_POS_OFFSETS: usize = 945;
+
+/// Offset of a logical channel in DAT2's head-slot layout: each of the six
+/// 30-channel heads occupies a 32-slot block with two trailing padding slots.
+pub const fn dat2_slot(channel: usize) -> usize {
+    debug_assert!(channel < DAT2_DIM);
+    debug_assert!(DAT2_HEADS * DAT2_HEAD_SLOT == DAT2_PAD);
+    (channel / DAT2_HEAD_DIM) * DAT2_HEAD_SLOT + channel % DAT2_HEAD_DIM
+}
+
+fn dat2_push(out: &mut Vec<u64>, floats: u64) {
+    out.push(floats * 4);
+}
+
+/// Every stored tensor in DAT2's packed FP32 weight section, in order.
+pub fn dat2_parameter_sizes() -> Vec<u64> {
+    let pad = DAT2_PAD as u64;
+    let qkv = DAT2_QKV as u64;
+    let hidden = DAT2_HIDDEN as u64;
+    let pos = (DAT2_POS_OFFSETS * 3) as u64;
+    let mut sizes = Vec::new();
+
+    dat2_push(&mut sizes, pad * 9 * 8);
+    dat2_push(&mut sizes, pad);
+    dat2_push(&mut sizes, pad);
+    dat2_push(&mut sizes, pad);
+
+    for group in 0..DAT2_GROUPS {
+        for block in 0..DAT2_DEPTH {
+            dat2_push(&mut sizes, qkv * pad);
+            dat2_push(&mut sizes, qkv);
+            if block % 2 == 0 {
+                dat2_push(&mut sizes, pos);
+                dat2_push(&mut sizes, pos);
+            } else {
+                dat2_push(&mut sizes, 6);
+            }
+            dat2_push(&mut sizes, 9 * pad);
+            dat2_push(&mut sizes, pad);
+            dat2_push(&mut sizes, 22 * pad);
+            dat2_push(&mut sizes, 22);
+            dat2_push(&mut sizes, pad * 22);
+            dat2_push(&mut sizes, pad);
+            dat2_push(&mut sizes, 11 * pad);
+            dat2_push(&mut sizes, 11);
+            dat2_push(&mut sizes, 11);
+            dat2_push(&mut sizes, 1);
+            dat2_push(&mut sizes, pad * pad);
+            dat2_push(&mut sizes, pad);
+            dat2_push(&mut sizes, hidden * pad);
+            dat2_push(&mut sizes, hidden);
+            dat2_push(&mut sizes, pad);
+            dat2_push(&mut sizes, pad);
+            dat2_push(&mut sizes, 9 * pad);
+            dat2_push(&mut sizes, pad);
+            dat2_push(&mut sizes, pad * pad);
+            dat2_push(&mut sizes, pad);
+        }
+        let _ = group;
+        dat2_push(&mut sizes, pad * 9 * pad);
+        dat2_push(&mut sizes, pad);
+    }
+
+    let feat = DAT2_FEAT as u64;
+    dat2_push(&mut sizes, pad);
+    dat2_push(&mut sizes, pad);
+    dat2_push(&mut sizes, pad * 9 * pad);
+    dat2_push(&mut sizes, pad);
+    dat2_push(&mut sizes, feat * 9 * pad);
+    dat2_push(&mut sizes, feat);
+    dat2_push(&mut sizes, (4 * feat) * 9 * feat);
+    dat2_push(&mut sizes, 4 * feat);
+    dat2_push(&mut sizes, (4 * feat) * 9 * feat);
+    dat2_push(&mut sizes, 4 * feat);
+    dat2_push(&mut sizes, 8 * 9 * feat);
+    dat2_push(&mut sizes, 8);
+    sizes
+}
+
 pub const SMOSR_FILTERS: [(u64, u64, u64); 22] = [
     (8, 16, 1),
     (8, 48, 1),

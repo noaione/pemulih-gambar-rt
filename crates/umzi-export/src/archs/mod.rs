@@ -8,6 +8,7 @@ use crate::checkpoint::State;
 use crate::torch::{Conv2d, conv2d, conv2d_no_bias};
 use crate::{Result, unsupported};
 
+pub mod dat2;
 pub mod esrgan;
 pub mod figsr;
 pub mod gaterv2;
