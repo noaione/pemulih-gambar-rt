@@ -84,6 +84,7 @@ impl Dat2Session {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn conv(
         &mut self,
         stream: CUstream,
@@ -113,6 +114,7 @@ impl Dat2Session {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn gemm_f32(
         &self,
         stream: CUstream,

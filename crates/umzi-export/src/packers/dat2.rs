@@ -68,6 +68,7 @@ fn pack_conv_bias(weights: &mut Weights, conv: &Conv, pad: usize, slot_map: bool
     put(weights, &out)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn pack_conv_krsc(
     weights: &mut Weights,
     conv: &Conv,

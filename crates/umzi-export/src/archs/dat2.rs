@@ -110,7 +110,7 @@ pub struct Dat2Model {
 }
 
 pub fn shifted_block(group: usize, block: usize) -> bool {
-    (group % 2 == 0 && block == 2) || (group % 2 == 1 && (block == 0 || block == 4))
+    (group.is_multiple_of(2) && block == 2) || (group % 2 == 1 && (block == 0 || block == 4))
 }
 
 fn take(sd: &StateDict<'_>, key: &str, shape: &[usize]) -> Result<Tensor> {
@@ -208,7 +208,7 @@ fn load_block(sd: &StateDict<'_>, group: usize, block: usize) -> Result<Block> {
     let prefix = format!("layers.{group}.blocks.{block}");
     let attn = format!("{prefix}.attn");
     let ffn = format!("{prefix}.ffn");
-    let spatial = block % 2 == 0;
+    let spatial = block.is_multiple_of(2);
     let (qkv_w, qkv_b) = linear(sd, &format!("{attn}.qkv"), 540, 180)?;
     let (proj_w, proj_b) = linear(sd, &format!("{attn}.proj"), 180, 180)?;
     let (fc1_w, fc1_b) = linear(sd, &format!("{ffn}.fc1"), 360, 180)?;

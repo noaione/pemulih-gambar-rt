@@ -70,7 +70,7 @@ pub struct NetworkLayout {
 }
 
 pub const fn shifted_block(group: usize, block: usize) -> bool {
-    (group % 2 == 0 && block == 2) || (group % 2 == 1 && (block == 0 || block == 4))
+    (group.is_multiple_of(2) && block == 2) || (group % 2 == 1 && (block == 0 || block == 4))
 }
 
 #[derive(Default)]

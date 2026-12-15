@@ -559,14 +559,14 @@ mod tests {
                 let width = if *is_half { 2 } else { 4 };
                 let error: f64 = output
                     .chunks_exact(width)
-                    .zip(reference.chunks_exact(4))
+                    .zip(reference.as_chunks::<4>().0)
                     .map(|(a, b)| {
                         let a = if *is_half {
                             half::f16::from_le_bytes([a[0], a[1]]).to_f32()
                         } else {
                             f32::from_le_bytes([a[0], a[1], a[2], a[3]])
                         };
-                        f64::from(a - f32::from_le_bytes([b[0], b[1], b[2], b[3]])).powi(2)
+                        f64::from(a - f32::from_le_bytes(*b)).powi(2)
                     })
                     .sum();
                 let psnr = -10.0 * (error / (values.len() * 4) as f64).log10();
