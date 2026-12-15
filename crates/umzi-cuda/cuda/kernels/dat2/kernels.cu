@@ -1457,9 +1457,10 @@ __device__ __forceinline__ void spatial_attn_half_impl(__half* out, const __half
                                                        int n, int h, int w, int h_sp, int w_sp, int shift_y,
                                                        int shift_x, int padded_h, int padded_w, int head_base) {
     extern __shared__ unsigned char dyn_smem[];
-    __half* qs = reinterpret_cast<__half*>(dyn_smem);
-    __half* ks = qs + 256 * 32;
+    __half* ks = reinterpret_cast<__half*>(dyn_smem);
     __half* vs = ks + 256 * 32;
+    // Q only lives here until it is in registers, then V takes its place.
+    __half* qs = vs;
     float* bsh = reinterpret_cast<float*>(vs + 256 * 32);
     unsigned char* regs = reinterpret_cast<unsigned char*>(bsh + 945);
 
@@ -1485,6 +1486,8 @@ __device__ __forceinline__ void spatial_attn_half_impl(__half* out, const __half
         }
     }
 
+    const __half* v_src[4];
+#pragma unroll
     for (int pass = 0; pass < 4; ++pass) {
         const int t = pass * 64 + (tid >> 2);
         const int u = tid & 3;
@@ -1501,15 +1504,14 @@ __device__ __forceinline__ void spatial_attn_half_impl(__half* out, const __half
         const bool valid = py < h && px < w;
         const size_t pixel = size_t(batch) * h * w + size_t(py) * w + px;
         const uint4 zero = make_uint4(0u, 0u, 0u, 0u);
-        uint4 q4 = zero, k4 = zero, v4 = zero;
+        uint4 q4 = zero, k4 = zero;
         if (valid) {
             q4 = *reinterpret_cast<const uint4*>(qkv + pixel * 576 + head_slot + u * 8);
             k4 = *reinterpret_cast<const uint4*>(qkv + pixel * 576 + 192 + head_slot + u * 8);
-            v4 = *reinterpret_cast<const uint4*>(qkv + pixel * 576 + 384 + head_slot + u * 8);
         }
+        v_src[pass] = valid ? qkv + pixel * 576 + 384 + head_slot + u * 8 : nullptr;
         *reinterpret_cast<uint4*>(qs + swizzle32(t, u)) = q4;
         *reinterpret_cast<uint4*>(ks + swizzle32(t, u)) = k4;
-        *reinterpret_cast<uint4*>(vs + swizzle32(t, u)) = v4;
     }
     __syncthreads();
 
@@ -1528,6 +1530,13 @@ __device__ __forceinline__ void spatial_attn_half_impl(__half* out, const __half
             load_matrix_x4(qfrag[qt][kk], qs + swizzle32(row, chunk));
         }
     }
+    __syncthreads();
+#pragma unroll
+    for (int pass = 0; pass < 4; ++pass)
+        copy_async(vs + swizzle32(pass * 64 + (tid >> 2), tid & 3), v_src[pass] ? v_src[pass] : qkv, v_src[pass] != nullptr);
+    cp_async_commit();
+    cp_async_wait<0>();
+    __syncthreads();
 
     float m[2][2];
     float l[2][2];
@@ -1683,13 +1692,13 @@ __device__ __forceinline__ void spatial_attn_half_impl(__half* out, const __half
     }
 }
 
-extern "C" __global__ void spatial_attn_half(__half* out, const __half* qkv, const float* table, int n, int h,
+extern "C" __global__ __launch_bounds__(256, 2) void spatial_attn_half(__half* out, const __half* qkv, const float* table, int n, int h,
                                              int w, int h_sp, int w_sp, int shift_y, int shift_x, int padded_h,
                                              int padded_w, int head_base) {
     spatial_attn_half_impl<false>(out, qkv, table, n, h, w, h_sp, w_sp, shift_y, shift_x, padded_h, padded_w,
                                   head_base);
 }
-extern "C" __global__ void spatial_attn_half_shifted(__half* out, const __half* qkv, const float* table, int n,
+extern "C" __global__ __launch_bounds__(256, 2) void spatial_attn_half_shifted(__half* out, const __half* qkv, const float* table, int n,
                                                      int h, int w, int h_sp, int w_sp, int shift_y, int shift_x,
                                                      int padded_h, int padded_w, int head_base) {
     spatial_attn_half_impl<true>(out, qkv, table, n, h, w, h_sp, w_sp, shift_y, shift_x, padded_h, padded_w,

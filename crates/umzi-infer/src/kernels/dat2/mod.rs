@@ -33,7 +33,7 @@ const MAX_WORKSPACE_MIB: u64 = 4096;
 const PLAN_SCHEMA: u32 = 2;
 
 const GATE_FLOAT_SMEM: usize = 100 * 192 * 4;
-const SPATIAL_HALF_SMEM: usize = 3 * 256 * 32 * 2 + 945 * 4 + 256;
+const SPATIAL_HALF_SMEM: usize = 2 * 256 * 32 * 2 + 945 * 4 + 256;
 const SPATIAL_F32_SMEM: usize = 2 * 256 * 32 * 4 + 945 * 4 + 256;
 
 /// Token ranges per channel Gram, `CA_SPLITS` in `kernels.cu`.
@@ -212,22 +212,30 @@ impl Buffers {
         let n = shape.n as usize;
         let mut bytes = 0usize;
         let mut take = |count: usize| {
-            bytes = bytes.next_multiple_of(256);
             let start = bytes;
-            bytes += count;
+            bytes = (start + count).next_multiple_of(256);
             start
         };
+        // Bytes missing at `end` for a region of `count` bytes from `start`.
+        let pad_to = |end: usize, start: usize, count: usize| (start + count).saturating_sub(end);
         let in_packed = take(tokens * 8 * elem);
-        let fea = take(tokens * 192 * elem);
+        // `up_big` is written by the last upsampler convolution, when only its
+        // input in `qkv` is live, so it shares the residual-stream buffers.
         let x = take(tokens * 192 * 4);
         let res = take(tokens * 192 * 4);
-        let qkv = take(tokens * 576 * elem);
-        let att = take(tokens * 192 * elem);
+        let fea = take(tokens * 192 * elem);
         let cv = take(tokens * 192 * elem);
+        let up_big = x;
+        let end = take(0);
+        take(pad_to(end, up_big, tokens * 1024 * elem));
+        let att = take(tokens * 192 * elem);
+        // `up_out` is shuffled from `up_big` once `qkv` and `hidden` are dead.
+        let qkv = take(tokens * 576 * elem);
         let hidden = take(tokens * 384 * elem);
         let a = if fp32 { take(tokens * 192 * 4) } else { 0 };
-        let up_big = take(tokens * 1024 * elem);
-        let up_out = take(tokens * 1024 * elem);
+        let up_out = qkv;
+        let end = take(0);
+        take(pad_to(end, up_out, tokens * 1024 * elem));
         let sums = take(n * 192 * 4);
         let cmap = take(n * 192 * 4);
         let gram = take(n * 6 * GRAM_SPLITS as usize * 960 * 4);
