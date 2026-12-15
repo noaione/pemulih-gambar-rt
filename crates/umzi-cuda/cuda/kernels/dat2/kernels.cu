@@ -726,7 +726,7 @@ extern "C" __global__ void interaction_float_channel(float* out, const float* at
 // Channel attention (FP32 math, storage templated)
 // -----------------------------------------------------------------------------
 
-constexpr int CA_SPLITS = 4;
+constexpr int CA_SPLITS = 16;
 
 template<typename T>
 __device__ __forceinline__ void channel_gram_impl(float* partial, const T* qkv, int n, int area) {
@@ -811,8 +811,109 @@ __device__ __forceinline__ void channel_gram_impl(float* partial, const T* qkv, 
     }
 }
 
+__device__ __forceinline__ float square_sum(unsigned packed) {
+    const float2 v = __half22float2(*reinterpret_cast<const half2*>(&packed));
+    return v.x * v.x + v.y * v.y;
+}
+
+// Q^T K over one head and token range with FP32-accumulating Tensor Cores.
+// Each warp accumulates the whole 32x32 Gram over its own 16-token slices.
 extern "C" __global__ void channel_gram_half(float* partial, const __half* qkv, int n, int area) {
-    channel_gram_impl<__half>(partial, qkv, n, area);
+    constexpr int STEP = 64;
+    __shared__ __half smem[2 * 2 * STEP * 32];
+    const int split = blockIdx.x;
+    const int head = blockIdx.y;
+    const int batch = blockIdx.z;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int start = static_cast<int>(static_cast<long long>(split) * area / CA_SPLITS);
+    const int end = static_cast<int>(static_cast<long long>(split + 1) * area / CA_SPLITS);
+    const __half* base = qkv + size_t(batch) * area * 576 + head * 32;
+
+    auto load = [&](int pos, int buf) {
+        for (int idx = tid; idx < STEP * 8; idx += 128) {
+            const int t = idx >> 3;
+            const int part = (idx >> 2) & 1;
+            const int chunk = idx & 3;
+            const bool valid = pos + t < end;
+            copy_async(smem + (buf * 2 + part) * STEP * 32 + swizzle32(t, chunk),
+                       valid ? base + size_t(pos + t) * 576 + part * 192 + chunk * 8 : base, valid);
+        }
+        cp_async_commit();
+    };
+
+    Accumulator<false> acc[2][4];
+    float qn[2][2] = {}, kn[2][2] = {};
+    load(start, 0);
+    int buf = 0;
+    for (int pos = start; pos < end; pos += STEP, buf ^= 1) {
+        cp_async_wait<0>();
+        __syncthreads();
+        if (pos + STEP < end) load(pos + STEP, buf ^ 1);
+        const __half* qs = smem + buf * 2 * STEP * 32;
+        const __half* ks = qs + STEP * 32;
+        unsigned q[2][4], k[2][4];
+#pragma unroll
+        for (int dp = 0; dp < 2; ++dp) {
+            load_matrix_x4_trans(q[dp], qs + swizzle32(warp * 16 + (lane & 7) + ((lane >> 4) << 3),
+                                                       dp * 2 + ((lane >> 3) & 1)));
+            load_matrix_x4_trans(k[dp], ks + swizzle32(warp * 16 + (lane & 15), dp * 2 + (lane >> 4)));
+#pragma unroll
+            for (int r = 0; r < 2; ++r) {
+                qn[dp][r] += square_sum(q[dp][r]) + square_sum(q[dp][r + 2]);
+                kn[dp][r] += square_sum(k[dp][2 * r]) + square_sum(k[dp][2 * r + 1]);
+            }
+        }
+#pragma unroll
+        for (int m = 0; m < 2; ++m) {
+#pragma unroll
+            for (int c = 0; c < 4; ++c) acc[m][c].mma(q[m], k[c >> 1][(c & 1) * 2], k[c >> 1][(c & 1) * 2 + 1]);
+        }
+        // The next load of this buffer must not overtake these reads.
+        __syncthreads();
+    }
+
+    // Combine the warps; slots 30/31 of the 32x32 Gram are padding.
+    float* red = reinterpret_cast<float*>(smem);
+    float* dst = partial + ((batch * 6 + head) * CA_SPLITS + split) * 960;
+#pragma unroll 1
+    for (int m = 0; m < 2; ++m) {
+#pragma unroll
+        for (int hr = 0; hr < 2; ++hr) {
+            const int row = hr * 8 + (lane >> 2);
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                const float2 v = acc[m][c].pair(hr);
+                float* out = red + warp * 512 + row * 32 + c * 8 + (lane & 3) * 2;
+                out[0] = v.x;
+                out[1] = v.y;
+            }
+        }
+        __syncthreads();
+        for (int idx = tid; idx < 512; idx += 128) {
+            const int i = m * 16 + (idx >> 5);
+            const int j = idx & 31;
+            if (i < 30 && j < 30) dst[i * 30 + j] = red[idx] + red[512 + idx] + red[1024 + idx] + red[1536 + idx];
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int dp = 0; dp < 2; ++dp) {
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            const float qv = quad_sum(qn[dp][r]);
+            const float kv = quad_sum(kn[dp][r]);
+            if ((lane & 3) == 0) {
+                const int slot = dp * 16 + r * 8 + (lane >> 2);
+                red[warp * 64 + slot] = qv;
+                red[warp * 64 + 32 + slot] = kv;
+            }
+        }
+    }
+    __syncthreads();
+    if (tid < 64 && (tid & 31) < 30)
+        dst[900 + (tid >> 5) * 30 + (tid & 31)] = red[tid] + red[64 + tid] + red[128 + tid] + red[192 + tid];
 }
 extern "C" __global__ void channel_gram_float(float* partial, const float* qkv, int n, int area) {
     channel_gram_impl<float>(partial, qkv, n, area);
@@ -902,9 +1003,80 @@ __device__ __forceinline__ void channel_apply_impl(T* out, const T* qkv, const f
     }
 }
 
+// V * attn^T for one head, 128 tokens per block (32 per warp).
 extern "C" __global__ void channel_apply_half(__half* out, const __half* qkv, const float* attn, float* sums,
                                               int n, int area) {
-    channel_apply_impl<__half>(out, qkv, attn, sums, n, area);
+    __shared__ __half vs[128 * 32];
+    __shared__ __half as[32 * 32];
+    __shared__ float red[4][32];
+    const int head = blockIdx.y;
+    const int batch = blockIdx.z;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int base = blockIdx.x * 128;
+    const __half* src = qkv + size_t(batch) * area * 576 + 384 + head * 32;
+    for (int idx = tid; idx < 128 * 4; idx += 128) {
+        const int t = idx >> 2;
+        const int chunk = idx & 3;
+        const bool valid = base + t < area;
+        copy_async(vs + swizzle32(t, chunk), valid ? src + size_t(base + t) * 576 + chunk * 8 : src, valid);
+    }
+    cp_async_commit();
+    const float* am = attn + (batch * 6 + head) * 900;
+    for (int idx = tid; idx < 32 * 32; idx += 128) {
+        const int i = idx >> 5;
+        const int j = idx & 31;
+        as[swizzle32(i, j >> 3) + (j & 7)] = __float2half_rn(i < 30 && j < 30 ? am[i * 30 + j] : 0.0f);
+    }
+    cp_async_wait<0>();
+    __syncthreads();
+
+    Accumulator<false> acc[2][4];
+#pragma unroll
+    for (int kk = 0; kk < 2; ++kk) {
+        unsigned a[2][4], b[2][4];
+#pragma unroll
+        for (int m = 0; m < 2; ++m)
+            load_matrix_x4(a[m], vs + swizzle32(warp * 32 + m * 16 + (lane & 15), kk * 2 + (lane >> 4)));
+#pragma unroll
+        for (int g = 0; g < 2; ++g)
+            load_matrix_x4(b[g], as + swizzle32(g * 16 + ((lane >> 4) * 8) + (lane & 7), kk * 2 + ((lane >> 3) & 1)));
+#pragma unroll
+        for (int m = 0; m < 2; ++m) {
+#pragma unroll
+            for (int c = 0; c < 4; ++c) acc[m][c].mma(a[m], b[c >> 1][(c & 1) * 2], b[c >> 1][(c & 1) * 2 + 1]);
+        }
+    }
+    __half* dst = out + size_t(batch) * area * 192 + head * 32;
+#pragma unroll
+    for (int c = 0; c < 4; ++c) {
+        float2 sum = make_float2(0.0f, 0.0f);
+        const int col = c * 8 + (lane & 3) * 2;
+#pragma unroll
+        for (int m = 0; m < 2; ++m) {
+#pragma unroll
+            for (int hr = 0; hr < 2; ++hr) {
+                const int token = base + warp * 32 + m * 16 + hr * 8 + (lane >> 2);
+                if (token >= area) continue;
+                const float2 v = acc[m][c].pair(hr);
+                sum.x += v.x;
+                sum.y += v.y;
+                store_pair(dst + size_t(token) * 192 + col, v.x, v.y);
+            }
+        }
+#pragma unroll
+        for (int off = 4; off < 32; off <<= 1) {
+            sum.x += __shfl_xor_sync(0xffffffffu, sum.x, off);
+            sum.y += __shfl_xor_sync(0xffffffffu, sum.y, off);
+        }
+        if (lane < 4) {
+            red[warp][col] = sum.x;
+            red[warp][col + 1] = sum.y;
+        }
+    }
+    __syncthreads();
+    if (tid < 30) atomicAdd(&sums[batch * 192 + head * 32 + tid], red[0][tid] + red[1][tid] + red[2][tid] + red[3][tid]);
 }
 extern "C" __global__ void channel_apply_float(float* out, const float* qkv, const float* attn, float* sums,
                                                int n, int area) {

@@ -37,6 +37,9 @@ const GATE_FLOAT_SMEM: usize = 100 * 192 * 4;
 const SPATIAL_HALF_SMEM: usize = 3 * 256 * 32 * 2 + 945 * 4 + 256;
 const SPATIAL_F32_SMEM: usize = 2 * 256 * 32 * 4 + 945 * 4 + 256;
 
+/// Token ranges per channel Gram, `CA_SPLITS` in `kernels.cu`.
+const GRAM_SPLITS: u32 = 16;
+
 const KERNEL_NAMES: [&str; 49] = [
     "pack_input_f32",
     "pack_input_f16",
@@ -229,7 +232,7 @@ impl Buffers {
         let up_out = take(tokens * 1024 * elem);
         let sums = take(n * 192 * 4);
         let cmap = take(n * 192 * 4);
-        let gram = take(n * 23040 * 4);
+        let gram = take(n * 6 * GRAM_SPLITS as usize * 960 * 4);
         let attn_mat = take(n * 5400 * 4);
         Self {
             in_packed,

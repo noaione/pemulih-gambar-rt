@@ -12,7 +12,7 @@ use umzi_cuda::{
 
 use super::layout::{BlockLayout, HEAD_SLOT, PAD};
 use super::{
-    Dat2Session, GATE_FLOAT_SMEM, GATE_HALF_SMEM, K, SPATIAL_F32_SMEM, SPATIAL_HALF_SMEM,
+    Dat2Session, GATE_FLOAT_SMEM, GATE_HALF_SMEM, GRAM_SPLITS, K, SPATIAL_F32_SMEM, SPATIAL_HALF_SMEM,
 };
 use crate::error::{InferError, Result};
 
@@ -323,8 +323,8 @@ impl Dat2Session {
             self.launch(
                 k_gram,
                 stream,
-                (4, 6, c.n as u32),
-                256,
+                (GRAM_SPLITS, 6, c.n as u32),
+                if self.fp32 { 256 } else { 128 },
                 0,
                 vec![
                     Arg::Ptr(c.gram),
@@ -355,7 +355,7 @@ impl Dat2Session {
                 k_apply,
                 stream,
                 (cdiv(c.area, 128), 6, c.n as u32),
-                256,
+                if self.fp32 { 256 } else { 128 },
                 0,
                 vec![
                     Arg::Ptr(c.att),
