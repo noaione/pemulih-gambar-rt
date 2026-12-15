@@ -1259,3 +1259,77 @@ Portable GEMM fallback (`conv_gemm`) was also verified on Intel(R) UHD Graphics
 (`device_id=1`, `FP16`, finite output, max diff 0.0059 vs NVIDIA Vulkan FP16 on
 a 64×64 crop) and `run_tiled` matched `run` bit-for-bit (`max diff: 0.0`) on a
 256×256 crop.
+
+## Fused Tensor Core convolutions on CUDA
+
+The Vulkan backend had become faster than CUDA for SMoSR. Both use the same
+Tensor Cores. The gap came from the CUDA path: all 22 convolutions were stock
+cuDNN plans, followed by separate SiLU, gate, and concat passes that wrote and
+reread every feature map. Vulkan ran its own 3×3 halo kernel with bias and SiLU
+fused in.
+
+`mixed` and `fp16` on CUDA now use hand-written kernels
+(`crates/umzi-cuda/cuda/kernels/smosr/kernels.cu`):
+
+- Each block is three kernels: conv+SiLU, conv+SiLU, and the 48→96 projection
+  fused with the gate, residual, and middle skip. The 96-channel projection
+  is never stored.
+- The stem fuses reflection padding with both 1×1 projections. The tail fuses
+  the last convolution with the pixel shuffle and crop.
+- Every kernel covers 8×16 pixels with four warps. 48-channel inputs stream one
+  filter tap at a time so the widest tile fits in static shared memory.
+- The first, end, and tail convolutions always accumulate in FP32. Letting them
+  round in FP16 cost about 8 dB, mostly in the tail, whose error reaches the
+  image directly. The FP32 versions cost no measurable time here.
+
+`fp32` still uses cuDNN. `tune_convolutions` and `fuse_silu` are accepted with a
+warning and do nothing. The cuDNN results for `mixed` and `fp16` earlier in this
+file describe code that is no longer in the tree.
+
+Interleaved before and after, three 256×256 tiles, host input and output. Vulkan
+ran in the same processes as a control for clock drift:
+
+| Configuration | Before ms/tile | After ms/tile | Before dB | After dB |
+| --- | ---: | ---: | ---: | ---: |
+| CUDA `fp16` | 8.43 | 5.57 | 60.71 | 69.45 |
+| CUDA `mixed`, `fp16_accumulation=1` | 9.35 | 6.15 | 68.98 | 70.69 |
+| CUDA `mixed` | 13.61 | 8.04 | 71.64 | 75.35 |
+| Vulkan `fp16`, `fp16_accumulation=1` | 7.55 | 7.70 | 69.65 | 69.65 |
+| Vulkan `fp16` (FP32 accumulation) | 9.96 | 9.91 | 71.78 | 71.78 |
+
+Compare CUDA `fp16` with Vulkan `fp16_accumulation=1`, and CUDA `mixed` with
+Vulkan's default `fp16`: those pairs accumulate in the same precision.
+
+Full `samples/2x-test` pages (242 tiles, batch 1, overlap 0) on the RTX 3050
+Laptop GPU. Tile latency is from individual synchronized calls:
+
+| Backend | Total s | Mean ms/tile | Median ms/tile | PSNR (dB) | Mean SSIMULACRA2 | Peak above bg (MiB) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| CUDA `fp32` (unchanged) | 5.465 | 22.58 | 22.01 | 137.64 | 90.602 | 78.0 |
+| CUDA `fp16` | 1.484 | 6.13 | 5.76 | 69.86 | 89.017 | 34.0 |
+| CUDA `mixed`, `fp16_accumulation=1` | 1.560 | 6.45 | 6.12 | 71.03 | 89.090 | 36.0 |
+| CUDA `mixed` | 2.101 | 8.68 | 8.59 | 75.88 | 89.147 | 36.4 |
+| Vulkan `fp16`, `fp16_accumulation=1` | 1.808 | 7.47 | 7.14 | 70.05 | 88.985 | 53.5 |
+| Vulkan `fp16` | 2.351 | 9.72 | 9.30 | 72.27 | 89.043 | 52.5 |
+
+Per image: inference time, PSNR against Torch FP32, SSIMULACRA2.
+
+| Backend | `9798855404661.jpg` | `9798855424195.jpg` | `9798855444216.jpg` |
+| --- | ---: | ---: | ---: |
+| CUDA `fp32` (unchanged) | 1779.1 ms, 136.93 dB, 89.67 | 1758.4 ms, 139.21 dB, 90.94 | 1927.0 ms, 137.16 dB, 91.20 |
+| CUDA `fp16` | 461.1 ms, 70.09 dB, 87.92 | 487.9 ms, 71.38 dB, 89.35 | 535.4 ms, 68.62 dB, 89.78 |
+| CUDA `mixed`, `fp16_accumulation=1` | 498.4 ms, 71.30 dB, 88.04 | 514.6 ms, 72.96 dB, 89.44 | 547.4 ms, 69.56 dB, 89.79 |
+| CUDA `mixed` | 624.8 ms, 75.90 dB, 88.07 | 726.4 ms, 76.89 dB, 89.46 | 749.8 ms, 75.08 dB, 89.92 |
+| Vulkan `fp16`, `fp16_accumulation=1` | 573.6 ms, 70.44 dB, 87.84 | 577.3 ms, 71.60 dB, 89.34 | 656.7 ms, 68.69 dB, 89.77 |
+| Vulkan `fp16` | 745.9 ms, 72.30 dB, 87.92 | 751.5 ms, 73.36 dB, 89.37 | 853.8 ms, 71.41 dB, 89.84 |
+
+The kernels compile for `sm_75`, `sm_86`, `sm_89`, `sm_120`, `compute_75`, and
+`compute_80`, but only the RTX 3050 has been timed.
+
+Repeat with:
+
+```powershell
+umzi-cli export models/2x_enhancr_da_smosr_v1.safetensors -o output/native/smosr_2x.ummodel --kernel smosr
+& C:/Python314/python.exe scripts/benchmark_architectures.py smosr native-fp16 --native-model output/native/smosr_2x.ummodel --tag fused
+cargo test --release -p umzi-infer tensor_core_paths -- --ignored --nocapture
+```
