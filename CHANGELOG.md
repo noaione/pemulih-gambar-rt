@@ -4,7 +4,10 @@
 
 ### Added
 
-- **Vulkan backend** (`SessionOptions(backend="vulkan")`) for every model family: GateRV3, GateRV2, MoESR, GFISRv2, SMoSR, FiGSR and MoSR, in `fp32`, `mixed` and `fp16`.
+- **ESRGAN** (RRDBNet) on CUDA in `fp32`, `mixed` and `fp16`, including pixel-unshuffle 2× models, with `umzi-cli export --kernel esrgan` and `EsrganModel` inspection. `fp16` is faster than TensorRT-RTX FP16 on the tested 2× and 4× MangaJaNai checkpoints.
+- **DAT2** 4× on CUDA in `fp32`, `mixed` and `fp16`, with `umzi-cli export --kernel dat2` and `Dat2Model` inspection.
+- ESRGAN and DAT2 have no Vulkan kernels yet: `backend="vulkan"` raises an error for them.
+- **Vulkan backend** (`SessionOptions(backend="vulkan")`) for GateRV3, GateRV2, MoESR, GFISRv2, SMoSR, FiGSR and MoSR, in `fp32`, `mixed` and `fp16`.
   - Runs on any Vulkan 1.2+ GPU with FP16 storage (NVIDIA, AMD, Intel, and macOS through MoltenVK) using only cross-vendor extensions.
   - Uses cooperative-matrix (tensor core) convolutions where the GPU supports them, with a portable fallback elsewhere.
   - `run_tiled()` works on Vulkan with every tiling layout.

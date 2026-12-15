@@ -6,7 +6,7 @@
 - **GPU:** NVIDIA GPU with compute capability 7.5 or newer (Turing / RTX 20 series and later)
 - **Runtime libraries:** CUDA 13-compatible NVIDIA driver, cuBLASLt 13, and cuDNN 9 (plus cuFFT 12 for **GFISRv2** and **FiGSR**)
 
-The [Vulkan backend](vulkan.md) needs none of the CUDA libraries below, only a Vulkan 1.2 GPU driver.
+The [Vulkan backend](vulkan.md) needs none of the CUDA libraries below, only a Vulkan 1.2 GPU driver. It does not cover ESRGAN and DAT2.
 
 ## Install
 
@@ -67,7 +67,7 @@ If required libraries are missing, opening a session raises `OSError` naming the
 
 ## Building from source
 
-The package is a [maturin](https://www.maturin.rs/) mixed project: `crates/umzi-py` builds the `umzi_native._native` extension, and `src/umzi_native/` holds the Python package around it (`python -m umzi_native read`). The `umzi-cuda` build script compiles the CUDA kernels in `crates/umzi-cuda/cuda/` with NVRTC into `sm_75`, `sm_86`, `sm_89`, and `sm_120` cubins plus a `compute_75` PTX fallback, and embeds them in the extension. Wheels are tagged `cp312-abi3`.
+The package is a [maturin](https://www.maturin.rs/) mixed project: `crates/umzi-py` builds the `umzi_native._native` extension, and `src/umzi_native/` holds the Python package around it (`python -m umzi_native read`). The `umzi-cuda` build script compiles the CUDA kernels in `crates/umzi-cuda/cuda/` with NVRTC into `sm_75`, `sm_86`, `sm_89`, and `sm_120` cubins plus `compute_75` and `compute_80` PTX fallbacks, and embeds them in the extension. Wheels are tagged `cp312-abi3`.
 
 ### Build prerequisites
 

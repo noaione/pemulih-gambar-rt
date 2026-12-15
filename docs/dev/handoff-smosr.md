@@ -1,5 +1,11 @@
 # SMoSR implementation and baseline
 
+Current state: CUDA `mixed` and `fp16` run fused Tensor Core kernels, described
+in [the last section](#fused-tensor-core-convolutions-on-cuda) with current
+CUDA and Vulkan numbers. Everything before it is history: the C++ paths under
+`native/`, the cuDNN tuning of `mixed` and `fp16`, and the `tune_convolutions`,
+`fuse_silu`, `--fuse-silu`, and `--native-library` recipes no longer apply.
+
 The benchmark tables below preserve the measured results. The SMoSR output
 directories and caches were removed after this round, so paths in the
 historical sections mark where those runs wrote their artifacts. The

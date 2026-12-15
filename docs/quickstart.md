@@ -1,6 +1,6 @@
 # Python inference quickstart
 
-`umzi-native` runs packed `.ummodel` models on NVIDIA GPUs through one Python API (`InferenceSession`) across all supported families: **GateRV3**, **GateRV2**, **MoESR**, **GFISRv2**, **SMoSR**, **FiGSR**, **MoSR**, **ESRGAN**, and **DAT2**.
+`umzi-native` runs packed `.ummodel` models through one Python API (`InferenceSession`), on NVIDIA GPUs with CUDA or on other GPUs with the [Vulkan backend](vulkan.md). Supported families: **GateRV3**, **GateRV2**, **MoESR**, **GFISRv2**, **SMoSR**, **FiGSR**, **MoSR**, **ESRGAN**, and **DAT2** (ESRGAN and DAT2 are CUDA only).
 
 **Prerequisites:**
 
@@ -48,7 +48,7 @@ Image.fromarray(png).save("output/restored-tile.png")
 - **Precision and dtype must match:**
   - `precision="mixed"` (default) expects `np.float32` input and returns `np.float32`.
   - `precision="fp16"` expects `np.float16` input (`tiles.astype(np.float16)`) and returns `np.float16`.
-  - `precision="fp32"` (available on GateRV3, GFISRv2, SMoSR, FiGSR, MoSR, and DAT2) expects `np.float32` input and returns `np.float32`.
+  - `precision="fp32"` (every family except GateRV2 and MoESR on CUDA) expects `np.float32` input and returns `np.float32`.
   - One `.ummodel` file works with every precision mode supported by its family.
 - **Batching:** Stack equal-size CHW tiles with `np.stack(chw_tiles)` to form `(N, 3, H, W)`; `restored[i]` corresponds to tile `i`.
 - **Padding and dynamic shapes:** The runtime pads each tile to the model's required alignment internally and crops the output back to `scale * H × scale * W`. You can change batch size, height, or width between calls—the session keeps one active shape prepared at a time and re-prepares when the padded shape changes.
@@ -103,10 +103,10 @@ Pass a `umzi.SessionOptions(...)` instance to `InferenceSession` to configure pr
 
 | Field | Default | What it does |
 | --- | --- | --- |
-| `precision` | `"mixed"` | `"mixed"` (FP32 NumPy I/O, half-precision weights/ops where supported), `"fp16"` (FP16 NumPy I/O), or `"fp32"` (GateRV3, GFISRv2, SMoSR, FiGSR, MoSR, and DAT2 only). |
+| `precision` | `"mixed"` | `"mixed"` (FP32 NumPy I/O, half-precision weights/ops where supported), `"fp16"` (FP16 NumPy I/O), or `"fp32"` (every family except GateRV2 and MoESR on CUDA). On Vulkan, every mode takes FP32 NumPy I/O. |
 | `backend` | `"cuda"` | `"cuda"`, `"vulkan"` (see [Vulkan backend](vulkan.md)), or `"auto"`. `"auto"` tries CUDA when the session opens and falls back to Vulkan if CUDA cannot open the model (no NVIDIA driver, device or CUDA libraries, or an option CUDA lacks) and the model has a Vulkan kernel. On macOS it opens Vulkan directly. `session.get_backend()` returns the backend that opened; `get_session_info()` and `repr(session)` also report it (see below). `kernel_options` go to whichever backend opens, so options for the other one raise an error. |
 | `device_id` | `0` | GPU index: a CUDA device (respects `CUDA_VISIBLE_DEVICES`), or a `vulkan_devices()` index on Vulkan, including after an `"auto"` fallback. |
-| `cache_dir` | `None` | Writable directory for saving tuned GPU algorithm choices (`.umplan` files) so subsequent runs skip tuning. Used by GateRV3, GateRV2, MoESR, MoSR, GFISRv2 (`mixed`/`fp16`), FiGSR (`tune_convolutions=1`), and DAT2. CUDA Graphs are still captured per process. Vulkan sessions of every supported family also keep their compiled pipelines there (`vulkan_<driver cache UUID>_<shader hash>.umpipeline`), so later sessions skip SPIR-V compilation; GPU drivers keep their own shader caches as well. |
+| `cache_dir` | `None` | Writable directory for saving tuned GPU algorithm choices (`.umplan` files) so subsequent runs skip tuning. Used by GateRV3, GateRV2, MoESR, MoSR, GFISRv2 (`mixed`/`fp16`), FiGSR (`tune_convolutions=1`), ESRGAN, and DAT2. CUDA Graphs are still captured per process. Vulkan sessions of every supported family also keep their compiled pipelines there (`vulkan_<driver cache UUID>_<shader hash>.umpipeline`), so later sessions skip SPIR-V compilation; GPU drivers keep their own shader caches as well. |
 | `enable_cuda_graph` | `True` | Captures the forward pass into a CUDA Graph and replays it to reduce CPU launch overhead. Set `False` to submit kernels directly. |
 | `kernel_options` | `{}` | Dictionary of `name: int` switches specific to the model family (see below). Unknown names or invalid values raise `RuntimeError`. |
 | `dll_dirs` | `()` | Directories searched in order to load CUDA dependencies (`cublasLt`, `cudnn`, and `cufft` for GFISRv2/FiGSR) before opening the session. Leave empty if PyTorch or `PATH` already loaded them. |
@@ -117,7 +117,7 @@ Pass a `umzi.SessionOptions(...)` instance to `InferenceSession` to configure pr
 from pathlib import Path
 import umzi_native as umzi
 
-# 1. Fastest FP16 inference with persistent plan cache (all 6 families)
+# 1. Fastest FP16 inference with persistent plan cache (all families)
 fast_fp16 = umzi.SessionOptions(
     precision="fp16",
     cache_dir=Path("output/cache"),
@@ -321,6 +321,44 @@ More detail: [FiGSR measurements](dev/handoff-figsr.md).
 
 More detail: [MoSR measurements](dev/handoff-mosr.md).
 
+### ESRGAN
+
+- **Scale & precisions:** 1×–8×, read from the checkpoint (2× and 4× tested) · `"fp32"`, `"mixed"`, `"fp16"`
+- **Input constraints:** Any positive spatial dimensions (`H >= 1`, `W >= 1`)
+- **Backend:** CUDA only
+- **Tiling:** Tiles get no extra context, so pass an `overlap`. The benchmarks use 32 px for 2× and 48 px for 4× models with 256 px tiles. Larger tiles are faster, and on 2× models they also reproduce dense screentones more consistently. A 4× model at `tile_size=768` runs 1.4× faster than at 256 and uses about 430 MiB.
+
+The fused kernels below cover the usual 64-filter, 32-growth-channel checkpoints in `"mixed"` and `"fp16"`. Other sizes and `"fp32"` run on cuDNN and ignore these options.
+
+| Option | Default | Values | What it does |
+| --- | ---: | --- | --- |
+| `direct_rdb` | `2` | `0` to `2` | Dense-block convolutions 1–4: `2` accumulates in FP16, `1` in FP32, `0` uses cuDNN. |
+| `direct_c5` | `2` | `0` to `2` | Same choice for the fifth convolution and the body convolution. Needs `direct_rdb` on. |
+| `fast_tail` | `1` | `0` or `1` | Fused upsampling tail that runs in strips inside memory the trunk no longer needs. `0` uses cuDNN and several times more memory on large 4× tiles. |
+| `workspace_mib` | `512` | `0` to `4096` | Max temporary cuDNN workspace (MiB) used during tuning. Applies to every precision. |
+| `rdb_mode` | `0` | `0` to `2` | Debugging: cuDNN dense-block layouts. `1` and `2` turn the fused trunk kernels off and are slower. |
+| `winograd` | `0` | `0` or `1` | Experimental, `"fp16"` only: Winograd trunk. Slower and less accurate than the default. |
+
+By default `"mixed"` also accumulates the trunk in FP16. Set `direct_rdb=1` and `direct_c5=1` for FP32 accumulation: about 5 dB higher PSNR for 35–40% more time.
+
+All options are part of the `esrgan_<key>.umplan` cache key.
+
+- **Diagnostics (`get_session_info()["diagnostics"]`):** `timed_plans`, `plan_workspace_bytes`, `peak_plan_workspace_bytes`, `fp16_fallback_plans`, `rdb_path`, `winograd`, `fast_tail`, `direct_rdb`, `direct_c5`.
+
+```python
+# Highest-fidelity mixed precision
+options = umzi.SessionOptions(
+    precision="mixed",
+    cache_dir=Path("output/cache/esrgan"),
+    kernel_options={"direct_rdb": 1, "direct_c5": 1},
+)
+
+with umzi.InferenceSession("output/native/mjn_4x_1300.ummodel", sess_options=options) as session:
+    upscaled = session.run_tiled(rgb_page, tile_size=768, batch_size=1, overlap=48, tiling="even")
+```
+
+More detail: [ESRGAN measurements](dev/handoff-esrgan.md).
+
 ### DAT2
 
 - **Scale & precisions:** 4× · `"fp32"`, `"mixed"`, `"fp16"`
@@ -329,7 +367,7 @@ More detail: [MoSR measurements](dev/handoff-mosr.md).
 
 | Option | Default | Values | Precision scope | What it does |
 | --- | ---: | --- | --- | --- |
-| `workspace_mib` | `512` | `0` to `4096` | All | Max temporary cuDNN workspace (MiB) used during tuning. |
+| `workspace_mib` | `512` | `0` to `4096` | All | Max temporary cuDNN workspace (MiB) used during tuning. Part of the `dat2_<key>.umplan` cache key. |
 
 - **Diagnostics (`get_session_info()["diagnostics"]`):** `timed_plans`, `workspace_bytes`, `peak_workspace_bytes`.
 

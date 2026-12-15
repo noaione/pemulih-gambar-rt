@@ -277,7 +277,7 @@ device buffers. It accepts batches and rectangular inputs when the required
 reflection padding is smaller than the corresponding input axis. The
 session uses `SessionOptions.kernel_options` for `tune_plans` and
 `workspace_mib`, and `cache_dir` to reuse selected cuBLASLt and cuDNN
-algorithms. [GateRV2 session options](../quickstart.md#gaterv2-kernel-options)
+algorithms. [GateRV2 session options](../quickstart.md#gaterv2)
 
 | Step | Change | Observed effect on RTX 3050 Laptop |
 | --- | --- | --- |

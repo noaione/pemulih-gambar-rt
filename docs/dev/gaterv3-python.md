@@ -141,12 +141,12 @@ session opens the model.
 ## Run your first inference
 
 The quickstart shows how to restore a tile from an image, save it as a PNG,
-and run batches of equal-size tiles. [Inference tutorial](../quickstart.md#run-your-first-inference)
+and run batches of equal-size tiles. [Inference tutorial](../quickstart.md#1-run-your-first-inference)
 
 ## Session options
 
 The quickstart lists the defaults, describes each GateRV3 switch, and
-shows how to read diagnostics. [Session and kernel options](../quickstart.md#session-options)
+shows how to read diagnostics. [Session and kernel options](../quickstart.md#3-session-options-sessionoptions)
 
 ## Historical verification
 

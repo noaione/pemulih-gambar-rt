@@ -1,6 +1,12 @@
 # DAT2 handoff
 
-Status: Architecture detection, `.ummodel` export (`crates/umzi-export/src/archs/dat2.rs` and `packers/dat2.rs`), native CUDA runtime (`crates/umzi-infer/src/kernels/dat2/` and `crates/umzi-cuda/cuda/kernels/dat2/kernels.cu`), Python bindings (`Dat2Model`), parity checks, and the first full comparison against Torch CUDA FP32 and `output/aji` FP16 are complete. The native runtime runs in `"fp32"`, `"mixed"`, and `"fp16"`; DAT2 is CUDA-only. Optimization pass 1 (2026-12-15) made native `fp16` 1.40× faster than libaji on this workload; see [Optimization log](#optimization-log) for its results, a plan-tuning bug it fixed, and the next candidates.
+Status: export, the CUDA runtime in `fp32`, `mixed` and `fp16`, Python bindings (`Dat2Model`), parity checks, and the benchmarks are done. DAT2 is CUDA only; Vulkan support comes later.
+
+Where things stand:
+
+- `fp16` takes 24.84 s for the four test images (258.7 ms per 256×256 tile), against a 35.26 s mean for libaji. `mixed` takes 29.46 s.
+- The [full comparison](#full-comparison-samples4x-test-4-images-96--256256-tiles) and its per-image tables are from before optimization. Current numbers, limits, and next candidates are in the [Optimization log](#optimization-log).
+- User-facing options are in the [quickstart](../quickstart.md#dat2).
 
 ## Workload
 
@@ -92,7 +98,7 @@ Raw PSNR is pooled across the four images; PNG PSNR values are means of the per-
 | `native-mixed-tiled` | 48.489 | 12,038.5 | — | 0.1002 | 73.49 | 68.05 | 64.42 | 87.48 / 86.56 | 1,409.1 (+749.8) |
 | `native-fp32` | 135.680 | 33,965.1 | 1,413.3 | 0.0358 | 114.84 | 89.77 | 64.57 | 88.16 / 86.88 | 1,871.1 (+1,114.9) |
 
-Trade-off: `libaji` FP16 is 13.4% faster than native `fp16` (40.308 s vs 46.556 s; 419.9 vs 485.0 ms/tile) with nearly identical SSIMULACRA2 (87.29 vs 87.20 mean) and lower VRAM (276 vs 636 MiB above background). Native `mixed` costs 3.8% more time than native `fp16` and raises raw PSNR from 62.94 to 73.49 dB (+0.25 mean SSIMULACRA2); native `fp32` takes 3.37× libaji's time but reaches 114.84 dB raw PSNR against Torch FP32. All native modes are 1.94×–5.64× faster than the Torch FP32 reference (libaji is 6.52× faster).
+Trade-off before optimization: `libaji` FP16 was 13.4% faster than native `fp16` (40.308 s vs 46.556 s; 419.9 vs 485.0 ms/tile) with nearly identical SSIMULACRA2 (87.29 vs 87.20 mean) and lower VRAM (276 vs 636 MiB above background). Native `mixed` costs 3.8% more time than native `fp16` and raises raw PSNR from 62.94 to 73.49 dB (+0.25 mean SSIMULACRA2); native `fp32` takes 3.37× libaji's time but reaches 114.84 dB raw PSNR against Torch FP32. All native modes are 1.94×–5.64× faster than the Torch FP32 reference (libaji is 6.52× faster).
 
 ### Per-image results
 

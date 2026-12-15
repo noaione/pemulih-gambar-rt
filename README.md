@@ -1,6 +1,6 @@
 # umzi-native
 
-Native GPU inference runtime for [Umzi](https://github.com/umzi2) image restoration and upscaling models. Checkpoints are packed into a single `.ummodel` file and run through one Python API (`InferenceSession`): on NVIDIA GPUs with custom CUDA kernels, tuned cuBLASLt/cuDNN plans, and CUDA Graph replay, or on any Vulkan GPU (AMD, Intel, NVIDIA, and macOS through MoltenVK) with the [Vulkan backend](docs/vulkan.md).
+Native GPU inference runtime for image restoration and upscaling models: the [Umzi](https://github.com/umzi2) families, plus ESRGAN and DAT2. Checkpoints are packed into a single `.ummodel` file and run through one Python API (`InferenceSession`): on NVIDIA GPUs with custom CUDA kernels, tuned cuBLASLt/cuDNN plans, and CUDA Graph replay, or on any Vulkan GPU (AMD, Intel, NVIDIA, and macOS through MoltenVK) with the [Vulkan backend](docs/vulkan.md) (every family except ESRGAN and DAT2).
 
 ## Supported models
 
@@ -13,9 +13,10 @@ Native GPU inference runtime for [Umzi](https://github.com/umzi2) image restorat
 | **SMoSR** | 2× | `fp32`, `mixed`, `fp16` | Direct pixel shuffle with fused Tensor Core convolutions and CUDA Graphs |
 | **FiGSR** | 2× | `fp32`, `mixed`, `fp16` | Direct pixel shuffle with Fourier branch; requires cuFFT 12 at runtime |
 | **MoSR** | 2×/4× | `fp32`, `mixed`, `fp16` | `mosr`, `mosr-l` and `mosr-t` with `gps` and `dys` (DySample) tails |
-| **DAT2** | 4× | `fp32`, `mixed`, `fp16` | CUDA-only; dual-aggregation attention with custom half/FP32 kernels and cuDNN/cuBLASLt plans |
+| **ESRGAN** | 1×–8× | `fp32`, `mixed`, `fp16` | CUDA only; RRDBNet, including pixel-unshuffle 2× models (2× and 4× MangaJaNai tested) |
+| **DAT2** | 4× | `fp32`, `mixed`, `fp16` | CUDA only; fused Tensor Core attention and linear kernels (IllustrationJaNai DAT2 tested) |
 
-On Vulkan backend, all precision modes are supported for every family except ESRGAN and DAT2 (CUDA-only).
+Precision modes above are for CUDA. The Vulkan backend runs every family except ESRGAN and DAT2, in all three modes.
 
 See [Exporting checkpoints](docs/export.md) for the exact checkpoint topologies accepted by the exporter.
 
@@ -24,7 +25,7 @@ See [Exporting checkpoints](docs/export.md) for the exact checkpoint topologies 
 - **Python:** 3.12 or newer
 - **GPU:** NVIDIA GPU with compute capability 7.5 or newer (Turing / RTX 20 series and later)
 - **GPU runtime:** CUDA 13-compatible NVIDIA driver, cuBLASLt 13, and cuDNN 9 (plus cuFFT 12 for GFISRv2 and FiGSR)
-- **Or, for the Vulkan backend:** any GPU with a Vulkan 1.2 driver; see [Vulkan backend](docs/vulkan.md)
+- **Or, for the Vulkan backend (not ESRGAN or DAT2):** any GPU with a Vulkan 1.2 driver; see [Vulkan backend](docs/vulkan.md)
 
 The simplest way to load the CUDA runtime libraries is to `import torch` from a CUDA-enabled PyTorch install before opening a session. You can also point `SessionOptions(dll_dirs=...)` at standalone NVIDIA library directories without PyTorch — see [CUDA library loading](docs/setup.md#cuda-library-loading).
 
@@ -113,7 +114,7 @@ Design notes, handoffs and benchmark results live in [`docs/dev/`](docs/dev/).
 - [Built-in model exporter design](docs/dev/umzi-model-exporter-plan.md)
 - [GateRV2, MoESR, and GFISRv2 expansion & RTX 3050 summary](docs/dev/umzi-native-architecture-expansion.md#final-timing-and-fidelity-summary-rtx-3050-laptop)
 - [Architecture baselines](docs/dev/umzi-native-architecture-baselines.md)
-- Model handoffs: [GateRV2](docs/dev/handoff-gaterv2.md) · [MoESR](docs/dev/handoff-moesr.md) · [GFISRv2](docs/dev/handoff-gfisrv2.md) · [SMoSR](docs/dev/handoff-smosr.md) · [FiGSR](docs/dev/handoff-figsr.md) · [MoSR](docs/dev/handoff-mosr.md) · [DAT2](docs/dev/handoff-dat2.md)
+- Model handoffs: [GateRV2](docs/dev/handoff-gaterv2.md) · [MoESR](docs/dev/handoff-moesr.md) · [GFISRv2](docs/dev/handoff-gfisrv2.md) · [SMoSR](docs/dev/handoff-smosr.md) · [FiGSR](docs/dev/handoff-figsr.md) · [MoSR](docs/dev/handoff-mosr.md) · [ESRGAN](docs/dev/handoff-esrgan.md) · [DAT2](docs/dev/handoff-dat2.md)
 - Vulkan: [GateRV3 Vulkan notes & benchmarks](docs/dev/gaterv3-vulkan.md) · [First pass for the other families](docs/dev/vulkan-first-pass.md) · [macOS](docs/dev/gaterv3-macos.md)
 - GateRV3 notes: [Python/IDC notes](docs/dev/gaterv3-python.md) · [Native build & verification](docs/dev/gaterv3-native.md) · [Optimization notes](docs/dev/gaterv3-native-optimization.md) · [Baseline](docs/dev/gaterv3-baseline.md) · [Manga tiling](docs/dev/gaterv3-manga-tiling.md) · [Refactor plan](docs/dev/gaterv3-native-refactor.md)
 

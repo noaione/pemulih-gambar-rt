@@ -1,6 +1,15 @@
 # ESRGAN (RRDBNet) handoff
 
-Status: Architecture detection, `.ummodel` exporter (`crates/umzi-export/src/archs/esrgan.rs` and `packers/esrgan.rs`), native CUDA runtime (`crates/umzi-infer/src/kernels/esrgan/` and `crates/umzi-cuda/cuda/kernels/esrgan/kernels.cu`), Python bindings (`EsrganModel`), parity smoke tests, Pass-1 baselines, optimization passes Steps 1–6 (`c34b5ea`..`bb333dc`), and interleaved head-to-head comparison against `aji-cuda-fp16` (`output/aji`) and ORT TensorRT-RTX (`rtx`) are complete.
+Status: export, the CUDA runtime in `fp32`, `mixed` and `fp16`, Python bindings (`EsrganModel`), and the benchmarks are done. ESRGAN is CUDA only; Vulkan support comes later.
+
+Where things stand:
+
+- `fp16` is faster than TensorRT-RTX FP16 and libaji on all three presets, with higher SSIMULACRA2. See [the interleaved comparison](#interleaved-opt6-best-vs-aji-cuda-fp16--rtx) and [the 768 px sweep](#large-tile-sweep-tile768-overlap6496).
+- The VRAM columns in those tables predate the [strip tail](#strip-tail-2026-12-15), which cut the 4x 768 px session from 1,420 to 430 MiB.
+- The trunk is limited by GPU power, not bandwidth. See [the investigation](#trunk-bottleneck-investigation-2026-12-15) before planning more kernel work.
+- User-facing options are in the [quickstart](../quickstart.md#esrgan).
+
+The sections below are in the order the work happened, so early tables and "next step" notes are history.
 
 ## Workload
 
@@ -25,7 +34,7 @@ Each `RRDB` has 3 `ResidualDenseBlock_5C` modules (`conv1..4`: `nf + k*gc -> gc`
 
 - **Package format:** Family `8` (`esrgan`), schema `1`. Section 1 stores 9 `uint32`s (`input_channels, output_channels, scale, shuffle_factor, num_blocks, num_filters, growth_channels, upsample_stages, flags`). Section 3 stores FP32 OIHW weights and biases on 256-byte boundaries. Section 4 stores the checkpoint SHA-256.
 - **Native FP32 (`precision="fp32"`):** NCHW layout, strict FP32 cuDNN plans, FP32 pointwise kernels and I/O.
-- **Native mixed (`precision="mixed"`):** NHWC FP16 activations and weights with FP32 convolution accumulation (`fp16_compute=false`), FP32 biases (`float_bias=true`), FP32 pointwise residuals (`* 0.2 + x`), and FP32 RGB I/O.
+- **Native mixed (`precision="mixed"`):** NHWC FP16 activations and weights, FP32 biases, FP32 pointwise residuals (`* 0.2 + x`), and FP32 RGB I/O. cuDNN convolutions and the fused tail accumulate in FP32. Since Step 5 the fused trunk kernels (`direct_rdb`, `direct_c5`) accumulate in FP16 by default here too; see [Accumulation in `mixed`](#accumulation-in-mixed-2026-12-15).
 - **Native FP16 (`precision="fp16"`):** NHWC FP16 activations and weights with FP16 convolution accumulation (`fp16_compute=true`, per-shape fallback to FP32 accumulation only if no FP16-compute plan exists), FP16 bias for fused cuDNN plans (`float_bias=false`), FP32 pointwise residuals (`rdb_residual_nhwc`, `rrdb_residual_nhwc`, `body_shortcut_nhwc`, `unpack_rgb_nhwc`), and FP16 RGB I/O.
 - **Zero-copy RDB (`strided-xy fused`):** `CudnnConvGraph::new_strided` runs `conv1..4` with fused `Conv + Bias + LeakyReLU(0.2)` (`SiluFusion::LeakyReluWithBias`) reading directly from and writing directly into the `[N, hb, wb, nf + 4*gc]` (`stride_w = 192`) NHWC concatenation buffer, eliminating all dense concatenation copies. `rdb_mode` option supports `0` (auto/strided-xy), `1` (strided-x + copy), `2` (packed). `workspace_mib` (default 512) and disk plan caching (`esrgan_<key>.umplan`, `plan_schema=1`) are active.
 
@@ -193,7 +202,7 @@ Measurement notes:
 
 ## Large-tile sweep (`tile=768`, `overlap=64`/`96`)
 
-Interleaved re-runs (`--tile 768`, proportional `2×` overlap `64` for `2x-*` and `96` for `4x-1300`, outputs under `output/esrgan-baselines-768/`) compared against matching `tile=768` Torch CUDA `fp32` references (important on `2x-*` because `shuffle_factor=2` zero-padded border RF shifts dense-screentone FP32 outputs by `28.4–36.8 dB` between `tile=256` and `tile=768`). (Note: `tile=1024` fits on `2x-1300`/`2x-2048` in `umzi-native` and on all 3 presets in `aji-cuda-fp16`, while `4x-1300` at `tile=1024` exceeds 4 GiB due to two full-resolution `[4H, 4W, 64]` HR tail ping-pong buffers.)
+Interleaved re-runs (`--tile 768`, proportional `2×` overlap `64` for `2x-*` and `96` for `4x-1300`, outputs under `output/esrgan-baselines-768/`) compared against matching `tile=768` Torch CUDA `fp32` references (important on `2x-*` because `shuffle_factor=2` zero-padded border RF shifts dense-screentone FP32 outputs by `28.4–36.8 dB` between `tile=256` and `tile=768`). (Note: `tile=1024` fits on `2x-1300`/`2x-2048` in `umzi-native` and on all 3 presets in `aji-cuda-fp16`, while `4x-1300` at `tile=1024` exceeded 4 GiB because of two full-resolution `[4H, 4W, 64]` tail buffers. The [strip tail](#strip-tail-2026-12-15) removed those.)
 
 | Preset | Backend | Total (s) | Throughput (MPx/s) | Batch-1 Tile Latency (ms/tile) | Raw PSNR (dB) | PNG vs FP32 PNG (dB) | PNG vs FP32 .npy (dB) | SSIMULACRA2 | VRAM Δ (MiB) | Peak VRAM (MiB) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -283,12 +292,25 @@ Three interleaved runs per build, median page time: `4x` 3.79 -> 3.86 s at 256 p
 
 Outputs are bit-identical to the previous build when cuDNN picks the same plan. Plan tuning is timing-based, so a fresh plan cache can select a different engine and change `fp16` and `mixed` outputs at the 55-69 dB level. The previous build does this too: over ten fresh caches per build, both produced the same two outputs. Share one plan cache when comparing builds.
 
+## Accumulation in `mixed` (2026-12-15)
+
+`direct_rdb=2` and `direct_c5=2` are the defaults in both `mixed` and `fp16`, so `mixed` gets its FP32 accumulation only in the tail and the two cuDNN convolutions. Three 256x256 crops of `lb-page-003.png`, median batch-1 call, PSNR against native `fp32`:
+
+| Precision | `direct_rdb` / `direct_c5` | `2x-1300` | `4x-1300` |
+| --- | --- | ---: | ---: |
+| `fp16` | 2 / 2 (default) | 36.6 ms, 62.39 dB | 127.7 ms, 56.20 dB |
+| `fp16` | 1 / 1 | 48.4 ms, 63.36 dB | 184.2 ms, 59.94 dB |
+| `mixed` | 2 / 2 (default) | 38.2 ms, 67.68 dB | 132.0 ms, 58.59 dB |
+| `mixed` | 1 / 1 | 51.5 ms, 73.09 dB | 186.8 ms, 63.99 dB |
+
+In the other families `mixed` means FP32 accumulation. Making 1 / 1 the `mixed` default would match them at 35-40% more time; this is undecided.
+
 ## Future optimization candidates
 
 0. **Share the growth channels between the two concat buffers.** `conv5` only writes the 64 residual channels, so the 128 growth channels need one copy, not two. This would cut the trunk arena by 25%, but both `trunk.cuh` kernels would need a second source pointer.
 1. **Replace the last 2 cuDNN plans (`stem`, `hr0`) with native Tensor Core kernels:** Only `conv_first` (`stem`) and `hr_conv0` (`hr0`) still use cuDNN (`plans: 101–158 ms` at startup). Replacing `hr_conv0` (`64→64 + LeakyReLU`) and `conv_first` (`3→64` / `12→64`) with custom `trunk.cuh` / `tail.cuh` kernels removes cuDNN graph tuning/plan-cache state altogether.
 2. **Winograd `F(4×4, 3×3)` (or FP32-accumulated `F(2×2, 3×3)`) trunk kernels:** Current `trunk.cuh` executes direct `3×3` convolutions (`9` MMA taps per `K32`). A higher-tile `F(4×4, 3×3)` Winograd kernel with fused transform + strided-xy RDB could reduce trunk arithmetic by `2.25×` once tile reuse amortizes the `__syncthreads()` cost that slowed the Step-2 `winograd.cuh` prototype, while keeping FP32 MMA accumulation where needed to protect FP16 PSNR.
-3. **Barrier reduction & multi-tap weight staging in `trunk.cuh`:** `direct_3x3_strided_xy_leaky_impl` currently synchronizes (`__syncthreads()`) across `9` weight-tap stages per `K32` block because `smem.w` buffers one tap (`2 KB`) at a time. Holding 2–3 taps or increasing warp-level `K` tiling reduces barrier overhead inside the 276 RDB `conv1..4` launches.
+3. ~~Barrier reduction and multi-tap weight staging in `trunk.cuh`~~: tested in the [bottleneck investigation](#trunk-bottleneck-investigation-2026-12-15) and not worth it.
 4. **Batched multi-tile scheduling (`batch = 2` / `4`) & dual-stream overlap inside `PageTiler`:** Batch-1 GPU tiling currently leaves a `~390 ms` gap on `2x-2048` (`2.816s` tiled vs `2.426s` per-tile) and `~465 ms` on `4x-1300` (`12.847s` tiled vs `12.382s` per-tile). Given `136–323 MiB` `VRAM Δ` headroom on 4 GiB GPUs, running `batch = 2` / `4` inside `PageTiler` (or overlapping crop/feather/D2H with the next tile batch) can improve SM utilization on `240×224` tiles and shrink end-to-end page overhead.
 5. **High-res `4x` tail fusion (`upconv` + `hr0` + `hr1`):** On `4x-1300`, tail output resolution reaches `960×896` (`tail_sum = 7.36 ms/tile` in Step 4). Unrolling/widening `upconv_nearest2x_leaky_f16` across quadrants to cut per-quadrant `cp_async_wait<0>()` + `__syncthreads()` barriers, or fusing `hr_conv0` directly into `hr_conv1_unpack`, targets `4x` tail DRAM bandwidth directly.
 6. **Optional selective FP32 accumulation in `conv_body` / `hr_conv0` / `hr_conv1`:** Enabling FP32 accumulation selectively in `conv64_res_f32` for `conv_body` or tail `hr_conv1_unpack_f32` (`direct_rdb=2` + selective tail FP32) is an easy accuracy/speed knob if near-`native-mixed` PSNR (`~59–69 dB`) is wanted without touching `conv1..4` `m16n8k16.f16` throughput.

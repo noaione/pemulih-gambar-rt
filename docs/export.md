@@ -21,7 +21,7 @@ The exporter detects the architecture automatically on CPU (no PyTorch or CUDA r
 
 ## Supported checkpoints and topologies
 
-`gaterv3`, `gaterv2`, and `mosr` accept compatible architecture configurations (within their supported channel and depth limits). `moesr`, `gfisrv2`, `smosr`, `figsr`, and `dat2` currently target the specific checkpoint topologies below and reject checkpoints with different layer counts or channel sizes.
+`gaterv3`, `gaterv2`, `mosr`, and `esrgan` accept compatible architecture configurations (within their supported channel and depth limits). `moesr`, `gfisrv2`, `smosr`, `figsr`, and `dat2` currently target the specific checkpoint topologies below and reject checkpoints with different layer counts or channel sizes.
 
 | Family (`--kernel`) | Reference checkpoint | Scale | Topology / constraints |
 | --- | --- | ---: | --- |
@@ -33,6 +33,7 @@ The exporter detects the architecture automatically on CPU (no PyTorch or CUDA r
 | `gfisrv2` | `4x_wtp_MangaScale_GfisrV2.pth` | 4× | MangaScale topology (48 channels, 24 blocks, direct shuffle) |
 | `smosr` | `2x_enhancr_da_smosr_v1.safetensors` | 2× | 48 channels, 6 blocks (2+3+1), direct 2× shuffle |
 | `figsr` | `2x_enhancr_da_figsr.safetensors` | 2× | 32 channels, 24 blocks (2×12), direct 2× shuffle |
+| `esrgan` | `4x_MangaJaNai_1300p_V1_ESRGAN_75k.pth`, `2x_MangaJaNai_1300p_V1_ESRGAN_75k.pth` | 4×, 2× | RRDBNet with old or new key names. RGB in and out, 1–64 blocks, 16–256 filters, 8–128 growth channels (both divisible by 8), up to 3 upsampling stages, optional 2× or 4× pixel unshuffle. ESRGAN+ (`conv1x1`) is rejected. 64 filters with 32 growth channels get the fused kernels |
 | `dat2` | `4x_IllustrationJaNai_V3detail_DAT2_28k_bf16.safetensors` | 4× | Fixed DAT2 topology: 180 embed dim, 6 groups × 6 blocks, 6 heads, split 8×32, SGFN 360, feature 64 |
 
 Examples:
@@ -45,6 +46,7 @@ umzi-cli export models/4x_umzi_digital_art_mosr_v2.pth -o output/native/mosr.umm
 umzi-cli export models/4x_wtp_MangaScale_GfisrV2.pth -o output/native/gfisrv2.ummodel --kernel gfisrv2
 umzi-cli export models/2x_enhancr_da_smosr_v1.safetensors -o output/native/smosr.ummodel --kernel smosr
 umzi-cli export models/2x_enhancr_da_figsr.safetensors -o output/native/figsr.ummodel --kernel figsr
+umzi-cli export models/mjn/4x_MangaJaNai_1300p_V1_ESRGAN_75k.pth -o output/native/mjn_4x_1300.ummodel --kernel esrgan
 umzi-cli export models/illustjanai/4x_IllustrationJaNai_V3detail_DAT2_28k_bf16.safetensors -o output/native/illustjanai_dat2_4x.ummodel --kernel dat2
 ```
 
@@ -63,14 +65,6 @@ python -m umzi_native read output/native/moesr.ummodel
 python -m umzi_native read --json output/native/moesr.ummodel
 ```
 
-## Run a quick CLI inference test
-
-`umzi-cli run` executes synchronous inference against raw NCHW binary input (`float32` for `mixed`/`fp32`, `float16` for `fp16`) for quick runtime verification:
-
-```powershell
-umzi-cli run --model output/native/moesr.ummodel --batch 1 --height 128 --width 128 --input input.bin --output output.bin --precision mixed
-```
-
 In Python, call `umzi_native.peek_model()`:
 
 ```python
@@ -84,5 +78,13 @@ print(info.family_name, info.supported, info.problems)
 - If the file is truncated, malformed, or fails its checksum, it raises `ValueError`.
 - If the file is well-formed but unsupported by this build, `info.supported` is `False` and `info.problems` explains why (the CLI `read` command exits non-zero in both cases).
 - Shape-dependent validation still runs when `InferenceSession` opens or prepares the model.
+
+## Run a quick CLI inference test
+
+`umzi-cli run` executes synchronous inference against raw NCHW binary input (`float32` for `mixed`/`fp32`, `float16` for `fp16`) for quick runtime verification:
+
+```powershell
+umzi-cli run --model output/native/moesr.ummodel --batch 1 --height 128 --width 128 --input input.bin --output output.bin --precision mixed
+```
 
 For the binary `.ummodel` layout and C ABI details, see the [runtime and format spec](dev/umzi-native-runtime-plan.md).
