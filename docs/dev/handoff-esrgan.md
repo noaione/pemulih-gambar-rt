@@ -34,7 +34,7 @@ Each `RRDB` has 3 `ResidualDenseBlock_5C` modules (`conv1..4`: `nf + k*gc -> gc`
 
 - **Package format:** Family `8` (`esrgan`), schema `1`. Section 1 stores 9 `uint32`s (`input_channels, output_channels, scale, shuffle_factor, num_blocks, num_filters, growth_channels, upsample_stages, flags`). Section 3 stores FP32 OIHW weights and biases on 256-byte boundaries. Section 4 stores the checkpoint SHA-256.
 - **Native FP32 (`precision="fp32"`):** NCHW layout, strict FP32 cuDNN plans, FP32 pointwise kernels and I/O.
-- **Native mixed (`precision="mixed"`):** NHWC FP16 activations and weights, FP32 biases, FP32 pointwise residuals (`* 0.2 + x`), and FP32 RGB I/O. cuDNN convolutions and the fused tail accumulate in FP32. Since Step 5 the fused trunk kernels (`direct_rdb`, `direct_c5`) accumulate in FP16 by default here too; see [Accumulation in `mixed`](#accumulation-in-mixed-2026-12-15).
+- **Native mixed (`precision="mixed"`):** NHWC FP16 activations and weights, FP32 biases, FP32 pointwise residuals (`* 0.2 + x`), and FP32 RGB I/O. Every convolution accumulates in FP32 by default. `direct_rdb=2` and `direct_c5=2` switch the fused trunk kernels to FP16 accumulation; see [Accumulation in `mixed`](#accumulation-in-mixed-2026-12-15).
 - **Native FP16 (`precision="fp16"`):** NHWC FP16 activations and weights with FP16 convolution accumulation (`fp16_compute=true`, per-shape fallback to FP32 accumulation only if no FP16-compute plan exists), FP16 bias for fused cuDNN plans (`float_bias=false`), FP32 pointwise residuals (`rdb_residual_nhwc`, `rrdb_residual_nhwc`, `body_shortcut_nhwc`, `unpack_rgb_nhwc`), and FP16 RGB I/O.
 - **Zero-copy RDB (`strided-xy fused`):** `CudnnConvGraph::new_strided` runs `conv1..4` with fused `Conv + Bias + LeakyReLU(0.2)` (`SiluFusion::LeakyReluWithBias`) reading directly from and writing directly into the `[N, hb, wb, nf + 4*gc]` (`stride_w = 192`) NHWC concatenation buffer, eliminating all dense concatenation copies. `rdb_mode` option supports `0` (auto/strided-xy), `1` (strided-x + copy), `2` (packed). `workspace_mib` (default 512) and disk plan caching (`esrgan_<key>.umplan`, `plan_schema=1`) are active.
 
@@ -294,16 +294,18 @@ Outputs are bit-identical to the previous build when cuDNN picks the same plan. 
 
 ## Accumulation in `mixed` (2026-12-15)
 
-`direct_rdb=2` and `direct_c5=2` are the defaults in both `mixed` and `fp16`, so `mixed` gets its FP32 accumulation only in the tail and the two cuDNN convolutions. Three 256x256 crops of `lb-page-003.png`, median batch-1 call, PSNR against native `fp32`:
+`mixed` defaults to `direct_rdb=1` and `direct_c5=1` (FP32), `fp16` to 2 and 2 (FP16). From Step 5 until this change both modes used 2 / 2, so any `mixed` result from Step 5 on without explicit options had FP16 accumulation in the trunk. Three 256x256 crops of `lb-page-003.png`, median batch-1 call, PSNR against native `fp32`:
 
 | Precision | `direct_rdb` / `direct_c5` | `2x-1300` | `4x-1300` |
 | --- | --- | ---: | ---: |
 | `fp16` | 2 / 2 (default) | 36.6 ms, 62.39 dB | 127.7 ms, 56.20 dB |
 | `fp16` | 1 / 1 | 48.4 ms, 63.36 dB | 184.2 ms, 59.94 dB |
-| `mixed` | 2 / 2 (default) | 38.2 ms, 67.68 dB | 132.0 ms, 58.59 dB |
-| `mixed` | 1 / 1 | 51.5 ms, 73.09 dB | 186.8 ms, 63.99 dB |
+| `mixed` | 2 / 2 | 38.2 ms, 67.68 dB | 132.0 ms, 58.59 dB |
+| `mixed` | 1 / 1 (default) | 51.5 ms, 73.09 dB | 186.8 ms, 63.99 dB |
 
-In the other families `mixed` means FP32 accumulation. Making 1 / 1 the `mixed` default would match them at 35-40% more time; this is undecided.
+The default matches the other families, where `mixed` means FP32 accumulation, and costs 35-40% more time than 2 / 2. It matters most on the 2x 2048p model: on one 256x256 tile, 1 / 1 gives 53.4 dB against Torch FP32 and 2 / 2 gives 47.8 dB (Torch FP16: 53.1 dB).
+
+All 14 MangaJaNai checkpoints in `models/mjn/` export and run one 256x256 tile in `fp32`, `mixed`, and `fp16`.
 
 ## Future optimization candidates
 

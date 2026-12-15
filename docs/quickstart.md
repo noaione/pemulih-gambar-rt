@@ -332,25 +332,25 @@ The fused kernels below cover the usual 64-filter, 32-growth-channel checkpoints
 
 | Option | Default | Values | What it does |
 | --- | ---: | --- | --- |
-| `direct_rdb` | `2` | `0` to `2` | Dense-block convolutions 1–4: `2` accumulates in FP16, `1` in FP32, `0` uses cuDNN. |
-| `direct_c5` | `2` | `0` to `2` | Same choice for the fifth convolution and the body convolution. Needs `direct_rdb` on. |
+| `direct_rdb` | `1` in `"mixed"`, `2` in `"fp16"` | `0` to `2` | Dense-block convolutions 1–4: `2` accumulates in FP16, `1` in FP32, `0` uses cuDNN. |
+| `direct_c5` | `1` in `"mixed"`, `2` in `"fp16"` | `0` to `2` | Same choice for the fifth convolution and the body convolution. Needs `direct_rdb` on. |
 | `fast_tail` | `1` | `0` or `1` | Fused upsampling tail that runs in strips inside memory the trunk no longer needs. `0` uses cuDNN and several times more memory on large 4× tiles. |
 | `workspace_mib` | `512` | `0` to `4096` | Max temporary cuDNN workspace (MiB) used during tuning. Applies to every precision. |
 | `rdb_mode` | `0` | `0` to `2` | Debugging: cuDNN dense-block layouts. `1` and `2` turn the fused trunk kernels off and are slower. |
 | `winograd` | `0` | `0` or `1` | Experimental, `"fp16"` only: Winograd trunk. Slower and less accurate than the default. |
 
-By default `"mixed"` also accumulates the trunk in FP16. Set `direct_rdb=1` and `direct_c5=1` for FP32 accumulation: about 5 dB higher PSNR for 35–40% more time.
+`"mixed"` accumulates in FP32. Set `direct_rdb=2` and `direct_c5=2` to accumulate the trunk in FP16 instead: 25–30% less time for about 5 dB lower PSNR, still above `"fp16"`.
 
 All options are part of the `esrgan_<key>.umplan` cache key.
 
 - **Diagnostics (`get_session_info()["diagnostics"]`):** `timed_plans`, `plan_workspace_bytes`, `peak_plan_workspace_bytes`, `fp16_fallback_plans`, `rdb_path`, `winograd`, `fast_tail`, `direct_rdb`, `direct_c5`.
 
 ```python
-# Highest-fidelity mixed precision
+# Faster mixed precision: FP16 accumulation in the trunk
 options = umzi.SessionOptions(
     precision="mixed",
     cache_dir=Path("output/cache/esrgan"),
-    kernel_options={"direct_rdb": 1, "direct_c5": 1},
+    kernel_options={"direct_rdb": 2, "direct_c5": 2},
 )
 
 with umzi.InferenceSession("output/native/mjn_4x_1300.ummodel", sess_options=options) as session:

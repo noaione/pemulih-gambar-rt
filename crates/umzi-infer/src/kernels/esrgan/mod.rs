@@ -214,8 +214,10 @@ impl EsrganSession {
         let mut rdb_mode = 0i64;
         let mut winograd_opt = 0i64;
         let mut tail_opt = 1i64;
-        let mut direct_rdb_opt = 2i64;
-        let mut direct_c5_opt = 2i64;
+        // Trunk accumulation: 2 is FP16, 1 is FP32. `mixed` means FP32, as in the other families.
+        let trunk_accumulation = if fp16 { 2i64 } else { 1 };
+        let mut direct_rdb_opt = trunk_accumulation;
+        let mut direct_c5_opt = trunk_accumulation;
         for (name, &value) in &options.kernel_options {
             match name.as_str() {
                 "workspace_mib" => {
