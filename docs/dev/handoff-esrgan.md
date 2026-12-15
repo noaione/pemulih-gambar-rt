@@ -215,6 +215,47 @@ Takeaways at `tile=768`:
 - `native-fp16-tiled-t768` beats `aji-cuda-fp16-t768` (wall and `gpu: infer`) on every preset (`2.251s` vs `2.827s`, `9.376s` vs `12.139s`, `1.853s` vs `2.477s`), while `rtx` OOMs during engine creation on `4x-1300`.
 - `aji-cuda-fp16` uses lower `VRAM Δ` (`1134.5 MiB` vs `1584.0 MiB` on `4x-1300`), pointing to HR tail strip/sub-tile memory reuse as an easy future VRAM optimization for `4x` large tiles.
 
+## Trunk bottleneck investigation (2026-12-15)
+
+No kernel changed. This records why DAT2-style bandwidth work does not transfer, and what does help.
+
+The RTX 3050 Laptop is power-capped in the trunk (clock-limit reason `0x4`, about 72 W). On random data SM clocks fall from about 1,900 to 1,575-1,690 MHz. Benchmark kernels with random data: constant data made `conv5` look 15-20% faster. At 1.6 GHz the 4x `conv5` floor is about 0.45 ms against 0.56 ms measured (about 82% of peak).
+
+Microbenchmarks of `trunk.cuh` at 240x224 and 128x128. Variants marked * were checked bit-identical to the shipped kernels:
+
+| Change | Result |
+| --- | --- |
+| `(pix >> 1) & 3` smem swizzle (the current `pix & 3` has bank conflicts) | 0-1% |
+| 12x16 and 16x16 tiles * | within noise, or slower |
+| 3 weight taps per barrier | slower for `conv5`, mixed for `conv1..4` |
+| Next-stage pixels loaded across six taps * | about 2% on `conv1..4`, `conv5` 4-6% slower |
+| 16x16 tiles + spread loads + `__launch_bounds__(256, 2)` on `conv1..4` * | 2-5%; not adopted, it halves the block count and would idle wide GPUs |
+| Three weight buffers | `conv5` about 25% slower |
+| One contiguous plane per 32 channels (constant data only, output not checked) | about 7% on the trunk at 240x224, 3% at 128x128 |
+
+### Tile size and overlap
+
+Single-image `run_tiled`, `fp16`, median of 3. PSNR is 8-bit output against a `mixed` run with 768 px (4x) or 1024 px (2x) tiles and 128 px overlap; it is not the FP32 reference. Memory is the session estimate without the tiling arena.
+
+| Preset | Tile / overlap | Time (s) | Speedup | Memory (MiB) | PSNR (dB) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| `4x-1300` | 256 / 48 (preset) | 3.715 | 1.00x | 279 | 56.69 |
+| | 256 / 32 | 3.041 | 1.22x | 326 | 54.71 |
+| | 256 / 16 | 2.724 | 1.36x | 294 | 47.01 |
+| | 384 / 48 | 2.993 | 1.24x | 580 | 57.41 |
+| | 512 / 48 | 2.781 | 1.34x | 1,017 | 57.62 |
+| | 768 / 48 | 2.631 | 1.41x | 1,417 | 57.55 |
+| `2x-1300` | 256 / 32 (preset) | 0.812 | 1.00x | 130 | 36.80 |
+| | 768 / 32 | 0.677 | 1.20x | 404 | 60.35 |
+| | 1024 / 32 | 0.636 | 1.28x | 709 | 60.87 |
+| `2x-2048` | 256 / 32 (preset) | 2.338 | 1.00x | 130 | 32.38 |
+| | 768 / 64 | 1.829 | 1.28x | 484 | 53.32 |
+| | 768 / 32 | 1.675 | 1.40x | 632 | 48.51 |
+
+Low 2x PSNR at small tiles is the known dense-screentone shift with tile size, not a precision error.
+
+Best next step: run the 4x tail in horizontal strips. Its two full-resolution 64-channel buffers are nearly all of the memory at large tiles, and the tail only needs a few rows of halo. This needs `hr_conv0` as a native kernel first (candidate 1), since cuDNN plans have fixed dimensions.
+
 ## Future optimization candidates
 
 1. **Replace the last 2 cuDNN plans (`stem`, `hr0`) with native Tensor Core kernels:** Only `conv_first` (`stem`) and `hr_conv0` (`hr0`) still use cuDNN (`plans: 101–158 ms` at startup). Replacing `hr_conv0` (`64→64 + LeakyReLU`) and `conv_first` (`3→64` / `12→64`) with custom `trunk.cuh` / `tail.cuh` kernels removes cuDNN graph tuning/plan-cache state altogether.
