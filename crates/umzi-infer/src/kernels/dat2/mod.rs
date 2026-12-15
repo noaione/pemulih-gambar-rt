@@ -32,7 +32,6 @@ const DEFAULT_WORKSPACE_MIB: u64 = 512;
 const MAX_WORKSPACE_MIB: u64 = 4096;
 const PLAN_SCHEMA: u32 = 2;
 
-const GATE_HALF_SMEM: usize = 180 * 192 * 2;
 const GATE_FLOAT_SMEM: usize = 100 * 192 * 4;
 const SPATIAL_HALF_SMEM: usize = 3 * 256 * 32 * 2 + 945 * 4 + 256;
 const SPATIAL_F32_SMEM: usize = 2 * 256 * 32 * 4 + 945 * 4 + 256;
@@ -69,8 +68,6 @@ const KERNEL_NAMES: [&str; 49] = [
     "gate_half",
     "gate_float",
     "channel_map",
-    "interaction_half_spatial",
-    "interaction_half_channel",
     "interaction_float_spatial",
     "interaction_float_channel",
     "channel_gram_half",
@@ -78,14 +75,16 @@ const KERNEL_NAMES: [&str; 49] = [
     "channel_softmax",
     "channel_apply_half",
     "channel_apply_float",
-    "gemm_ln_qkv_mixed",
-    "gemm_ln_fc1_mixed",
-    "gemm_ln_qkv_fp16",
-    "gemm_ln_fc1_fp16",
-    "gemm_res_proj_mixed",
-    "gemm_res_fc2_mixed",
-    "gemm_res_proj_fp16",
-    "gemm_res_fc2_fp16",
+    "ln_qkv_mixed",
+    "ln_qkv_fp16",
+    "fc2_mixed",
+    "fc2_fp16",
+    "fc2_ln_qkv_mixed",
+    "fc2_ln_qkv_fp16",
+    "proj_fc1_mixed_spatial",
+    "proj_fc1_mixed_channel",
+    "proj_fc1_fp16_spatial",
+    "proj_fc1_fp16_channel",
     "spatial_attn_half",
     "spatial_attn_half_shifted",
     "spatial_attn_f32",
@@ -123,23 +122,23 @@ pub(super) enum K {
     GateHalf = 25,
     GateFloat = 26,
     ChannelMap = 27,
-    InteractionHalfSpatial = 28,
-    InteractionHalfChannel = 29,
-    InteractionFloatSpatial = 30,
-    InteractionFloatChannel = 31,
-    ChannelGramHalf = 32,
-    ChannelGramFloat = 33,
-    ChannelSoftmax = 34,
-    ChannelApplyHalf = 35,
-    ChannelApplyFloat = 36,
-    GemmLnQkvMixed = 37,
-    GemmLnFc1Mixed = 38,
-    GemmLnQkvFp16 = 39,
-    GemmLnFc1Fp16 = 40,
-    GemmResProjMixed = 41,
-    GemmResFc2Mixed = 42,
-    GemmResProjFp16 = 43,
-    GemmResFc2Fp16 = 44,
+    InteractionFloatSpatial = 28,
+    InteractionFloatChannel = 29,
+    ChannelGramHalf = 30,
+    ChannelGramFloat = 31,
+    ChannelSoftmax = 32,
+    ChannelApplyHalf = 33,
+    ChannelApplyFloat = 34,
+    LnQkvMixed = 35,
+    LnQkvFp16 = 36,
+    Fc2Mixed = 37,
+    Fc2Fp16 = 38,
+    Fc2LnQkvMixed = 39,
+    Fc2LnQkvFp16 = 40,
+    ProjFc1MixedSpatial = 41,
+    ProjFc1MixedChannel = 42,
+    ProjFc1Fp16Spatial = 43,
+    ProjFc1Fp16Channel = 44,
     SpatialHalf = 45,
     SpatialHalfShifted = 46,
     SpatialF32 = 47,
@@ -342,7 +341,6 @@ impl Dat2Session {
             functions[i] = module.function(name)?;
         }
         for idx in [
-            K::GateHalf as usize,
             K::GateFloat as usize,
             K::SpatialHalf as usize,
             K::SpatialHalfShifted as usize,
@@ -350,7 +348,6 @@ impl Dat2Session {
             K::SpatialF32Shifted as usize,
         ] {
             let bytes = match idx {
-                x if x == K::GateHalf as usize => GATE_HALF_SMEM,
                 x if x == K::GateFloat as usize => GATE_FLOAT_SMEM,
                 x if x == K::SpatialHalf as usize || x == K::SpatialHalfShifted as usize => {
                     SPATIAL_HALF_SMEM

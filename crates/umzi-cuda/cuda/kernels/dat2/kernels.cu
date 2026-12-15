@@ -384,7 +384,9 @@ extern "C" __global__ void shuffle_float(float* out, const float* raw, const flo
 // Depthwise attention (V -> conv_x, optional channel sums)
 // -----------------------------------------------------------------------------
 
-template<typename T, int TILE_H, int TILE_W, bool AccumSums>
+// Gate = false: GELU(dwconv(V)) from qkv. Gate = true: x1 * dwconv(x2) from the
+// SGFN hidden buffer, whose x2 half the fc1 kernel already normalized.
+template<typename T, int TILE_H, int TILE_W, bool AccumSums, bool Gate = false>
 __device__ __forceinline__ void depthwise_attn_impl(T* out, const T* qkv, const float* weight, const float* bias,
                                                     float* sums, int n, int h, int w) {
     constexpr int SMEM_W = TILE_W + 2;
@@ -392,6 +394,8 @@ __device__ __forceinline__ void depthwise_attn_impl(T* out, const T* qkv, const 
     constexpr int SMEM_PIX = SMEM_H * SMEM_W;
     constexpr int EPC = 16 / sizeof(T);
     constexpr int CHUNKS = 64 / EPC;
+    constexpr int STRIDE = Gate ? 384 : 576;
+    constexpr int OFFSET = Gate ? 192 : 384;
     __shared__ T smem[SMEM_PIX * 64];
     __shared__ float red[8][64];
 
@@ -414,7 +418,7 @@ __device__ __forceinline__ void depthwise_attn_impl(T* out, const T* qkv, const 
         const int gy = by0 + hy - 1;
         const int gx = bx0 + hx - 1;
         const bool valid = gy >= 0 && gy < h && gx >= 0 && gx < w;
-        const T* src = valid ? (qkv + (size_t(batch) * h * w + size_t(gy) * w + gx) * 576 + 384 + group * 64 + chunk * EPC)
+        const T* src = valid ? (qkv + (size_t(batch) * h * w + size_t(gy) * w + gx) * STRIDE + OFFSET + group * 64 + chunk * EPC)
                              : qkv;
         copy_async(reinterpret_cast<__half*>(smem + pix * 64 + chunk * EPC),
                    reinterpret_cast<const __half*>(src), valid);
@@ -451,10 +455,16 @@ __device__ __forceinline__ void depthwise_attn_impl(T* out, const T* qkv, const 
             a0 += v.x * w0[tap];
             a1 += v.y * w1[tap];
         }
-        a0 = gelu(a0);
-        a1 = gelu(a1);
-        const size_t dst = (size_t(batch) * h * w + size_t(gy) * w + gx) * 192 + slot0;
-        store_pair(out + dst, a0, a1);
+        const size_t token = size_t(batch) * h * w + size_t(gy) * w + gx;
+        if constexpr (Gate) {
+            const float2 x1 = load_pair(qkv + token * 384 + slot0);
+            a0 *= x1.x;
+            a1 *= x1.y;
+        } else {
+            a0 = gelu(a0);
+            a1 = gelu(a1);
+        }
+        store_pair(out + token * 192 + slot0, a0, a1);
         if constexpr (AccumSums) {
             sum0 += a0;
             sum1 += a1;
@@ -595,9 +605,9 @@ __device__ __forceinline__ void gate_impl(T* gated, const T* hidden, const float
     }
 }
 
-extern "C" __global__ void gate_half(__half* gated, const __half* hidden, const float* gamma, const float* beta,
-                                     const float* weight, const float* bias, int n, int h, int w) {
-    gate_impl<__half, 8, 16, false>(gated, hidden, gamma, beta, weight, bias, n, h, w);
+extern "C" __global__ void gate_half(__half* gated, const __half* hidden, const float* weight, const float* bias,
+                                     int n, int h, int w) {
+    depthwise_attn_impl<__half, 16, 16, false, true>(gated, hidden, weight, bias, nullptr, n, h, w);
 }
 extern "C" __global__ void gate_float(float* gated, const float* hidden, const float* gamma, const float* beta,
                                       const float* weight, const float* bias, int n, int h, int w) {
@@ -701,16 +711,6 @@ __device__ __forceinline__ void interaction_impl(T* out, const T* att, const T* 
     }
 }
 
-extern "C" __global__ void interaction_half_spatial(__half* out, const __half* att, const __half* cv,
-                                                    const float* cmap, const float* si_w1, const float* si_b1,
-                                                    const float* si_w2, const float* si_b2, int tokens, int area) {
-    interaction_impl<__half, true>(out, att, cv, cmap, si_w1, si_b1, si_w2, si_b2, tokens, area);
-}
-extern "C" __global__ void interaction_half_channel(__half* out, const __half* att, const __half* cv,
-                                                    const float* cmap, const float* si_w1, const float* si_b1,
-                                                    const float* si_w2, const float* si_b2, int tokens, int area) {
-    interaction_impl<__half, false>(out, att, cv, cmap, si_w1, si_b1, si_w2, si_b2, tokens, area);
-}
 extern "C" __global__ void interaction_float_spatial(float* out, const float* att, const float* cv,
                                                      const float* cmap, const float* si_w1, const float* si_b1,
                                                      const float* si_w2, const float* si_b2, int tokens, int area) {
@@ -1084,267 +1084,275 @@ extern "C" __global__ void channel_apply_float(float* out, const float* qkv, con
 }
 
 // -----------------------------------------------------------------------------
-// Fused half-precision GEMMs (LayerNorm prologue for QKV/FC1, residual add for proj/FC2)
+// Fused half-precision linears. One block owns LIN_M tokens and keeps the whole
+// 192-wide input row tile in shared memory. Chaining two layers in a kernel
+// re-reads the FP32 residual stream from L2 instead of DRAM.
 // -----------------------------------------------------------------------------
 
-template<bool HalfAcc, bool ApplyGelu>
-__device__ __forceinline__ void gemm_ln_impl(__half* out, const float* x, const __half* w, const float* bias,
-                                             int tokens, int n_total) {
-    __shared__ __half asmem[6 * 64 * 32];
-    __shared__ __half bsmem[2 * 64 * 32];
+constexpr int LIN_M = 64;
+constexpr int LIN_THREADS = LIN_M * 2;
+constexpr int LIN_A = 6 * LIN_M * 32;
+constexpr int LIN_B = 2 * 64 * 32;
+
+// asmem [LIN_M][192] x w [n_tiles * 64][192]; store(row, col, pair) gets block-local rows.
+template<bool HalfAcc, typename Store>
+__device__ __forceinline__ void linear(const __half* asmem, __half* bsmem, const __half* w, int n_tiles, Store store) {
     const int tid = threadIdx.x;
-    const int warp = tid >> 5;
     const int lane = tid & 31;
-    const int m0 = blockIdx.x * 64;
-
-    for (int r = 0; r < 16; ++r) {
-        const int row = warp * 16 + r;
-        const int token = m0 + row;
-        const bool valid_row = token < tokens;
-        float v[6];
-#pragma unroll
-        for (int k = 0; k < 6; ++k) {
-            const int slot = k * 32 + lane;
-            v[k] = (valid_row && lane < 30) ? x[size_t(token) * 192 + slot] : 0.0f;
-        }
-        float sum = 0.0f;
-#pragma unroll
-        for (int k = 0; k < 6; ++k) sum += v[k];
-        const float mean = warp_sum(sum) / 180.0f;
-        float sq = 0.0f;
-#pragma unroll
-        for (int k = 0; k < 6; ++k) {
-            if (lane < 30) {
-                const float d = v[k] - mean;
-                sq += d * d;
-            }
-        }
-        const float inv = rsqrtf(warp_sum(sq) / 180.0f + 1e-5f);
-#pragma unroll
-        for (int k = 0; k < 6; ++k) {
-            __half hv = __float2half_rn((valid_row && lane < 30) ? (v[k] - mean) * inv : 0.0f);
-            const int chunk = lane >> 3;
-            const int inner = lane & 7;
-            *reinterpret_cast<__half*>(reinterpret_cast<unsigned char*>(asmem + k * 64 * 32 + swizzle32(row, chunk)) +
-                                       inner * 2) = hv;
-        }
-    }
-    __syncthreads();
-
-    const int warp_m = warp >> 1;
-    const int warp_n = warp & 1;
-    const int n_tiles = n_total >> 6;
-
-    auto load_b = [&](int n_tile, int ks, int buf) {
-        const __half* base = w + size_t(n_tile * 64) * 192;
-        for (int idx = tid; idx < 64 * 4; idx += 128) {
+    const int warp_m = tid >> 6;
+    const int warp_n = (tid >> 5) & 1;
+    auto load_b = [&](int n_tile, int ks) {
+        const __half* base = w + size_t(n_tile * 64) * 192 + ks * 32;
+        for (int idx = tid; idx < 64 * 4; idx += LIN_THREADS) {
             const int row = idx >> 2;
             const int chunk = idx & 3;
-            copy_async_always(bsmem + buf * (64 * 32) + swizzle32(row, chunk), base + size_t(row) * 192 + ks * 32 + chunk * 8);
+            copy_async_always(bsmem + (ks & 1) * (64 * 32) + swizzle32(row, chunk), base + size_t(row) * 192 + chunk * 8);
         }
+        cp_async_commit();
     };
-
     for (int nt = 0; nt < n_tiles; ++nt) {
         Accumulator<HalfAcc> acc[2][4];
-        load_b(nt, 0, 0);
-        cp_async_commit();
+        load_b(nt, 0);
         cp_async_wait<0>();
         __syncthreads();
         for (int ks = 0; ks < 6; ++ks) {
-            const int buf = ks & 1;
-            if (ks + 1 < 6) {
-                load_b(nt, ks + 1, (ks + 1) & 1);
-                cp_async_commit();
-            }
-            const __half* astage = asmem + ks * 64 * 32;
-            const __half* bstage = bsmem + buf * 64 * 32;
+            if (ks < 5) load_b(nt, ks + 1);
+            const __half* astage = asmem + ks * LIN_M * 32;
+            const __half* bstage = bsmem + (ks & 1) * 64 * 32;
 #pragma unroll
             for (int kk = 0; kk < 2; ++kk) {
-                unsigned a[2][4];
+                unsigned a[2][4], b[2][4];
 #pragma unroll
-                for (int mt = 0; mt < 2; ++mt) {
-                    const int row = warp_m * 32 + mt * 16 + (lane & 15);
-                    const int chunk = kk * 2 + (lane >> 4);
-                    load_matrix_x4(a[mt], astage + swizzle32(row, chunk));
-                }
-                unsigned b[2][4];
+                for (int mt = 0; mt < 2; ++mt)
+                    load_matrix_x4(a[mt], astage + swizzle32(warp_m * 32 + mt * 16 + (lane & 15), kk * 2 + (lane >> 4)));
 #pragma unroll
-                for (int g = 0; g < 2; ++g) {
-                    const int row = warp_n * 32 + g * 16 + ((lane >> 4) * 8) + (lane & 7);
-                    const int chunk = kk * 2 + ((lane >> 3) & 1);
-                    load_matrix_x4(b[g], bstage + swizzle32(row, chunk));
-                }
+                for (int g = 0; g < 2; ++g)
+                    load_matrix_x4(b[g], bstage + swizzle32(warp_n * 32 + g * 16 + ((lane >> 4) * 8) + (lane & 7),
+                                                            kk * 2 + ((lane >> 3) & 1)));
 #pragma unroll
                 for (int m = 0; m < 2; ++m) {
 #pragma unroll
-                    for (int n = 0; n < 4; ++n) {
+                    for (int n = 0; n < 4; ++n)
                         acc[m][n].mma(a[m], b[n >> 1][(n & 1) * 2], b[n >> 1][(n & 1) * 2 + 1]);
-                    }
                 }
             }
-            if (ks + 1 < 6) {
-                cp_async_wait<0>();
-                __syncthreads();
-            } else {
-                __syncthreads();
-            }
+            if (ks < 5) cp_async_wait<0>();
+            __syncthreads();
         }
-        for (int mt = 0; mt < 2; ++mt) {
-            const int row_base = m0 + warp_m * 32 + mt * 16;
 #pragma unroll
-            for (int half_row = 0; half_row < 2; ++half_row) {
-                const int row = row_base + (lane >> 2) + 8 * half_row;
-                if (row >= tokens) continue;
-                for (int n8 = 0; n8 < 4; ++n8) {
-                    const int col = nt * 64 + warp_n * 32 + n8 * 8 + (lane & 3) * 2;
-                    float2 v = acc[mt][n8].pair(half_row);
-                    v.x += bias[col];
-                    v.y += bias[col + 1];
-                    if constexpr (ApplyGelu) {
-                        v.x = gelu(v.x);
-                        v.y = gelu(v.y);
-                    }
-                    const half2 h2 = __floats2half2_rn(v.x, v.y);
-                    *reinterpret_cast<unsigned*>(out + size_t(row) * n_total + col) =
-                        *reinterpret_cast<const unsigned*>(&h2);
-                }
+        for (int mt = 0; mt < 2; ++mt) {
+#pragma unroll
+            for (int hr = 0; hr < 2; ++hr) {
+                const int row = warp_m * 32 + mt * 16 + hr * 8 + (lane >> 2);
+#pragma unroll
+                for (int n8 = 0; n8 < 4; ++n8)
+                    store(row, nt * 64 + warp_n * 32 + n8 * 8 + (lane & 3) * 2, acc[mt][n8].pair(hr));
             }
         }
     }
 }
 
-extern "C" __global__ void gemm_ln_qkv_mixed(__half* out, const float* x, const __half* w, const float* bias,
-                                             int tokens, int n_total) {
-    gemm_ln_impl<false, false>(out, x, w, bias, tokens, n_total);
-}
-extern "C" __global__ void gemm_ln_fc1_mixed(__half* out, const float* x, const __half* w, const float* bias,
-                                             int tokens, int n_total) {
-    gemm_ln_impl<false, true>(out, x, w, bias, tokens, n_total);
-}
-extern "C" __global__ void gemm_ln_qkv_fp16(__half* out, const float* x, const __half* w, const float* bias,
-                                            int tokens, int n_total) {
-    gemm_ln_impl<true, false>(out, x, w, bias, tokens, n_total);
-}
-extern "C" __global__ void gemm_ln_fc1_fp16(__half* out, const float* x, const __half* w, const float* bias,
-                                            int tokens, int n_total) {
-    gemm_ln_impl<true, true>(out, x, w, bias, tokens, n_total);
+__device__ __forceinline__ __half& a_slot(__half* asmem, int row, int k, int lane) {
+    return asmem[k * LIN_M * 32 + swizzle32(row, lane >> 3) + (lane & 7)];
 }
 
-template<bool HalfAcc>
-__device__ __forceinline__ void gemm_res_impl(float* x, const __half* input, const __half* w, const float* bias,
-                                              int tokens) {
-    __shared__ __half asmem[6 * 64 * 32];
-    __shared__ __half bsmem[2 * 64 * 32];
-    const int tid = threadIdx.x;
-    const int warp = tid >> 5;
-    const int lane = tid & 31;
-    const int m0 = blockIdx.x * 64;
+// Normalizes one 180-channel row spread over a warp; returns zeros in padding lanes.
+__device__ __forceinline__ void normalize_row(float (&v)[6]) {
+    const bool real = (threadIdx.x & 31) < 30;
+    float sum = 0.0f, sq = 0.0f;
+#pragma unroll
+    for (int k = 0; k < 6; ++k) sum += v[k];
+    const float mean = warp_sum(sum) / 180.0f;
+#pragma unroll
+    for (int k = 0; k < 6; ++k) {
+        v[k] = real ? v[k] - mean : 0.0f;
+        sq += v[k] * v[k];
+    }
+    const float inv = rsqrtf(warp_sum(sq) / 180.0f + 1e-5f);
+#pragma unroll
+    for (int k = 0; k < 6; ++k) v[k] *= inv;
+}
 
-    for (int idx = tid; idx < 6 * 64 * 4; idx += 128) {
+__device__ __forceinline__ void stage_layernorm(__half* asmem, const float* x, int m0, int tokens) {
+    const int lane = threadIdx.x & 31;
+    for (int row = (threadIdx.x >> 5) * 16, end = row + 16; row < end; ++row) {
+        const bool valid = m0 + row < tokens && lane < 30;
+        float v[6];
+#pragma unroll
+        for (int k = 0; k < 6; ++k) v[k] = valid ? x[size_t(m0 + row) * 192 + k * 32 + lane] : 0.0f;
+        normalize_row(v);
+#pragma unroll
+        for (int k = 0; k < 6; ++k) a_slot(asmem, row, k, lane) = __float2half_rn(v[k]);
+    }
+}
+
+__device__ __forceinline__ void stage_copy(__half* asmem, const __half* input, int m0, int tokens) {
+    for (int idx = threadIdx.x; idx < 6 * LIN_M * 4; idx += LIN_THREADS) {
         const int chunk = idx & 3;
-        const int tmp = idx >> 2;
-        const int row = tmp & 63;
-        const int ks = tmp >> 6;
-        const int token = m0 + row;
-        const bool valid = token < tokens;
-        const __half* src = valid ? input + size_t(token) * 192 + ks * 32 + chunk * 8 : input;
-        copy_async(asmem + ks * 64 * 32 + swizzle32(row, chunk), src, valid);
+        const int row = (idx >> 2) % LIN_M;
+        const int ks = (idx >> 2) / LIN_M;
+        const bool valid = m0 + row < tokens;
+        copy_async(asmem + ks * LIN_M * 32 + swizzle32(row, chunk),
+                   valid ? input + size_t(m0 + row) * 192 + ks * 32 + chunk * 8 : input, valid);
     }
     cp_async_commit();
     cp_async_wait<0>();
-    __syncthreads();
+}
 
-    const int warp_m = warp >> 1;
-    const int warp_n = warp & 1;
-    auto load_b = [&](int n_tile, int ks, int buf) {
-        const __half* base = w + size_t(n_tile * 64) * 192;
-        for (int idx = tid; idx < 64 * 4; idx += 128) {
-            const int row = idx >> 2;
-            const int chunk = idx & 3;
-            copy_async_always(bsmem + buf * (64 * 32) + swizzle32(row, chunk), base + size_t(row) * 192 + ks * 32 + chunk * 8);
+// Adaptive interaction of the attention and convolution branches; `scratch` is the weight stage.
+template<bool SpatialMode>
+__device__ __forceinline__ void stage_interaction(__half* asmem, __half* scratch, const __half* att, const __half* cv,
+                                                  const float* cmap, const float* si_w1, const float* si_b1,
+                                                  const float* si_w2, const float* si_b2, int m0, int tokens,
+                                                  int area) {
+    // 11 x 180 weights with the padding slots dropped, then both 11-entry vectors.
+    static_assert((11 * 180 + 22) * sizeof(float) <= LIN_B * sizeof(__half), "Interaction weights exceed the stage");
+    float* sw = reinterpret_cast<float*>(scratch);
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    for (int idx = tid; idx < 11 * 180; idx += LIN_THREADS) {
+        const int h = idx / 180;
+        const int c = idx - h * 180;
+        sw[idx] = si_w1[h * 192 + (c / 30) * 32 + c % 30];
+    }
+    if (tid < 11) {
+        sw[1980 + tid] = si_b1[tid];
+        sw[1991 + tid] = si_w2[tid];
+    }
+    const float sb2 = si_b2[0];
+    __syncthreads();
+    for (int row = (tid >> 5) * 16, end = row + 16; row < end; ++row) {
+        const int token = m0 + row;
+        const bool valid = token < tokens && lane < 30;
+        float a[6], c[6], hsum[11] = {};
+#pragma unroll
+        for (int k = 0; k < 6; ++k) {
+            const size_t at = size_t(token) * 192 + k * 32 + lane;
+            a[k] = valid ? __half2float(att[at]) : 0.0f;
+            c[k] = valid ? __half2float(cv[at]) : 0.0f;
         }
-    };
-    for (int nt = 0; nt < 3; ++nt) {
-        Accumulator<HalfAcc> acc[2][4];
-        load_b(nt, 0, 0);
-        cp_async_commit();
-        cp_async_wait<0>();
-        __syncthreads();
-        for (int ks = 0; ks < 6; ++ks) {
-            const int buf = ks & 1;
-            if (ks + 1 < 6) {
-                load_b(nt, ks + 1, (ks + 1) & 1);
-                cp_async_commit();
-            }
-            const __half* astage = asmem + ks * 64 * 32;
-            const __half* bstage = bsmem + buf * 64 * 32;
+        if (lane < 30) {
 #pragma unroll
-            for (int kk = 0; kk < 2; ++kk) {
-                unsigned a[2][4];
+            for (int h = 0; h < 11; ++h) {
 #pragma unroll
-                for (int mt = 0; mt < 2; ++mt) {
-                    const int row = warp_m * 32 + mt * 16 + (lane & 15);
-                    const int chunk = kk * 2 + (lane >> 4);
-                    load_matrix_x4(a[mt], astage + swizzle32(row, chunk));
-                }
-                unsigned b[2][4];
-#pragma unroll
-                for (int g = 0; g < 2; ++g) {
-                    const int row = warp_n * 32 + g * 16 + ((lane >> 4) * 8) + (lane & 7);
-                    const int chunk = kk * 2 + ((lane >> 3) & 1);
-                    load_matrix_x4(b[g], bstage + swizzle32(row, chunk));
-                }
-#pragma unroll
-                for (int m = 0; m < 2; ++m) {
-#pragma unroll
-                    for (int n = 0; n < 4; ++n) {
-                        acc[m][n].mma(a[m], b[n >> 1][(n & 1) * 2], b[n >> 1][(n & 1) * 2 + 1]);
-                    }
-                }
-            }
-            if (ks + 1 < 6) {
-                cp_async_wait<0>();
-                __syncthreads();
-            } else {
-                __syncthreads();
+                for (int k = 0; k < 6; ++k) hsum[h] += (SpatialMode ? a[k] : c[k]) * sw[h * 180 + k * 30 + lane];
             }
         }
-        for (int mt = 0; mt < 2; ++mt) {
-            const int row_base = m0 + warp_m * 32 + mt * 16;
+        float gate = sb2;
 #pragma unroll
-            for (int half_row = 0; half_row < 2; ++half_row) {
-                const int row = row_base + (lane >> 2) + 8 * half_row;
-                if (row >= tokens) continue;
-                for (int n8 = 0; n8 < 4; ++n8) {
-                    const int col = nt * 64 + warp_n * 32 + n8 * 8 + (lane & 3) * 2;
-                    float2 v = acc[mt][n8].pair(half_row);
-                    v.x += bias[col];
-                    v.y += bias[col + 1];
-                    float* dst = x + size_t(row) * 192 + col;
-                    dst[0] += v.x;
-                    dst[1] += v.y;
-                }
-            }
+        for (int h = 0; h < 11; ++h) gate += gelu(warp_sum(hsum[h]) + sw[1980 + h]) * sw[1991 + h];
+        const float sp = sigmoid(gate);
+        const float* cm = cmap + (token / area) * 192;
+#pragma unroll
+        for (int k = 0; k < 6; ++k) {
+            const float ch = valid ? sigmoid(cm[k * 32 + lane]) : 0.0f;
+            a_slot(asmem, row, k, lane) = __float2half_rn(SpatialMode ? a[k] * ch + c[k] * sp : a[k] * sp + c[k] * ch);
         }
     }
 }
 
-extern "C" __global__ void gemm_res_proj_mixed(float* x, const __half* input, const __half* w, const float* bias,
-                                               int tokens) {
-    gemm_res_impl<false>(x, input, w, bias, tokens);
+// out = LN(x) * w + bias
+template<bool HalfAcc>
+__device__ __forceinline__ void layernorm_qkv(__half* asmem, __half* bsmem, __half* qkv, const float* x,
+                                              const __half* w, const float* bias, int m0, int tokens) {
+    stage_layernorm(asmem, x, m0, tokens);
+    __syncthreads();
+    linear<HalfAcc>(asmem, bsmem, w, 9, [&](int row, int col, float2 v) {
+        if (m0 + row < tokens) store_pair(qkv + size_t(m0 + row) * 576 + col, v.x + bias[col], v.y + bias[col + 1]);
+    });
 }
-extern "C" __global__ void gemm_res_fc2_mixed(float* x, const __half* input, const __half* w, const float* bias,
-                                              int tokens) {
-    gemm_res_impl<false>(x, input, w, bias, tokens);
+
+// x += asmem * w + bias
+template<bool HalfAcc>
+__device__ __forceinline__ void linear_residual(const __half* asmem, __half* bsmem, float* x, const __half* w,
+                                                const float* bias, int m0, int tokens) {
+    linear<HalfAcc>(asmem, bsmem, w, 3, [&](int row, int col, float2 v) {
+        if (m0 + row >= tokens) return;
+        float* dst = x + size_t(m0 + row) * 192 + col;
+        const float2 old = load_pair(dst);
+        store_pair(dst, old.x + v.x + bias[col], old.y + v.y + bias[col + 1]);
+    });
 }
-extern "C" __global__ void gemm_res_proj_fp16(float* x, const __half* input, const __half* w, const float* bias,
-                                              int tokens) {
-    gemm_res_impl<true>(x, input, w, bias, tokens);
+
+#define DAT2_QKV_KERNELS(SUFFIX, HALF_ACC)                                                                        \
+    extern "C" __global__ void ln_qkv_##SUFFIX(__half* qkv, const float* x, const __half* w, const float* bias,   \
+                                               int tokens) {                                                      \
+        __shared__ __half asmem[LIN_A];                                                                           \
+        __shared__ __half bsmem[LIN_B];                                                                           \
+        layernorm_qkv<HALF_ACC>(asmem, bsmem, qkv, x, w, bias, blockIdx.x * LIN_M, tokens);                       \
+    }                                                                                                             \
+    extern "C" __global__ void fc2_##SUFFIX(float* x, const __half* gated, const __half* w, const float* bias,    \
+                                            int tokens) {                                                         \
+        __shared__ __half asmem[LIN_A];                                                                           \
+        __shared__ __half bsmem[LIN_B];                                                                           \
+        stage_copy(asmem, gated, blockIdx.x * LIN_M, tokens);                                                     \
+        __syncthreads();                                                                                          \
+        linear_residual<HALF_ACC>(asmem, bsmem, x, w, bias, blockIdx.x * LIN_M, tokens);                          \
+    }                                                                                                             \
+    /* fc2 of one block and the QKV projection of the next. */                                                    \
+    extern "C" __global__ void fc2_ln_qkv_##SUFFIX(float* x, const __half* gated, const __half* w,                \
+                                                   const float* bias, __half* qkv, const __half* qkv_w,           \
+                                                   const float* qkv_b, int tokens) {                              \
+        __shared__ __half asmem[LIN_A];                                                                           \
+        __shared__ __half bsmem[LIN_B];                                                                           \
+        const int m0 = blockIdx.x * LIN_M;                                                                        \
+        stage_copy(asmem, gated, m0, tokens);                                                                     \
+        __syncthreads();                                                                                          \
+        linear_residual<HALF_ACC>(asmem, bsmem, x, w, bias, m0, tokens);                                          \
+        __syncthreads();                                                                                          \
+        layernorm_qkv<HALF_ACC>(asmem, bsmem, qkv, x, qkv_w, qkv_b, m0, tokens);                                  \
+    }
+DAT2_QKV_KERNELS(mixed, false)
+DAT2_QKV_KERNELS(fp16, true)
+
+// Branch interaction, projection, residual, LN, fc1 and GELU, then the gate's LN on x2.
+template<bool HalfAcc, bool SpatialMode>
+__device__ __forceinline__ void proj_fc1_impl(float* x, const __half* att, const __half* cv, const float* cmap,
+                                              const float* si_w1, const float* si_b1, const float* si_w2,
+                                              const float* si_b2, const __half* proj_w, const float* proj_b,
+                                              __half* hidden, const __half* fc1_w, const float* fc1_b,
+                                              const float* gamma, const float* beta, int tokens, int area) {
+    __shared__ __half asmem[LIN_A];
+    __shared__ __half bsmem[LIN_B];
+    const int m0 = blockIdx.x * LIN_M;
+    const int lane = threadIdx.x & 31;
+    stage_interaction<SpatialMode>(asmem, bsmem, att, cv, cmap, si_w1, si_b1, si_w2, si_b2, m0, tokens, area);
+    __syncthreads();
+    linear_residual<HalfAcc>(asmem, bsmem, x, proj_w, proj_b, m0, tokens);
+    __syncthreads();
+    stage_layernorm(asmem, x, m0, tokens);
+    __syncthreads();
+    linear<HalfAcc>(asmem, bsmem, fc1_w, 6, [&](int row, int col, float2 v) {
+        if (m0 + row < tokens)
+            store_pair(hidden + size_t(m0 + row) * 384 + col, gelu(v.x + fc1_b[col]), gelu(v.y + fc1_b[col + 1]));
+    });
+    __syncthreads();
+    for (int row = (threadIdx.x >> 5) * 16, end = row + 16; row < end; ++row) {
+        if (m0 + row >= tokens) break;
+        __half* x2 = hidden + size_t(m0 + row) * 384 + 192 + lane;
+        float v[6];
+#pragma unroll
+        for (int k = 0; k < 6; ++k) v[k] = lane < 30 ? __half2float(x2[k * 32]) : 0.0f;
+        normalize_row(v);
+#pragma unroll
+        for (int k = 0; k < 6; ++k)
+            x2[k * 32] = __float2half_rn(lane < 30 ? v[k] * gamma[k * 32 + lane] + beta[k * 32 + lane] : 0.0f);
+    }
 }
-extern "C" __global__ void gemm_res_fc2_fp16(float* x, const __half* input, const __half* w, const float* bias,
-                                             int tokens) {
-    gemm_res_impl<true>(x, input, w, bias, tokens);
-}
+
+#define DAT2_PROJ_FC1_KERNEL(NAME, HALF_ACC, SPATIAL)                                                             \
+    extern "C" __global__ void NAME(float* x, const __half* att, const __half* cv, const float* cmap,             \
+                                    const float* si_w1, const float* si_b1, const float* si_w2,                   \
+                                    const float* si_b2, const __half* proj_w, const float* proj_b,                \
+                                    __half* hidden, const __half* fc1_w, const float* fc1_b, const float* gamma,  \
+                                    const float* beta, int tokens, int area) {                                    \
+        proj_fc1_impl<HALF_ACC, SPATIAL>(x, att, cv, cmap, si_w1, si_b1, si_w2, si_b2, proj_w, proj_b, hidden,    \
+                                         fc1_w, fc1_b, gamma, beta, tokens, area);                                \
+    }
+DAT2_PROJ_FC1_KERNEL(proj_fc1_mixed_spatial, false, true)
+DAT2_PROJ_FC1_KERNEL(proj_fc1_mixed_channel, false, false)
+DAT2_PROJ_FC1_KERNEL(proj_fc1_fp16_spatial, true, true)
+DAT2_PROJ_FC1_KERNEL(proj_fc1_fp16_channel, true, false)
 
 // -----------------------------------------------------------------------------
 // Spatial window attention (half, tensor cores)

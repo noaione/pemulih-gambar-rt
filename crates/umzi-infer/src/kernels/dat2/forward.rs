@@ -12,9 +12,13 @@ use umzi_cuda::{
 
 use super::layout::{BlockLayout, HEAD_SLOT, PAD};
 use super::{
-    Dat2Session, GATE_FLOAT_SMEM, GATE_HALF_SMEM, GRAM_SPLITS, K, SPATIAL_F32_SMEM, SPATIAL_HALF_SMEM,
+    Dat2Session, GATE_FLOAT_SMEM, GRAM_SPLITS, K, SPATIAL_F32_SMEM, SPATIAL_HALF_SMEM,
 };
 use crate::error::{InferError, Result};
+
+/// Tokens and threads per block of the fused linears, as in `kernels.cu`.
+const LIN_M: usize = 64;
+const LIN_THREADS: u32 = 2 * LIN_M as u32;
 
 enum Arg {
     Ptr(CUdeviceptr),
@@ -145,6 +149,7 @@ impl Dat2Session {
         &mut self,
         c: Ctx,
         block: BlockLayout,
+        qkv_done: bool,
         stream: CUstream,
     ) -> Result<()> {
         let count = i32::try_from(c.tokens)
@@ -168,17 +173,17 @@ impl Dat2Session {
                 c.qkv,
                 false,
             )?;
-        } else {
+        } else if !qkv_done {
             let k = if self.fp16 {
-                K::GemmLnQkvFp16
+                K::LnQkvFp16
             } else {
-                K::GemmLnQkvMixed
+                K::LnQkvMixed
             };
             self.launch(
                 k,
                 stream,
-                (cdiv(c.tokens, 64), 1, 1),
-                128,
+                (cdiv(c.tokens, LIN_M), 1, 1),
+                LIN_THREADS,
                 0,
                 vec![
                     Arg::Ptr(c.qkv),
@@ -186,7 +191,6 @@ impl Dat2Session {
                     Arg::Ptr(self.weight_half(block.qkv_w)),
                     Arg::Ptr(self.weight32(block.qkv_b)),
                     Arg::I32(count),
-                    Arg::I32(576),
                 ],
             )?;
         }
@@ -289,13 +293,9 @@ impl Dat2Session {
                 ],
             )?;
             self.forward_channel_map(c, block, stream)?;
-            let k_int = if self.fp32 {
-                K::InteractionFloatSpatial
-            } else {
-                K::InteractionHalfSpatial
-            };
+            if self.fp32 {
             self.launch(
-                k_int,
+                K::InteractionFloatSpatial,
                 stream,
                 (cdiv(c.tokens, 8), 1, 1),
                 256,
@@ -313,6 +313,7 @@ impl Dat2Session {
                     Arg::I32(c.area as i32),
                 ],
             )?;
+            }
         } else {
             memset_d32_async(c.sums, 0, (c.n as usize) * 192, stream)?;
             let k_gram = if self.fp32 {
@@ -394,13 +395,9 @@ impl Dat2Session {
                 ],
             )?;
             self.forward_channel_map(c, block, stream)?;
-            let k_int = if self.fp32 {
-                K::InteractionFloatChannel
-            } else {
-                K::InteractionHalfChannel
-            };
+            if self.fp32 {
             self.launch(
-                k_int,
+                K::InteractionFloatChannel,
                 stream,
                 (cdiv(c.tokens, 8), 1, 1),
                 256,
@@ -418,6 +415,7 @@ impl Dat2Session {
                     Arg::I32(c.area as i32),
                 ],
             )?;
+            }
         }
 
         if self.fp32 {
@@ -430,26 +428,6 @@ impl Dat2Session {
                 self.weight32(block.proj_b),
                 c.x,
                 true,
-            )?;
-        } else {
-            let k = if self.fp16 {
-                K::GemmResProjFp16
-            } else {
-                K::GemmResProjMixed
-            };
-            self.launch(
-                k,
-                stream,
-                (cdiv(c.tokens, 64), 1, 1),
-                128,
-                0,
-                vec![
-                    Arg::Ptr(c.x),
-                    Arg::Ptr(c.qkv),
-                    Arg::Ptr(self.weight_half(block.proj_w)),
-                    Arg::Ptr(self.weight32(block.proj_b)),
-                    Arg::I32(count),
-                ],
             )?;
         }
         Ok(())
@@ -480,8 +458,17 @@ impl Dat2Session {
         )
     }
 
-    fn forward_block(&mut self, c: Ctx, block: BlockLayout, stream: CUstream) -> Result<()> {
-        self.forward_attention(c, block, stream)?;
+    /// `next` is the following block of the same group; the half modes fuse its
+    /// QKV projection into this block's fc2.
+    fn forward_block(
+        &mut self,
+        c: Ctx,
+        block: BlockLayout,
+        next: Option<BlockLayout>,
+        qkv_done: bool,
+        stream: CUstream,
+    ) -> Result<()> {
+        self.forward_attention(c, block, qkv_done, stream)?;
         let count = i32::try_from(c.tokens)
             .map_err(|_| InferError::InvalidArgument("DAT2 token count is too large".into()))?;
         if self.fp32 {
@@ -504,55 +491,78 @@ impl Dat2Session {
                 false,
             )?;
         } else {
-            let k = if self.fp16 {
-                K::GemmLnFc1Fp16
-            } else {
-                K::GemmLnFc1Mixed
+            let k = match (self.fp16, block.spatial) {
+                (false, true) => K::ProjFc1MixedSpatial,
+                (false, false) => K::ProjFc1MixedChannel,
+                (true, true) => K::ProjFc1Fp16Spatial,
+                (true, false) => K::ProjFc1Fp16Channel,
             };
             self.launch(
                 k,
                 stream,
-                (cdiv(c.tokens, 64), 1, 1),
-                128,
+                (cdiv(c.tokens, LIN_M), 1, 1),
+                LIN_THREADS,
                 0,
                 vec![
-                    Arg::Ptr(c.hidden),
                     Arg::Ptr(c.x),
+                    Arg::Ptr(c.att),
+                    Arg::Ptr(c.cv),
+                    Arg::Ptr(c.cmap),
+                    Arg::Ptr(self.weight32(block.si_w1)),
+                    Arg::Ptr(self.weight32(block.si_b1)),
+                    Arg::Ptr(self.weight32(block.si_w2)),
+                    Arg::Ptr(self.weight32(block.si_b2)),
+                    Arg::Ptr(self.weight_half(block.proj_w)),
+                    Arg::Ptr(self.weight32(block.proj_b)),
+                    Arg::Ptr(c.hidden),
                     Arg::Ptr(self.weight_half(block.fc1_w)),
                     Arg::Ptr(self.weight32(block.fc1_b)),
+                    Arg::Ptr(self.weight32(block.sg_norm_g)),
+                    Arg::Ptr(self.weight32(block.sg_norm_b)),
                     Arg::I32(count),
-                    Arg::I32(384),
+                    Arg::I32(c.area as i32),
                 ],
             )?;
         }
-        let (gate_k, gate_shared, tile) = if self.fp32 {
-            (K::GateFloat, GATE_FLOAT_SMEM as u32, 8usize)
+        if self.fp32 {
+            let tiles_h = cdiv(c.h as usize, 8) as usize;
+            self.launch(
+                K::GateFloat,
+                stream,
+                (1, cdiv(c.w as usize, 8), (c.n as usize * tiles_h) as u32),
+                256,
+                GATE_FLOAT_SMEM as u32,
+                vec![
+                    Arg::Ptr(c.att),
+                    Arg::Ptr(c.hidden),
+                    Arg::Ptr(self.weight32(block.sg_norm_g)),
+                    Arg::Ptr(self.weight32(block.sg_norm_b)),
+                    Arg::Ptr(self.weight32(block.sg_conv_w)),
+                    Arg::Ptr(self.weight32(block.sg_conv_b)),
+                    Arg::I32(c.n),
+                    Arg::I32(c.h),
+                    Arg::I32(c.w),
+                ],
+            )?;
         } else {
-            (K::GateHalf, GATE_HALF_SMEM as u32, 16usize)
-        };
-        let tiles_h = cdiv(c.h as usize, 8) as usize;
-        self.launch(
-            gate_k,
-            stream,
-            (
-                1,
-                cdiv(c.w as usize, tile),
-                ((c.n as usize) * tiles_h) as u32,
-            ),
-            256,
-            gate_shared,
-            vec![
-                Arg::Ptr(c.att),
-                Arg::Ptr(c.hidden),
-                Arg::Ptr(self.weight32(block.sg_norm_g)),
-                Arg::Ptr(self.weight32(block.sg_norm_b)),
-                Arg::Ptr(self.weight32(block.sg_conv_w)),
-                Arg::Ptr(self.weight32(block.sg_conv_b)),
-                Arg::I32(c.n),
-                Arg::I32(c.h),
-                Arg::I32(c.w),
-            ],
-        )?;
+            let tiles_h = cdiv(c.h as usize, 16) as usize;
+            self.launch(
+                K::GateHalf,
+                stream,
+                (3, cdiv(c.w as usize, 16), (c.n as usize * tiles_h) as u32),
+                256,
+                0,
+                vec![
+                    Arg::Ptr(c.att),
+                    Arg::Ptr(c.hidden),
+                    Arg::Ptr(self.weight32(block.sg_conv_w)),
+                    Arg::Ptr(self.weight32(block.sg_conv_b)),
+                    Arg::I32(c.n),
+                    Arg::I32(c.h),
+                    Arg::I32(c.w),
+                ],
+            )?;
+        }
         if self.fp32 {
             self.gemm_f32(
                 stream,
@@ -565,24 +575,36 @@ impl Dat2Session {
                 true,
             )?;
         } else {
-            let k = if self.fp16 {
-                K::GemmResFc2Fp16
+            let mut args = vec![
+                Arg::Ptr(c.x),
+                Arg::Ptr(c.att),
+                Arg::Ptr(self.weight_half(block.fc2_w)),
+                Arg::Ptr(self.weight32(block.fc2_b)),
+            ];
+            let k = if let Some(next) = next {
+                args.extend([
+                    Arg::Ptr(c.qkv),
+                    Arg::Ptr(self.weight_half(next.qkv_w)),
+                    Arg::Ptr(self.weight32(next.qkv_b)),
+                ]);
+                if self.fp16 {
+                    K::Fc2LnQkvFp16
+                } else {
+                    K::Fc2LnQkvMixed
+                }
+            } else if self.fp16 {
+                K::Fc2Fp16
             } else {
-                K::GemmResFc2Mixed
+                K::Fc2Mixed
             };
+            args.push(Arg::I32(count));
             self.launch(
                 k,
                 stream,
-                (cdiv(c.tokens, 64), 1, 1),
-                128,
+                (cdiv(c.tokens, LIN_M), 1, 1),
+                LIN_THREADS,
                 0,
-                vec![
-                    Arg::Ptr(c.x),
-                    Arg::Ptr(c.att),
-                    Arg::Ptr(self.weight_half(block.fc2_w)),
-                    Arg::Ptr(self.weight32(block.fc2_b)),
-                    Arg::I32(count),
-                ],
+                args,
             )?;
         }
         Ok(())
@@ -710,8 +732,8 @@ impl Dat2Session {
             let group_w = self.layout.groups[group_idx].conv_w;
             let group_b = self.layout.groups[group_idx].conv_b;
             memcpy_d_to_d_async(c.res, c.x, tokens * 192 * 4, stream)?;
-            for block in &blocks {
-                self.forward_block(c, *block, stream)?;
+            for (i, block) in blocks.iter().enumerate() {
+                self.forward_block(c, *block, blocks.get(i + 1).copied(), i > 0, stream)?;
             }
             let convert = if self.fp32 {
                 K::ConvertXFloat
