@@ -213,7 +213,7 @@ Interleaved re-runs (`--tile 768`, proportional `2×` overlap `64` for `2x-*` an
 Takeaways at `tile=768`:
 - `native-fp16-tiled-t768` speeds up **+18% on `2x-1300`** (`2.660s → 2.251s`), **+37% on `4x-1300`** (`12.847s → 9.376s`, cutting `3.47s`), and **+52% on `2x-2048`** (`2.816s → 1.853s`) over `tile=256`.
 - `native-fp16-tiled-t768` beats `aji-cuda-fp16-t768` (wall and `gpu: infer`) on every preset (`2.251s` vs `2.827s`, `9.376s` vs `12.139s`, `1.853s` vs `2.477s`), while `rtx` OOMs during engine creation on `4x-1300`.
-- `aji-cuda-fp16` uses lower `VRAM Δ` (`1134.5 MiB` vs `1584.0 MiB` on `4x-1300`), pointing to HR tail strip/sub-tile memory reuse as an easy future VRAM optimization for `4x` large tiles.
+- `aji-cuda-fp16` uses lower `VRAM Δ` (`1134.5 MiB` vs `1584.0 MiB` on `4x-1300`), which the [strip tail](#strip-tail-2026-12-15) has since addressed.
 
 ## Trunk bottleneck investigation (2026-12-15)
 
@@ -254,10 +254,38 @@ Single-image `run_tiled`, `fp16`, median of 3. PSNR is 8-bit output against a `m
 
 Low 2x PSNR at small tiles is the known dense-screentone shift with tile size, not a precision error.
 
-Best next step: run the 4x tail in horizontal strips. Its two full-resolution 64-channel buffers are nearly all of the memory at large tiles, and the tail only needs a few rows of halo. This needs `hr_conv0` as a native kernel first (candidate 1), since cuDNN plans have fixed dimensions.
+The memory column predates the strip tail below.
+
+## Strip tail (2026-12-15)
+
+The fused tail (`fast_tail=1`, `nf = 64`, `mixed` and `fp16`) no longer holds full-resolution features. `forward_tail_strips` runs `upconv -> hr_conv0 -> hr_conv1 + unpack` over short windows of body rows.
+
+- The body output overwrites `fea`. Both strip buffers then live in the dead trunk buffers (`rrdb`, `cat`, `tmp`), so the tail normally adds no memory. `MIN_STRIP_ROWS = 32` can extend the arena slightly for short tiles.
+- Every window has the same height and the last one is shifted up to end at the bottom edge. One cuDNN `hr_conv0` plan therefore serves all strips. Windows keep two body rows of halo on each interior side (`tail_strips` in `network.rs`, with a unit test).
+- Each image of a batch runs its tail separately, so the strip buffers do not grow with batch size.
+- `fp32`, `winograd=1`, `fast_tail=0`, and models with `nf != 64` keep the old full-size tail.
+
+Device memory used by a session after one `run_tiled` page (`fp16`, includes weights, staging, and page buffers):
+
+| Preset | Tile / overlap | Before (MiB) | After (MiB) |
+| --- | --- | ---: | ---: |
+| `4x-1300` | 256 / 48 | 288 | 132 |
+| | 512 / 48 | 1,020 | 326 |
+| | 768 / 48 | 1,420 | 430 |
+| `2x-1300` | 256 / 32 | 132 | 84 |
+| | 768 / 32 | 406 | 162 |
+| `2x-2048` | 256 / 32 | 132 | 86 |
+| | 768 / 64 | 490 | 182 |
+
+Three interleaved runs per build, median page time: `4x` 3.79 -> 3.86 s at 256 px and 2.71 -> 2.73 s at 768 px; `2x-1300` 0.824 -> 0.837 s and 0.686 -> 0.701 s. A 900x1350 page now also fits as a single 4x tile on the 4 GiB card (2.53 s, 1,410 MiB).
+
+`tile=768` benchmark (`native-fp16-tiled-strips`): SSIMULACRA2 means are unchanged from `native-fp16-tiled-t768` on all three presets (86.30, 89.81, 88.49).
+
+Outputs are bit-identical to the previous build when cuDNN picks the same plan. Plan tuning is timing-based, so a fresh plan cache can select a different engine and change `fp16` and `mixed` outputs at the 55-69 dB level. The previous build does this too: over ten fresh caches per build, both produced the same two outputs. Share one plan cache when comparing builds.
 
 ## Future optimization candidates
 
+0. **Share the growth channels between the two concat buffers.** `conv5` only writes the 64 residual channels, so the 128 growth channels need one copy, not two. This would cut the trunk arena by 25%, but both `trunk.cuh` kernels would need a second source pointer.
 1. **Replace the last 2 cuDNN plans (`stem`, `hr0`) with native Tensor Core kernels:** Only `conv_first` (`stem`) and `hr_conv0` (`hr0`) still use cuDNN (`plans: 101–158 ms` at startup). Replacing `hr_conv0` (`64→64 + LeakyReLU`) and `conv_first` (`3→64` / `12→64`) with custom `trunk.cuh` / `tail.cuh` kernels removes cuDNN graph tuning/plan-cache state altogether.
 2. **Winograd `F(4×4, 3×3)` (or FP32-accumulated `F(2×2, 3×3)`) trunk kernels:** Current `trunk.cuh` executes direct `3×3` convolutions (`9` MMA taps per `K32`). A higher-tile `F(4×4, 3×3)` Winograd kernel with fused transform + strided-xy RDB could reduce trunk arithmetic by `2.25×` once tile reuse amortizes the `__syncthreads()` cost that slowed the Step-2 `winograd.cuh` prototype, while keeping FP32 MMA accumulation where needed to protect FP16 PSNR.
 3. **Barrier reduction & multi-tap weight staging in `trunk.cuh`:** `direct_3x3_strided_xy_leaky_impl` currently synchronizes (`__syncthreads()`) across `9` weight-tap stages per `K32` block because `smem.w` buffers one tap (`2 KB`) at a time. Holding 2–3 taps or increasing warp-level `K` tiling reduces barrier overhead inside the 276 RDB `conv1..4` launches.
