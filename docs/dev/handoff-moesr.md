@@ -498,6 +498,8 @@ GateRV3 regression reports are in the same folder.
 
 ## Next steps, in order
 
+Next: [CUDA FP32 mode](handoff-fp32-gaterv2-moesr.md), which needs a package schema change.
+
 1. ~~Validate the timed and cached build.~~ Done.
 2. ~~Remove channel padding, speed up the gate, and compare with RTX.~~ Done
    in pass 1. Native FP16 beats RTX.

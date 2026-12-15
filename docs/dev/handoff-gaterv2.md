@@ -409,6 +409,13 @@ $env:PYTHONPATH = 'src;scripts'
 
 ## Where to pick up
 
+Next: [CUDA FP32 mode](handoff-fp32-gaterv2-moesr.md).
+
+CUDA is still faster than Vulkan here. Rechecked 2026-12-15 on the RTX 3050 Laptop
+(`samples/halftone`, batch 16, 128×128, median of three interleaved rounds): FP16 took
+1.607 s on CUDA against 2.167 s on Vulkan (2.002 s with `fp16_accumulation=1`), and mixed
+took 1.833 s against 2.232 s.
+
 The [GateRV2 plan-cache checks](umzi-model-architecture-expansion.md#gaterv2-plan-cache)
 record prepare latency, key isolation, and recovery from corrupt or
 unavailable cache files. Graph and direct stress runs use the same cached

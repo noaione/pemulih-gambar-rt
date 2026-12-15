@@ -2,6 +2,15 @@
 
 Native GPU inference runtime for image restoration and upscaling models: the [Umzi](https://github.com/umzi2) families, plus ESRGAN and DAT2. Checkpoints are packed into a single `.ummodel` file and run through one Python API (`InferenceSession`): on NVIDIA GPUs with custom CUDA kernels, tuned cuBLASLt/cuDNN plans, and CUDA Graph replay, or on any Vulkan GPU (AMD, Intel, NVIDIA, and macOS through MoltenVK) with the [Vulkan backend](docs/vulkan.md) (every family except ESRGAN and DAT2).
 
+> **serik.at image toolkit**
+>
+> part of the `serik.at image toolkit`:
+> - [gambaran](https://github.com/noaione/gambaran-python) — image decoding, conversion, resizing, colour management, and HDR mapping
+> - [goresan](https://github.com/noaione/goresan-python) — manga page analysis, filtering, and optional Vulkan acceleration
+> - [pemulih-gambar-rt](https://github.com/noaione/pemulih-gambar-rt) — (*this project*) upscaling and restoration inference
+> - [lukisan](https://github.com/noaione/lukisan-python) — still-image encoding, optimization, and SSIMULACRA2 scoring
+> - [prasasti-gambar](https://github.com/noaione/prasasti-gambar) — (*experimental*) exiftool-like image metadata reader and writer in pure Rust
+
 ## Supported models
 
 | Family | Scale | Precision modes | Notes |
@@ -115,6 +124,7 @@ Design notes, handoffs and benchmark results live in [`docs/dev/`](docs/dev/).
 - [GateRV2, MoESR, and GFISRv2 expansion & RTX 3050 summary](docs/dev/umzi-model-architecture-expansion.md#final-timing-and-fidelity-summary-rtx-3050-laptop)
 - [Architecture baselines](docs/dev/umzi-model-architecture-baseline.md)
 - Model handoffs: [GateRV2](docs/dev/handoff-gaterv2.md) · [MoESR](docs/dev/handoff-moesr.md) · [GFISRv2](docs/dev/handoff-gfisrv2.md) · [SMoSR](docs/dev/handoff-smosr.md) · [FiGSR](docs/dev/handoff-figsr.md) · [MoSR](docs/dev/handoff-mosr.md) · [ESRGAN](docs/dev/handoff-esrgan.md) · [DAT2](docs/dev/handoff-dat2.md)
+- Planned work: [FDAT](docs/dev/handoff-fdat.md) · [SPAN](docs/dev/handoff-span.md) · [CUDA FP32 for GateRV2 and MoESR](docs/dev/handoff-fp32-gaterv2-moesr.md)
 - Vulkan: [GateRV3 Vulkan notes & benchmarks](docs/dev/gaterv3-vulkan.md) · [First pass for the other families](docs/dev/vulkan-first-pass.md) · [macOS](docs/dev/gaterv3-macos.md)
 - GateRV3 notes: [Python/IDC notes](docs/dev/gaterv3-python.md) · [Native build & verification](docs/dev/gaterv3-native.md) · [Optimization notes](docs/dev/gaterv3-native-optimization.md) · [Baseline](docs/dev/gaterv3-baseline.md) · [Manga tiling](docs/dev/gaterv3-manga-tiling.md) · [Refactor plan](docs/dev/gaterv3-native-refactor.md)
 
