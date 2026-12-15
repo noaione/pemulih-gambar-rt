@@ -30,7 +30,7 @@ use layout::{PAD, NetworkLayout};
 
 const DEFAULT_WORKSPACE_MIB: u64 = 512;
 const MAX_WORKSPACE_MIB: u64 = 4096;
-const PLAN_SCHEMA: u32 = 1;
+const PLAN_SCHEMA: u32 = 2;
 
 const GATE_HALF_SMEM: usize = 180 * 192 * 2;
 const GATE_FLOAT_SMEM: usize = 100 * 192 * 4;
@@ -289,6 +289,9 @@ pub struct Dat2Session {
     plans: BTreeMap<PlanShape, CudnnBackendPlan>,
     variants: HashMap<[CUdeviceptr; 4], CudnnDescriptor>,
     gemms: BTreeMap<PlanShape, CublasLtGemmPlan>,
+    /// Stage name and completion event of each step, when profiling.
+    #[cfg(test)]
+    trace: std::cell::RefCell<Option<Vec<(String, CudaEvent)>>>,
 }
 
 impl Dat2Session {
@@ -473,7 +476,19 @@ impl Dat2Session {
             plans: BTreeMap::new(),
             variants: HashMap::new(),
             gemms: BTreeMap::new(),
+            #[cfg(test)]
+            trace: std::cell::RefCell::new(None),
         })
+    }
+
+    #[cfg(test)]
+    pub(super) fn mark(&self, stream: CUstream, label: String) -> Result<()> {
+        if let Some(trace) = self.trace.borrow_mut().as_mut() {
+            let event = CudaEvent::new(self.shared.primary.context, false)?;
+            event.record(stream)?;
+            trace.push((label, event));
+        }
+        Ok(())
     }
 
     pub(super) fn kernel(&self, k: K) -> CUfunction {
@@ -563,6 +578,8 @@ impl Dat2Session {
 
         let t1 = Instant::now();
         self.load_plan_cache();
+        // Tuning runs convolutions into the arena, so it must be ordered with `stream`.
+        self.bind_stream(stream)?;
         let (h, w) = (shape.h, shape.w);
         let c_first = self.buffers.in_packed;
         let fea = self.buffers.fea;
@@ -638,7 +655,6 @@ impl Dat2Session {
 
         if self.graph {
             let t2 = Instant::now();
-            self.bind_stream(stream)?;
             self.ensure_staging()?;
             let st_in = self.stage_in.as_ptr();
             let st_out = self.stage_out.as_ptr();
@@ -907,5 +923,148 @@ impl KernelSession for Dat2Session {
             ("workspace_bytes", self.workspace_bytes as i64),
             ("peak_workspace_bytes", self.peak_workspace_bytes as i64),
         ]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    const SIDE: usize = 256;
+
+    fn root() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+    }
+
+    fn open(precision: Precision, enable_cuda_graph: bool) -> Result<Dat2Session> {
+        let package = ModelPackage::open(root().join("output/native/illustjanai_dat2_4x.ummodel"))?;
+        Dat2Session::open(
+            &package,
+            &SessionOptions {
+                precision,
+                cache_dir: Some(root().join("output/dat2-cache")),
+                enable_cuda_graph,
+                ..Default::default()
+            },
+        )
+    }
+
+    /// Smooth gradients with hard edges, batch `n`, values in 0..1.
+    fn pattern(n: usize, h: usize, w: usize) -> Vec<f32> {
+        let mut out = Vec::with_capacity(n * 3 * h * w);
+        for b in 0..n {
+            for c in 0..3 {
+                for y in 0..h {
+                    for x in 0..w {
+                        let wave = ((x * (c + 1) + b * 17) as f32 * 0.05).sin() * (y as f32 * 0.07).cos();
+                        let edge = if (x / 24 + y / 40 + b) % 2 == 0 { 0.2 } else { 0.0 };
+                        out.push(0.4 + 0.3 * wave + edge);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn run(precision: Precision, shape: (usize, usize, usize)) -> Result<Vec<f32>> {
+        let (n, h, w) = shape;
+        let input = pattern(n, h, w);
+        let mut session = open(precision, true)?;
+        let request = Shape::nchw(n as u32, 3, h as u32, w as u32);
+        let half = precision == Precision::Fp16;
+        let bytes: Vec<u8> = if half {
+            input.iter().flat_map(|&v| float_to_half(v).to_le_bytes()).collect()
+        } else {
+            input.iter().flat_map(|v| v.to_le_bytes()).collect()
+        };
+        let mut out = vec![0u8; bytes.len() * 16];
+        session.run_host(request, &bytes, &mut out)?;
+        Ok(if half {
+            out.chunks_exact(2)
+                .map(|b| half::f16::from_le_bytes([b[0], b[1]]).to_f32())
+                .collect()
+        } else {
+            out.chunks_exact(4)
+                .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                .collect()
+        })
+    }
+
+    /// Non-multiple-of-window sizes and batch 2 exercise padding and halos.
+    #[test]
+    #[ignore = "needs a CUDA GPU and the exported DAT2 package"]
+    fn dat2_precision_parity() -> Result<()> {
+        for shape in [(1, 64, 64), (1, 45, 83), (2, 32, 40), (1, SIDE, SIDE)] {
+            let reference = run(Precision::Fp32, shape)?;
+            for (precision, floor) in [(Precision::Mixed, 60.0), (Precision::Fp16, 48.0)] {
+                let got = run(precision, shape)?;
+                let mse = got
+                    .iter()
+                    .zip(&reference)
+                    .map(|(a, b)| f64::from(a - b).powi(2))
+                    .sum::<f64>()
+                    / got.len() as f64;
+                let psnr = -10.0 * mse.log10();
+                println!("PARITY {shape:?} {precision:?}: {psnr:.2} dB");
+                assert!(psnr > floor, "{shape:?} {precision:?}: {psnr:.2} dB");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "needs a CUDA GPU and the exported DAT2 package"]
+    fn profile_dat2_stages() -> Result<()> {
+        for precision in [Precision::Fp16, Precision::Mixed] {
+            let mut session = open(precision, true)?;
+            let shape = Dat2Shape { n: 1, h: SIDE as i32, w: SIDE as i32 };
+            let primary_scope = Arc::clone(&session.shared);
+            let _scope = primary_scope.primary.scope()?;
+            session.prepare(shape)?;
+            let stream = session.stream.raw();
+            session.bind_stream(stream)?;
+            let (input, output) = (session.stage_in.as_ptr(), session.stage_out.as_ptr());
+
+            let mut graph_ms = Vec::new();
+            for _ in 0..12 {
+                session.timing[0].record(stream)?;
+                if let Some(exec) = &session.executable {
+                    exec.launch(stream)?;
+                }
+                session.timing[1].record(stream)?;
+                session.timing[1].synchronize()?;
+                graph_ms.push(session.timing[1].elapsed_ms_since(&session.timing[0])?);
+            }
+            graph_ms.sort_by(f32::total_cmp);
+
+            const RUNS: usize = 4;
+            let mut stages: BTreeMap<String, (usize, f64)> = BTreeMap::new();
+            for _ in 0..RUNS {
+                *session.trace.borrow_mut() = Some(Vec::new());
+                session.mark(stream, "start".into())?;
+                session.forward(input, output, stream)?;
+                session.stream.synchronize()?;
+                let trace = session.trace.borrow_mut().take().unwrap_or_default();
+                for pair in trace.windows(2) {
+                    let entry = stages.entry(pair[1].0.clone()).or_default();
+                    entry.0 += 1;
+                    entry.1 += f64::from(pair[1].1.elapsed_ms_since(&pair[0].1)?);
+                }
+            }
+            let mut rows: Vec<_> = stages.into_iter().collect();
+            rows.sort_by(|a, b| b.1.1.total_cmp(&a.1.1));
+            println!(
+                "{precision:?}: graph median {:.2} ms, min {:.2} ms, arena {} MiB",
+                graph_ms[6], graph_ms[0], session.activation_bytes >> 20
+            );
+            for (name, (count, ms)) in rows {
+                println!(
+                    "  {name:<28} x{:<3} {:8.3} ms total {:7.3} ms each",
+                    count / RUNS, ms / RUNS as f64, ms / count as f64
+                );
+            }
+        }
+        Ok(())
     }
 }

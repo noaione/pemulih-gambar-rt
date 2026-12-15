@@ -69,19 +69,22 @@ impl Dat2Session {
         mut args: Vec<Arg>,
     ) -> Result<()> {
         let mut params: Vec<*mut c_void> = args.iter_mut().map(Arg::as_mut_ptr).collect();
-        Ok(launch_kernel(
+        launch_kernel(
             self.kernel(k),
             stream,
             grid,
             (block, 1, 1),
             shared,
             &mut params,
-        )?)
+        )?;
+        #[cfg(test)]
+        self.mark(stream, super::KERNEL_NAMES[k as usize].into())?;
+        Ok(())
     }
 
     fn conv(
         &mut self,
-        _stream: CUstream,
+        stream: CUstream,
         h: i32,
         w: i32,
         cin: usize,
@@ -100,11 +103,12 @@ impl Dat2Session {
                 slot.insert(bind_conv_variant(input, weight, output, scratch_ptr, 0)?)
             }
         };
-        Ok(cudnn_backend_execute(
-            cudnn,
-            &self.plans[&key].plan,
-            variant,
-        )?)
+        cudnn_backend_execute(cudnn, &self.plans[&key].plan, variant)?;
+        #[cfg(test)]
+        self.mark(stream, format!("conv {h}x{w} {cin}->{cout}"))?;
+        #[cfg(not(test))]
+        let _ = stream;
+        Ok(())
     }
 
     fn gemm_f32(
