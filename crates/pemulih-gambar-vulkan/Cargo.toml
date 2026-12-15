@@ -1,0 +1,15 @@
+[package]
+name = "pemulih-gambar-vulkan"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Vulkan context, buffers, pipelines and embedded SPIR-V compute shaders for pemulih-gambar"
+
+[dependencies]
+ash.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

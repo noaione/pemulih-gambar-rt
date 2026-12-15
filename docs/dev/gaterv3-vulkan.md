@@ -1,6 +1,6 @@
 # GateRV3 Vulkan backend
 
-The Vulkan backend (`crates/umzi-vulkan`, `crates/umzi-infer/src/kernels/gaterv3/vulkan.rs`)
+The Vulkan backend (`crates/pemulih-gambar-vulkan`, `crates/pemulih-gambar-rt/src/kernels/gaterv3/vulkan.rs`)
 runs GateRV3 on any Vulkan 1.2+ GPU with FP16 storage. It targets AMD, Intel, NVIDIA and
 macOS through MoltenVK/KosmicKrisp, so it only uses core Vulkan and cross-vendor KHR
 extensions. On NVIDIA the CUDA backend stays the faster choice; NVIDIA-only extensions such as
@@ -15,10 +15,10 @@ See [Vulkan first pass](vulkan-first-pass.md) for the other model families.
 
 ## Building
 
-The compiled SPIR-V is committed in `crates/umzi-vulkan/spv/`, so building needs only Rust: no
+The compiled SPIR-V is committed in `crates/pemulih-gambar-vulkan/spv/`, so building needs only Rust: no
 Vulkan SDK. ash is pinned to a git revision that has the Vulkan 1.4 headers.
 
-After editing anything in `crates/umzi-vulkan/shaders/`, or adding a variant to `VARIANTS` in
+After editing anything in `crates/pemulih-gambar-vulkan/shaders/`, or adding a variant to `VARIANTS` in
 `scripts/compile_shaders.py`, rebuild and commit the output:
 
 ```sh
@@ -29,7 +29,7 @@ python scripts/compile_shaders.py --check  # no SDK; CI runs this to catch stale
 Both tools come from the LunarG Vulkan SDK; the script looks in `$VULKAN_SDK` and then `PATH`.
 Cargo does not compile shaders, so a shader edit has no effect until the script has run.
 
-The backend is the `vulkan` Cargo feature of `umzi-infer`, `umzi-py` and `umzi-cli`, on by
+The backend is the `vulkan` Cargo feature of `pemulih-gambar-rt`, `pemulih-gambar-py` and `pemulih-gambar-cli`, on by
 default. Build with `--no-default-features` (for maturin, `maturin build
 --no-default-features`) to leave it out. Then `backend="vulkan"` raises an error, `"auto"` uses
 only CUDA, and `vulkan_devices()` returns an empty list. macOS has no CUDA, so disabling the
@@ -38,7 +38,7 @@ feature there is a compile error.
 ## Kernel layout
 
 GateRV3 runs on the shared NHWC runtime of the other families
-(`crates/umzi-infer/src/kernels/vulkan/nhwc.rs`, see [Vulkan first pass](vulkan-first-pass.md)).
+(`crates/pemulih-gambar-rt/src/kernels/vulkan/nhwc.rs`, see [Vulkan first pass](vulkan-first-pass.md)).
 The session translates the package schedule into a graph once per padded input shape. Activations
 are NHWC in one arena buffer, one command buffer is recorded per shape and replayed with a single
 submit. FP32, mixed and FP16 precision are all supported:
@@ -411,8 +411,8 @@ old runtime's; the cause was not isolated. Mixed and FP16 give the same output: 
 the only difference is the bias precision, and the biases are FP16 values in both. FP32 matches
 Torch FP32 (TF32 off) to about 150 dB on the original checkpoint and 136 dB on IDC.
 
-CUDA FP32 (`crates/umzi-infer/src/kernels/gaterv3/fp32.rs`, kernels in
-`crates/umzi-cuda/cuda/kernels/gaterv3/fp32.cuh`) runs every op of the schedule without the
+CUDA FP32 (`crates/pemulih-gambar-rt/src/kernels/gaterv3/fp32.rs`, kernels in
+`crates/pemulih-gambar-cuda/cuda/kernels/gaterv3/fp32.cuh`) runs every op of the schedule without the
 FP16 path's fusions, except residual + RMSNorm. 1×1 convolutions use cuBLASLt with
 `CUBLAS_COMPUTE_32F` and a bias epilogue, 3×3 convolutions with 32 input and output channels a
 custom FMA kernel, and other 3×3 convolutions the timed strict-FP32 cuDNN engines (no TF32 or
@@ -480,7 +480,7 @@ D3D12 backend, and Dawn blocklists the Intel adapter on its Vulkan backend.
 ## Page tiling
 
 `run_tiled` on Vulkan shares tile planning and walking with the CUDA tiler
-(`crates/umzi-infer/src/tiling.rs`). `crates/umzi-infer/src/vulkan_tiler.rs` records one
+(`crates/pemulih-gambar-rt/src/tiling.rs`). `crates/pemulih-gambar-rt/src/vulkan_tiler.rs` records one
 command buffer per page:
 
 1. Upload the 8-bit page once.
@@ -489,8 +489,8 @@ command buffer per page:
    arena and descriptor set. Then copy or blend the model output.
 3. Normalize the page (or ring strip) and download the result once.
 
-The kernels in `crates/umzi-vulkan/shaders/tiling.comp` port
-`crates/umzi-cuda/cuda/tiling/kernels.cu`. The 8-bit page and result buffers need
+The kernels in `crates/pemulih-gambar-vulkan/shaders/tiling.comp` port
+`crates/pemulih-gambar-cuda/cuda/tiling/kernels.cu`. The 8-bit page and result buffers need
 `storageBuffer8BitAccess`; the device enables it when the adapter supports it.
 
 Every layout runs: fixed, even, fewest-even and variable. Plans with several tile shapes

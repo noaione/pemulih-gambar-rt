@@ -54,7 +54,7 @@ the RTX 3050.
 ### 2. Bring back Winograd for 3×3 convolutions
 
 The shared NHWC runtime has no Winograd route, so `select_conv`
-(`crates/umzi-infer/src/kernels/vulkan/nhwc.rs`) falls back to GEMM. This is the likely
+(`crates/pemulih-gambar-rt/src/kernels/vulkan/nhwc.rs`) falls back to GEMM. This is the likely
 cause of the 17 ms convolution gap, though no per-layer profile has confirmed it. On the old
 runtime, turning Winograd off cost about 22 ms per batch (171.2 → 193.8 ms on MoltenVK).
 
@@ -102,13 +102,13 @@ or point `XDG_DATA_HOME` at an empty directory for the benchmark shell.
 
 ```sh
 export VULKAN_SDK="$HOME/VulkanSDK/1.4.363.1/macOS"
-export DYLD_LIBRARY_PATH="$VULKAN_SDK/lib" UMZI_SKIP_NVRTC=1 PYTHONPATH=src
+export DYLD_LIBRARY_PATH="$VULKAN_SDK/lib" PGRT_SKIP_NVRTC=1 PYTHONPATH=src
 export XDG_DATA_HOME="$(mktemp -d)"
 
-cargo rustc --release -p umzi-py -- -C link-arg=-undefined -C link-arg=dynamic_lookup
-/bin/cp -f target/release/lib_native.dylib src/umzi_native/_native.abi3.so
-cargo build --release -p umzi-cli
-./target/release/umzi-cli export models/1x_umzi_digital_decompress_gaterv3_1.pth \
+cargo rustc --release -p pemulih-gambar-py -- -C link-arg=-undefined -C link-arg=dynamic_lookup
+/bin/cp -f target/release/lib_native.dylib src/pemulih_gambar/_native.abi3.so
+cargo build --release -p pemulih-gambar-cli
+./target/release/pemulih-gambar-cli export models/1x_umzi_digital_decompress_gaterv3_1.pth \
   -o output/gaterv3-mac/gaterv3-nhwc.ummodel --kernel gaterv3
 
 python3 scripts/benchmark_vulkan.py --torch-device mps --backends vulkan \

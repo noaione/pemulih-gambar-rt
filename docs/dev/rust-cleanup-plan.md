@@ -10,15 +10,15 @@ Phases 1–3 were completed in `7ec74c6` (Phase 1), `bdefd6b` (Phase 2) and
 `e5a4dd5` (Phase 3). Phase 4 is done except for the follow-ups it lists.
 `cargo clippy --workspace --all-targets` is clean, and the root `Cargo.toml` denies
 every clippy lint. The only remaining `#[allow]`s are the three PyO3 keyword methods
-in `crates/umzi-py/src/lib.rs`.
+in `crates/pemulih-gambar-py/src/lib.rs`.
 
 Deviations from the plan below:
 
-- The shared helpers live in `crates/umzi-infer/src/kernels/mod.rs`:
+- The shared helpers live in `crates/pemulih-gambar-rt/src/kernels/mod.rs`:
   - `flag_option` and `mib_option` validate kernel options.
   - `ensure_staging` allocates the device staging buffers.
   - `drain_on_failure` is the shared failure path after a failed enqueue.
-  - `PlanKeyBuilder` is in `umzi-cuda` (`context.rs`).
+  - `PlanKeyBuilder` is in `pemulih-gambar-cuda` (`context.rs`).
 - Only GateRV2, GFISRv2, MoESR and MoSR use the option helpers. FiGSR, SMoSR and
   GateRV3 keep their own parsers because their error text matches the C++ runners.
   Duplicate-option checks were removed: `kernel_options` is a `BTreeMap`, so a name
@@ -57,43 +57,43 @@ Verification, without `UMZI_SKIP_NVRTC`, on an RTX 3050 Laptop GPU:
 
 ## Audit Baseline
 
-Snapshot from `cargo clippy -p umzi-common -p umzi-cuda -p umzi-infer -p umzi-cli --all-targets`:
+Snapshot from `cargo clippy -p pemulih-gambar-common -p pemulih-gambar-cuda -p pemulih-gambar-rt -p pemulih-gambar-cli --all-targets`:
 
-1. **`umzi-cuda` clippy errors (`deny(clippy::not_unsafe_ptr_arg_deref)`) & warnings:**
+1. **`pemulih-gambar-cuda` clippy errors (`deny(clippy::not_unsafe_ptr_arg_deref)`) & warnings:**
    - **41** `not_unsafe_ptr_arg_deref` errors because raw FFI handle aliases (`CUcontext`, `CUmodule`, `CUfunction`, `CUstream`, `CUevent`, `CudnnHandle`, `CublasLtHandle`) are `pub type ... = *mut c_void` and passed into safe functions in `context.rs`, `cublaslt.rs`, `memory.rs`, etc.
    - **15** library warnings + **1** `build.rs` warning (`collapsible_if`, `missing_safety_doc` on `CudnnDescriptor::set_raw`, `neg_cmp_op_on_partial_ord` on `!(first < 2.0 * best)` in `cudnn_graph.rs`).
-2. **`umzi-common` warnings (6):**
-   - `manual_is_multiple_of`, `chunks_exact_to_as_chunks`, and `unnecessary_unwrap` in `crates/umzi-common/src/inspect.rs`.
-3. **`umzi-infer` warnings (29):**
+2. **`pemulih-gambar-common` warnings (6):**
+   - `manual_is_multiple_of`, `chunks_exact_to_as_chunks`, and `unnecessary_unwrap` in `crates/pemulih-gambar-common/src/inspect.rs`.
+3. **`pemulih-gambar-rt` warnings (29):**
    - `too_many_arguments`, `collapsible_if`, `needless_range_loop`, `manual_div_ceil`, `manual_is_multiple_of`, `map_entry` (`contains_key` followed by `insert`), and `unnecessary_cast`.
 4. **39 explicit `#[allow(...)]` suppressions:**
-   - **34×** `clippy::too_many_arguments` (`cublaslt.rs`: 4, `cudnn_graph.rs`: 7, `inspect.rs`: 1, `tiling.rs`: 1, `tiler.rs`: 3, `gaterv2.rs`: 3, `gaterv3.rs`: 3, `gfisrv2.rs`: 4, `mosr.rs`: 2, `moesr.rs`: 1, `umzi-py/src/lib.rs`: 3; plus un-suppressed warnings in `smosr.rs` and `gfisrv2.rs`).
+   - **34×** `clippy::too_many_arguments` (`cublaslt.rs`: 4, `cudnn_graph.rs`: 7, `inspect.rs`: 1, `tiling.rs`: 1, `tiler.rs`: 3, `gaterv2.rs`: 3, `gaterv3.rs`: 3, `gfisrv2.rs`: 4, `mosr.rs`: 2, `moesr.rs`: 1, `pemulih-gambar-py/src/lib.rs`: 3; plus un-suppressed warnings in `smosr.rs` and `gfisrv2.rs`).
    - **4×** `dead_code` (`gaterv2.rs`, `gfisrv2.rs`, `mosr.rs`).
    - **1×** `clippy::type_complexity` (`gaterv2::upload_weights` 6-tuple return).
 5. **Cross-crate boilerplate (~17,200 lines across the 7 kernel files):**
    - Repeated `run_host`, `enqueue_device` + `drain_failure` error tracking, `compute_plan_key`, `kernel_options` parsing, and variant-cache lookup/insert logic across `gaterv3.rs`, `gfisrv2.rs`, `mosr.rs`, `gaterv2.rs`, `moesr.rs`, `figsr.rs`, and `smosr.rs`.
-   - Duplicated `if i == 0 { submit_range(kernel, ...) } else { let runner = tiler.edge_runner(...); submit_range(runner, ...) }` across 3 dispatch loops in `crates/umzi-infer/src/tiler.rs`.
-   - Repeated PyO3 getter / `to_dict()` definitions across 8 classes in `crates/umzi-py/src/model_info.rs`.
+   - Duplicated `if i == 0 { submit_range(kernel, ...) } else { let runner = tiler.edge_runner(...); submit_range(runner, ...) }` across 3 dispatch loops in `crates/pemulih-gambar-rt/src/tiler.rs`.
+   - Repeated PyO3 getter / `to_dict()` definitions across 8 classes in `crates/pemulih-gambar-py/src/model_info.rs`.
 
 ---
 
 ## Phased Refactor Plan
 
-### Phase 1 — `umzi-cuda` Safe Handle Types & Clippy Cleanliness
+### Phase 1 — `pemulih-gambar-cuda` Safe Handle Types & Clippy Cleanliness
 
-- **Typed handle newtypes:** Replace bare `*mut c_void` public handle aliases in `crates/umzi-cuda/src/sys/` with `#[repr(transparent)] #[derive(Clone, Copy, PartialEq, Eq, Hash)]` newtypes (or pass borrowed RAII guards such as `&CudaStream`, `&PrimaryContext`, `&CudaModule`, `&CudnnHandleGuard`, `&CublasLtHandleGuard`), keeping raw-pointer construction/FFI boundaries explicitly `unsafe` with `# Safety` doc comments.
+- **Typed handle newtypes:** Replace bare `*mut c_void` public handle aliases in `crates/pemulih-gambar-cuda/src/sys/` with `#[repr(transparent)] #[derive(Clone, Copy, PartialEq, Eq, Hash)]` newtypes (or pass borrowed RAII guards such as `&CudaStream`, `&PrimaryContext`, `&CudaModule`, `&CudnnHandleGuard`, `&CublasLtHandleGuard`), keeping raw-pointer construction/FFI boundaries explicitly `unsafe` with `# Safety` doc comments.
   - Eliminates all **41** `clippy::not_unsafe_ptr_arg_deref` errors and reduces manual `unsafe impl Send` blocks in downstream kernel modules.
-- **Parameter structs in `umzi-cuda`:**
-  - Group cuBLASLt arguments into `GemmDesc` / `MatmulRun` (`crates/umzi-cuda/src/cublaslt.rs`, removing 4 allows).
-  - Group cuDNN arguments into `ConvGraphSpec` / `LegacyConvSpec` / `PlanTimingTarget` (`crates/umzi-cuda/src/cudnn_graph.rs`, removing 7 allows).
-- **Remaining `umzi-cuda` lints:** Collapse `if` + `if let` chains (including `build.rs`), add `# Safety` docs on `CudnnDescriptor::set_raw`, and replace `!(first < 2.0 * best)` with explicit NaN-safe ordering.
+- **Parameter structs in `pemulih-gambar-cuda`:**
+  - Group cuBLASLt arguments into `GemmDesc` / `MatmulRun` (`crates/pemulih-gambar-cuda/src/cublaslt.rs`, removing 4 allows).
+  - Group cuDNN arguments into `ConvGraphSpec` / `LegacyConvSpec` / `PlanTimingTarget` (`crates/pemulih-gambar-cuda/src/cudnn_graph.rs`, removing 7 allows).
+- **Remaining `pemulih-gambar-cuda` lints:** Collapse `if` + `if let` chains (including `build.rs`), add `# Safety` docs on `CudnnDescriptor::set_raw`, and replace `!(first < 2.0 * best)` with explicit NaN-safe ordering.
 
-### Phase 2 — Remove `#[allow(...)]` & Fix Clippy Lints in `umzi-common` / `umzi-infer`
+### Phase 2 — Remove `#[allow(...)]` & Fix Clippy Lints in `pemulih-gambar-common` / `pemulih-gambar-rt`
 
 - **Replace multi-arg internal signatures & complex tuples with structs:**
   - `gaterv2::upload_weights` -> named `UploadedWeights` struct (removes `clippy::type_complexity`).
   - `inspect.rs` (`MosrLayoutSpec`), `tiling.rs` (`PlanTilesInput`), `tiler.rs` (`SubmitRangeArgs` / `TileStep`), and kernel ops (`ConvOp`, `MetaDispatch`, `WorkspaceSpec`) -> removes all internal `too_many_arguments` allows.
-  - Keep `#[allow(clippy::too_many_arguments)]` *only* on PyO3 public Python methods in `crates/umzi-py/src/lib.rs` (`run_tiled`, `estimate_tiled_memory`, `fit_tile_size`) to preserve keyword compatibility.
+  - Keep `#[allow(clippy::too_many_arguments)]` *only* on PyO3 public Python methods in `crates/pemulih-gambar-py/src/lib.rs` (`run_tiled`, `estimate_tiled_memory`, `fit_tile_size`) to preserve keyword compatibility.
 - **Prune `dead_code`:** Remove genuinely unused enum variants/fields under the 4 `#[allow(dead_code)]` annotations (`gaterv2.rs`, `gfisrv2.rs`, `mosr.rs`).
 - **Idiomatic Rust fixes:**
   - Replace `contains_key` + `insert` with `map.entry(key)` (`mosr.rs`, `moesr.rs`, `gfisrv2.rs`).
@@ -104,16 +104,16 @@ Snapshot from `cargo clippy -p umzi-common -p umzi-cuda -p umzi-infer -p umzi-cl
 
 ### Phase 3 — Cross-Kernel Deduplication & Workspace Lint Policy
 
-- **Shared kernel utilities (`crates/umzi-infer/src/kernels/common.rs` or `kernel.rs`):**
+- **Shared kernel utilities (`crates/pemulih-gambar-rt/src/kernels/common.rs` or `kernel.rs`):**
   - `KernelOptions` parser helper for validated `0`/`1` flags and bounded integers (e.g., `workspace_mib`).
   - Shared `HostStaging` wrapper (`PinnedBuffer` + `DeviceBuffer` grow/H2D/D2H) and `enqueue_with_failure_drain(stream, f)` across all 7 kernels.
   - Unified `PlanKeyBuilder` for `.umplan` SHA-256 cache key generation.
 - **`tiler.rs` & `model_info.rs` cleanup:**
   - Extract a `run_group_range` helper in `tiler.rs` to deduplicate the 3× `group_idx == 0` vs `tiler.edge_runner(...)` branches.
-  - Add a declarative macro in `crates/umzi-py/src/model_info.rs` for the repetitive `to_dict()` / `__repr__` boilerplate across the 7 `*Model` pyclasses.
+  - Add a declarative macro in `crates/pemulih-gambar-py/src/model_info.rs` for the repetitive `to_dict()` / `__repr__` boilerplate across the 7 `*Model` pyclasses.
 - **Workspace lint enforcement:** Add `[workspace.lints.clippy]` in root `Cargo.toml` once all crates pass `cargo clippy --all-targets -- -D warnings` with zero warnings.
 
-### Phase 4: Keep `unsafe` in `umzi-cuda`
+### Phase 4: Keep `unsafe` in `pemulih-gambar-cuda`
 
 Phases 1–3 cleaned up signatures and lints, but the kernels still called the
 driver directly. This phase keeps FFI and thread-safety claims in the FFI crate.
@@ -126,25 +126,25 @@ driver directly. This phase keeps FFI and thread-safety claims in the FFI crate.
   - Only `CUcontext`, `CUmodule` and `CUfunction` are also `Sync`. CUDA requires
     callers to serialize access to streams, events, graphs and library handles,
     so those stay `!Sync`.
-  - In `umzi-cuda`, a manual `Send` impl stays only on the types that own raw
+  - In `pemulih-gambar-cuda`, a manual `Send` impl stays only on the types that own raw
     descriptor or pinned-host pointers: `PinnedBuffer`, `CudnnDescriptor`,
     `CudnnLegacyConv`, `CublasLtPreferenceGuard` and `CublasLtGemmPlan`. Each has a
     `// SAFETY:` comment, and every other wrapper is now `Send` automatically.
-  - A `const` block in `umzi-cuda/src/lib.rs` asserts which public wrappers are
+  - A `const` block in `pemulih-gambar-cuda/src/lib.rs` asserts which public wrappers are
     `Send` and `Sync`, so a field change can't silently drop either.
   - The kernels went from 21 `unsafe impl`s to 7, one `Sync` per
     `SharedResources`. Their safety comment states the invariant: only the session
     that created the resources uses the shared cuDNN/cuBLASLt handles, and clones
     open their own (`cudnn_owned`, `clone_cudnn`).
 - **The kernels have no `unsafe` blocks** (previously 43). Their raw calls now go
-  through `umzi-cuda`:
+  through `pemulih-gambar-cuda`:
   - New functions: `memcpy_h_to_d_async`, `memcpy_d_to_h_async`,
     `CudaEvent::wait_in`, `module_function`, `cudnn_set_stream`,
     `cudnn_backend_execute` (which takes `&CudnnDescriptor`, so the descriptors
     must be alive), `cudnn_version` and `device_uuid`.
   - Existing wrappers (`DeviceBuffer::upload_async`, `CudaModule::function`,
     `CudnnHandleGuard::set_stream`) now delegate to them.
-  - `memset_d8_async` was already in `umzi-cuda`; gaterv3 now calls it instead of
+  - `memset_d8_async` was already in `pemulih-gambar-cuda`; gaterv3 now calls it instead of
     the driver directly.
   - Host copies now pass bounds-checked slices instead of a pointer and a length.
     Callers already validate buffer sizes, so nothing new can fail.
@@ -193,7 +193,7 @@ Verified the same way as Phases 1–3:
     both ring-strip modes (fixed tiling gives one band, variable tiling several)
     and staging-buffer reuse across two runs. The main harness only uses float32
     output, which always takes the whole-page path.
-- The only `unsafe` left in `umzi-infer` is the 7 documented
+- The only `unsafe` left in `pemulih-gambar-rt` is the 7 documented
   `Sync for SharedResources` impls.
 
 **Not done:**
@@ -219,7 +219,7 @@ Verified the same way as Phases 1–3:
 
   Option parsing stays inline in `open` except in gaterv2. Sharing
   family-independent steps through a trait is still open.
-- **NumPy bindings (done):** `umzi-py` no longer imports `numpy` from Rust.
+- **NumPy bindings (done):** `pemulih-gambar-py` no longer imports `numpy` from Rust.
   Inputs are borrowed through rust-numpy. Array-likes such as torch tensors go
   through NumPy's `PyArray_FromAny`, and `output_dtype` is parsed with
   `PyArrayDescr`. Results and error text match the previous build, including

@@ -98,12 +98,12 @@ The native extension and CLI were built without CUDA using the SDK:
 ```sh
 export VULKAN_SDK="$HOME/VulkanSDK/1.4.363.1/macOS"
 export DYLD_LIBRARY_PATH="$VULKAN_SDK/lib"
-export UMZI_SKIP_NVRTC=1
-cargo rustc --release -p umzi-py -- -C link-arg=-undefined -C link-arg=dynamic_lookup
-cp target/release/lib_native.dylib src/umzi_native/_native.abi3.so
-cargo build --release -p umzi-cli
+export PGRT_SKIP_NVRTC=1
+cargo rustc --release -p pemulih-gambar-py -- -C link-arg=-undefined -C link-arg=dynamic_lookup
+cp target/release/lib_native.dylib src/pemulih_gambar/_native.abi3.so
+cargo build --release -p pemulih-gambar-cli
 mkdir -p output/gaterv3-mac
-./target/release/umzi-cli export models/1x_umzi_digital_decompress_gaterv3_1.pth -o output/gaterv3-mac/gaterv3.ummodel --kernel gaterv3
+./target/release/pemulih-gambar-cli export models/1x_umzi_digital_decompress_gaterv3_1.pth -o output/gaterv3-mac/gaterv3.ummodel --kernel gaterv3
 python3 scripts/benchmark_vulkan.py --devices
 python3 scripts/benchmark_vulkan.py --torch-device mps --backends inductor webgpu coreml --webgpu-precision fp16 --coreml-precision fp32 --coreml-precision fp16 --output output/gaterv3-mac/reproduce --warmup 1
 python3 scripts/benchmark_vulkan.py --torch-device mps --backends vulkan --model output/gaterv3-mac/gaterv3.ummodel --vulkan-device 0 --vulkan-device 1 --vulkan-precision fp16 --tiler both --reference output/gaterv3-mac/reproduce/torch_mps_fp32 --output output/gaterv3-mac/reproduce-vulkan --warmup 1
@@ -517,4 +517,4 @@ MoltenVK, FP16, batch 16, `page-001.jpg`, median of seven calls with GPU timesta
   needs 33,280 bytes of shared memory and Apple's limit is 32,768.
 
 Reports are under `output/gaterv3-mac/nhwc/`: `default/`, `accum/`, `mixed-fp32/` and
-`ab/`. The package was exported with `umzi-cli export` as `gaterv3-nhwc.ummodel`.
+`ab/`. The package was exported with `pemulih-gambar-cli export` as `gaterv3-nhwc.ummodel`.

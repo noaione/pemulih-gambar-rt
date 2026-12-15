@@ -30,7 +30,7 @@ target/
 *.obj
 
 # maturin develop copies the extension into the package
-src/umzi_native/_native.*
+src/pemulih_gambar/_native.*
 CHANGELOG_GENERATED.md
 
 .DS_Store

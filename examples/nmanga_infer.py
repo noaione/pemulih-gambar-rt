@@ -1,4 +1,4 @@
-# A modified version of nmanga/private toolkit denoise inference, adjusted for umzi native
+# A modified version of nmanga/private toolkit denoise inference, adjusted for pemulih-gambar-rt
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Literal
 import numpy as np
 from PIL import Image
 
-import umzi_native as umzi
+import pemulih_gambar as pg
 
 if TYPE_CHECKING:
     from onnxruntime import InferenceSession as OrtSession
@@ -42,7 +42,7 @@ class _RtxSession:
         return self.session.run(names, feeds)
 
 
-type ModelSession = umzi.InferenceSession | _RtxSession
+type ModelSession = pg.InferenceSession | _RtxSession
 
 
 def _run_tta(infer: "Callable[[np.ndarray], np.ndarray]", batch: "np.ndarray") -> "np.ndarray":
@@ -344,13 +344,13 @@ def denoise_single_image(
     )
 
 
-def load_session(model_path: Path) -> umzi.InferenceSession:
+def load_session(model_path: Path) -> pg.InferenceSession:
     import torch
 
     if not torch.cuda.is_available():
         raise RuntimeError("This example uses CUDA PyTorch to load the native runtime dependencies.")
 
-    options = umzi.SessionOptions(
+    options = pg.SessionOptions(
         precision="fp16",
         cache_dir=model_path.parent / "cached",
         enable_cuda_graph=True,
@@ -360,7 +360,7 @@ def load_session(model_path: Path) -> umzi.InferenceSession:
         },
     )
 
-    return umzi.InferenceSession(model_path, options)
+    return pg.InferenceSession(model_path, options)
 
 
 def _load_rtx_session() -> _RtxSession:
@@ -382,7 +382,7 @@ def _load_rtx_session() -> _RtxSession:
 def _benchmark(label: str, model: ModelSession, image: Image.Image) -> float:
     print(f"Warming up {label}...", flush=True)
     shape = (BATCH_SIZE, 3, TILE_SIZE, TILE_SIZE)
-    if isinstance(model, umzi.InferenceSession):
+    if isinstance(model, pg.InferenceSession):
         model.prepare(shape)
     feeds = {model.get_inputs()[0].name: np.full(shape, 0.5, dtype=np.float16)}
     for _ in range(3):
@@ -425,7 +425,7 @@ def main() -> None:
         with load_session(MODEL) as native:
             end_time_load = time.perf_counter()
             print(f"Native session loaded in {(end_time_load - start_time_load) * 1000:.2f} ms")
-            native_time = _benchmark("Umzi native", native, image)
+            native_time = _benchmark("pemulih-gambar-rt", native, image)
         start_time_rtx_load = time.perf_counter()
         rtx_sess = _load_rtx_session()
         end_time_rtx_load = time.perf_counter()
@@ -433,7 +433,7 @@ def main() -> None:
         rtx_time = _benchmark("TensorRT-RTX", rtx_sess, image)
 
     if native_time <= rtx_time:
-        print(f"Umzi native speedup: {rtx_time / native_time:.2f}x")
+        print(f"pemulih-gambar-rt speedup: {rtx_time / native_time:.2f}x")
     else:
         print(f"TensorRT-RTX speedup: {native_time / rtx_time:.2f}x")
 

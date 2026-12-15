@@ -148,7 +148,7 @@ $figsrPython = 'C:/Python314/python.exe'
 $root = 'output/figsr-session'
 $model = "$root/figsr.ummodel"
 $library = "$root/native/umzi_native.dll"
-& $figsrPython -m umzi_native export models/2x_enhancr_da_figsr.safetensors -o $model --kernel figsr
+& $figsrPython -m pemulih_gambar export models/2x_enhancr_da_figsr.safetensors -o $model --kernel figsr
 & $figsrPython scripts/build_native.py --arch sm_86 --nvrtc-root output/nvrtc-13.0/nvidia/cu13 --output "$root/native"
 foreach ($backend in 'fp32', 'inductor-fp32', 'inductor') {
     & $figsrPython scripts/benchmark_architectures.py figsr $backend
@@ -799,7 +799,7 @@ from the rotating-order check are in `native-interleaved.json`.
 
 ## NHWC Vulkan Runtime (`NhwcSession`)
 
-FiGSR was ported from the legacy scalar NCHW Vulkan path onto `NhwcSession` (`crates/umzi-infer/src/kernels/figsr/vulkan.rs`, `crates/umzi-vulkan/shaders/figsr/`) supporting FP16, mixed, and FP32 modes with cooperative-matrix `expand`/`project`/`head`/`end`/`combine`/`tail` convolutions:
+FiGSR was ported from the legacy scalar NCHW Vulkan path onto `NhwcSession` (`crates/pemulih-gambar-rt/src/kernels/figsr/vulkan.rs`, `crates/pemulih-gambar-vulkan/shaders/figsr/`) supporting FP16, mixed, and FP32 modes with cooperative-matrix `expand`/`project`/`head`/`end`/`combine`/`tail` convolutions:
 
 - **Mixed-radix Stockham FFT + 2-real-in-1-complex packing (`fft_stockham.comp`)**: Factors `W = 264` (`8 * 3 * 11`) and `H = 264` into register-only radix-`8`/`4`/`3`/`2` butterflies and SMEM-direct higher radices (`<= 13`) in FP32 (`rgb[]`), with Hermitian 2-real-in-1-complex packing for row R2C/C2R (zeroing DC/Nyquist imaginary components on inverse to avoid cross-channel leakage) and chunked direct DFT fallback (`fft_rows.comp`, `fft_cols.comp`) for unfactored/large spatial sizes.
 - **Spectral pipeline (`spectral_norm.comp`, `spectral_fpe.comp`)**: Coalesced FP32 RMS spectral normalization and fused `fpe` (`3x3` depthwise + residual) + `fdc` (`16 -> 16` `1x1`) + `SpectralGelu`.

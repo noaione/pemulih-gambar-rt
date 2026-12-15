@@ -148,8 +148,8 @@ $tilingPython = 'C:/Python314/python.exe'
 $tilingOutput = 'output/gpu-tiling'
 $tilingLibrary = "$tilingOutput/native/umzi_native.dll"
 & $tilingPython scripts/build_native.py --arch sm_86 --nvrtc-root output/nvrtc-13.0/nvidia/cu13 --output "$tilingOutput/native"
-& $tilingPython -m umzi_native export models/1x_umzi_digital_decompress_gaterv3_1.pth -o "$tilingOutput/gaterv3-original.ummodel" --kernel gaterv3
-& $tilingPython -m umzi_native export models/2x_enhancr_da_smosr_v1.safetensors -o "$tilingOutput/smosr.ummodel" --kernel smosr
+& $tilingPython -m pemulih_gambar export models/1x_umzi_digital_decompress_gaterv3_1.pth -o "$tilingOutput/gaterv3-original.ummodel" --kernel gaterv3
+& $tilingPython -m pemulih_gambar export models/2x_enhancr_da_smosr_v1.safetensors -o "$tilingOutput/smosr.ummodel" --kernel smosr
 & $tilingPython scripts/benchmark_gpu_tiling.py gaterv3 --library $tilingLibrary --model "$tilingOutput/gaterv3-original.ummodel" --output "$tilingOutput/gaterv3"
 & $tilingPython scripts/benchmark_gpu_tiling.py smosr --library $tilingLibrary --model "$tilingOutput/smosr.ummodel" --output "$tilingOutput/smosr"
 ```

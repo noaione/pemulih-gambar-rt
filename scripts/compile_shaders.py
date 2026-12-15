@@ -1,4 +1,4 @@
-"""Compile umzi-vulkan's GLSL shaders into the SPIR-V that is committed to the repository.
+"""Compile pemulih-gambar-vulkan's GLSL shaders into the SPIR-V that is committed to the repository.
 
 Rust builds embed the committed files, so only people who change shaders need the Vulkan SDK.
 
@@ -18,7 +18,7 @@ import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-CRATE = Path(__file__).resolve().parent.parent / "crates" / "umzi-vulkan"
+CRATE = Path(__file__).resolve().parent.parent / "crates" / "pemulih-gambar-vulkan"
 SHADERS = CRATE / "shaders"
 OUTPUT = CRATE / "spv"
 INDEX = OUTPUT / "shaders.rs"

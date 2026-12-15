@@ -272,9 +272,9 @@ Final CUPTI profiles (`output/gfisrv2-session/opt-final-profile-{128,256}.json`)
   Replicate padding removed the visible blobs on one flat tile while
   crosshatching persisted. The native model uses original zero padding.
   Evaluate padding changes independently on seams, text, and halftones.
-  [Gray diagnostics](umzi-native-architecture-expansion.md#flat-gray-padding-diagnostic)
+  [Gray diagnostics](umzi-model-architecture-expansion.md#flat-gray-padding-diagnostic)
 
-[Per-page results and validation details](umzi-native-architecture-expansion.md#native-fp16-and-mixed-precision)
+[Per-page results and validation details](umzi-model-architecture-expansion.md#native-fp16-and-mixed-precision)
 · [Raw FP16 tile parity](../../output/gfisrv2-session/precision-final-fp16/eager-fp16-page-tiles.json)
 
 ## 1. Run a short correctness check
@@ -448,15 +448,15 @@ Key finding for tiling choice on GFISRv2 (`900x1350`, `tile=512`, `overlap=64`):
 
 ## NHWC Vulkan Porting Handoff (`NhwcSession` + Precompiled SPIR-V)
 
-Pickup at `deaad64` (`vulkanic-rust`). Families `SMoSR` (`a120b69`), `GateRV2` (`56a6739`), `FiGSR` (`c7f1d4e`), `MoESR` (`c3df3df`), and `MoSR` (`be438c5`) are already ported to `NhwcSession` (`crates/umzi-infer/src/kernels/vulkan/nhwc.rs`). **GFISRv2 is the last remaining family on the legacy scalar NCHW Vulkan path** (`crates/umzi-infer/src/kernels/gfisrv2/vulkan.rs` via `crates/umzi-infer/src/kernels/vulkan/legacy.rs`).
+Pickup at `deaad64` (`vulkanic-rust`). Families `SMoSR` (`a120b69`), `GateRV2` (`56a6739`), `FiGSR` (`c7f1d4e`), `MoESR` (`c3df3df`), and `MoSR` (`be438c5`) are already ported to `NhwcSession` (`crates/pemulih-gambar-rt/src/kernels/vulkan/nhwc.rs`). **GFISRv2 is the last remaining family on the legacy scalar NCHW Vulkan path** (`crates/pemulih-gambar-rt/src/kernels/gfisrv2/vulkan.rs` via `crates/pemulih-gambar-rt/src/kernels/vulkan/legacy.rs`).
 
 ### 1. Precompiled SPIR-V Workflow (`scripts/compile_shaders.py`)
 
-Commit `deaad64` removed `crates/umzi-vulkan/build.rs`. `crates/umzi-vulkan/src/lib.rs` now embeds precompiled SPIR-V via `include!("../spv/shaders.rs")`.
+Commit `deaad64` removed `crates/pemulih-gambar-vulkan/build.rs`. `crates/pemulih-gambar-vulkan/src/lib.rs` now embeds precompiled SPIR-V via `include!("../spv/shaders.rs")`.
 
-1. Write GLSL compute shaders under `crates/umzi-vulkan/shaders/gfisrv2/` (e.g., `common.glsl`, `ops.comp`, `norm.comp`, `spatial_conv.comp`, `fft_stockham.comp`, `fft_rows.comp`, `fft_cols.comp`, `spectral.comp`).
+1. Write GLSL compute shaders under `crates/pemulih-gambar-vulkan/shaders/gfisrv2/` (e.g., `common.glsl`, `ops.comp`, `norm.comp`, `spatial_conv.comp`, `fft_stockham.comp`, `fft_rows.comp`, `fft_cols.comp`, `spectral.comp`).
 2. Register every variant in `VARIANTS` inside `scripts/compile_shaders.py`:
-   - Format: `"GFISRV2_NAME": ("gfisrv2/<file>", V12, "<DEFINES>")` (maps to `crates/umzi-vulkan/spv/gfisrv2/<name>.spv` and `umzi_vulkan::shaders::GFISRV2_NAME`).
+   - Format: `"GFISRV2_NAME": ("gfisrv2/<file>", V12, "<DEFINES>")` (maps to `crates/pemulih-gambar-vulkan/spv/gfisrv2/<name>.spv` and `pemulih_gambar_vulkan::shaders::GFISRV2_NAME`).
    - Add both FP32 and `HALF_STORAGE` variants (e.g., `GFISRV2_OPS` / `GFISRV2_OPS_HALF`).
 3. Compile and validate (requires `glslc` and `spirv-val` from `$VULKAN_SDK` or `PATH`):
    ```powershell
@@ -466,13 +466,13 @@ Commit `deaad64` removed `crates/umzi-vulkan/build.rs`. `crates/umzi-vulkan/src/
    ```powershell
    C:\Python314\python.exe scripts/compile_shaders.py --check
    ```
-5. Check both the updated `.comp`/`.glsl` sources, `scripts/compile_shaders.py`, `crates/umzi-vulkan/spv/shaders.rs`, and `crates/umzi-vulkan/spv/gfisrv2/*.spv` into Git.
+5. Check both the updated `.comp`/`.glsl` sources, `scripts/compile_shaders.py`, `crates/pemulih-gambar-vulkan/spv/shaders.rs`, and `crates/pemulih-gambar-vulkan/spv/gfisrv2/*.spv` into Git.
 
 ### 2. Environment, GPU Rules, and Export
 
 - **Python**: Always use `C:\Python314\python.exe`.
 - **Never run on Intel UHD (`device_id=1`)**: Always target RTX 3050 (`device_id=0`, `--vulkan-device 0`, and `--webgpu-backend Vulkan --webgpu-vendor-id 0x10DE` if running WebGPU).
-- **Windows sandbox env vars** for Cargo tests (`umzi-common` temp tests) and `vulkan`:
+- **Windows sandbox env vars** for Cargo tests (`pemulih-gambar-common` temp tests) and `vulkan`:
   ```powershell
   $env:VK_LOADER_LAYERS_DISABLE = '~implicit~'
   $env:TEMP = "$PWD\target\tmp"
@@ -481,21 +481,21 @@ Commit `deaad64` removed `crates/umzi-vulkan/build.rs`. `crates/umzi-vulkan/src/
   ```
 - **Build & sync Python extension**:
   ```powershell
-  & C:\Python314\Scripts\maturin.exe build --release --manifest-path crates/umzi-py/Cargo.toml --interpreter C:\Python314\python.exe -o target/wheels
+  & C:\Python314\Scripts\maturin.exe build --release --manifest-path crates/pemulih-gambar-py/Cargo.toml --interpreter C:\Python314\python.exe -o target/wheels
   $whl = (Get-ChildItem target/wheels/umzi_native-*.whl | Sort-Object LastWriteTime -Descending | Select-Object -First 1).FullName
   C:\Python314\python.exe -m pip install --force-reinstall --no-deps $whl
-  Copy-Item -Force "C:\Python314\Lib\site-packages\umzi_native\_native.pyd" "I:\Work\GitHub\umzi-native\src\umzi_native\_native.pyd"
+  Copy-Item -Force "C:\Python314\Lib\site-packages\pemulih_gambar\_native.pyd" "I:\Work\GitHub\pemulih-gambar-rt\src\pemulih_gambar\_native.pyd"
   ```
 - **Export model package** (`models/4x_wtp_MangaScale_GfisrV2.pth`):
   ```powershell
-  .\target\release\umzi-cli.exe export --kernel gfisrv2 -o target/gfisrv2.ummodel models/4x_wtp_MangaScale_GfisrV2.pth
+  .\target\release\pemulih-gambar-cli.exe export --kernel gfisrv2 -o target/gfisrv2.ummodel models/4x_wtp_MangaScale_GfisrV2.pth
   ```
 
 ### 3. Architecture & Porting Guide (`GFISRv2` vs `FiGSR`)
 
-Reference implementation patterns: `crates/umzi-infer/src/kernels/figsr/vulkan.rs` (FFT/Stockham, spectral norms, `rgb[]` FP32 staging) and `crates/umzi-infer/src/kernels/moesr/vulkan.rs` (`dispatch_pair` residual + norm fusion).
+Reference implementation patterns: `crates/pemulih-gambar-rt/src/kernels/figsr/vulkan.rs` (FFT/Stockham, spectral norms, `rgb[]` FP32 staging) and `crates/pemulih-gambar-rt/src/kernels/moesr/vulkan.rs` (`dispatch_pair` residual + norm fusion).
 
-#### Model constants & weight layout (`crates/umzi-infer/src/kernels/gfisrv2/{mod.rs,network.rs,weights.rs,vulkan.rs}`)
+#### Model constants & weight layout (`crates/pemulih-gambar-rt/src/kernels/gfisrv2/{mod.rs,network.rs,weights.rs,vulkan.rs}`)
 - Config header (`CONFIGURATION`): `[3, 3, 4, 48, 24, 128, 30]` (`scale=4`, `CHANNELS=48`, `BLOCKS=24`, `HIDDEN=128`, `FOURIER=30`, `BAND=6`, `FREQ_LANES=64`).
 - `Network::host()` (`package.section(3)`) stores **FP32 `OIHW`** weights (`conv`), FP32 `RMSNorm` (`scale[c]`, `offset[c]`), depthwise `bands` (`[BAND, taps]` = `[6, 9]` / `[6, 11]` / `[6, 11]`), `fft.position` (`[60, 9]` depthwise), and `gamma[48]`.
 - Validate `package.family == ModelFamily::GFISRv2`, `package.schema == 1`, `CONFIGURATION`, `section(2).is_empty()`, `section(3).len() == net.bytes`, and `section(4).len() == 32`.
@@ -539,7 +539,7 @@ Reference implementation patterns: `crates/umzi-infer/src/kernels/figsr/vulkan.r
 
 6. **Tail & Shuffle (`tail_expand`, `tail_project + init`, `last`, `PixelShuffle`)**:
    - `tail_expand` (`48 -> 96`, `3×3`) -> `OP_SILU` -> `tail_project` (`96 -> 48`, `3×3`) -> `OP_ADD` (`tail_project + init`) -> `last` (`48 -> 48`, `3×3`) -> `OP_SHUFFLE_RGB` (`[N, H, W, 48]` -> planar FP32 `rgb[N, 3, 4*H, 4*W]`).
-   - Route `ModelFamily::GFISRv2 => gfisrv2::vulkan::open(package, options)` in `crates/umzi-infer/src/kernels/mod.rs` and remove `GFISRv2` from `crates/umzi-infer/src/kernels/vulkan/legacy.rs` (cleanup `legacy.rs` only after verifying nothing else uses it).
+   - Route `ModelFamily::GFISRv2 => gfisrv2::vulkan::open(package, options)` in `crates/pemulih-gambar-rt/src/kernels/mod.rs` and remove `GFISRv2` from `crates/pemulih-gambar-rt/src/kernels/vulkan/legacy.rs` (cleanup `legacy.rs` only after verifying nothing else uses it).
 
 ### 4. Verification & Benchmark Commands
 
@@ -575,8 +575,8 @@ Reference implementation patterns: `crates/umzi-infer/src/kernels/figsr/vulkan.r
 
 ### 5. Port status and results (2026-12-13, `vulkanic-rust`)
 
-GFISRv2 now runs on `NhwcSession` (`crates/umzi-infer/src/kernels/gfisrv2/vulkan.rs`,
-shaders in `crates/umzi-vulkan/shaders/gfisrv2/`). The legacy scalar path
+GFISRv2 now runs on `NhwcSession` (`crates/pemulih-gambar-rt/src/kernels/gfisrv2/vulkan.rs`,
+shaders in `crates/pemulih-gambar-vulkan/shaders/gfisrv2/`). The legacy scalar path
 (`kernels/vulkan/legacy.rs`, `baseline.glsl`, every `baseline.comp`/`.spv`) is deleted.
 
 Design notes:

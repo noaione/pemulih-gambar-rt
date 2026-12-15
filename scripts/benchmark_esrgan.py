@@ -34,7 +34,7 @@ from reference.nvml import Nvml, NvmlSampler
 from torch import Tensor
 from torch.nn import functional
 
-from umzi_native import InferenceSession, SessionOptions, peek_model
+from pemulih_gambar import InferenceSession, SessionOptions, peek_model
 
 SHAPE_BUCKET = 16
 

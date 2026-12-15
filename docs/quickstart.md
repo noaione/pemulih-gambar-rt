@@ -1,10 +1,10 @@
 # Python inference quickstart
 
-`umzi-native` runs packed `.ummodel` models through one Python API (`InferenceSession`), on NVIDIA GPUs with CUDA or on other GPUs with the [Vulkan backend](vulkan.md). Supported families: **GateRV3**, **GateRV2**, **MoESR**, **GFISRv2**, **SMoSR**, **FiGSR**, **MoSR**, **ESRGAN**, and **DAT2** (ESRGAN and DAT2 are CUDA only).
+`pemulih-gambar-rt` runs packed `.ummodel` models through one Python API (`InferenceSession`), on NVIDIA GPUs with CUDA or on other GPUs with the [Vulkan backend](vulkan.md). Supported families: **GateRV3**, **GateRV2**, **MoESR**, **GFISRv2**, **SMoSR**, **FiGSR**, **MoSR**, **ESRGAN**, and **DAT2** (ESRGAN and DAT2 are CUDA only).
 
 **Prerequisites:**
 
-- Python 3.12+ with `umzi-native` installed ([install & CUDA setup](setup.md))
+- Python 3.12+ with `pemulih-gambar-rt` installed ([install & CUDA setup](setup.md))
 - A packed `.ummodel` file ([how to export a checkpoint](export.md))
 - `Pillow` if you want to run the image example below (`python -m pip install Pillow`)
 
@@ -19,7 +19,7 @@ import numpy as np
 import torch  # Loads PyTorch's bundled CUDA/cuDNN/cuBLASLt libraries.
 from PIL import Image
 
-import umzi_native as umzi
+import pemulih_gambar as pg
 
 # Load a 128x128 RGB crop and convert HWC uint8 [0, 255] -> NCHW float32 [0, 1].
 with Image.open("samples/input/page-001.jpg") as page:
@@ -28,9 +28,9 @@ pixels = np.asarray(rgb, dtype=np.float32) / np.float32(255)
 tiles = pixels.transpose(2, 0, 1)[None, ...]  # Shape: (1, 3, 128, 128)
 
 # Point cache_dir at a writable folder so tuned GPU plans are reused across runs.
-options = umzi.SessionOptions(cache_dir=Path("output/cache/gaterv3"))
+options = pg.SessionOptions(cache_dir=Path("output/cache/gaterv3"))
 
-with umzi.InferenceSession("output/native/gaterv3.ummodel", sess_options=options) as session:
+with pg.InferenceSession("output/native/gaterv3.ummodel", sess_options=options) as session:
     input_name = session.get_inputs()[0].name  # "input"
     (restored,) = session.run(None, {input_name: tiles})
     print(restored.shape, restored.dtype, session.get_session_info()["cache_status"])
@@ -53,7 +53,7 @@ Image.fromarray(png).save("output/restored-tile.png")
 - **Batching:** Stack equal-size CHW tiles with `np.stack(chw_tiles)` to form `(N, 3, H, W)`; `restored[i]` corresponds to tile `i`.
 - **Padding and dynamic shapes:** The runtime pads each tile to the model's required alignment internally and crops the output back to `scale * H × scale * W`. You can change batch size, height, or width between calls—the session keeps one active shape prepared at a time and re-prepares when the padded shape changes.
 - **Pre-warming a shape:** Call `session.prepare((N, 3, H, W))` ahead of time if you want GPU allocation, algorithm tuning, and CUDA Graph capture to finish before the first `run()`.
-- **Cleanup and OOM recovery:** Use `with umzi.InferenceSession(...) as session:` (or call `session.close()`) to release GPU memory. If a batch or tile size runs out of VRAM, `prepare()` or `run()` raises `MemoryError`, and you can immediately retry with a smaller batch on the same session.
+- **Cleanup and OOM recovery:** Use `with pg.InferenceSession(...) as session:` (or call `session.close()`) to release GPU memory. If a batch or tile size runs out of VRAM, `prepare()` or `run()` raises `MemoryError`, and you can immediately retry with a smaller batch on the same session.
 
 ### Full-page GPU tiling (`run_tiled`)
 
@@ -63,7 +63,7 @@ Instead of slicing tiles on the CPU, you can pass a full contiguous HWC `uint8` 
 with Image.open("samples/input/page-001.jpg") as page:
     rgb_page = np.ascontiguousarray(page.convert("RGB"), dtype=np.uint8)
 
-with umzi.InferenceSession("output/native/gaterv3.ummodel", sess_options=options) as session:
+with pg.InferenceSession("output/native/gaterv3.ummodel", sess_options=options) as session:
     restored = session.run_tiled(
         rgb_page,
         tile_size=128,
@@ -99,7 +99,7 @@ See the [GPU tiling plan and measurements](dev/gpu-tiling-plan.md) and [manga ti
 
 ## 3. Session options (`SessionOptions`)
 
-Pass a `umzi.SessionOptions(...)` instance to `InferenceSession` to configure precision, GPU selection, plan caching, CUDA Graphs, CUDA library directories, and model-specific options.
+Pass a `pg.SessionOptions(...)` instance to `InferenceSession` to configure precision, GPU selection, plan caching, CUDA Graphs, CUDA library directories, and model-specific options.
 
 | Field | Default | What it does |
 | --- | --- | --- |
@@ -115,16 +115,16 @@ Pass a `umzi.SessionOptions(...)` instance to `InferenceSession` to configure pr
 
 ```python
 from pathlib import Path
-import umzi_native as umzi
+import pemulih_gambar as pg
 
 # 1. Fastest FP16 inference with persistent plan cache (all families)
-fast_fp16 = umzi.SessionOptions(
+fast_fp16 = pg.SessionOptions(
     precision="fp16",
     cache_dir=Path("output/cache"),
 )
 
 # 2. Mixed precision on GPU 1, without CUDA Graphs
-mixed_direct = umzi.SessionOptions(
+mixed_direct = pg.SessionOptions(
     precision="mixed",
     device_id=1,
     cache_dir=Path("output/cache"),
@@ -132,7 +132,7 @@ mixed_direct = umzi.SessionOptions(
 )
 
 # 3. Without PyTorch: point dll_dirs at standalone NVIDIA library directories
-standalone = umzi.SessionOptions(
+standalone = pg.SessionOptions(
     cache_dir=Path("output/cache"),
     dll_dirs=[
         Path("path/to/nvidia/cu13/bin/x86_64"),
@@ -164,7 +164,7 @@ Changing `tune_projections` or `fp16_qkv` creates a separate `gaterv3_<key>.umpl
 - **Diagnostics (`get_session_info()["diagnostics"]`):** `replay_tuned_shapes`, `fused_gate_pool_sites`, `fp16_qkv_projections`, `split_gate_registers`, `fused_gate_registers`, `fused_silu_count`, `timed_plans`, `plan_workspace_bytes`, `peak_plan_workspace_bytes`.
 
 ```python
-options = umzi.SessionOptions(
+options = pg.SessionOptions(
     cache_dir=Path("output/cache/gaterv3"),
     kernel_options={"tune_projections": 1, "fuse_gate_pool": 1},
 )
@@ -188,7 +188,7 @@ Both options are part of the `gaterv2_<key>.umplan` cache key.
 
 ```python
 # Fast cold startup (skip candidate benchmarking)
-options = umzi.SessionOptions(
+options = pg.SessionOptions(
     cache_dir=Path("output/cache/gaterv2"),
     kernel_options={"tune_plans": 0},
 )
@@ -212,13 +212,13 @@ Both options are part of the `moesr_<key>.umplan` cache key.
 
 ```python
 # Default MoESR FP16 (fused_gate=1 is on by default)
-options = umzi.SessionOptions(
+options = pg.SessionOptions(
     precision="fp16",
     cache_dir=Path("output/cache/moesr"),
 )
 
 # Tight VRAM budget: forbid cuDNN scratch workspace
-low_vram = umzi.SessionOptions(
+low_vram = pg.SessionOptions(
     precision="fp16",
     cache_dir=Path("output/cache/moesr"),
     kernel_options={"workspace_mib": 0},
@@ -249,13 +249,13 @@ All five options are part of the `gfisrv2_<key>.umplan` cache key in `"mixed"` a
 
 ```python
 # Default balanced mixed precision
-options = umzi.SessionOptions(
+options = pg.SessionOptions(
     precision="mixed",
     cache_dir=Path("output/cache/gfisrv2"),
 )
 
 # High-fidelity FP16 (FP32 accumulation on residual body projections + bookends)
-fp16_proj32 = umzi.SessionOptions(
+fp16_proj32 = pg.SessionOptions(
     precision="fp16",
     cache_dir=Path("output/cache/gfisrv2"),
     kernel_options={"fp32_project_accum": 1},
@@ -295,7 +295,7 @@ More detail: [SMoSR measurements](dev/handoff-smosr.md).
 
 ```python
 # Tuned mixed configuration
-tuned_mixed = umzi.SessionOptions(
+tuned_mixed = pg.SessionOptions(
     precision="mixed",
     kernel_options={"tune_convolutions": 1, "fuse_row_gate": 1, "fuse_expand_gate": 1},
 )
@@ -347,13 +347,13 @@ All options are part of the `esrgan_<key>.umplan` cache key.
 
 ```python
 # Faster mixed precision: FP16 accumulation in the trunk
-options = umzi.SessionOptions(
+options = pg.SessionOptions(
     precision="mixed",
     cache_dir=Path("output/cache/esrgan"),
     kernel_options={"direct_rdb": 2, "direct_c5": 2},
 )
 
-with umzi.InferenceSession("output/native/mjn_4x_1300.ummodel", sess_options=options) as session:
+with pg.InferenceSession("output/native/mjn_4x_1300.ummodel", sess_options=options) as session:
     upscaled = session.run_tiled(rgb_page, tile_size=768, batch_size=1, overlap=48, tiling="even")
 ```
 
@@ -377,10 +377,10 @@ More detail: [DAT2 measurements](dev/handoff-dat2.md).
 
 ### Before opening a session (`peek_model`)
 
-`umzi.peek_model(path)` reads and validates a `.ummodel` file without initializing CUDA (see [Inspect a package](export.md#inspect-a-package)):
+`pg.peek_model(path)` reads and validates a `.ummodel` file without initializing CUDA (see [Inspect a package](export.md#inspect-a-package)):
 
 ```python
-info = umzi.peek_model("output/native/moesr.ummodel")
+info = pg.peek_model("output/native/moesr.ummodel")
 print(info.family_name, info.supported, info.problems)
 ```
 
@@ -404,4 +404,4 @@ print(info.family_name, info.supported, info.problems)
   - `startup_device_used_bytes`: GPU memory in use across setup stages (`context`, `tuning_workspace`, `tuned`, `captured`).
   - `diagnostics`: family-specific integer counters listed in the tables above.
 
-For the binary `.ummodel` format and C ABI specification, see the [runtime and format spec](dev/umzi-native-runtime-plan.md).
+For the binary `.ummodel` format and C ABI specification, see the [runtime and format spec](dev/runtime-plan.md).

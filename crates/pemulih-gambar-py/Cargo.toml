@@ -1,0 +1,26 @@
+[package]
+name = "pemulih-gambar-py"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "PyO3 Python bindings exposing the pemulih-gambar Rust runtime as pemulih_gambar._native"
+
+[lib]
+name = "_native"
+crate-type = ["cdylib"]
+
+[dependencies]
+half.workspace = true
+numpy.workspace = true
+pyo3 = { workspace = true, features = ["extension-module"] }
+pemulih-gambar-common.workspace = true
+pemulih-gambar-rt = { workspace = true, default-features = false }
+
+[features]
+default = ["vulkan"]
+vulkan = ["pemulih-gambar-rt/vulkan"]
+
+[lints]
+workspace = true

@@ -15,7 +15,7 @@ macOS through MoltenVK. On NVIDIA GPUs with the CUDA libraries, the CUDA backend
   [LunarG Vulkan SDK](https://vulkan.lunarg.com/sdk/home) is optional.
 - GPUs with `VK_KHR_cooperative_matrix` (for example NVIDIA RTX and recent AMD and Intel drivers)
   run the convolutions on matrix cores; others use a portable path.
-- The backend is the `vulkan` Cargo feature, on by default in the wheels and `umzi-cli`. A build
+- The backend is the `vulkan` Cargo feature, on by default in the wheels and `pemulih-gambar-cli`. A build
   with `--no-default-features` leaves it out: `backend="vulkan"` then raises an error and
   `vulkan_devices()` returns an empty list.
 
@@ -34,12 +34,12 @@ source its `setup-env.sh` to configure the loader and ICD manifest.
 ## Choosing the backend
 
 ```python
-import umzi_native as umzi
+import pemulih_gambar as pg
 
-print(umzi.vulkan_devices())  # adapters; device_id indexes this list on Vulkan
+print(pg.vulkan_devices())  # adapters; device_id indexes this list on Vulkan
 
-options = umzi.SessionOptions(backend="vulkan", device_id=0, precision="fp16")
-with umzi.InferenceSession("model.ummodel", sess_options=options) as session:
+options = pg.SessionOptions(backend="vulkan", device_id=0, precision="fp16")
+with pg.InferenceSession("model.ummodel", sess_options=options) as session:
     print(session)  # InferenceSession(..., backend='vulkan', precision='fp16', device_id=0)
 ```
 

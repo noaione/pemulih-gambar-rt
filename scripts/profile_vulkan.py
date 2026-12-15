@@ -14,7 +14,7 @@ from benchmark_vulkan import parse_vulkan_options
 from PIL import Image
 from torch.nn import functional
 
-from umzi_native import InferenceSession, SessionOptions
+from pemulih_gambar import InferenceSession, SessionOptions
 
 
 def main() -> None:

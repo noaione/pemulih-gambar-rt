@@ -32,7 +32,7 @@ from rtx_session import create_rtx_session
 from torch import Tensor
 from torch.nn import functional
 
-from umzi_native import InferenceSession, SessionOptions, __version__, peek_model, vulkan_devices
+from pemulih_gambar import InferenceSession, SessionOptions, __version__, peek_model, vulkan_devices
 
 METRIC = Path(r"C:\Tools\imaging\ssimulacra2.exe")
 NATIVE_BACKENDS = (
@@ -621,7 +621,7 @@ def webgpu_runners(
     ort.disable_telemetry_events()
     devices = [device for device in ort.get_ep_devices() if device.ep_name == ep_name]
     if not devices:
-        ort.register_execution_provider_library("umzi_webgpu", plugin.get_library_path())
+        ort.register_execution_provider_library("pemulih_gambar_webgpu", plugin.get_library_path())
         devices = [device for device in ort.get_ep_devices() if device.ep_name == ep_name]
     gpus = [device for device in devices if device.device.type == ort.OrtHardwareDeviceType.GPU]
     gpu = next((device for device in gpus if vendor_id is None or device.device.vendor_id == vendor_id), None)
@@ -1046,7 +1046,7 @@ def main() -> None:
             report["native"] = {
                 "precision": precision,
                 "package_sha256": packaged.digest,
-                "umzi_native": __version__,
+                "pemulih_gambar": __version__,
                 "kernel_options": kernel_options,
             }
             if args.native_cache_dir:

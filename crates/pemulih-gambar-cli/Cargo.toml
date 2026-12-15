@@ -1,0 +1,25 @@
+[package]
+name = "pemulih-gambar-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Standalone CLI for running and inspecting pemulih-gambar .ummodel packages"
+
+[[bin]]
+name = "pemulih-gambar-cli"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+pemulih-gambar-common.workspace = true
+pemulih-gambar-export.workspace = true
+pemulih-gambar-rt = { workspace = true, default-features = false }
+
+[features]
+default = ["vulkan"]
+vulkan = ["pemulih-gambar-rt/vulkan"]
+
+[lints]
+workspace = true

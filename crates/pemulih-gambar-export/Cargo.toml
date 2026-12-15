@@ -1,0 +1,21 @@
+[package]
+name = "pemulih-gambar-export"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Convert PyTorch and SafeTensors checkpoints into pemulih-gambar .ummodel packages"
+
+[dependencies]
+candle-core.workspace = true
+candle-nn.workspace = true
+half.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+pemulih-gambar-common.workspace = true
+zip.workspace = true
+
+[lints]
+workspace = true

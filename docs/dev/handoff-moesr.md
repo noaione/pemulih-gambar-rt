@@ -2,7 +2,7 @@
 
 Updated 2026-11-22. Covers the 4× MoESR checkpoint
 `models/4x_dwtp_ds_moesr_v2.pth` (family `4`, payload schema `1`). For
-design detail, see the [architecture expansion plan](umzi-native-architecture-expansion.md#moesr-native-package-and-session).
+design detail, see the [architecture expansion plan](umzi-model-architecture-expansion.md#moesr-native-package-and-session).
 
 ## Status
 
@@ -469,7 +469,7 @@ $b = 'output/moesr-session/opt-win'
 
 On an RTX 3050 Laptop GPU, the three `samples/mscale/` pages used
 256×256 tiles, batch 2, no overlap, and graph replay. Per-page tables are in
-the [plan](umzi-native-architecture-expansion.md#timed-and-cached-plans).
+the [plan](umzi-model-architecture-expansion.md#timed-and-cached-plans).
 
 | Backend | Batch-2 input MPx/s | Batch-1 tile latency ms | Raw PSNR dB | SSIMULACRA2 mean / min |
 | --- | ---: | ---: | ---: | ---: |
@@ -522,7 +522,7 @@ GateRV3 regression reports are in the same folder.
 
 ## NHWC Vulkan Runtime (`NhwcSession`)
 
-MoESR was ported from the legacy scalar NCHW Vulkan path onto `NhwcSession` (`crates/umzi-infer/src/kernels/moesr/vulkan.rs`, `crates/umzi-vulkan/shaders/moesr/`) supporting FP16, mixed, and FP32 modes:
+MoESR was ported from the legacy scalar NCHW Vulkan path onto `NhwcSession` (`crates/pemulih-gambar-rt/src/kernels/moesr/vulkan.rs`, `crates/pemulih-gambar-vulkan/shaders/moesr/`) supporting FP16, mixed, and FP32 modes:
 
 - **Channel alignment & interleaving**: Padded `FULL_HIDDEN` (`170`) identity branches from `146 -> 152` (bringing `expand` `64 -> 352` and `project` `176 -> 64` onto `16`/`32`-aligned Tensor Core tiles) and interleaved plain `(gate[4], val[4])` quartets ahead of branch gates/inputs; `REDUCED_HIDDEN` (`96`) packs directly (`192 -> 96`).
 - **Tiled depthwise + coalesced Mish gating (`gate_fused.comp`, `gate_mish.comp`)**: `gate_fused.comp` stages `3x3` (`18x10`), `1x11` (`26x8`), and `11x1` (`16x18`) depthwise windows in shared memory for the `24` branch channels; `gate_mish.comp` runs 8 threads/pixel with coalesced loads across `exp` + `dw` + `gate`.

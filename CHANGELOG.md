@@ -4,8 +4,8 @@
 
 ### Added
 
-- **ESRGAN** (RRDBNet) on CUDA in `fp32`, `mixed` and `fp16`, including pixel-unshuffle 2× models, with `umzi-cli export --kernel esrgan` and `EsrganModel` inspection. `fp16` is faster than TensorRT-RTX FP16 on the tested 2× and 4× MangaJaNai checkpoints.
-- **DAT2** 4× on CUDA in `fp32`, `mixed` and `fp16`, with `umzi-cli export --kernel dat2` and `Dat2Model` inspection.
+- **ESRGAN** (RRDBNet) on CUDA in `fp32`, `mixed` and `fp16`, including pixel-unshuffle 2× models, with `pemulih-gambar-cli export --kernel esrgan` and `EsrganModel` inspection. `fp16` is faster than TensorRT-RTX FP16 on the tested 2× and 4× MangaJaNai checkpoints.
+- **DAT2** 4× on CUDA in `fp32`, `mixed` and `fp16`, with `pemulih-gambar-cli export --kernel dat2` and `Dat2Model` inspection.
 - ESRGAN and DAT2 have no Vulkan kernels yet: `backend="vulkan"` raises an error for them.
 - **Vulkan backend** (`SessionOptions(backend="vulkan")`) for GateRV3, GateRV2, MoESR, GFISRv2, SMoSR, FiGSR and MoSR, in `fp32`, `mixed` and `fp16`.
   - Runs on any Vulkan 1.2+ GPU with FP16 storage (NVIDIA, AMD, Intel, and macOS through MoltenVK) using only cross-vendor extensions.
@@ -20,6 +20,11 @@
 
 ### Changed
 
+- **The project is now `pemulih-gambar-rt`** (was `umzi-native`). Uninstall `umzi-native` and install `pemulih-gambar-rt`; existing `.ummodel` files keep working.
+  - Python: `import umzi_native` is now `import pemulih_gambar`, and `python -m umzi_native` is now `python -m pemulih_gambar`.
+  - CLI: `umzi-cli` is now `pemulih-gambar-cli`.
+  - Rust crates: `umzi-infer` is now `pemulih-gambar-rt`; the others change from `umzi-*` to `pemulih-gambar-*`.
+  - Environment variables: `UMZI_*` is now `PGRT_*`. The old names still work when the new one is not set.
 - **SMoSR** `mixed` and `fp16` on CUDA run fused Tensor Core convolutions instead of cuDNN, about 1.5x faster, with no plan tuning or workspace. The `tune_convolutions` and `fuse_silu` options no longer have an effect.
 - GateRV3 packages are now schema 2 and store FP32 weights. Schema 1 packages still load in every precision, but re-export the checkpoint for exact `fp32` output.
 

@@ -1,7 +1,7 @@
 # Rust Runtime vs C++ Runtime Benchmark
 
 This compares the Rust runtime (`umzi_native_rs`, branch `crabby`) with the C++
-runtime (`umzi_native` 0.0.9 installed in `C:\Python314`). It measures speed,
+runtime (`pemulih_gambar` 0.0.9 installed in `C:\Python314`). It measures speed,
 accuracy and VRAM. The run's working files were deleted once these numbers
 were recorded.
 

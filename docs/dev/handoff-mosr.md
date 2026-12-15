@@ -274,7 +274,7 @@ foreach ($f in @('mosr', 'mosr-l', 'mosr-t')) {
 
 ## NHWC Vulkan Runtime (`NhwcSession`)
 
-MoSR was ported from the legacy scalar NCHW Vulkan path onto `NhwcSession` (`crates/umzi-infer/src/kernels/mosr/vulkan.rs`, `crates/umzi-vulkan/shaders/mosr/`) supporting FP16, mixed, and FP32 modes across all upsampler variants (`gps`, `ps`, `dys`):
+MoSR was ported from the legacy scalar NCHW Vulkan path onto `NhwcSession` (`crates/pemulih-gambar-rt/src/kernels/mosr/vulkan.rs`, `crates/pemulih-gambar-vulkan/shaders/mosr/`) supporting FP16, mixed, and FP32 modes across all upsampler variants (`gps`, `ps`, `dys`):
 
 - **Coalesced planar depthwise gating (`gate_split.comp`, `dw_conv.comp`)**: `gate_split` reads `fc1` (`2*hidden`) once with `4` threads/pixel, fuses plain gating (`mish(fc[0..plain]) * fc[hidden..hidden+plain]`) into `plain_gate[plain]`, applies `mish` to branch gates, and packs both `dw_in` and `br_mish` into coalesced 8-channel planar slices (`[2, dim/8, N*H*W, 8]`). `dw_conv` processes `8` channels per workgroup (`32×16` tiles with `2` vertical pixels/thread and specialized `FIXED_K=7` (`14.2 KB` SMEM) / `FIXED_K=17` (`29.2 KB` SMEM) shared-memory staging and `f16vec4` FMA accumulation in `HALF_STORAGE`, and `16×8` FP32 tiles in `!HALF_STORAGE`), eliminates strided `192 B` read-modify-write traffic, and `gate_merge` reassembles `[plain, dw]` contiguously for `fc2`.
 - **Fused LayerNorm & shortcut/tail ops (`ops.comp`, `norm.comp`)**: Fused zero-padded `3 -> dim` `stem` + block-0 `LayerNorm` (`OP_INPUT_STEM_NORM`), fused `mish(update) + x - 0.5` + next-block `LayerNorm` (`NORM_SHIFTED_RESIDUAL_PAIR` via `dispatch_pair`), zero-padded `3 -> dim` `sc0 + mish` (`OP_SC0_MISH`), and `OP_TAIL_MERGE_SC11` fusing `tail2 + mish(sc1) + sc11(rgb) - 0.5`.

@@ -25,7 +25,7 @@ family is ported and checked on its own.
 `scripts/export_parity.py` exports every checkpoint with both exporters and
 compares the files byte for byte. For rejected checkpoints it checks that both
 exporters fail. Run it after each family is ported (build the CLI with
-`cargo build --release -p umzi-cli` first).
+`cargo build --release -p pemulih-gambar-cli` first).
 
 ## Status
 
@@ -42,7 +42,7 @@ variants are covered by unit tests and the packers' own checks.
 
 Only the families with a native kernel are ported. Any other checkpoint,
 including the DAT2/FDAT ones, matches no `detect` and is rejected. Build
-`cargo build --release -p umzi-export --example export` and pass
+`cargo build --release -p pemulih-gambar-export --example export` and pass
 `--rust target/release/examples/export.exe` to the parity script to skip the
 CUDA build.
 
@@ -63,7 +63,7 @@ Each family's weight layout is currently written four times:
 
 1. The Python packer's call order (`exporter/_<family>.py`).
 2. Python `_model.py` (`*_CONFIG`, `*_parameter_sizes`).
-3. Rust `umzi-common/src/inspect.rs` (its own `*_parameter_sizes`).
+3. Rust `pemulih-gambar-common/src/inspect.rs` (its own `*_parameter_sizes`).
 4. The kernel's offset code (`kernels/<family>/weights.rs` or `network.rs`).
 
 The exporter only checks that the list of parameter sizes matches. A wrong order,
@@ -71,14 +71,14 @@ a missed permute, or FP16 vs FP32 at the same size would still pass.
 
 ## Design
 
-1. **Shared layout (`umzi-common`):** each family gets a function that turns
+1. **Shared layout (`pemulih-gambar-common`):** each family gets a function that turns
    its config into an ordered list of slots. Each slot has a name, a shape,
    FP16 or FP32, and a transform such as OIHW→OHWI.
    - The exporter writes from this list.
    - The kernels compute their offsets from it.
    - `inspect` derives sizes from it.
    - The duplicate size tables in Python and Rust are deleted.
-2. **Exporter crate (`umzi-export`):**
+2. **Exporter crate (`pemulih-gambar-export`):**
    - Loads `.pth` and `.safetensors` with candle: `candle_core::pickle::PthTensors`
      and the safetensors loader.
    - Detects the architecture and config from state-dict keys and shapes, as the
@@ -88,9 +88,9 @@ a missed permute, or FP16 vs FP32 at the same size would still pass.
    - GateRV3 also needs the operation schedule that `_gaterv3.py` generates,
      so that logic moves too.
 3. **Bindings:** `umzi_native_rs` exposes `export_model` with the same signature,
-   and `python -m umzi_native export` calls it. Exporting no longer needs torch or
+   and `python -m pemulih_gambar export` calls it. Exporting no longer needs torch or
    Resselt.
-4. **Ported by hand, file for file (`crates/umzi-export/src/`):**
+4. **Ported by hand, file for file (`crates/pemulih-gambar-export/src/`):**
    - `torch.rs`: a strict `load_state_dict` (every declared parameter present
      with its shape, nothing left over) and `nn.Conv2d` with its settings.
    - `archs/<family>.rs`: Resselt's `archs/<family>/__init__.py`

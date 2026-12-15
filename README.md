@@ -1,4 +1,4 @@
-# umzi-native
+# pemulih-gambar-rt
 
 Native GPU inference runtime for image restoration and upscaling models: the [Umzi](https://github.com/umzi2) families, plus ESRGAN and DAT2. Checkpoints are packed into a single `.ummodel` file and run through one Python API (`InferenceSession`): on NVIDIA GPUs with custom CUDA kernels, tuned cuBLASLt/cuDNN plans, and CUDA Graph replay, or on any Vulkan GPU (AMD, Intel, NVIDIA, and macOS through MoltenVK) with the [Vulkan backend](docs/vulkan.md) (every family except ESRGAN and DAT2).
 
@@ -36,10 +36,10 @@ The simplest way to load the CUDA runtime libraries is to `import torch` from a 
 Install a release from the private package index (Windows x64, Linux `manylinux_2_34_x86_64` with glibc 2.34+ / OpenSSL 3, and macOS 11+ arm64):
 
 ```powershell
-python -m pip install --extra-index-url https://pypi.serik.at/simple/ umzi-native
+python -m pip install --extra-index-url https://pypi.serik.at/simple/ pemulih-gambar-rt
 ```
 
-The macOS wheel needs a separately installed Vulkan loader and MoltenVK; see [Vulkan requirements](docs/vulkan.md#requirements). To export `.safetensors` / `.pth` checkpoints into `.ummodel` files or run quick CLI tests, download the standalone Windows or Linux `umzi-cli` binary from [GitHub Releases](https://github.com/noaione/umzi-native/releases) or build it from source.
+The macOS wheel needs a separately installed Vulkan loader and MoltenVK; see [Vulkan requirements](docs/vulkan.md#requirements). To export `.safetensors` / `.pth` checkpoints into `.ummodel` files or run quick CLI tests, download the standalone Windows or Linux `pemulih-gambar-cli` binary from [GitHub Releases](https://github.com/noaione/pemulih-gambar-rt/releases) or build it from source.
 
 ### Building from source
 
@@ -48,7 +48,7 @@ Install a CI wheel from [GitHub Actions](.github/workflows/build.yml) with `pyth
 ```powershell
 python -m pip install .
 # Standalone CLI (read, export, run):
-cargo build --release -p umzi-cli
+cargo build --release -p pemulih-gambar-cli
 ```
 
 See [Installation and CUDA setup](docs/setup.md) for standalone library loading, development builds, and build options.
@@ -60,12 +60,12 @@ See [Installation and CUDA setup](docs/setup.md) for standalone library loading,
 Skip the export step if you already have a `.ummodel` file.
 
 ```powershell
-# Convert a supported checkpoint to .ummodel with umzi-cli (runs on CPU)
-umzi-cli export checkpoint.safetensors -o model.ummodel
+# Convert a supported checkpoint to .ummodel with pemulih-gambar-cli (runs on CPU)
+pemulih-gambar-cli export checkpoint.safetensors -o model.ummodel
 
 # Inspect model metadata and validate the package without initializing CUDA
-umzi-cli read model.ummodel
-python -m umzi_native read model.ummodel
+pemulih-gambar-cli read model.ummodel
+python -m pemulih_gambar read model.ummodel
 ```
 
 ### 2. Run inference in Python
@@ -78,15 +78,15 @@ from pathlib import Path
 import numpy as np
 import torch  # Makes PyTorch's bundled CUDA libraries available.
 
-import umzi_native as umzi
+import pemulih_gambar as pg
 
 tiles = np.zeros((1, 3, 128, 128), dtype=np.float32)
-options = umzi.SessionOptions(
+options = pg.SessionOptions(
     precision="mixed",  # Use "fp16" with np.float16 input for fastest throughput.
     cache_dir=Path("cache"),
 )
 
-with umzi.InferenceSession("model.ummodel", sess_options=options) as session:
+with pg.InferenceSession("model.ummodel", sess_options=options) as session:
     (restored,) = session.run(None, {"input": tiles})
 ```
 
@@ -110,10 +110,10 @@ with umzi.InferenceSession("model.ummodel", sess_options=options) as session:
 Design notes, handoffs and benchmark results live in [`docs/dev/`](docs/dev/).
 
 - [Adding new model kernels](docs/dev/adding-new-kernels.md)
-- [Multi-kernel runtime and `.ummodel` format spec](docs/dev/umzi-native-runtime-plan.md)
-- [Built-in model exporter design](docs/dev/umzi-model-exporter-plan.md)
-- [GateRV2, MoESR, and GFISRv2 expansion & RTX 3050 summary](docs/dev/umzi-native-architecture-expansion.md#final-timing-and-fidelity-summary-rtx-3050-laptop)
-- [Architecture baselines](docs/dev/umzi-native-architecture-baselines.md)
+- [Multi-kernel runtime and `.ummodel` format spec](docs/dev/runtime-plan.md)
+- [Built-in model exporter design](docs/dev/model-exporter-plan.md)
+- [GateRV2, MoESR, and GFISRv2 expansion & RTX 3050 summary](docs/dev/umzi-model-architecture-expansion.md#final-timing-and-fidelity-summary-rtx-3050-laptop)
+- [Architecture baselines](docs/dev/umzi-model-architecture-baseline.md)
 - Model handoffs: [GateRV2](docs/dev/handoff-gaterv2.md) · [MoESR](docs/dev/handoff-moesr.md) · [GFISRv2](docs/dev/handoff-gfisrv2.md) · [SMoSR](docs/dev/handoff-smosr.md) · [FiGSR](docs/dev/handoff-figsr.md) · [MoSR](docs/dev/handoff-mosr.md) · [ESRGAN](docs/dev/handoff-esrgan.md) · [DAT2](docs/dev/handoff-dat2.md)
 - Vulkan: [GateRV3 Vulkan notes & benchmarks](docs/dev/gaterv3-vulkan.md) · [First pass for the other families](docs/dev/vulkan-first-pass.md) · [macOS](docs/dev/gaterv3-macos.md)
 - GateRV3 notes: [Python/IDC notes](docs/dev/gaterv3-python.md) · [Native build & verification](docs/dev/gaterv3-native.md) · [Optimization notes](docs/dev/gaterv3-native-optimization.md) · [Baseline](docs/dev/gaterv3-baseline.md) · [Manga tiling](docs/dev/gaterv3-manga-tiling.md) · [Refactor plan](docs/dev/gaterv3-native-refactor.md)

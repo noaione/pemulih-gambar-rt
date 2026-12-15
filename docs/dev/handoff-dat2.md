@@ -40,12 +40,12 @@ Each residual group alternates spatial (DSTB) and channel (DCTB) dual-aggregatio
 ## Package and native design
 
 - **Package:** Family `9` (`ModelFamily::DAT2`, name `dat2`), schema 1. Section 1 stores the 44-byte architecture (11 `uint32`s: `3, 3, 4, 180, 6, 6, 6, 8, 32, 360, 64`), section 2 is absent, section 3 stores 50,962,208 bytes of packed FP32 weights on 256-byte boundaries, and section 4 stores the checkpoint SHA-256.
-- **Packing (`crates/umzi-export/src/packers/dat2.rs`):**
+- **Packing (`crates/pemulih-gambar-export/src/packers/dat2.rs`):**
   - Head-slot layout `P(c) = (c / 30) * 32 + c % 30`: 180 logical channels occupy 192 slots (six 32-slot heads with lanes 30/31 as padding). Every 180-channel tensor, linear matrix, and attention buffer uses this layout.
   - Dense convolution filters are packed as padded KRSC for cuDNN NHWC: `conv_first` input 8 (RGB padded to 8) → output 192; body/group convolutions 192 → 192; `conv_before_upsample` 192 → 64; both 2× upsamplers 64 → 256; final convolution 64 → 8.
   - `before_RG`, final norm, and block norms stay as FP32 gamma/beta tables. Block `norm1` is folded into QKV weight/bias, `norm2` into FC1 weight/bias, BatchNorm into the depthwise/channel/spatial first convolutions, and DynamicPosBias MLPs are evaluated into FP32 `[945][3]` tables at export.
   - Each block also stores channel-interaction `w1 [22, 192]`, `b1 [22]`, `w2 [192, 22]`, `b2 [192]` and spatial-interaction `w1 [11, 192]`, `b1 [11]`, `w2 [11]`, `b2 [1]`; SGFN stores `fc1 [384, 192]`, `fc2 [192, 192]` with biases.
-- **Native CUDA runtime (`crates/umzi-infer/src/kernels/dat2/` and `crates/umzi-cuda/cuda/kernels/dat2/kernels.cu`):**
+- **Native CUDA runtime (`crates/pemulih-gambar-rt/src/kernels/dat2/` and `crates/pemulih-gambar-cuda/cuda/kernels/dat2/kernels.cu`):**
   - 50 NVRTC kernels. The half modes (`mixed`, `fp16`) run each block as: QKV → attention (spatial Tensor Core windows, or Tensor Core channel Gram/softmax/apply) and depthwise branch → `proj_fc1_*` → `gate_half` → `fc2_ln_qkv_*`, which already produces the next block's QKV. `fp32` keeps one kernel per step.
   - `proj_fc1_*` fuses branch interaction, projection, residual, LayerNorm, fc1, GELU, and the gate's LayerNorm on x2. `fc2_ln_qkv_*` fuses fc2, residual, LayerNorm, and QKV. Both use 64-token × 192-channel tiles with 384 threads and 48 KiB of shared memory; `__launch_bounds__(384, 2)` keeps two blocks resident per SM.
   - In the half modes `res` holds the group residual for the whole group. The first block reads it and writes `x`, the last `fc2_*` writes the group convolution input directly, and the next group's `ln_qkv_*` adds the convolution output to `res`.
@@ -150,7 +150,7 @@ Tiled rows report whole-page `run_tiled` time; their per-tile latency is deliber
 
 ```powershell
 # Export the native package (CPU only)
-.\target\release\umzi-cli.exe export models/illustjanai/4x_IllustrationJaNai_V3detail_DAT2_28k_bf16.safetensors -o output/native/illustjanai_dat2_4x.ummodel --kernel dat2
+.\target\release\pemulih-gambar-cli.exe export models/illustjanai/4x_IllustrationJaNai_V3detail_DAT2_28k_bf16.safetensors -o output/native/illustjanai_dat2_4x.ummodel --kernel dat2
 
 # Run the comparison once (FP32 reference is reused by the other backends)
 C:\Python314\python.exe scripts/benchmark_dat2.py fp32 --output output/dat2-baselines
@@ -250,7 +250,7 @@ DAT2 has no Vulkan kernel; `backend="auto"` stays on CUDA for DAT2 packages.
 # cuDNN and the CUDA runtime DLLs must be on PATH
 $nv = "C:\Python314\Lib\site-packages\nvidia"
 $env:PATH = "$nv\cudnn\bin;$nv\cu13\bin\x86_64;$env:PATH"
-cargo test --release -p umzi-infer dat2 -- --ignored --nocapture --test-threads=1
+cargo test --release -p pemulih-gambar-rt dat2 -- --ignored --nocapture --test-threads=1
 ```
 
-`scripts/benchmark.py` puts `src/` first on `sys.path`, so the benchmarks use `src/umzi_native/_native.pyd`, not the installed wheel. Rebuild that file before measuring.
+`scripts/benchmark.py` puts `src/` first on `sys.path`, so the benchmarks use `src/pemulih_gambar/_native.pyd`, not the installed wheel. Rebuild that file before measuring.

@@ -30,7 +30,7 @@ from reference.model import load_model
 from reference.nvml import MIB, Nvml
 from rtx_session import create_rtx_session
 
-from umzi_native import GateRV3Model, InferenceSession, SessionOptions, peek_model, vulkan_devices
+from pemulih_gambar import GateRV3Model, InferenceSession, SessionOptions, peek_model, vulkan_devices
 
 TILE = 128
 BATCH = 16
@@ -140,7 +140,7 @@ def create_webgpu(
     ort.disable_telemetry_events()
     devices = [device for device in ort.get_ep_devices() if device.ep_name == name]
     if not devices:
-        ort.register_execution_provider_library("umzi_webgpu", plugin.get_library_path())
+        ort.register_execution_provider_library("pemulih_gambar_webgpu", plugin.get_library_path())
         devices = [device for device in ort.get_ep_devices() if device.ep_name == name]
     gpus = [device for device in devices if device.device.type == ort.OrtHardwareDeviceType.GPU]
     gpu = next((device for device in gpus if vendor_id is None or device.device.vendor_id == vendor_id), None)

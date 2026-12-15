@@ -25,7 +25,7 @@ from benchmark import IMAGE_EXTS, ROOT, load_model
 from PIL import Image
 from rtx_session import create_rtx_session
 
-import umzi_native
+import pemulih_gambar
 
 VARIANTS = ("native-fp16", "native-fp16-fixed", "native-mixed", "trt-rtx")
 SETUP_PHASES = ("shape_allocation", "plans", "allocation_warmup", "capture")
@@ -157,12 +157,12 @@ def open_session(args, variant: str, batch: int) -> Generator[tuple[ObservedSess
             del ort
     else:
         precision = "mixed" if variant == "native-mixed" else "fp16"
-        options = umzi_native.SessionOptions(
+        options = pemulih_gambar.SessionOptions(
             precision=precision,
             cache_dir=args.native_cache,
         )
         fixed = batch if variant.endswith("-fixed") else None
-        with umzi_native.InferenceSession(args.model, options) as session:
+        with pemulih_gambar.InferenceSession(args.model, options) as session:
             yield ObservedSession(session, fixed, native=True), {"precision": precision}
 
 

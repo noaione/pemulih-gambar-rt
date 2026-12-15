@@ -1,12 +1,12 @@
 # GateRV3 Python inference
 
-The Python package lives in `src/umzi_native/`: the Rust runtime is the
-`umzi_native._native` extension, built from `crates/umzi-py`, and the
+The Python package lives in `src/pemulih_gambar/`: the Rust runtime is the
+`pemulih_gambar._native` extension, built from `crates/pemulih-gambar-py`, and the
 optional exporter is `src/umzi_native/exporter/`. The CUDA kernels live in
-`crates/umzi-cuda/cuda/`, starting with `kernels/gaterv3/`. Benchmark
+`crates/pemulih-gambar-cuda/cuda/`, starting with `kernels/gaterv3/`. Benchmark
 scripts use a Resselt-backed Torch reference with GateRV3 spatial attention.
 
-`umzi_native` runs packed `.ummodel` files with NumPy through that
+`pemulih_gambar` runs packed `.ummodel` files with NumPy through that
 extension. It uses the familiar ONNX Runtime pattern of opening a session,
 inspecting named inputs and outputs, and calling `run` with an input
 dictionary. The package depends only on NumPy. The runtime needs the CUDA
@@ -31,14 +31,14 @@ GateRV2 and MoESR. Use the `exporter` extra to turn a checkpoint into a `.ummode
 Resselt and its dependencies, including Torch. Export runs on the CPU and
 accepts `.safetensors`, `.pth`, `.pt`, and `.ckpt` tensor state dictionaries.
 From the checkout, install `.[exporter]` for the source build. For a published
-wheel, install `umzi-native[exporter]` from your configured index.
+wheel, install `pemulih-gambar-rt[exporter]` from your configured index.
 
 ```powershell
 $py = 'C:\Python314\python.exe'
 & $py -m pip install ".[exporter]"
-& $py -m umzi_native export --help
-& $py -m umzi_native export models/1x_umzi_idc_gaterv3.safetensors -o output/native/idc.ummodel
-& $py -m umzi_native export models/1x_umzi_digital_decompress_gaterv3_1.pth -o output/native/gaterv3.ummodel
+& $py -m pemulih_gambar export --help
+& $py -m pemulih_gambar export models/1x_umzi_idc_gaterv3.safetensors -o output/native/idc.ummodel
+& $py -m pemulih_gambar export models/1x_umzi_digital_decompress_gaterv3_1.pth -o output/native/gaterv3.ummodel
 ```
 
 The Python equivalent is `umzi_native.exporter.export_model(checkpoint, output)`.
@@ -80,16 +80,16 @@ The wrapper does not search NVIDIA installations or change `PATH` or
 
 - Import CUDA PyTorch first. PyTorch 2.15 with CUDA 13.2 loads cuBLASLt 13
   and cuDNN 9.26 from `torch/lib`, and the session library binds to them.
-- Call `umzi_native.load_cuda_libraries(cublas_dir, cudnn_dir)`, or pass
+- Call `pemulih_gambar.load_cuda_libraries(cublas_dir, cudnn_dir)`, or pass
   the same directories as `SessionOptions(dll_dirs=[...])`. It loads
   cuBLASLt and its sibling CUDA libraries, then cuDNN and every cuDNN
   component, from the first listed directory that contains each one.
 
 ```python
-import umzi_native as umzi
+import pemulih_gambar as pg
 
 site = r"C:\Python314\Lib\site-packages\nvidia"
-umzi.load_cuda_libraries(rf"{site}\cu13\bin\x86_64", rf"{site}\cudnn\bin")
+pg.load_cuda_libraries(rf"{site}\cu13\bin\x86_64", rf"{site}\cudnn\bin")
 ```
 
 Without either, opening a session raises `OSError` that names the missing
@@ -105,9 +105,9 @@ declared architecture against what this build accepts, then returns the
 model information as a `ModelInfo`.
 
 ```python
-import umzi_native as umzi
+import pemulih_gambar as pg
 
-info = umzi.peek_model("output/native/gaterv3.ummodel")
+info = pg.peek_model("output/native/gaterv3.ummodel")
 info.supported  # True when a session can open the package
 info.family_name  # "gaterv3"
 info.payload.alignment  # required padding alignment
@@ -127,12 +127,12 @@ any package is unsupported or unreadable.
 
 ```powershell
 $py = 'C:\Python314\python.exe'
-& $py -m umzi_native read --help
-& $py -m umzi_native read output/native/gaterv3.ummodel output/native/idc.ummodel
-& $py -m umzi_native read --json output/native/idc.ummodel
+& $py -m pemulih_gambar read --help
+& $py -m pemulih_gambar read output/native/gaterv3.ummodel output/native/idc.ummodel
+& $py -m pemulih_gambar read --json output/native/idc.ummodel
 ```
 
-The older `python -m umzi_native MODEL` syntax also opens the package reader.
+The older `python -m pemulih_gambar MODEL` syntax also opens the package reader.
 
 Peeking checks the operation table's structure but not every operation
 against shapes. The native runtime performs the full validation when a

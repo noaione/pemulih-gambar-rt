@@ -59,7 +59,7 @@ $env:PYTHONPATH = 'src'
 $smosrPython = 'C:/Python314/python.exe'
 $smosrModel = 'output/smosr-session/smosr.ummodel'
 $smosrLibrary = 'output/smosr-session/native-win-final/umzi_native.dll'
-& $smosrPython -m umzi_native export models/2x_enhancr_da_smosr_v1.safetensors -o $smosrModel --kernel smosr
+& $smosrPython -m pemulih_gambar export models/2x_enhancr_da_smosr_v1.safetensors -o $smosrModel --kernel smosr
 & $smosrPython scripts/build_native.py --arch sm_86 --nvrtc-root output/nvrtc-13.0/nvidia/cu13 --output output/smosr-session/native-win-final
 & $smosrPython scripts/validate_smosr_session.py --model $smosrModel --library $smosrLibrary
 foreach ($backend in @('fp32', 'inductor', 'rtx')) {
@@ -415,7 +415,7 @@ $model = 'output/smosr-session/smosr-schema2.ummodel'
 $legacyModel = 'output/smosr-session/smosr-benchmark.ummodel'
 $library = 'output/smosr-session/native-fp32-final/umzi_native.dll'
 $legacyLibrary = 'output/smosr-session/native-optimized-final/umzi_native.dll'
-& $smosrPython -m umzi_native export models/2x_enhancr_da_smosr_v1.safetensors -o $model --kernel smosr
+& $smosrPython -m pemulih_gambar export models/2x_enhancr_da_smosr_v1.safetensors -o $model --kernel smosr
 & $smosrPython scripts/build_native.py --arch sm_86 --nvrtc-root output/nvrtc-13.0/nvidia/cu13 --output output/smosr-session/native-fp32-final
 & $smosrPython scripts/validate_smosr_session.py --model $model --library $library --baseline-model $legacyModel --baseline-library $legacyLibrary
 & $smosrPython scripts/benchmark_architectures.py smosr native-fp32 --native-model $model --native-library $library --native-tag nchw
@@ -1155,7 +1155,7 @@ $reportRoot = 'output/smosr-final-tuning-repeat'
 $model = "$reportRoot/smosr-schema2.ummodel"
 $library = "$reportRoot/native/umzi_native.dll"
 New-Item -ItemType Directory -Path $reportRoot -Force | Out-Null
-& $smosrPython -m umzi_native export models/2x_enhancr_da_smosr_v1.safetensors -o $model --kernel smosr
+& $smosrPython -m pemulih_gambar export models/2x_enhancr_da_smosr_v1.safetensors -o $model --kernel smosr
 & $smosrPython scripts/build_native.py --arch sm_86 --nvrtc-root output/nvrtc-13.0/nvidia/cu13 --output "$reportRoot/native"
 & $smosrPython scripts/benchmark_architectures.py smosr fp32 --output $reportRoot
 $native = @('--output', $reportRoot, '--native-model', $model, '--native-library', $library, '--mixed-fp16-accumulation', '--tune-convolutions')
@@ -1236,9 +1236,9 @@ available for a fresh run.
 ## Vulkan NHWC backend
 
 SMoSR now runs on the shared NHWC Vulkan runtime
-(`crates/umzi-infer/src/kernels/vulkan/nhwc.rs`,
-`crates/umzi-infer/src/kernels/smosr/vulkan.rs`,
-`crates/umzi-vulkan/shaders/common/`, `crates/umzi-vulkan/shaders/smosr/ops.comp`)
+(`crates/pemulih-gambar-rt/src/kernels/vulkan/nhwc.rs`,
+`crates/pemulih-gambar-rt/src/kernels/smosr/vulkan.rs`,
+`crates/pemulih-gambar-vulkan/shaders/common/`, `crates/pemulih-gambar-vulkan/shaders/smosr/ops.comp`)
 supporting `fp16`, `mixed`, and `fp32` precisions, `run` and `run_tiled`,
 GPU timestamp profiling (`profile=1`), and cross-vendor `VK_KHR_cooperative_matrix`
 with portable `conv_gemm` fallback (`cooperative_matrix=0`) and opt-in
@@ -1275,7 +1275,7 @@ reread every feature map. Vulkan ran its own 3×3 halo kernel with bias and SiLU
 fused in.
 
 `mixed` and `fp16` on CUDA now use hand-written kernels
-(`crates/umzi-cuda/cuda/kernels/smosr/kernels.cu`):
+(`crates/pemulih-gambar-cuda/cuda/kernels/smosr/kernels.cu`):
 
 - Each block is three kernels: conv+SiLU, conv+SiLU, and the 48→96 projection
   fused with the gate, residual, and middle skip. The 96-channel projection
@@ -1336,7 +1336,7 @@ The kernels compile for `sm_75`, `sm_86`, `sm_89`, `sm_120`, `compute_75`, and
 Repeat with:
 
 ```powershell
-umzi-cli export models/2x_enhancr_da_smosr_v1.safetensors -o output/native/smosr_2x.ummodel --kernel smosr
+pemulih-gambar-cli export models/2x_enhancr_da_smosr_v1.safetensors -o output/native/smosr_2x.ummodel --kernel smosr
 & C:/Python314/python.exe scripts/benchmark_architectures.py smosr native-fp16 --native-model output/native/smosr_2x.ummodel --tag fused
-cargo test --release -p umzi-infer tensor_core_paths -- --ignored --nocapture
+cargo test --release -p pemulih-gambar-rt tensor_core_paths -- --ignored --nocapture
 ```

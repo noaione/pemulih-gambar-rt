@@ -11,8 +11,8 @@ CHANGELOG_GENERATED_FILE = ROOT_DIR / "CHANGELOG-GENERATED.md"
 
 INNER_DESC_TEMPLATE = """The following release notes are automatically generated.
 
-For the complete changelog, visit [here](https://github.com/noaione/umzi-native/blob/master/CHANGELOG.md).
-If you encounter any problems, please report them on the [issues](https://github.com/noaione/umzi-native/issues) page.
+For the complete changelog, visit [here](https://github.com/noaione/pemulih-gambar-rt/blob/master/CHANGELOG.md).
+If you find any problems, please report them on the [issues](https://github.com/noaione/pemulih-gambar-rt/issues) page.
 
 > [!NOTE]
 > **Requirements**:
@@ -31,12 +31,12 @@ If you encounter any problems, please report them on the [issues](https://github
 OUTER_DESC_TEMPLATE = """---
 
 Following are the files included in this release:
-- `umzi_native-{version}-cp312-abi3-win_amd64.whl` (Python 3.12+ wheel, Windows x64)
-- `umzi_native-{version}-cp312-abi3-manylinux_2_34_x86_64.whl` (Python 3.12+ wheel, Linux x64 `manylinux_2_34`)
-- `umzi_native-{version}-cp312-abi3-macosx_11_0_arm64.whl` (Python 3.12+ wheel, macOS arm64)
-- `umzi-cli-windows-x64.exe` (Standalone CLI, Windows x64)
-- `umzi-cli-linux-x64` (Standalone CLI, Linux x64)
-- `umzi-cli-macos-arm64` (Standalone CLI, macOS arm64)
+- `pemulih_gambar_rt-{version}-cp312-abi3-win_amd64.whl` (Python 3.12+ wheel, Windows x64)
+- `pemulih_gambar_rt-{version}-cp312-abi3-manylinux_2_34_x86_64.whl` (Python 3.12+ wheel, Linux x64 `manylinux_2_34`)
+- `pemulih_gambar_rt-{version}-cp312-abi3-macosx_11_0_arm64.whl` (Python 3.12+ wheel, macOS arm64)
+- `pemulih-gambar-cli-windows-x64.exe` (Standalone CLI, Windows x64)
+- `pemulih-gambar-cli-linux-x64` (Standalone CLI, Linux x64)
+- `pemulih-gambar-cli-macos-arm64` (Standalone CLI, macOS arm64)
 
 Please make sure to download the correct file for your system.
 """
@@ -79,10 +79,10 @@ def extract_changelog(
     if prerelease:
         install_cmd = (
             "python -m pip install --pre --extra-index-url https://pypi.serik.at/simple/ "
-            f'"umzi-native=={install_target}"'
+            f'"pemulih-gambar-rt=={install_target}"'
         )
     else:
-        install_cmd = "python -m pip install --extra-index-url https://pypi.serik.at/simple/ umzi-native"
+        install_cmd = "python -m pip install --extra-index-url https://pypi.serik.at/simple/ pemulih-gambar-rt"
     inner_desc = INNER_DESC_TEMPLATE.format(install_cmd=install_cmd)
 
     headings = [f"## [{version}]"]

@@ -87,9 +87,9 @@ Note: `aji-cuda-fp16` and `native-*-tiled` time the whole GPU-tiled page (`aji_i
 
 ```powershell
 # Export .ummodel packages
-.\target\release\umzi-cli.exe export models/mjn/2x_MangaJaNai_1300p_V1_ESRGAN_75k.pth -o output/native/mjn_2x_1300.ummodel --kernel esrgan
-.\target\release\umzi-cli.exe export models/mjn/4x_MangaJaNai_1300p_V1_ESRGAN_75k.pth -o output/native/mjn_4x_1300.ummodel --kernel esrgan
-.\target\release\umzi-cli.exe export models/mjn/2x_MangaJaNai_2048p_V1_ESRGAN_95k.pth -o output/native/mjn_2x_2048.ummodel --kernel esrgan
+.\target\release\pemulih-gambar-cli.exe export models/mjn/2x_MangaJaNai_1300p_V1_ESRGAN_75k.pth -o output/native/mjn_2x_1300.ummodel --kernel esrgan
+.\target\release\pemulih-gambar-cli.exe export models/mjn/4x_MangaJaNai_1300p_V1_ESRGAN_75k.pth -o output/native/mjn_4x_1300.ummodel --kernel esrgan
+.\target\release\pemulih-gambar-cli.exe export models/mjn/2x_MangaJaNai_2048p_V1_ESRGAN_95k.pth -o output/native/mjn_2x_2048.ummodel --kernel esrgan
 
 # Run baselines and native benchmarks
 C:\Python314\python.exe scripts/benchmark_esrgan.py 2x-1300 native-fp16 --gpu-tiled --native-model output/native/mjn_2x_1300.ummodel --native-cache-dir output/esrgan-cache/fp16
@@ -111,8 +111,8 @@ C:\Python314\python.exe scripts/benchmark_esrgan.py 2x-2048 native-fp16 --gpu-ti
 - Takeaway: `CUDNN_HEUR_MODE_B` tuning selected unstable/slower engines under load and `85%` of time remains cuDNN non-Winograd `conv1..4` (`eid=7`) + `conv5` + `tail`. Next step: revert `MODE_B` and implement custom Winograd `F(2×2, 3×3)` Tensor Core kernels supporting strided-xy RDB + fused residuals + fused tail.
 
 ### Optimization Step 2 (`opt2`: revert `MODE_B`, `volatile` `ldmatrix` fix, opt-in Winograd `F(2×2, 3×3)` prototype)
-- Added `volatile` + `"memory"` clobber to `load_matrix_x4`/`load_matrix_x2` in `crates/umzi-cuda/cuda/common/tensor_core.cuh` (fixed NVRTC/ptxas hoisting `ldmatrix` across `__syncthreads()`).
-- Added opt-in (`winograd=1`, default `0`) Winograd `F(2×2, 3×3)` Tensor Core prototype (`crates/umzi-cuda/cuda/kernels/esrgan/winograd.cuh`); verified synthetic parity (`786432/786432` finite), but prototype (`K_STEP=16`, 4 barriers/K) measured slower (`73.06 ms` 2x, `248.76 ms` 4x) and lower FP16 PSNR (`14.57 dB` vs `22.70 dB` on sawtooth), so kept disabled by default.
+- Added `volatile` + `"memory"` clobber to `load_matrix_x4`/`load_matrix_x2` in `crates/pemulih-gambar-cuda/cuda/common/tensor_core.cuh` (fixed NVRTC/ptxas hoisting `ldmatrix` across `__syncthreads()`).
+- Added opt-in (`winograd=1`, default `0`) Winograd `F(2×2, 3×3)` Tensor Core prototype (`crates/pemulih-gambar-cuda/cuda/kernels/esrgan/winograd.cuh`); verified synthetic parity (`786432/786432` finite), but prototype (`K_STEP=16`, 4 barriers/K) measured slower (`73.06 ms` 2x, `248.76 ms` 4x) and lower FP16 PSNR (`14.57 dB` vs `22.70 dB` on sawtooth), so kept disabled by default.
 - Reverted `plan.rs` to `[MODE_A, FALLBACK]` (`PLAN_SCHEMA = 4`).
 - `opt2` (`winograd=0`) benchmark results (with cache-miss tuning heat, then isolated cool `4x-1300` cache-hit):
   - `2x-1300` (`native-fp16-opt2`): `1.326s / 1.251s / 1.231s` (`52.89 ms/tile` avg, PSNR `54.79–57.82 dB`, SSIM2 `88.63–90.01`), `tiled-opt2`: `1.166s / 1.199s / 1.198s` (`3.563s`, `1.014–1.042 MPx/s`).
@@ -136,7 +136,7 @@ C:\Python314\python.exe scripts/benchmark_esrgan.py 2x-2048 native-fp16 --gpu-ti
 - Next step (`opt4`): fuse `Nearest2x + upconv` into a folded `2×2` LR Tensor Core kernel + fuse `hr_conv1 (64->3) + UnpackRGB`, and measure `PageTiler` per-stage overhead (`graph_ms` `137ms` vs `tiled` `146–155ms`).
 
 ### Optimization Step 4 (`opt4`: fused Tensor Core `upconv_nearest2x_leaky_f16` + `hr_conv1_unpack_f16`/`f32`)
-- Added `crates/umzi-cuda/cuda/kernels/esrgan/tail.cuh` and wired via `network.rs`, `weights.rs`, `memory.rs`, `forward.rs`, `mod.rs` (`fast_tail=1` default, `PLAN_SCHEMA = 6`, skipping 3 cuDNN tail plans `up0`, `up1`, `hr1`):
+- Added `crates/pemulih-gambar-cuda/cuda/kernels/esrgan/tail.cuh` and wired via `network.rs`, `weights.rs`, `memory.rs`, `forward.rs`, `mod.rs` (`fast_tail=1` default, `PLAN_SCHEMA = 6`, skipping 3 cuDNN tail plans `up0`, `up1`, `hr1`):
   - `upconv_nearest2x_leaky_f16`: folds `Nearest2x + Conv3x3(64->64) + Bias + LeakyReLU(0.2)` in FP64 weights at pack time into 4 quadrants × 4 `2×2` LR taps using `m16n8k16.f32` (`swizzle32` + `cp.async`), eliminating intermediate `nearest2x_nhwc` DRAM traffic and reducing MACs 2.25×.
   - `hr_conv1_unpack_f16` / `f32`: fuses `hr_conv1(64->3)` + bias + planar NCHW crop/unpack using `m16n8k16.f32`, eliminating `tail_a` intermediate write and `unpack_rgb_nhwc`.
 - Parity & stage timing (`profile_esrgan_stages`):
@@ -150,7 +150,7 @@ C:\Python314\python.exe scripts/benchmark_esrgan.py 2x-2048 native-fp16 --gpu-ti
   1. `res` (`10.6 ms` on `4x`, `3.2–4.7 ms` on `2x`) + `conv5` (`38 ms` on `4x`, `12.5 ms` on `2x`) and/or `conv1..4` (`81 ms` on `4x`, `29 ms` on `2x`) — check `PageTiler` overhead AND test custom `F(4×4, 3×3)` / `m16n8k16.f16` / cuDNN `BinaryAdd` fusion / `HalfAccumulate` tuning!
 
 ### Optimization Step 5 (`opt5`: 2D-halo Direct `3×3` `StridedXyLeaky` `m16n8k16.f16` RDB `conv1..4`)
-- Added `crates/umzi-cuda/cuda/kernels/esrgan/trunk.cuh` (`direct_3x3_strided_xy_leaky_f32` / `_f16`) using a `4×16` 2D SMEM halo (`K_STEP=32` double-buffered `cp.async`), eliminating 9× redundant global reads of `cat_buf` and half-utilized `N=64` tiles for `cout=32`, and reducing startup tuned cuDNN plans from 8 to 4.
+- Added `crates/pemulih-gambar-cuda/cuda/kernels/esrgan/trunk.cuh` (`direct_3x3_strided_xy_leaky_f32` / `_f16`) using a `4×16` 2D SMEM halo (`K_STEP=32` double-buffered `cp.async`), eliminating 9× redundant global reads of `cat_buf` and half-utilized `N=64` tiles for `cout=32`, and reducing startup tuned cuDNN plans from 8 to 4.
 - Enabled `direct_rdb=2` (`m16n8k16.f16` accumulator) by default (`direct_rdb=0/1/2` selectable).
 - Stage timings (`profile_esrgan_stages`):
   - `2x-1300`: `graph_ms = 48.51ms (cuDNN) -> 46.50ms (f32 acc) -> 39.97ms (f16 acc)` (`69×(c1..4)`: `27.56ms -> 19.82ms`; synthetic parity `23.98 dB` vs cuDNN `22.70 dB`).
@@ -162,7 +162,7 @@ C:\Python314\python.exe scripts/benchmark_esrgan.py 2x-2048 native-fp16 --gpu-ti
 - Next step (`opt6`): widen `trunk.cuh` tile from `4×16` (`M=64`) to `8×16` (`M=128`, 2× pixel reuse of `w_packed`, 17% lower halo overhead), and fuse `conv5 (192->64) + rdb_residual` / `rrdb_residual` to eliminate `conv5_buf` (`950 MB` DRAM) and 69 residual launches so every preset beats `aji-cuda-fp16` decisively even under laptop boost variance!
 
 ### Optimization Step 6 (`opt6`: `8×16` `trunk.cuh` + fused `conv64_res_f16` `conv5`/`conv_body` with `cat_buf` ping-pong)
-- Upgraded `direct_3x3_strided_xy_leaky_{f32,f16}` in `crates/umzi-cuda/cuda/kernels/esrgan/trunk.cuh` to `8×16` tiles (`128` px/CTA, `2` M16 tiles/warp, `1`-tap `smem.w` double buffer -> `3` CTAs/SM, `17%` lower halo factor, `2×` weight SMEM reuse).
+- Upgraded `direct_3x3_strided_xy_leaky_{f32,f16}` in `crates/pemulih-gambar-cuda/cuda/kernels/esrgan/trunk.cuh` to `8×16` tiles (`128` px/CTA, `2` M16 tiles/warp, `1`-tap `smem.w` double buffer -> `3` CTAs/SM, `17%` lower halo factor, `2×` weight SMEM reuse).
 - Added fused `conv64_res_{f32,f16}` (`Conv3x3(cin->64) + bias + scale * conv + residual`, optional RRDB update) for `rdb.convs[4]` (`192->64`, `scale=0.2`) and `conv_body` (`64->64`, `scale=1.0`), ping-ponging `cat_cur <-> tmp_gc_buf` with `0` extra activation VRAM and reducing startup cuDNN plans to just `2` (`stem`, `hr0`).
 - Enabled `direct_c5=2` (`conv64_res_f16`) by default (`direct_c5=0/1/2` selectable); verified `0.000000` max diff vs `direct_c5=0` (`cuDNN conv5 + RdbResidualNhwc`) on both `2x-1300` and `4x-1300` while dropping `graph_ms` to **`33.41 ms` (`2x`)** and **`106.41 ms` (`4x`)**.
 - `opt6` benchmark results (clean sweep across ALL THREE presets — beats `rtx`, Pass-1, AND `aji-cuda-fp16` by ~18.5–19%!):
@@ -202,7 +202,7 @@ Measurement notes:
 
 ## Large-tile sweep (`tile=768`, `overlap=64`/`96`)
 
-Interleaved re-runs (`--tile 768`, proportional `2×` overlap `64` for `2x-*` and `96` for `4x-1300`, outputs under `output/esrgan-baselines-768/`) compared against matching `tile=768` Torch CUDA `fp32` references (important on `2x-*` because `shuffle_factor=2` zero-padded border RF shifts dense-screentone FP32 outputs by `28.4–36.8 dB` between `tile=256` and `tile=768`). (Note: `tile=1024` fits on `2x-1300`/`2x-2048` in `umzi-native` and on all 3 presets in `aji-cuda-fp16`, while `4x-1300` at `tile=1024` exceeded 4 GiB because of two full-resolution `[4H, 4W, 64]` tail buffers. The [strip tail](#strip-tail-2026-12-15) removed those.)
+Interleaved re-runs (`--tile 768`, proportional `2×` overlap `64` for `2x-*` and `96` for `4x-1300`, outputs under `output/esrgan-baselines-768/`) compared against matching `tile=768` Torch CUDA `fp32` references (important on `2x-*` because `shuffle_factor=2` zero-padded border RF shifts dense-screentone FP32 outputs by `28.4–36.8 dB` between `tile=256` and `tile=768`). (Note: `tile=1024` fits on `2x-1300`/`2x-2048` in `pemulih-gambar-rt` and on all 3 presets in `aji-cuda-fp16`, while `4x-1300` at `tile=1024` exceeded 4 GiB because of two full-resolution `[4H, 4W, 64]` tail buffers. The [strip tail](#strip-tail-2026-12-15) removed those.)
 
 | Preset | Backend | Total (s) | Throughput (MPx/s) | Batch-1 Tile Latency (ms/tile) | Raw PSNR (dB) | PNG vs FP32 PNG (dB) | PNG vs FP32 .npy (dB) | SSIMULACRA2 | VRAM Δ (MiB) | Peak VRAM (MiB) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |

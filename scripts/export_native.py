@@ -1,4 +1,4 @@
-"""Export a GateRV3 checkpoint as an Umzi model package via umzi-cli."""
+"""Export a GateRV3 checkpoint as a pemulih-gambar model package via pemulih-gambar-cli."""
 
 from __future__ import annotations
 
@@ -9,12 +9,12 @@ import subprocess
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from umzi_native import GateRV3Model, peek_model
+from pemulih_gambar import GateRV3Model, peek_model
 
 ROOT = Path(__file__).resolve().parents[1]
 CHECKPOINT = ROOT / "models/1x_umzi_digital_decompress_gaterv3_1.pth"
 OUTPUT_DIR = ROOT / "output/native"
-CLI_NAME = "umzi-cli.exe" if os.name == "nt" else "umzi-cli"
+CLI_NAME = "pemulih-gambar-cli.exe" if os.name == "nt" else "pemulih-gambar-cli"
 
 
 def _find_cli(explicit: Path | None) -> Path:
@@ -23,10 +23,10 @@ def _find_cli(explicit: Path | None) -> Path:
     release = ROOT / "target" / "release" / CLI_NAME
     if release.is_file():
         return release
-    found = shutil.which("umzi-cli")
+    found = shutil.which("pemulih-gambar-cli")
     if found is not None:
         return Path(found)
-    raise FileNotFoundError(f"Could not locate {CLI_NAME}; build with `cargo build --release -p umzi-cli`.")
+    raise FileNotFoundError(f"Could not locate {CLI_NAME}; build with `cargo build --release -p pemulih-gambar-cli`.")
 
 
 def _run_export(cli: Path, model: Path, output: Path, kernel: str) -> None:
@@ -39,7 +39,7 @@ def main() -> None:
     parser.add_argument("--model", type=Path, default=CHECKPOINT)
     parser.add_argument("--kernel", choices=("gaterv3",), default="gaterv3")
     parser.add_argument("--output", type=Path, help=".ummodel output path")
-    parser.add_argument("--cli", type=Path, help="Path to umzi-cli binary")
+    parser.add_argument("--cli", type=Path, help="Path to pemulih-gambar-cli binary")
     args = parser.parse_args()
     cli = _find_cli(args.cli)
 

@@ -7,7 +7,7 @@ beat RTX in three paired page rounds on this workstation. The current
 build improves on the 32-channel inception build by a further 8.2% in
 mixed and 10.9% in FP16 at batch 16, with 42.3 MiB less activation storage.
 GateRV2 reuses tuned algorithms across sessions when
-`SessionOptions.cache_dir` is set. [Architecture expansion plan](umzi-native-architecture-expansion.md)
+`SessionOptions.cache_dir` is set. [Architecture expansion plan](umzi-model-architecture-expansion.md)
 
 ## What is ready
 
@@ -29,7 +29,7 @@ GateRV2 reuses tuned algorithms across sessions when
   contractions, and division, then casts the attention result back to FP16.
   The projection convolutions and the rest of the network stay FP16. All four
   static graphs compiled with `fullgraph=True`, and both pages and all 12 stress
-  cases returned finite outputs. [Mixed-precision attention](../../scripts/reference/gaterv2.py) · [Failure analysis and measurements](umzi-native-architecture-baselines.md#gaterv2-inductor-numerical-failure)
+  cases returned finite outputs. [Mixed-precision attention](../../scripts/reference/gaterv2.py) · [Failure analysis and measurements](umzi-model-architecture-baseline.md#gaterv2-inductor-numerical-failure)
 
 ## Measured controls
 
@@ -58,7 +58,7 @@ raw page error of `8.05e-7`. The checkerboard was the hardest stress case at
 `6.32e-6` max absolute error in the private runner. Keep the measured
 SSIMULACRA2 scores alongside the raw metrics and the pixel tolerances. The
 private FP32 renders differed from the references in 60 and 52 RGB samples
-respectively, each by one 8-bit code value. [Per-page timings and parity](umzi-native-architecture-expansion.md#gaterv2-private-fp32-validation)
+respectively, each by one 8-bit code value. [Per-page timings and parity](umzi-model-architecture-expansion.md#gaterv2-private-fp32-validation)
 
 ## Reproduce on Windows
 
@@ -409,7 +409,7 @@ $env:PYTHONPATH = 'src;scripts'
 
 ## Where to pick up
 
-The [GateRV2 plan-cache checks](umzi-native-architecture-expansion.md#gaterv2-plan-cache)
+The [GateRV2 plan-cache checks](umzi-model-architecture-expansion.md#gaterv2-plan-cache)
 record prepare latency, key isolation, and recovery from corrupt or
 unavailable cache files. Graph and direct stress runs use the same cached
 plans so the dispatch comparison excludes differences from tuning.
@@ -423,8 +423,8 @@ and `pyrefly check` from the repository root.
 
 ## Vulkan NHWC backend
 
-Updated 2026-12-13. GateRV2 (`crates/umzi-infer/src/kernels/gaterv2/vulkan.rs`,
-`crates/umzi-vulkan/shaders/gaterv2/*.comp`) now runs on the shared NHWC Vulkan
+Updated 2026-12-13. GateRV2 (`crates/pemulih-gambar-rt/src/kernels/gaterv2/vulkan.rs`,
+`crates/pemulih-gambar-vulkan/shaders/gaterv2/*.comp`) now runs on the shared NHWC Vulkan
 runtime (`nhwc.rs`) in FP16, mixed (`FP16 storage, FP32 math`), and FP32 modes:
 
 - Cross-vendor core Vulkan 1.2 + `VK_KHR_cooperative_matrix` (`cooperative_matrix=0` fallback

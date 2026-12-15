@@ -1,20 +1,20 @@
 # Export and inspect `.ummodel` packages
 
-Checkpoints are exported through the standalone `umzi-cli` binary (`read`, `export`, and `run`). Both `umzi-cli read` and `python -m umzi_native read` inspect `.ummodel` metadata without initializing CUDA, and inference runs through `InferenceSession` as shown in the [quickstart](quickstart.md).
+Checkpoints are exported through the standalone `pemulih-gambar-cli` binary (`read`, `export`, and `run`). Both `pemulih-gambar-cli read` and `python -m pemulih_gambar read` inspect `.ummodel` metadata without initializing CUDA, and inference runs through `InferenceSession` as shown in the [quickstart](quickstart.md).
 
-## Get `umzi-cli`
+## Get `pemulih-gambar-cli`
 
-Download `umzi-cli-windows-x64.exe`, `umzi-cli-linux-x64`, or `umzi-cli-macos-arm64` from [GitHub Releases](https://github.com/noaione/umzi-native/releases) (or [GitHub Actions](../.github/workflows/build.yml)), or build it from source:
+Download `pemulih-gambar-cli-windows-x64.exe`, `pemulih-gambar-cli-linux-x64`, or `pemulih-gambar-cli-macos-arm64` from [GitHub Releases](https://github.com/noaione/pemulih-gambar-rt/releases) (or [GitHub Actions](../.github/workflows/build.yml)), or build it from source:
 
 ```powershell
-cargo build --release -p umzi-cli
+cargo build --release -p pemulih-gambar-cli
 ```
 
 ## Export a checkpoint
 
 ```powershell
-umzi-cli export --help
-umzi-cli export CHECKPOINT -o MODEL.ummodel [--kernel FAMILY]
+pemulih-gambar-cli export --help
+pemulih-gambar-cli export CHECKPOINT -o MODEL.ummodel [--kernel FAMILY]
 ```
 
 The exporter detects the architecture automatically on CPU (no PyTorch or CUDA runtime required); passing `--kernel` makes export fail if the detected family does not match. The output path must end in `.ummodel`. Packages are validated before replacing the destination file, embed the source checkpoint's SHA-256 digest, and produce byte-identical output on repeated runs.
@@ -39,15 +39,15 @@ The exporter detects the architecture automatically on CPU (no PyTorch or CUDA r
 Examples:
 
 ```powershell
-umzi-cli export models/1x_umzi_digital_decompress_gaterv3_1.pth -o output/native/gaterv3.ummodel
-umzi-cli export models/1x_umzi_dehalftone_gater2_v1_smooth.safetensors -o output/native/gaterv2.ummodel --kernel gaterv2
-umzi-cli export models/4x_dwtp_ds_moesr_v2.pth -o output/native/moesr.ummodel --kernel moesr
-umzi-cli export models/4x_umzi_digital_art_mosr_v2.pth -o output/native/mosr.ummodel --kernel mosr
-umzi-cli export models/4x_wtp_MangaScale_GfisrV2.pth -o output/native/gfisrv2.ummodel --kernel gfisrv2
-umzi-cli export models/2x_enhancr_da_smosr_v1.safetensors -o output/native/smosr.ummodel --kernel smosr
-umzi-cli export models/2x_enhancr_da_figsr.safetensors -o output/native/figsr.ummodel --kernel figsr
-umzi-cli export models/mjn/4x_MangaJaNai_1300p_V1_ESRGAN_75k.pth -o output/native/mjn_4x_1300.ummodel --kernel esrgan
-umzi-cli export models/illustjanai/4x_IllustrationJaNai_V3detail_DAT2_28k_bf16.safetensors -o output/native/illustjanai_dat2_4x.ummodel --kernel dat2
+pemulih-gambar-cli export models/1x_umzi_digital_decompress_gaterv3_1.pth -o output/native/gaterv3.ummodel
+pemulih-gambar-cli export models/1x_umzi_dehalftone_gater2_v1_smooth.safetensors -o output/native/gaterv2.ummodel --kernel gaterv2
+pemulih-gambar-cli export models/4x_dwtp_ds_moesr_v2.pth -o output/native/moesr.ummodel --kernel moesr
+pemulih-gambar-cli export models/4x_umzi_digital_art_mosr_v2.pth -o output/native/mosr.ummodel --kernel mosr
+pemulih-gambar-cli export models/4x_wtp_MangaScale_GfisrV2.pth -o output/native/gfisrv2.ummodel --kernel gfisrv2
+pemulih-gambar-cli export models/2x_enhancr_da_smosr_v1.safetensors -o output/native/smosr.ummodel --kernel smosr
+pemulih-gambar-cli export models/2x_enhancr_da_figsr.safetensors -o output/native/figsr.ummodel --kernel figsr
+pemulih-gambar-cli export models/mjn/4x_MangaJaNai_1300p_V1_ESRGAN_75k.pth -o output/native/mjn_4x_1300.ummodel --kernel esrgan
+pemulih-gambar-cli export models/illustjanai/4x_IllustrationJaNai_V3detail_DAT2_28k_bf16.safetensors -o output/native/illustjanai_dat2_4x.ummodel --kernel dat2
 ```
 
 > [!NOTE]
@@ -60,17 +60,17 @@ umzi-cli export models/illustjanai/4x_IllustrationJaNai_V3detail_DAT2_28k_bf16.s
 You can validate a `.ummodel` file and inspect its metadata without initializing CUDA or loading the CUDA runtime:
 
 ```powershell
-umzi-cli read output/native/moesr.ummodel
-python -m umzi_native read output/native/moesr.ummodel
-python -m umzi_native read --json output/native/moesr.ummodel
+pemulih-gambar-cli read output/native/moesr.ummodel
+python -m pemulih_gambar read output/native/moesr.ummodel
+python -m pemulih_gambar read --json output/native/moesr.ummodel
 ```
 
-In Python, call `umzi_native.peek_model()`:
+In Python, call `pemulih_gambar.peek_model()`:
 
 ```python
-import umzi_native as umzi
+import pemulih_gambar as pg
 
-info = umzi.peek_model("output/native/moesr.ummodel")
+info = pg.peek_model("output/native/moesr.ummodel")
 print(info.family_name, info.supported, info.problems)
 ```
 
@@ -81,10 +81,10 @@ print(info.family_name, info.supported, info.problems)
 
 ## Run a quick CLI inference test
 
-`umzi-cli run` executes synchronous inference against raw NCHW binary input (`float32` for `mixed`/`fp32`, `float16` for `fp16`) for quick runtime verification:
+`pemulih-gambar-cli run` executes synchronous inference against raw NCHW binary input (`float32` for `mixed`/`fp32`, `float16` for `fp16`) for quick runtime verification:
 
 ```powershell
-umzi-cli run --model output/native/moesr.ummodel --batch 1 --height 128 --width 128 --input input.bin --output output.bin --precision mixed
+pemulih-gambar-cli run --model output/native/moesr.ummodel --batch 1 --height 128 --width 128 --input input.bin --output output.bin --precision mixed
 ```
 
-For the binary `.ummodel` layout and C ABI details, see the [runtime and format spec](dev/umzi-native-runtime-plan.md).
+For the binary `.ummodel` layout and C ABI details, see the [runtime and format spec](dev/runtime-plan.md).

@@ -1,13 +1,13 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/umzi-common",
-    "crates/umzi-cuda",
-    "crates/umzi-infer",
-    "crates/umzi-cli",
-    "crates/umzi-py",
-    "crates/umzi-export",
-    "crates/umzi-vulkan",
+    "crates/pemulih-gambar-common",
+    "crates/pemulih-gambar-cuda",
+    "crates/pemulih-gambar-rt",
+    "crates/pemulih-gambar-cli",
+    "crates/pemulih-gambar-py",
+    "crates/pemulih-gambar-export",
+    "crates/pemulih-gambar-vulkan",
 ]
 
 [workspace.package]
@@ -15,14 +15,14 @@ version = "0.0.10"
 edition = "2024"
 license = "MPL-2.0"
 authors = ["noaione <hi@n4o.xyz>"]
-repository = "https://github.com/noaione/umzi-native"
+repository = "https://github.com/noaione/pemulih-gambar-rt"
 
 [workspace.dependencies]
-umzi-common = { path = "crates/umzi-common" }
-umzi-cuda = { path = "crates/umzi-cuda" }
-umzi-infer = { path = "crates/umzi-infer" }
-umzi-export = { path = "crates/umzi-export" }
-umzi-vulkan = { path = "crates/umzi-vulkan" }
+pemulih-gambar-common = { path = "crates/pemulih-gambar-common" }
+pemulih-gambar-cuda = { path = "crates/pemulih-gambar-cuda" }
+pemulih-gambar-rt = { path = "crates/pemulih-gambar-rt" }
+pemulih-gambar-export = { path = "crates/pemulih-gambar-export" }
+pemulih-gambar-vulkan = { path = "crates/pemulih-gambar-vulkan" }
 
 libloading = "0.9.1"
 libc = "0.2.191"

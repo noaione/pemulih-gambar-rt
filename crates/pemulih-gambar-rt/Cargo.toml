@@ -1,0 +1,24 @@
+[package]
+name = "pemulih-gambar-rt"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Native CUDA inference runtime for image restoration and upscaling models"
+
+[dependencies]
+sha2.workspace = true
+thiserror.workspace = true
+pemulih-gambar-common.workspace = true
+pemulih-gambar-cuda.workspace = true
+pemulih-gambar-vulkan = { workspace = true, optional = true }
+half.workspace = true
+
+[features]
+default = ["vulkan"]
+# The Vulkan backend; its shaders are precompiled (scripts/compile_shaders.py).
+vulkan = ["dep:pemulih-gambar-vulkan"]
+
+[lints]
+workspace = true

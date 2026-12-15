@@ -25,11 +25,11 @@ and CUDA kernel options are unsupported. The GateRV3 backend was unchanged in
 this pass; it later moved onto the shared NHWC runtime ([GateRV3 Vulkan](gaterv3-vulkan.md)).
 
 Use the same Python environment for both reports. With a release build in
-`src/umzi_native`, run the following from the repository root. Substitute the
+`src/pemulih_gambar`, run the following from the repository root. Substitute the
 family and checkpoint from FAMILIES for other models.
 
 ```powershell
-target/release/umzi-cli.exe export models/2x_enhancr_da_smosr_v1.safetensors -o target/smosr.ummodel
+target/release/pemulih-gambar-cli.exe export models/2x_enhancr_da_smosr_v1.safetensors -o target/smosr.ummodel
 C:/Python314/python.exe scripts/benchmark_architectures.py smosr fp32
 C:/Python314/python.exe scripts/benchmark_architectures.py smosr vulkan-fp32 --native-model target/smosr.ummodel
 ```
@@ -126,7 +126,7 @@ Ruff and Pyrefly. The CUDA-only inference build passed its two tests.
 Check shader formatting from PowerShell with the following commands.
 
 ```powershell
-$files = (Get-ChildItem crates/umzi-vulkan/shaders -Recurse -File -Include *.comp,*.glsl).FullName
+$files = (Get-ChildItem crates/pemulih-gambar-vulkan/shaders -Recurse -File -Include *.comp,*.glsl).FullName
 clang-format -style=file --dry-run --Werror $files
 ```
 

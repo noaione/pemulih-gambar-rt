@@ -33,7 +33,7 @@ from reference.checkpoint import load_checkpoint
 from reference.nvml import Nvml, NvmlSampler
 from torch import Tensor
 
-from umzi_native import InferenceSession, SessionOptions, peek_model
+from pemulih_gambar import InferenceSession, SessionOptions, peek_model
 
 DEFAULT_MODEL = Path("models/illustjanai/4x_IllustrationJaNai_V3detail_DAT2_28k_bf16.safetensors")
 DEFAULT_SAMPLES = Path("samples/4x-test")
