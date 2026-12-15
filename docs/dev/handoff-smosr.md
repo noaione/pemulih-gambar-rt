@@ -1282,12 +1282,13 @@ fused in.
   round in FP16 cost about 8 dB, mostly in the tail, whose error reaches the
   image directly. The FP32 versions cost no measurable time here.
 
-`fp32` still uses cuDNN. `tune_convolutions` and `fuse_silu` are accepted with a
+`fp32` still uses cuDNN and its output is bit-identical to the previous build. `tune_convolutions` and `fuse_silu` are accepted with a
 warning and do nothing. The cuDNN results for `mixed` and `fp16` earlier in this
 file describe code that is no longer in the tree.
 
-Interleaved before and after, three 256×256 tiles, host input and output. Vulkan
-ran in the same processes as a control for clock drift:
+Before and after builds in separate processes, three 256×256 tiles, host input
+and output. Each process interleaved all configurations, so the unchanged Vulkan
+rows show the drift between the two runs:
 
 | Configuration | Before ms/tile | After ms/tile | Before dB | After dB |
 | --- | ---: | ---: | ---: | ---: |
