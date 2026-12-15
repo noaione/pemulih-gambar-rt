@@ -18,7 +18,7 @@ use crate::error::{InferError, Result};
 
 /// Tokens and threads per block of the fused linears, as in `kernels.cu`.
 const LIN_M: usize = 64;
-const LIN_THREADS: u32 = 2 * LIN_M as u32;
+const LIN_THREADS: u32 = 384;
 
 enum Arg {
     Ptr(CUdeviceptr),
