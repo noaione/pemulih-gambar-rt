@@ -148,9 +148,18 @@ fn batch_norm(sd: &StateDict<'_>, prefix: &str, channels: usize) -> Result<Batch
     })
 }
 
-fn linear(sd: &StateDict<'_>, prefix: &str, out_features: usize, in_features: usize) -> Result<(Tensor, Tensor)> {
+fn linear(
+    sd: &StateDict<'_>,
+    prefix: &str,
+    out_features: usize,
+    in_features: usize,
+) -> Result<(Tensor, Tensor)> {
     Ok((
-        take(sd, &format!("{prefix}.weight"), &[out_features, in_features])?,
+        take(
+            sd,
+            &format!("{prefix}.weight"),
+            &[out_features, in_features],
+        )?,
         take(sd, &format!("{prefix}.bias"), &[out_features])?,
     ))
 }
@@ -171,7 +180,11 @@ fn pos_bias(sd: &StateDict<'_>, prefix: &str) -> Result<PosBias> {
     let lin3_w = take(sd, &format!("{prefix}.pos.pos3.2.weight"), &[3, 5])?;
     let lin3_b = take(sd, &format!("{prefix}.pos.pos3.2.bias"), &[3])?;
     let rpe = take(sd, &format!("{prefix}.rpe_biases"), &[945, 2])?;
-    let _index = take(sd, &format!("{prefix}.relative_position_index"), &[256, 256])?;
+    let _index = take(
+        sd,
+        &format!("{prefix}.relative_position_index"),
+        &[256, 256],
+    )?;
     Ok(PosBias {
         proj_w,
         proj_b,
@@ -287,12 +300,7 @@ pub fn load(sd: &StateDict<'_>) -> Result<Dat2Model> {
         for block in 0..DEPTH {
             blocks.push(load_block(sd, group, block)?);
         }
-        let conv = conv(
-            sd,
-            &format!("layers.{group}.conv"),
-            &[180, 180, 3, 3],
-            180,
-        )?;
+        let conv = conv(sd, &format!("layers.{group}.conv"), &[180, 180, 3, 3], 180)?;
         groups.push(Group { blocks, conv });
     }
     let norm = norm(sd, "norm", 180)?;

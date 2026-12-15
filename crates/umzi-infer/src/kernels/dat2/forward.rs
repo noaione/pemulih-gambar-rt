@@ -11,9 +11,7 @@ use umzi_cuda::{
 };
 
 use super::layout::{BlockLayout, HEAD_SLOT, PAD};
-use super::{
-    Dat2Session, GATE_FLOAT_SMEM, GRAM_SPLITS, K, SPATIAL_F32_SMEM, SPATIAL_HALF_SMEM,
-};
+use super::{Dat2Session, GATE_FLOAT_SMEM, GRAM_SPLITS, K, SPATIAL_F32_SMEM, SPATIAL_HALF_SMEM};
 use crate::error::{InferError, Result};
 
 /// Tokens and threads per block of the fused linears, as in `kernels.cu`.
@@ -144,13 +142,7 @@ impl Dat2Session {
         )?)
     }
 
-
-    fn forward_attention(
-        &mut self,
-        c: Ctx,
-        block: BlockLayout,
-        stream: CUstream,
-    ) -> Result<()> {
+    fn forward_attention(&mut self, c: Ctx, block: BlockLayout, stream: CUstream) -> Result<()> {
         let count = i32::try_from(c.tokens)
             .map_err(|_| InferError::InvalidArgument("DAT2 token count is too large".into()))?;
         if self.fp32 {
@@ -275,25 +267,25 @@ impl Dat2Session {
             )?;
             self.forward_channel_map(c, block, stream)?;
             if self.fp32 {
-            self.launch(
-                K::InteractionFloatSpatial,
-                stream,
-                (cdiv(c.tokens, 8), 1, 1),
-                256,
-                0,
-                vec![
-                    Arg::Ptr(c.qkv),
-                    Arg::Ptr(c.att),
-                    Arg::Ptr(c.cv),
-                    Arg::Ptr(c.cmap),
-                    Arg::Ptr(self.weight32(block.si_w1)),
-                    Arg::Ptr(self.weight32(block.si_b1)),
-                    Arg::Ptr(self.weight32(block.si_w2)),
-                    Arg::Ptr(self.weight32(block.si_b2)),
-                    Arg::I32(count),
-                    Arg::I32(c.area as i32),
-                ],
-            )?;
+                self.launch(
+                    K::InteractionFloatSpatial,
+                    stream,
+                    (cdiv(c.tokens, 8), 1, 1),
+                    256,
+                    0,
+                    vec![
+                        Arg::Ptr(c.qkv),
+                        Arg::Ptr(c.att),
+                        Arg::Ptr(c.cv),
+                        Arg::Ptr(c.cmap),
+                        Arg::Ptr(self.weight32(block.si_w1)),
+                        Arg::Ptr(self.weight32(block.si_b1)),
+                        Arg::Ptr(self.weight32(block.si_w2)),
+                        Arg::Ptr(self.weight32(block.si_b2)),
+                        Arg::I32(count),
+                        Arg::I32(c.area as i32),
+                    ],
+                )?;
             }
         } else {
             memset_d32_async(c.sums, 0, (c.n as usize) * 192, stream)?;
@@ -377,25 +369,25 @@ impl Dat2Session {
             )?;
             self.forward_channel_map(c, block, stream)?;
             if self.fp32 {
-            self.launch(
-                K::InteractionFloatChannel,
-                stream,
-                (cdiv(c.tokens, 8), 1, 1),
-                256,
-                0,
-                vec![
-                    Arg::Ptr(c.qkv),
-                    Arg::Ptr(c.att),
-                    Arg::Ptr(c.cv),
-                    Arg::Ptr(c.cmap),
-                    Arg::Ptr(self.weight32(block.si_w1)),
-                    Arg::Ptr(self.weight32(block.si_b1)),
-                    Arg::Ptr(self.weight32(block.si_w2)),
-                    Arg::Ptr(self.weight32(block.si_b2)),
-                    Arg::I32(count),
-                    Arg::I32(c.area as i32),
-                ],
-            )?;
+                self.launch(
+                    K::InteractionFloatChannel,
+                    stream,
+                    (cdiv(c.tokens, 8), 1, 1),
+                    256,
+                    0,
+                    vec![
+                        Arg::Ptr(c.qkv),
+                        Arg::Ptr(c.att),
+                        Arg::Ptr(c.cv),
+                        Arg::Ptr(c.cmap),
+                        Arg::Ptr(self.weight32(block.si_w1)),
+                        Arg::Ptr(self.weight32(block.si_b1)),
+                        Arg::Ptr(self.weight32(block.si_w2)),
+                        Arg::Ptr(self.weight32(block.si_b2)),
+                        Arg::I32(count),
+                        Arg::I32(c.area as i32),
+                    ],
+                )?;
             }
         }
 
@@ -447,12 +439,7 @@ impl Dat2Session {
         )
     }
 
-    fn forward_channel_map(
-        &mut self,
-        c: Ctx,
-        block: BlockLayout,
-        stream: CUstream,
-    ) -> Result<()> {
+    fn forward_channel_map(&mut self, c: Ctx, block: BlockLayout, stream: CUstream) -> Result<()> {
         self.launch(
             K::ChannelMap,
             stream,

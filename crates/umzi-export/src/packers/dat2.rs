@@ -4,10 +4,10 @@
 //! norm1/norm2 affine parameters folded into the following linear layers.
 
 use candle_core::{DType, Tensor};
-use umzi_common::schema::{DAT2_CONFIG, dat2_slot};
 use umzi_common::ModelFamily;
+use umzi_common::schema::{DAT2_CONFIG, dat2_slot};
 
-use crate::archs::dat2::{BatchNorm, Block, Conv, Dat2Model, Norm, PosBias, GROUPS};
+use crate::archs::dat2::{BatchNorm, Block, Conv, Dat2Model, GROUPS, Norm, PosBias};
 use crate::pack::Weights;
 use crate::{Model, Result, unsupported};
 
@@ -330,7 +330,9 @@ fn pack_block(weights: &mut Weights, block: &Block) -> Result<()> {
         }
         put(weights, &t)?;
     } else {
-        return Err(unsupported("DAT2 block has neither position bias nor temperature"));
+        return Err(unsupported(
+            "DAT2 block has neither position bias nor temperature",
+        ));
     }
 
     pack_depthwise(
@@ -386,16 +388,7 @@ pub fn export(model: &Dat2Model) -> Result<Model> {
         for block in &group.blocks {
             pack_block(&mut weights, block)?;
         }
-        pack_conv_krsc(
-            &mut weights,
-            &group.conv,
-            DIM,
-            DIM,
-            PAD,
-            PAD,
-            true,
-            true,
-        )?;
+        pack_conv_krsc(&mut weights, &group.conv, DIM, DIM, PAD, PAD, true, true)?;
         pack_conv_bias(&mut weights, &group.conv, PAD, true)?;
     }
     pack_norm_pair(&mut weights, &model.norm)?;

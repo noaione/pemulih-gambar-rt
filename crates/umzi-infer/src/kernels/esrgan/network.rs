@@ -250,19 +250,9 @@ impl Network {
             (self.take(4 * 8 * 64 * 32 * 2), 1)
         } else if nhwc_half && tail_kind == 2 && cin == 64 && cout == 8 {
             (self.take(9 * 4 * 8 * 16 * 2), 2)
-        } else if nhwc_half
-            && tail_kind == 3
-            && cin >= 32
-            && cin.is_multiple_of(32)
-            && cout == 32
-        {
+        } else if nhwc_half && tail_kind == 3 && cin >= 32 && cin.is_multiple_of(32) && cout == 32 {
             (self.take(cin * cout * 9 * 2), 3)
-        } else if nhwc_half
-            && tail_kind == 4
-            && cin >= 32
-            && cin.is_multiple_of(32)
-            && cout == 64
-        {
+        } else if nhwc_half && tail_kind == 4 && cin >= 32 && cin.is_multiple_of(32) && cout == 64 {
             (self.take(cin * cout * 9 * 2), 4)
         } else {
             (0, 0)

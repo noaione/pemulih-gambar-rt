@@ -281,7 +281,8 @@ impl EsrganSession {
             && arch.num_filters == 64
             && arch.growth_channels == 32;
         let with_direct_c5 = with_direct_rdb && direct_c5_opt != 0;
-        let device_model = Network::build(arch, !fp32, with_winograd, with_direct_rdb, with_direct_c5);
+        let device_model =
+            Network::build(arch, !fp32, with_winograd, with_direct_rdb, with_direct_c5);
         let primary = PrimaryContext::retain(options.device_id)?;
         let _scope = primary.scope()?;
         let (cubins, ptx) = kernel_images(ModelFamily::ESRGAN);
@@ -431,10 +432,7 @@ impl EsrganSession {
     }
 
     pub(super) const fn use_fast_tail(&self) -> bool {
-        !self.fp32
-            && !self.use_winograd()
-            && self.tail_opt != 0
-            && self.arch.num_filters == 64
+        !self.fp32 && !self.use_winograd() && self.tail_opt != 0 && self.arch.num_filters == 64
     }
 
     pub(super) const fn use_direct_rdb(&self) -> bool {
@@ -697,8 +695,22 @@ impl KernelSession for EsrganSession {
             ("rdb_path", self.rdb_path as i64),
             ("winograd", i64::from(self.use_winograd())),
             ("fast_tail", i64::from(self.use_fast_tail())),
-            ("direct_rdb", if self.use_direct_rdb() { self.direct_rdb_opt } else { 0 }),
-            ("direct_c5", if self.use_direct_c5() { self.direct_c5_opt } else { 0 }),
+            (
+                "direct_rdb",
+                if self.use_direct_rdb() {
+                    self.direct_rdb_opt
+                } else {
+                    0
+                },
+            ),
+            (
+                "direct_c5",
+                if self.use_direct_c5() {
+                    self.direct_c5_opt
+                } else {
+                    0
+                },
+            ),
         ]
     }
 
@@ -824,8 +836,18 @@ mod tests {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         // 1. Parity check: direct_rdb=1 (f32 acc), direct_rdb=2 (f16 acc) vs cuDNN vs FP32
         for (model_path, h, w, scale) in [
-            ("output/native/mjn_2x_1300.ummodel", 256usize, 256usize, 2usize),
-            ("output/native/mjn_4x_1300.ummodel", 240usize, 224usize, 4usize),
+            (
+                "output/native/mjn_2x_1300.ummodel",
+                256usize,
+                256usize,
+                2usize,
+            ),
+            (
+                "output/native/mjn_4x_1300.ummodel",
+                240usize,
+                224usize,
+                4usize,
+            ),
         ] {
             let pkg = ModelPackage::open(root.join(model_path))?;
             let mut inp_f32 = vec![0.0f32; 3 * h * w];
@@ -852,7 +874,10 @@ mod tests {
                     ..Default::default()
                 };
                 let sess = EsrganSession::open(&pkg, &opts)?;
-                println!("  run_once rdb={direct_rdb} c5={direct_c5} -> diag={:?}", sess.diagnostics());
+                println!(
+                    "  run_once rdb={direct_rdb} c5={direct_c5} -> diag={:?}",
+                    sess.diagnostics()
+                );
                 let mut sess_box: Box<dyn KernelSession> = Box::new(sess);
                 let shape_in = Shape::nchw(1, 3, h as u32, w as u32);
                 sess_box.prepare_shape(shape_in)?;
@@ -860,16 +885,27 @@ mod tests {
                 let is_f16 = prec == Precision::Fp16;
                 let mut out_bytes = vec![0u8; out_elems * if is_f16 { 2 } else { 4 }];
                 let in_bytes = if is_f16 {
-                    unsafe { std::slice::from_raw_parts(inp_f16.as_ptr().cast::<u8>(), inp_f16.len() * 2) }
+                    unsafe {
+                        std::slice::from_raw_parts(inp_f16.as_ptr().cast::<u8>(), inp_f16.len() * 2)
+                    }
                 } else {
-                    unsafe { std::slice::from_raw_parts(inp_f32.as_ptr().cast::<u8>(), inp_f32.len() * 4) }
+                    unsafe {
+                        std::slice::from_raw_parts(inp_f32.as_ptr().cast::<u8>(), inp_f32.len() * 4)
+                    }
                 };
                 sess_box.run_host(shape_in, in_bytes, &mut out_bytes)?;
                 if is_f16 {
-                    let out_h: &[half::f16] = unsafe { std::slice::from_raw_parts(out_bytes.as_ptr().cast::<half::f16>(), out_elems) };
+                    let out_h: &[half::f16] = unsafe {
+                        std::slice::from_raw_parts(
+                            out_bytes.as_ptr().cast::<half::f16>(),
+                            out_elems,
+                        )
+                    };
                     Ok(out_h.iter().map(|v| v.to_f32()).collect())
                 } else {
-                    let out_f: &[f32] = unsafe { std::slice::from_raw_parts(out_bytes.as_ptr().cast::<f32>(), out_elems) };
+                    let out_f: &[f32] = unsafe {
+                        std::slice::from_raw_parts(out_bytes.as_ptr().cast::<f32>(), out_elems)
+                    };
                     Ok(out_f.to_vec())
                 }
             };
@@ -878,8 +914,22 @@ mod tests {
             let rdb2_c1 = run_once(Precision::Fp16, 2, 1)?;
             let rdb2_c2 = run_once(Precision::Fp16, 2, 2)?;
             let psnr_vs = |a: &[f32], b: &[f32]| -> f64 {
-                let mse = a.iter().zip(b.iter()).map(|(x, y)| { let d = f64::from(x - y); d * d }).sum::<f64>() / (a.len() as f64);
-                if mse.is_finite() && mse > 0.0 { -10.0 * mse.log10() } else if mse == 0.0 { f64::INFINITY } else { 0.0 }
+                let mse = a
+                    .iter()
+                    .zip(b.iter())
+                    .map(|(x, y)| {
+                        let d = f64::from(x - y);
+                        d * d
+                    })
+                    .sum::<f64>()
+                    / (a.len() as f64);
+                if mse.is_finite() && mse > 0.0 {
+                    -10.0 * mse.log10()
+                } else if mse == 0.0 {
+                    f64::INFINITY
+                } else {
+                    0.0
+                }
             };
             println!(
                 "PARITY {model_path}: rdb2_c0={:.2}dB | rdb2_c5_f32={:.2}dB (vs_c0={:.2}dB) | rdb2_c5_f16={:.2}dB (vs_c0={:.2}dB) | maxdiff_c0_c2={:.6}",
@@ -888,7 +938,11 @@ mod tests {
                 psnr_vs(&rdb2_c0, &rdb2_c1),
                 psnr_vs(&fp32_out, &rdb2_c2),
                 psnr_vs(&rdb2_c0, &rdb2_c2),
-                rdb2_c0.iter().zip(rdb2_c2.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max),
+                rdb2_c0
+                    .iter()
+                    .zip(rdb2_c2.iter())
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max),
             );
         }
 
@@ -933,17 +987,48 @@ mod tests {
                 for (i, &c) in rdb.convs.iter().enumerate().take(4) {
                     let dst_off_elem = (i as i32) * gc + nf;
                     c_ms[i] = time_op(&mut sess, iters, |s| {
-                        s.launch_direct_rdb_conv(s.stream.raw(), s.cat_buf, c, hb, wb, s_cat, dst_off_elem, true)
+                        s.launch_direct_rdb_conv(
+                            s.stream.raw(),
+                            s.cat_buf,
+                            c,
+                            hb,
+                            wb,
+                            s_cat,
+                            dst_off_elem,
+                            true,
+                        )
                     })?;
                 }
                 let c5 = rdb.convs[4];
                 let c5_ms = if direct_c5 == 0 {
                     time_op(&mut sess, iters, |s| {
-                        s.conv(s.conv5_buf, s.cat_buf, hb, wb, c5, plan::PlanKind::Unfused, 0)
+                        s.conv(
+                            s.conv5_buf,
+                            s.cat_buf,
+                            hb,
+                            wb,
+                            c5,
+                            plan::PlanKind::Unfused,
+                            0,
+                        )
                     })?
                 } else {
                     time_op(&mut sess, iters, |s| {
-                        s.launch_conv64_res(s.stream.raw(), s.cat_buf, s.cat_buf, s.tmp_gc_buf, 0, c5, hb, wb, s_cat, s_cat, s_cat, 0.2, direct_c5 == 2)
+                        s.launch_conv64_res(
+                            s.stream.raw(),
+                            s.cat_buf,
+                            s.cat_buf,
+                            s.tmp_gc_buf,
+                            0,
+                            c5,
+                            hb,
+                            wb,
+                            s_cat,
+                            s_cat,
+                            s_cat,
+                            0.2,
+                            direct_c5 == 2,
+                        )
                     })?
                 };
                 let graph_ms = time_op(&mut sess, 50, |s| {

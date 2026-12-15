@@ -203,8 +203,7 @@ impl EsrganSession {
         let layout = self.arena_layout(requested);
         let activation_bytes = layout.bytes;
         let stage_bytes = if self.graph {
-            requested.rgb_in_bytes(self.fp16)
-                + requested.rgb_out_bytes(self.arch.scale, self.fp16)
+            requested.rgb_in_bytes(self.fp16) + requested.rgb_out_bytes(self.arch.scale, self.fp16)
         } else {
             0
         };

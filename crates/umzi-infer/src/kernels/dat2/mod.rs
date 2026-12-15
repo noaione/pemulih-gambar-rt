@@ -19,14 +19,15 @@ use umzi_cuda::{
     CublasLtGemmPlan, CublasLtHandleGuard, CudaEvent, CudaGraphExec, CudaModule, CudaPlanCache,
     CudaStream, CudnnBackendPlan, CudnnDescriptor, CudnnHandleGuard, DeviceBuffer, PlanCacheStatus,
     PlanKeyBuilder, PlanShape, PrimaryContext, cudnn_set_stream, device_used_bytes,
-    device_vram_info, float_to_half, set_func_max_dynamic_shared_size, set_func_max_shared_carveout,
+    device_vram_info, float_to_half, set_func_max_dynamic_shared_size,
+    set_func_max_shared_carveout,
 };
 
 use crate::error::{InferError, Result};
 use crate::kernel::KernelSession;
 use crate::kernels::{drain_on_failure, mib_option};
 use crate::session::{CacheStatus, MemoryInfo, SessionInfo, SessionOptions};
-use layout::{PAD, NetworkLayout};
+use layout::{NetworkLayout, PAD};
 
 const DEFAULT_WORKSPACE_MIB: u64 = 512;
 const MAX_WORKSPACE_MIB: u64 = 4096;
@@ -435,10 +436,7 @@ impl Dat2Session {
                 image,
                 primary.device,
             ) {
-                Ok(key) => (
-                    key.u32(mode).u64(workspace_limit).finish(),
-                    String::new(),
-                ),
+                Ok(key) => (key.u32(mode).u64(workspace_limit).finish(), String::new()),
                 Err(e) => ([0u8; 32], e.to_string()),
             }
         } else {
@@ -480,7 +478,10 @@ impl Dat2Session {
             timed_plans: 0,
             setup_ms: [0.0; 4],
             device_used: [0; 4],
-            cache_dir: options.cache_dir.clone().filter(|p| !p.as_os_str().is_empty()),
+            cache_dir: options
+                .cache_dir
+                .clone()
+                .filter(|p| !p.as_os_str().is_empty()),
             cache_environment,
             plan_key: [0u8; 32],
             cache_environment_error,
@@ -703,21 +704,11 @@ impl Dat2Session {
             let in_bytes = self.shape.tokens() * 3 * elem;
             let out_bytes = in_bytes * 16;
             if input != self.stage_in.as_ptr() {
-                umzi_cuda::memcpy_d_to_d_async(
-                    self.stage_in.as_ptr(),
-                    input,
-                    in_bytes,
-                    stream,
-                )?;
+                umzi_cuda::memcpy_d_to_d_async(self.stage_in.as_ptr(), input, in_bytes, stream)?;
             }
             exec.launch(stream)?;
             if output != self.stage_out.as_ptr() {
-                umzi_cuda::memcpy_d_to_d_async(
-                    output,
-                    self.stage_out.as_ptr(),
-                    out_bytes,
-                    stream,
-                )?;
+                umzi_cuda::memcpy_d_to_d_async(output, self.stage_out.as_ptr(), out_bytes, stream)?;
             }
         } else {
             self.bind_stream(stream)?;
@@ -918,11 +909,7 @@ impl KernelSession for Dat2Session {
     fn kernel_message(&self) -> String {
         format!(
             "dense=cuDNN backend, linear={}{}, plans={}, timed={}, peak_ws={}MB",
-            if self.fp32 {
-                "cuBLASLt"
-            } else {
-                "fused TC"
-            },
+            if self.fp32 { "cuBLASLt" } else { "fused TC" },
             if self.fp32 { "" } else { "+LN/residual" },
             self.plans.len() + self.gemms.len(),
             self.timed_plans,
@@ -970,8 +957,13 @@ mod tests {
             for c in 0..3 {
                 for y in 0..h {
                     for x in 0..w {
-                        let wave = ((x * (c + 1) + b * 17) as f32 * 0.05).sin() * (y as f32 * 0.07).cos();
-                        let edge = if (x / 24 + y / 40 + b) % 2 == 0 { 0.2 } else { 0.0 };
+                        let wave =
+                            ((x * (c + 1) + b * 17) as f32 * 0.05).sin() * (y as f32 * 0.07).cos();
+                        let edge = if (x / 24 + y / 40 + b) % 2 == 0 {
+                            0.2
+                        } else {
+                            0.0
+                        };
                         out.push(0.4 + 0.3 * wave + edge);
                     }
                 }
@@ -987,7 +979,10 @@ mod tests {
         let request = Shape::nchw(n as u32, 3, h as u32, w as u32);
         let half = precision == Precision::Fp16;
         let bytes: Vec<u8> = if half {
-            input.iter().flat_map(|&v| float_to_half(v).to_le_bytes()).collect()
+            input
+                .iter()
+                .flat_map(|&v| float_to_half(v).to_le_bytes())
+                .collect()
         } else {
             input.iter().flat_map(|v| v.to_le_bytes()).collect()
         };
@@ -1031,7 +1026,11 @@ mod tests {
     fn profile_dat2_stages() -> Result<()> {
         for precision in [Precision::Fp16, Precision::Mixed] {
             let mut session = open(precision, true)?;
-            let shape = Dat2Shape { n: 1, h: SIDE as i32, w: SIDE as i32 };
+            let shape = Dat2Shape {
+                n: 1,
+                h: SIDE as i32,
+                w: SIDE as i32,
+            };
             let primary_scope = Arc::clone(&session.shared);
             let _scope = primary_scope.primary.scope()?;
             session.prepare(shape)?;
@@ -1069,12 +1068,16 @@ mod tests {
             rows.sort_by(|a, b| b.1.1.total_cmp(&a.1.1));
             println!(
                 "{precision:?}: graph median {:.2} ms, min {:.2} ms, arena {} MiB",
-                graph_ms[6], graph_ms[0], session.activation_bytes >> 20
+                graph_ms[6],
+                graph_ms[0],
+                session.activation_bytes >> 20
             );
             for (name, (count, ms)) in rows {
                 println!(
                     "  {name:<28} x{:<3} {:8.3} ms total {:7.3} ms each",
-                    count / RUNS, ms / RUNS as f64, ms / count as f64
+                    count / RUNS,
+                    ms / RUNS as f64,
+                    ms / count as f64
                 );
             }
         }

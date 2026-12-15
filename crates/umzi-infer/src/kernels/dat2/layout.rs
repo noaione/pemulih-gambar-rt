@@ -159,9 +159,9 @@ impl NetworkLayout {
             let conv_w = b.take(PAD * 9 * PAD);
             let conv_b = b.take(PAD);
             groups.push(GroupLayout {
-                blocks: blocks.try_into().map_err(|_| {
-                    InferError::InvalidArgument("Invalid DAT2 block count".into())
-                })?,
+                blocks: blocks
+                    .try_into()
+                    .map_err(|_| InferError::InvalidArgument("Invalid DAT2 block count".into()))?,
                 conv_w,
                 conv_b,
             });
@@ -183,9 +183,9 @@ impl NetworkLayout {
             conv_first_b,
             before_rg_g,
             before_rg_b,
-            groups: groups.try_into().map_err(|_| {
-                InferError::InvalidArgument("Invalid DAT2 group count".into())
-            })?,
+            groups: groups
+                .try_into()
+                .map_err(|_| InferError::InvalidArgument("Invalid DAT2 group count".into()))?,
             final_norm_g,
             final_norm_b,
             conv_after_w,

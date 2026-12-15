@@ -10,8 +10,7 @@ use crate::schema::{
     DAT2_ARCHITECTURE_SIZE, DAT2_CONFIG, EsrganLayoutSpec, FIGSR_CONFIG, GATERV2_MAX_LEVELS,
     GFISRV2_CONFIG, GateRV3Op, MOESR_CONFIG, MosrLayoutSpec, MosrUpsampler, SMOSR_CONFIG,
     SMOSR_FILTERS, dat2_parameter_sizes, esrgan_parameter_sizes, figsr_parameter_sizes,
-    gaterv2_parameter_counts, gfisrv2_parameter_sizes, moesr_parameter_sizes,
-    mosr_parameter_sizes,
+    gaterv2_parameter_counts, gfisrv2_parameter_sizes, moesr_parameter_sizes, mosr_parameter_sizes,
 };
 
 const MAGIC: &[u8; 8] = b"UMZINPKG";

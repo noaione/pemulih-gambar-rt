@@ -31,7 +31,7 @@ const DAT2_POS_OFFSETS: usize = 945;
 /// 30-channel heads occupies a 32-slot block with two trailing padding slots.
 pub const fn dat2_slot(channel: usize) -> usize {
     debug_assert!(channel < DAT2_DIM);
-    debug_assert!(DAT2_HEADS * DAT2_HEAD_SLOT == DAT2_PAD);
+    const { assert!(DAT2_HEADS * DAT2_HEAD_SLOT == DAT2_PAD) };
     (channel / DAT2_HEAD_DIM) * DAT2_HEAD_SLOT + channel % DAT2_HEAD_DIM
 }
 

@@ -568,8 +568,7 @@ impl CudnnConvGraph {
                 descriptors.push(pw_op);
                 2
             }
-            SiluFusion::WithBias { float_bias }
-            | SiluFusion::LeakyReluWithBias { float_bias } => {
+            SiluFusion::WithBias { float_bias } | SiluFusion::LeakyReluWithBias { float_bias } => {
                 let is_leaky = matches!(silu, SiluFusion::LeakyReluWithBias { .. });
                 let bias_type = if float_bias {
                     CUDNN_DATA_FLOAT
@@ -1196,7 +1195,8 @@ pub fn time_cudnn_backend_plan(
     // Warm up the candidate twice before probing so lazy paging, clock ramp, or first-launch overhead
     // does not disqualify fast engines or skew the 2x cutoff.
     for _ in 0..2 {
-        if unsafe { (api.backend_execute)(cudnn, plan.raw(), variant.raw()) } != CUDNN_STATUS_SUCCESS
+        if unsafe { (api.backend_execute)(cudnn, plan.raw(), variant.raw()) }
+            != CUDNN_STATUS_SUCCESS
         {
             check_cuda(
                 unsafe { (driver.cu_stream_synchronize)(stream) },

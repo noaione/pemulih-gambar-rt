@@ -121,8 +121,7 @@ impl Dat2Session {
             )?)
         };
         let mut graph = make_graph(half_compute)?;
-        let mut candidates =
-            graph.candidates_matching(cudnn, limit, 8, |_, _| true, true)?;
+        let mut candidates = graph.candidates_matching(cudnn, limit, 8, |_, _| true, true)?;
         if candidates.is_empty() && half_compute {
             graph = make_graph(false)?;
             candidates = graph.candidates_matching(cudnn, limit, 8, |_, _| true, true)?;
@@ -135,12 +134,8 @@ impl Dat2Session {
         }
         self.plan_cache.record_tuning();
         let before = self.scratch.len();
-        let selected = select_fastest_cudnn_plan(
-            &run,
-            &self.timing,
-            &mut candidates,
-            &mut self.scratch,
-        )?;
+        let selected =
+            select_fastest_cudnn_plan(&run, &self.timing, &mut candidates, &mut self.scratch)?;
         self.peak_workspace_bytes = self.peak_workspace_bytes.max(self.scratch.len());
         if self.scratch.len() > before {
             self.device_used[1] = self.device_used[1].max(device_used_bytes()?);

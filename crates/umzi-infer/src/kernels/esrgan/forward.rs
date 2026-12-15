@@ -332,9 +332,13 @@ impl EsrganSession {
         let cudnn = self.cudnn_raw();
         let variant = match self.variants.entry(binding) {
             Entry::Occupied(slot) => slot.into_mut(),
-            Entry::Vacant(slot) => {
-                slot.insert(bind_conv_variant(input, weight_ptr, out, scratch_ptr, run_bias)?)
-            }
+            Entry::Vacant(slot) => slot.insert(bind_conv_variant(
+                input,
+                weight_ptr,
+                out,
+                scratch_ptr,
+                run_bias,
+            )?),
         };
         cudnn_backend_execute(cudnn, &self.plans[&key].plan, variant)?;
         Ok(())
@@ -477,7 +481,15 @@ impl EsrganSession {
 
         // 2. conv_first -> fea_buf, add bias
         let stem = self.device_model.conv_first;
-        self.conv(self.fea_buf, self.rgb_buf, hb, wb, stem, PlanKind::Unfused, 0)?;
+        self.conv(
+            self.fea_buf,
+            self.rgb_buf,
+            hb,
+            wb,
+            stem,
+            PlanKind::Unfused,
+            0,
+        )?;
         {
             let mut buf = self.fea_buf;
             let mut b = self.weights + stem.bias as u64;
@@ -486,7 +498,11 @@ impl EsrganSession {
                 stream,
                 KernelFn::AddBiasNhwc,
                 (pb * nf) >> 3,
-                &mut [(&mut buf as *mut u64).cast(), (&mut b as *mut u64).cast(), (&mut ch as *mut i32).cast()],
+                &mut [
+                    (&mut buf as *mut u64).cast(),
+                    (&mut b as *mut u64).cast(),
+                    (&mut ch as *mut i32).cast(),
+                ],
             )?;
         }
 
@@ -629,15 +645,7 @@ impl EsrganSession {
             )?;
             std::mem::swap(&mut cur_ptr, &mut other_ptr);
 
-            self.conv(
-                other_ptr,
-                cur_ptr,
-                cur_h,
-                cur_w,
-                hr1,
-                PlanKind::Unfused,
-                0,
-            )?;
+            self.conv(other_ptr, cur_ptr, cur_h, cur_w, hr1, PlanKind::Unfused, 0)?;
             other_ptr
         } else {
             let mut cat_cur = self.cat_buf;
@@ -670,147 +678,136 @@ impl EsrganSession {
                             let bias_fused = self.fused_bias_ptr(c);
                             let bias_f32 = self.weights + c.bias as u64;
                             match self.rdb_path {
-                            RdbPath::StridedXyFused => {
-                                self.conv(
-                                    self.cat_buf + dst_off_bytes,
-                                    self.cat_buf,
-                                    hb,
-                                    wb,
-                                    c,
-                                    PlanKind::StridedXyLeaky,
-                                    bias_fused,
-                                )?;
+                                RdbPath::StridedXyFused => {
+                                    self.conv(
+                                        self.cat_buf + dst_off_bytes,
+                                        self.cat_buf,
+                                        hb,
+                                        wb,
+                                        c,
+                                        PlanKind::StridedXyLeaky,
+                                        bias_fused,
+                                    )?;
+                                }
+                                RdbPath::StridedXFused => {
+                                    self.conv(
+                                        self.tmp_gc_buf,
+                                        self.cat_buf,
+                                        hb,
+                                        wb,
+                                        c,
+                                        PlanKind::StridedXLeaky,
+                                        bias_fused,
+                                    )?;
+                                    self.copy_strided_nhwc(
+                                        stream,
+                                        self.cat_buf,
+                                        s_cat,
+                                        dst_off_elem,
+                                        self.tmp_gc_buf,
+                                        gc,
+                                        0,
+                                        gc,
+                                        pb,
+                                    )?;
+                                }
+                                RdbPath::StridedXUnfused => {
+                                    self.conv(
+                                        self.tmp_gc_buf,
+                                        self.cat_buf,
+                                        hb,
+                                        wb,
+                                        c,
+                                        PlanKind::StridedXUnfused,
+                                        0,
+                                    )?;
+                                    self.bias_leakyrelu_nhwc(
+                                        stream,
+                                        self.cat_buf,
+                                        self.tmp_gc_buf,
+                                        bias_f32,
+                                        s_cat,
+                                        dst_off_elem,
+                                        gc,
+                                        gc,
+                                        pb,
+                                    )?;
+                                }
+                                RdbPath::PackedFused => {
+                                    self.copy_strided_nhwc(
+                                        stream,
+                                        self.packed_in_buf,
+                                        cin,
+                                        0,
+                                        self.cat_buf,
+                                        s_cat,
+                                        0,
+                                        cin,
+                                        pb,
+                                    )?;
+                                    self.conv(
+                                        self.tmp_gc_buf,
+                                        self.packed_in_buf,
+                                        hb,
+                                        wb,
+                                        c,
+                                        PlanKind::FusedLeaky,
+                                        bias_fused,
+                                    )?;
+                                    self.copy_strided_nhwc(
+                                        stream,
+                                        self.cat_buf,
+                                        s_cat,
+                                        dst_off_elem,
+                                        self.tmp_gc_buf,
+                                        gc,
+                                        0,
+                                        gc,
+                                        pb,
+                                    )?;
+                                }
+                                RdbPath::PackedUnfused => {
+                                    self.copy_strided_nhwc(
+                                        stream,
+                                        self.packed_in_buf,
+                                        cin,
+                                        0,
+                                        self.cat_buf,
+                                        s_cat,
+                                        0,
+                                        cin,
+                                        pb,
+                                    )?;
+                                    self.conv(
+                                        self.tmp_gc_buf,
+                                        self.packed_in_buf,
+                                        hb,
+                                        wb,
+                                        c,
+                                        PlanKind::Unfused,
+                                        0,
+                                    )?;
+                                    self.bias_leakyrelu_nhwc(
+                                        stream,
+                                        self.cat_buf,
+                                        self.tmp_gc_buf,
+                                        bias_f32,
+                                        s_cat,
+                                        dst_off_elem,
+                                        gc,
+                                        gc,
+                                        pb,
+                                    )?;
+                                }
                             }
-                            RdbPath::StridedXFused => {
-                                self.conv(
-                                    self.tmp_gc_buf,
-                                    self.cat_buf,
-                                    hb,
-                                    wb,
-                                    c,
-                                    PlanKind::StridedXLeaky,
-                                    bias_fused,
-                                )?;
-                                self.copy_strided_nhwc(
-                                    stream,
-                                    self.cat_buf,
-                                    s_cat,
-                                    dst_off_elem,
-                                    self.tmp_gc_buf,
-                                    gc,
-                                    0,
-                                    gc,
-                                    pb,
-                                )?;
-                            }
-                            RdbPath::StridedXUnfused => {
-                                self.conv(
-                                    self.tmp_gc_buf,
-                                    self.cat_buf,
-                                    hb,
-                                    wb,
-                                    c,
-                                    PlanKind::StridedXUnfused,
-                                    0,
-                                )?;
-                                self.bias_leakyrelu_nhwc(
-                                    stream,
-                                    self.cat_buf,
-                                    self.tmp_gc_buf,
-                                    bias_f32,
-                                    s_cat,
-                                    dst_off_elem,
-                                    gc,
-                                    gc,
-                                    pb,
-                                )?;
-                            }
-                            RdbPath::PackedFused => {
-                                self.copy_strided_nhwc(
-                                    stream,
-                                    self.packed_in_buf,
-                                    cin,
-                                    0,
-                                    self.cat_buf,
-                                    s_cat,
-                                    0,
-                                    cin,
-                                    pb,
-                                )?;
-                                self.conv(
-                                    self.tmp_gc_buf,
-                                    self.packed_in_buf,
-                                    hb,
-                                    wb,
-                                    c,
-                                    PlanKind::FusedLeaky,
-                                    bias_fused,
-                                )?;
-                                self.copy_strided_nhwc(
-                                    stream,
-                                    self.cat_buf,
-                                    s_cat,
-                                    dst_off_elem,
-                                    self.tmp_gc_buf,
-                                    gc,
-                                    0,
-                                    gc,
-                                    pb,
-                                )?;
-                            }
-                            RdbPath::PackedUnfused => {
-                                self.copy_strided_nhwc(
-                                    stream,
-                                    self.packed_in_buf,
-                                    cin,
-                                    0,
-                                    self.cat_buf,
-                                    s_cat,
-                                    0,
-                                    cin,
-                                    pb,
-                                )?;
-                                self.conv(
-                                    self.tmp_gc_buf,
-                                    self.packed_in_buf,
-                                    hb,
-                                    wb,
-                                    c,
-                                    PlanKind::Unfused,
-                                    0,
-                                )?;
-                                self.bias_leakyrelu_nhwc(
-                                    stream,
-                                    self.cat_buf,
-                                    self.tmp_gc_buf,
-                                    bias_f32,
-                                    s_cat,
-                                    dst_off_elem,
-                                    gc,
-                                    gc,
-                                    pb,
-                                )?;
-                            }
-                        }
                         }
                     }
                     let c5 = rdb.convs[4];
                     if direct_c5 {
                         if rdb_idx < 2 {
                             self.launch_conv64_res(
-                                stream,
-                                cat_cur,
-                                cat_cur,
-                                cat_alt,
-                                0,
-                                c5,
-                                hb,
-                                wb,
-                                s_cat,
-                                s_cat,
-                                s_cat,
-                                0.2,
-                                c5_half,
+                                stream, cat_cur, cat_cur, cat_alt, 0, c5, hb, wb, s_cat, s_cat,
+                                s_cat, 0.2, c5_half,
                             )?;
                         } else {
                             let cdst = if b_idx + 1 < num_blocks { cat_alt } else { 0 };
@@ -832,15 +829,7 @@ impl EsrganSession {
                         }
                         std::mem::swap(&mut cat_cur, &mut cat_alt);
                     } else {
-                        self.conv(
-                            self.conv5_buf,
-                            cat_cur,
-                            hb,
-                            wb,
-                            c5,
-                            PlanKind::Unfused,
-                            0,
-                        )?;
+                        self.conv(self.conv5_buf, cat_cur, hb, wb, c5, PlanKind::Unfused, 0)?;
                         let mut c5_bias = self.weights + c5.bias as u64;
                         if rdb_idx < 2 {
                             let mut rx = cat_cur;
@@ -868,11 +857,7 @@ impl EsrganSession {
                             )?;
                         } else {
                             let mut rr = self.rrdb_buf;
-                            let mut cdst = if b_idx + 1 < num_blocks {
-                                cat_cur
-                            } else {
-                                0
-                            };
+                            let mut cdst = if b_idx + 1 < num_blocks { cat_cur } else { 0 };
                             let mut cs = s_cat;
                             let mut rx = cat_cur;
                             let mut rs = s_cat;
@@ -943,7 +928,12 @@ impl EsrganSession {
                         (&mut nf_arg as *mut i32).cast(),
                         (&mut pix as *mut i32).cast(),
                     ];
-                    self.launch(stream, KernelFn::BodyShortcutNhwc, (pb * nf) >> 3, &mut params)?;
+                    self.launch(
+                        stream,
+                        KernelFn::BodyShortcutNhwc,
+                        (pb * nf) >> 3,
+                        &mut params,
+                    )?;
                 }
             }
 
@@ -1023,15 +1013,7 @@ impl EsrganSession {
                     self.fused_bias_ptr(hr0),
                 )?;
             } else {
-                self.conv(
-                    other_ptr,
-                    cur_ptr,
-                    cur_h,
-                    cur_w,
-                    hr0,
-                    PlanKind::Unfused,
-                    0,
-                )?;
+                self.conv(other_ptr, cur_ptr, cur_h, cur_w, hr0, PlanKind::Unfused, 0)?;
                 self.bias_leakyrelu_nhwc(
                     stream,
                     other_ptr,
@@ -1046,15 +1028,7 @@ impl EsrganSession {
             }
             std::mem::swap(&mut cur_ptr, &mut other_ptr);
 
-            self.conv(
-                other_ptr,
-                cur_ptr,
-                cur_h,
-                cur_w,
-                hr1,
-                PlanKind::Unfused,
-                0,
-            )?;
+            self.conv(other_ptr, cur_ptr, cur_h, cur_w, hr1, PlanKind::Unfused, 0)?;
             other_ptr
         };
 

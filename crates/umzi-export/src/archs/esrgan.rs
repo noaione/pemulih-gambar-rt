@@ -11,29 +11,29 @@ use crate::torch::{Conv2d, StateDict, conv2d, padding};
 use crate::{Result, unsupported};
 
 pub fn detect(state: &State) -> bool {
-    has_all(state, &["model.0.weight", "model.1.sub.0.RDB1.conv1.0.weight"])
-        || has_all(
-            state,
-            &[
-                "conv_first.weight",
-                "body.0.rdb1.conv1.weight",
-                "conv_body.weight",
-                "conv_last.weight",
-            ],
-        )
-        || has_all(
-            state,
-            &[
-                "conv_first.weight",
-                "RRDB_trunk.0.RDB1.conv1.weight",
-                "trunk_conv.weight",
-                "conv_last.weight",
-            ],
-        )
-        || has_all(
-            state,
-            &["model.0.weight", "model.1.sub.0.RDB1.conv1x1.weight"],
-        )
+    has_all(
+        state,
+        &["model.0.weight", "model.1.sub.0.RDB1.conv1.0.weight"],
+    ) || has_all(
+        state,
+        &[
+            "conv_first.weight",
+            "body.0.rdb1.conv1.weight",
+            "conv_body.weight",
+            "conv_last.weight",
+        ],
+    ) || has_all(
+        state,
+        &[
+            "conv_first.weight",
+            "RRDB_trunk.0.RDB1.conv1.weight",
+            "trunk_conv.weight",
+            "conv_last.weight",
+        ],
+    ) || has_all(
+        state,
+        &["model.0.weight", "model.1.sub.0.RDB1.conv1x1.weight"],
+    )
 }
 
 fn parse_rdb_key(key: &str) -> Option<(usize, usize, usize, &str)> {
@@ -77,9 +77,8 @@ pub fn normalize_state(state: &State) -> Result<State> {
             max_block = Some(max_block.map_or(block, |prev| prev.max(block)));
         }
     }
-    let num_blocks = max_block
-        .ok_or_else(|| unsupported("Cannot determine ESRGAN block count"))?
-        + 1;
+    let num_blocks =
+        max_block.ok_or_else(|| unsupported("Cannot determine ESRGAN block count"))? + 1;
 
     let mut out: State = BTreeMap::new();
     let mut max_upconv = 0usize;
@@ -267,13 +266,7 @@ pub fn load(state: &State) -> Result<RRDBNet> {
         padding(1),
         vb.pp(model_seq_len - 3),
     )?;
-    let hr_conv1 = conv2d(
-        num_filters,
-        out_nc,
-        3,
-        padding(1),
-        vb.pp(model_seq_len - 1),
-    )?;
+    let hr_conv1 = conv2d(num_filters, out_nc, 3, padding(1), vb.pp(model_seq_len - 1))?;
 
     sd.finish()?;
 
