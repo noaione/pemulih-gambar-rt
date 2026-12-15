@@ -37,9 +37,9 @@ const SPATIAL_HALF_SMEM: usize = 2 * 256 * 32 * 2 + 945 * 4 + 256;
 const SPATIAL_F32_SMEM: usize = 2 * 256 * 32 * 4 + 945 * 4 + 256;
 
 /// Token ranges per channel Gram, `CA_SPLITS` in `kernels.cu`.
-const GRAM_SPLITS: u32 = 16;
+const GRAM_SPLITS: u32 = 32;
 
-const KERNELS: usize = 48;
+const KERNELS: usize = 50;
 const KERNEL_NAMES: [&str; KERNELS] = [
     "pack_input_f32",
     "pack_input_f16",
@@ -87,6 +87,8 @@ const KERNEL_NAMES: [&str; KERNELS] = [
     "proj_fc1_fp16_channel",
     "spatial_attn_half",
     "spatial_attn_half_shifted",
+    "spatial_attn_fp16",
+    "spatial_attn_fp16_shifted",
     "spatial_attn_f32",
     "spatial_attn_f32_shifted",
 ];
@@ -140,8 +142,10 @@ pub(super) enum K {
     ProjFc1Fp16Channel = 43,
     SpatialHalf = 44,
     SpatialHalfShifted = 45,
-    SpatialF32 = 46,
-    SpatialF32Shifted = 47,
+    SpatialFp16 = 46,
+    SpatialFp16Shifted = 47,
+    SpatialF32 = 48,
+    SpatialF32Shifted = 49,
 }
 
 struct SharedResources {
@@ -351,15 +355,17 @@ impl Dat2Session {
             K::GateFloat as usize,
             K::SpatialHalf as usize,
             K::SpatialHalfShifted as usize,
+            K::SpatialFp16 as usize,
+            K::SpatialFp16Shifted as usize,
             K::SpatialF32 as usize,
             K::SpatialF32Shifted as usize,
         ] {
             let bytes = match idx {
                 x if x == K::GateFloat as usize => GATE_FLOAT_SMEM,
-                x if x == K::SpatialHalf as usize || x == K::SpatialHalfShifted as usize => {
-                    SPATIAL_HALF_SMEM
+                x if x == K::SpatialF32 as usize || x == K::SpatialF32Shifted as usize => {
+                    SPATIAL_F32_SMEM
                 }
-                _ => SPATIAL_F32_SMEM,
+                _ => SPATIAL_HALF_SMEM,
             };
             set_func_max_dynamic_shared_size(functions[idx], bytes)?;
             set_func_max_shared_carveout(functions[idx])?;

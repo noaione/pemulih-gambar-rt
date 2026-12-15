@@ -722,7 +722,8 @@ extern "C" __global__ void interaction_float_channel(float* out, const float* at
 // Channel attention (FP32 math, storage templated)
 // -----------------------------------------------------------------------------
 
-constexpr int CA_SPLITS = 16;
+// 6 heads x 32 ranges give at least one block per SM on the widest GPUs.
+constexpr int CA_SPLITS = 32;
 
 template<typename T>
 __device__ __forceinline__ void channel_gram_impl(float* partial, const T* qkv, int n, int area) {
@@ -1452,7 +1453,9 @@ __device__ __forceinline__ int attn_region(int coord, int extent, int window, in
     return coord < extent - shift ? 1 : 2;
 }
 
-template<bool Shifted>
+// HalfScore accumulates QK^T in FP16, doubling Tensor Core throughput; the softmax
+// statistics and the output stay FP32.
+template<bool Shifted, bool HalfScore>
 __device__ __forceinline__ void spatial_attn_half_impl(__half* out, const __half* qkv, const float* table,
                                                        int n, int h, int w, int h_sp, int w_sp, int shift_y,
                                                        int shift_x, int padded_h, int padded_w, int head_base) {
@@ -1577,7 +1580,8 @@ __device__ __forceinline__ void spatial_attn_half_impl(__half* out, const __half
             const int chunk = kk * 2 + ((lane >> 3) & 1);
             load_matrix_x4(kfrag[kk], ks + swizzle32(row, chunk));
         }
-        Accumulator<false> s[2][2];
+        Accumulator<HalfScore> s[2][2];
+        unsigned p_frag[2][4];
 #pragma unroll
         for (int kk = 0; kk < 2; ++kk) {
 #pragma unroll
@@ -1602,11 +1606,13 @@ __device__ __forceinline__ void spatial_attn_half_impl(__half* out, const __half
         for (int qt = 0; qt < 2; ++qt) {
 #pragma unroll
             for (int hr = 0; hr < 2; ++hr) {
+                const float2 raw0 = s[qt][0].pair(hr);
+                const float2 raw1 = s[qt][1].pair(hr);
                 float sc[4];
-                sc[0] = s[qt][0].c[2 * hr] * score_scale + bsh[base_q[qt][hr] - key_idx[0]] * LOG2E;
-                sc[1] = s[qt][0].c[2 * hr + 1] * score_scale + bsh[base_q[qt][hr] - key_idx[1]] * LOG2E;
-                sc[2] = s[qt][1].c[2 * hr] * score_scale + bsh[base_q[qt][hr] - key_idx[2]] * LOG2E;
-                sc[3] = s[qt][1].c[2 * hr + 1] * score_scale + bsh[base_q[qt][hr] - key_idx[3]] * LOG2E;
+                sc[0] = raw0.x * score_scale + bsh[base_q[qt][hr] - key_idx[0]] * LOG2E;
+                sc[1] = raw0.y * score_scale + bsh[base_q[qt][hr] - key_idx[1]] * LOG2E;
+                sc[2] = raw1.x * score_scale + bsh[base_q[qt][hr] - key_idx[2]] * LOG2E;
+                sc[3] = raw1.y * score_scale + bsh[base_q[qt][hr] - key_idx[3]] * LOG2E;
                 if constexpr (Shifted) {
                     if (regq[qt][hr] != regk[0]) sc[0] += mask_penalty;
                     if (regq[qt][hr] != regk[1]) sc[1] += mask_penalty;
@@ -1633,19 +1639,9 @@ __device__ __forceinline__ void spatial_attn_half_impl(__half* out, const __half
                 lsum += __shfl_xor_sync(0xffffffffu, lsum, 2);
                 l[qt][hr] += lsum;
                 m[qt][hr] = m_new;
-                s[qt][0].c[2 * hr] = p0;
-                s[qt][0].c[2 * hr + 1] = p1;
-                s[qt][1].c[2 * hr] = p2;
-                s[qt][1].c[2 * hr + 1] = p3;
+                store_pair(reinterpret_cast<__half*>(&p_frag[qt][hr]), p0, p1);
+                store_pair(reinterpret_cast<__half*>(&p_frag[qt][2 + hr]), p2, p3);
             }
-        }
-        unsigned p_frag[2][4];
-#pragma unroll
-        for (int qt = 0; qt < 2; ++qt) {
-            p_frag[qt][0] = s[qt][0].packed_half2(0);
-            p_frag[qt][1] = s[qt][0].packed_half2(1);
-            p_frag[qt][2] = s[qt][1].packed_half2(0);
-            p_frag[qt][3] = s[qt][1].packed_half2(1);
         }
 #pragma unroll
         for (int dp = 0; dp < 2; ++dp) {
@@ -1695,13 +1691,25 @@ __device__ __forceinline__ void spatial_attn_half_impl(__half* out, const __half
 extern "C" __global__ __launch_bounds__(256, 2) void spatial_attn_half(__half* out, const __half* qkv, const float* table, int n, int h,
                                              int w, int h_sp, int w_sp, int shift_y, int shift_x, int padded_h,
                                              int padded_w, int head_base) {
-    spatial_attn_half_impl<false>(out, qkv, table, n, h, w, h_sp, w_sp, shift_y, shift_x, padded_h, padded_w,
+    spatial_attn_half_impl<false, false>(out, qkv, table, n, h, w, h_sp, w_sp, shift_y, shift_x, padded_h, padded_w,
                                   head_base);
 }
 extern "C" __global__ __launch_bounds__(256, 2) void spatial_attn_half_shifted(__half* out, const __half* qkv, const float* table, int n,
                                                      int h, int w, int h_sp, int w_sp, int shift_y, int shift_x,
                                                      int padded_h, int padded_w, int head_base) {
-    spatial_attn_half_impl<true>(out, qkv, table, n, h, w, h_sp, w_sp, shift_y, shift_x, padded_h, padded_w,
+    spatial_attn_half_impl<true, false>(out, qkv, table, n, h, w, h_sp, w_sp, shift_y, shift_x, padded_h, padded_w,
+                                 head_base);
+}
+extern "C" __global__ __launch_bounds__(256, 2) void spatial_attn_fp16(__half* out, const __half* qkv, const float* table, int n, int h,
+                                             int w, int h_sp, int w_sp, int shift_y, int shift_x, int padded_h,
+                                             int padded_w, int head_base) {
+    spatial_attn_half_impl<false, true>(out, qkv, table, n, h, w, h_sp, w_sp, shift_y, shift_x, padded_h, padded_w,
+                                  head_base);
+}
+extern "C" __global__ __launch_bounds__(256, 2) void spatial_attn_fp16_shifted(__half* out, const __half* qkv, const float* table, int n,
+                                                     int h, int w, int h_sp, int w_sp, int shift_y, int shift_x,
+                                                     int padded_h, int padded_w, int head_base) {
+    spatial_attn_half_impl<true, true>(out, qkv, table, n, h, w, h_sp, w_sp, shift_y, shift_x, padded_h, padded_w,
                                  head_base);
 }
 

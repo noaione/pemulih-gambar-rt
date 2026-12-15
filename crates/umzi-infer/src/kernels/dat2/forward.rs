@@ -180,12 +180,14 @@ impl Dat2Session {
             let table0 = self.weight32(block.pos0);
             let table1 = self.weight32(block.pos1);
             let shifted = block.shifted;
-            let (k_half, k_f32) = if shifted {
-                (K::SpatialHalfShifted, K::SpatialF32Shifted)
-            } else {
-                (K::SpatialHalf, K::SpatialF32)
+            let k = match (self.fp32, self.fp16, shifted) {
+                (true, _, false) => K::SpatialF32,
+                (true, _, true) => K::SpatialF32Shifted,
+                (_, true, false) => K::SpatialFp16,
+                (_, true, true) => K::SpatialFp16Shifted,
+                (_, _, false) => K::SpatialHalf,
+                (_, _, true) => K::SpatialHalfShifted,
             };
-            let k = if self.fp32 { k_f32 } else { k_half };
             let shared = if self.fp32 {
                 SPATIAL_F32_SMEM as u32
             } else {

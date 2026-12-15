@@ -40,7 +40,7 @@ Each residual group alternates spatial (DSTB) and channel (DCTB) dual-aggregatio
   - `before_RG`, final norm, and block norms stay as FP32 gamma/beta tables. Block `norm1` is folded into QKV weight/bias, `norm2` into FC1 weight/bias, BatchNorm into the depthwise/channel/spatial first convolutions, and DynamicPosBias MLPs are evaluated into FP32 `[945][3]` tables at export.
   - Each block also stores channel-interaction `w1 [22, 192]`, `b1 [22]`, `w2 [192, 22]`, `b2 [192]` and spatial-interaction `w1 [11, 192]`, `b1 [11]`, `w2 [11]`, `b2 [1]`; SGFN stores `fc1 [384, 192]`, `fc2 [192, 192]` with biases.
 - **Native CUDA runtime (`crates/umzi-infer/src/kernels/dat2/` and `crates/umzi-cuda/cuda/kernels/dat2/kernels.cu`):**
-  - 48 NVRTC kernels. The half modes (`mixed`, `fp16`) run each block as: QKV → attention (spatial Tensor Core windows, or Tensor Core channel Gram/softmax/apply) and depthwise branch → `proj_fc1_*` → `gate_half` → `fc2_ln_qkv_*`, which already produces the next block's QKV. `fp32` keeps one kernel per step.
+  - 50 NVRTC kernels. The half modes (`mixed`, `fp16`) run each block as: QKV → attention (spatial Tensor Core windows, or Tensor Core channel Gram/softmax/apply) and depthwise branch → `proj_fc1_*` → `gate_half` → `fc2_ln_qkv_*`, which already produces the next block's QKV. `fp32` keeps one kernel per step.
   - `proj_fc1_*` fuses branch interaction, projection, residual, LayerNorm, fc1, GELU, and the gate's LayerNorm on x2. `fc2_ln_qkv_*` fuses fc2, residual, LayerNorm, and QKV. Both use 64-token × 192-channel tiles with 384 threads and 48 KiB of shared memory; `__launch_bounds__(384, 2)` keeps two blocks resident per SM.
   - In the half modes `res` holds the group residual for the whole group. The first block reads it and writes `x`, the last `fc2_*` writes the group convolution input directly, and the next group's `ln_qkv_*` adds the convolution output to `res`.
   - Dense convolutions use cuDNN backend plans (`CudnnBackendPlan`); FP32 linears use cuBLASLt plans. Plan choices are stored in `dat2_<key>.umplan` (`PLAN_SCHEMA = 2`); cuDNN candidate collection is capped at 8.
@@ -215,13 +215,22 @@ Measured on the RTX 3050 Laptop; use these before planning further kernel work.
 - Residency matters: `mixed` first regressed because 94 registers × 384 threads left room for one block per SM.
 - `fc2_ln_qkv_fp16` takes 1.7 ms against a DRAM floor of about 1.1 ms.
 
+### Wide-GPU changes (2026-12-15)
+
+Aimed at GPUs with more SMs and more bandwidth per SM. Only the RTX 3050 Laptop was measured; any gain on 40/50-series is an expectation.
+
+- `spatial_attn_fp16*` (`fp16` mode only) accumulates QK^T in FP16, which doubles Tensor Core throughput for that step. Softmax statistics and the output stay FP32. Isolated kernels: 24.8 → 23.0 ms per tile. `mixed` keeps FP32 scores.
+- The channel Gram uses 32 token ranges instead of 16, so a batch-1 launch has 192 blocks instead of 96 and can cover every SM of a 170-SM GPU. On the 3050 the kernel goes from 0.303 to 0.324 ms; 64 ranges cost 0.388 ms.
+
+Four interleaved runs per build, median ms per 256×256 tile: `fp16` 256.2–258.6 → 253.7–258.0, `mixed` 289.1–294.6 → 292.7–299.2. This is break-even on the 3050. Full `fp16` benchmark (`native-fp16-opt2`): 24.84 s, 258.7 ms/tile, 62.76 dB raw PSNR, SSIMULACRA2 87.29 / 86.15.
+
 ### Next candidates
 
 Estimates are unmeasured unless stated.
 
 1. **Stop computing white padding.** The fixed grid runs 6.29 M pixels for 4.86 M source pixels, so 23% of the work is padding. A 900×1350 page divides into 4×6 tiles of 225×225 with none. This is the largest remaining gain and needs no kernel work, but it changes the workload and needs its own FP32 reference.
 2. **FP16 residual stream in `fp16` mode.** The FP32 `x` accounts for roughly 200 MB of DRAM traffic per block. Halving it could save 15–30 ms per tile. Check PSNR first: the group convolution already needs a 1/64 scale to keep `x` in range.
-3. **FP16 accumulation in spatial attention** (`fp16` mode only; 26 ms per tile in total today). Tensor Core time would halve, but scores and the online softmax may need FP32.
+3. **Measure on a wide GPU** (40/50-series): run `profile_dat2_stages`, then tune tile or batch size if SMs sit idle. See [Wide-GPU changes](#wide-gpu-changes-2026-12-15).
 4. **Fuse the gate into `fc2_ln_qkv_*`.** This removes the 25 MB `gated` write and read per block. The 3×3 halo makes the token tile two-dimensional, so it needs a new tile shape.
 5. **Pack 180 instead of 192 channels.** This cuts about 6% of traffic everywhere, but touches the package layout and every kernel.
 6. **Revisit the 8-candidate cuDNN cap.** It was chosen while tuning ran off-stream. With real timings the early cutoff works, so a wider search may be affordable. Convolutions are about 20 ms (`fp16`) and 31 ms (`mixed`) per tile.
