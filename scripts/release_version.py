@@ -176,7 +176,7 @@ def main() -> None:
     resolve_parser = subparsers.add_parser("resolve", help="Resolve GitHub Actions build/release outputs")
     resolve_parser.add_argument("--event-name", default=os.getenv("EVENT_NAME", ""))
     resolve_parser.add_argument("--ref", dest="git_ref", default=os.getenv("GITHUB_REF", ""))
-    resolve_parser.add_argument("--ref-name", default=os.getenv("GITHUB_REF_NAME", ""))
+    resolve_parser.add_argument("--ref-name", dest="git_ref_name", default=os.getenv("GITHUB_REF_NAME", ""))
     resolve_parser.add_argument("--rc-version", default=os.getenv("RC_VERSION", ""))
     resolve_parser.add_argument(
         "--deleted",
