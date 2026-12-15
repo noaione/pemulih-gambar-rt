@@ -149,7 +149,6 @@ impl Dat2Session {
         &mut self,
         c: Ctx,
         block: BlockLayout,
-        qkv_done: bool,
         stream: CUstream,
     ) -> Result<()> {
         let count = i32::try_from(c.tokens)
@@ -172,26 +171,6 @@ impl Dat2Session {
                 self.weight32(block.qkv_b),
                 c.qkv,
                 false,
-            )?;
-        } else if !qkv_done {
-            let k = if self.fp16 {
-                K::LnQkvFp16
-            } else {
-                K::LnQkvMixed
-            };
-            self.launch(
-                k,
-                stream,
-                (cdiv(c.tokens, LIN_M), 1, 1),
-                LIN_THREADS,
-                0,
-                vec![
-                    Arg::Ptr(c.qkv),
-                    Arg::Ptr(c.x),
-                    Arg::Ptr(self.weight_half(block.qkv_w)),
-                    Arg::Ptr(self.weight32(block.qkv_b)),
-                    Arg::I32(count),
-                ],
             )?;
         }
 
@@ -433,6 +412,39 @@ impl Dat2Session {
         Ok(())
     }
 
+    /// Half modes: QKV of a group's first block from `c.res`, after adding the
+    /// previous group's convolution output in `c.att` and its bias.
+    fn group_qkv(
+        &self,
+        c: Ctx,
+        block: BlockLayout,
+        conv_bias: Option<usize>,
+        stream: CUstream,
+    ) -> Result<()> {
+        let count = i32::try_from(c.tokens)
+            .map_err(|_| InferError::InvalidArgument("DAT2 token count is too large".into()))?;
+        self.launch(
+            if self.fp16 {
+                K::LnQkvFp16
+            } else {
+                K::LnQkvMixed
+            },
+            stream,
+            (cdiv(c.tokens, LIN_M), 1, 1),
+            LIN_THREADS,
+            0,
+            vec![
+                Arg::Ptr(c.qkv),
+                Arg::Ptr(c.res),
+                Arg::Ptr(self.weight_half(block.qkv_w)),
+                Arg::Ptr(self.weight32(block.qkv_b)),
+                Arg::Ptr(conv_bias.map_or(0, |_| c.att)),
+                Arg::Ptr(conv_bias.map_or(0, |offset| self.weight32(offset))),
+                Arg::I32(count),
+            ],
+        )
+    }
+
     fn forward_channel_map(
         &mut self,
         c: Ctx,
@@ -458,17 +470,19 @@ impl Dat2Session {
         )
     }
 
-    /// `next` is the following block of the same group; the half modes fuse its
-    /// QKV projection into this block's fc2.
+    /// The half modes keep the group residual in `c.res`: the first block reads it,
+    /// every later block reads `c.x`, and the last one emits the group convolution
+    /// input in `c.cv`. `next` is the following block of the same group, whose QKV
+    /// projection they fuse into this block's fc2.
     fn forward_block(
         &mut self,
         c: Ctx,
         block: BlockLayout,
         next: Option<BlockLayout>,
-        qkv_done: bool,
+        first: bool,
         stream: CUstream,
     ) -> Result<()> {
-        self.forward_attention(c, block, qkv_done, stream)?;
+        self.forward_attention(c, block, stream)?;
         let count = i32::try_from(c.tokens)
             .map_err(|_| InferError::InvalidArgument("DAT2 token count is too large".into()))?;
         if self.fp32 {
@@ -505,6 +519,7 @@ impl Dat2Session {
                 0,
                 vec![
                     Arg::Ptr(c.x),
+                    Arg::Ptr(if first { c.res } else { c.x }),
                     Arg::Ptr(c.att),
                     Arg::Ptr(c.cv),
                     Arg::Ptr(c.cmap),
@@ -575,12 +590,15 @@ impl Dat2Session {
                 true,
             )?;
         } else {
-            let mut args = vec![
-                Arg::Ptr(c.x),
+            let mut args = vec![Arg::Ptr(c.x)];
+            if next.is_none() {
+                args.insert(0, Arg::Ptr(c.cv));
+            }
+            args.extend([
                 Arg::Ptr(c.att),
                 Arg::Ptr(self.weight_half(block.fc2_w)),
                 Arg::Ptr(self.weight32(block.fc2_b)),
-            ];
+            ]);
             let k = if let Some(next) = next {
                 args.extend([
                     Arg::Ptr(c.qkv),
@@ -718,7 +736,7 @@ impl Dat2Session {
             256,
             0,
             vec![
-                Arg::Ptr(c.x),
+                Arg::Ptr(if self.fp32 { c.x } else { c.res }),
                 Arg::Ptr(c.fea),
                 Arg::Ptr(self.weight32(self.layout.conv_first_b)),
                 Arg::Ptr(self.weight32(self.layout.before_rg_g)),
@@ -731,27 +749,31 @@ impl Dat2Session {
             let blocks = self.layout.groups[group_idx].blocks;
             let group_w = self.layout.groups[group_idx].conv_w;
             let group_b = self.layout.groups[group_idx].conv_b;
-            memcpy_d_to_d_async(c.res, c.x, tokens * 192 * 4, stream)?;
-            for (i, block) in blocks.iter().enumerate() {
-                self.forward_block(c, *block, blocks.get(i + 1).copied(), i > 0, stream)?;
-            }
-            let convert = if self.fp32 {
-                K::ConvertXFloat
+            if self.fp32 {
+                memcpy_d_to_d_async(c.res, c.x, tokens * 192 * 4, stream)?;
             } else {
-                K::ConvertXHalf
-            };
-            self.launch(
-                convert,
-                stream,
-                (cdiv(tokens * 192, 256), 1, 1),
-                256,
-                0,
-                vec![
-                    Arg::Ptr(c.cv),
-                    Arg::Ptr(c.x),
-                    Arg::I32(i32::try_from(tokens * 192).unwrap_or(i32::MAX)),
-                ],
-            )?;
+                let conv_bias = group_idx
+                    .checked_sub(1)
+                    .map(|previous| self.layout.groups[previous].conv_b);
+                self.group_qkv(c, blocks[0], conv_bias, stream)?;
+            }
+            for (i, block) in blocks.iter().enumerate() {
+                self.forward_block(c, *block, blocks.get(i + 1).copied(), i == 0, stream)?;
+            }
+            if self.fp32 {
+                self.launch(
+                    K::ConvertXFloat,
+                    stream,
+                    (cdiv(tokens * 192, 256), 1, 1),
+                    256,
+                    0,
+                    vec![
+                        Arg::Ptr(c.cv),
+                        Arg::Ptr(c.x),
+                        Arg::I32(i32::try_from(tokens * 192).unwrap_or(i32::MAX)),
+                    ],
+                )?;
+            }
             self.conv(
                 stream,
                 h,
@@ -762,6 +784,9 @@ impl Dat2Session {
                 c.att,
                 self.conv_weight(group_w),
             )?;
+            if !self.fp32 && group_idx + 1 < self.layout.groups.len() {
+                continue; // The next group's QKV kernel adds this residual.
+            }
             let grad = if self.fp32 {
                 K::GroupResidualFloat
             } else {
