@@ -36,8 +36,8 @@ const PLAN_SCHEMA: u32 = 1;
 
 /// Head counts instantiated in `kernels.cu`: FDAT-M.
 const SUPPORTED_HEADS: [u32; 1] = [4];
-/// Token ranges per channel Gram, `CA_SPLITS` in `kernels.cu`.
-const GRAM_SPLITS: usize = 32;
+/// Partial sums per channel Gram, `CA_SPLITS` in `kernels.cu`.
+const GRAM_SPLITS: usize = 128;
 /// Channels per phase of the last transposed convolution, and of the RGB features after it.
 const UP1_LANES: usize = 4;
 const RGB_LANES: usize = 8;
@@ -115,7 +115,7 @@ pub(super) struct Buffers {
     pub attn: usize,
     pub x: usize,
     pub res: usize,
-    /// The Q, K, V and N planes, then two for the hidden channels in the half modes.
+    /// Four planes; `kernels.cu` lists what they hold.
     pub qkv: usize,
     pub up0: usize,
     /// Before the pixel shuffle, FP32 only.
@@ -149,26 +149,34 @@ impl Buffers {
         let attn = place(&mut end, n * heads * 900 * 4);
         let x = place(&mut end, tokens * net.slots * wide);
         let res = place(&mut end, tokens * net.slots * wide);
-        let planes = if precision == Precision::Fp32 { 4 } else { 6 };
-        let qkv = place(&mut end, planes * plane);
+        let qkv = place(&mut end, 4 * plane);
 
-        // The upsampler reuses the trunk from `x` on. FP32 shuffles `up0_raw` into `up0` over `x`;
-        // the half modes write `up0` and `up1` straight from their inputs.
+        // The upsampler reuses the trunk from `x` on.
         let fp32 = precision == Precision::Fp32;
+        let rgb = tokens * 16 * RGB_LANES * elem;
+        let output = shape.pixels() * scale * scale * 3 * wide;
         let mut tail = x;
-        if !fp32 {
+        let (up0, up0_raw, up1_raw, up1, last, stage_out);
+        if fp32 {
+            // The first shuffle writes `up0` over `x`, which `up0_raw` leaves alive.
+            up0 = place(&mut tail, 4 * plane);
+            up0_raw = tail;
+            end = end.max(up0_raw + 4 * plane);
+            up1_raw = place(&mut tail, tokens * 16 * UP1_LANES * elem);
+            up1 = place(&mut tail, rgb);
+            last = place(&mut tail, rgb);
+            stage_out = place(&mut tail, output);
+        } else {
+            // `up0` is dead once `up1` is written.
             place(&mut tail, plane);
+            up0 = place(&mut tail, 4 * plane);
+            (up0_raw, up1_raw) = (up0, up0);
+            up1 = place(&mut tail, rgb);
+            let mut reuse = x;
+            last = place(&mut reuse, rgb);
+            stage_out = place(&mut reuse, output);
+            debug_assert!(reuse <= up1);
         }
-        let up0 = place(&mut tail, 4 * plane);
-        let up0_raw = tail;
-        let raw = if fp32 { 4 * plane } else { 0 };
-        let up1_raw = place(
-            &mut tail,
-            tokens * 4 * 4 * UP1_LANES * if fp32 { elem } else { 0 },
-        );
-        let up1 = place(&mut tail, tokens * 16 * RGB_LANES * elem);
-        let last = place(&mut tail, tokens * 16 * RGB_LANES * elem);
-        let stage_out = place(&mut tail, shape.pixels() * scale * scale * 3 * wide);
         Self {
             stage_in: qkv,
             stage_out,
@@ -185,7 +193,7 @@ impl Buffers {
             up1_raw,
             up1,
             last,
-            bytes: end.max(up0_raw + raw).max(tail),
+            bytes: end.max(tail),
         }
     }
 }

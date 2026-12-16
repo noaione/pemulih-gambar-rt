@@ -28,7 +28,7 @@ pub(super) const KERNEL_NAMES: [(&str, [bool; 2]); KERNELS] = [
     ("smix", [true, false]),
     ("channel_map", [true, true]),
     ("channel_softmax", [true, true]),
-    ("gram", [true, true]),
+    ("gram", [true, false]),
     ("channel_apply", [true, false]),
     ("spatial", [true, false]),
     ("norm", [true, false]),
@@ -38,7 +38,7 @@ pub(super) const KERNEL_NAMES: [(&str, [bool; 2]); KERNELS] = [
     ("proj_fc1_spatial", [false, true]),
     ("proj_fc1_channel", [false, true]),
     ("fc2", [false, true]),
-    ("fc2_qkv", [false, true]),
+    ("fc2_gram", [false, true]),
     ("fc2_attn", [false, true]),
     ("upsample_gelu", [false, true]),
     ("upsample_rgb", [false, true]),
@@ -69,7 +69,7 @@ pub(super) enum K {
     ProjFc1Spatial,
     ProjFc1Channel,
     Fc2,
-    Fc2Qkv,
+    Fc2Gram,
     Fc2Attn,
     UpsampleGelu,
     UpsampleRgb,
@@ -90,7 +90,7 @@ struct Ctx {
     w: i32,
     area: usize,
     tokens: usize,
-    /// Bytes per plane: Q, K, V, N, and two for the hidden channels in the half modes.
+    /// Bytes per plane; `kernels.cu` lists what the four planes hold.
     plane_bytes: u64,
     x: CUdeviceptr,
     res: CUdeviceptr,
@@ -261,16 +261,17 @@ impl FdatSession {
             let gram = self.arena_ptr(self.buffers.gram);
             let attn = self.arena_ptr(self.buffers.attn);
             let size = [I32(c.n), I32(c.area as i32)];
-            let threads = if self.fp32 { 256 } else { 128 };
-            let grid = (GRAM_SPLITS as u32, heads, n);
-            let args = [&[Ptr(gram), Ptr(c.qkv)], &size[..]].concat();
-            self.launch(K::Gram, c.stream, grid, threads, args)?;
+            if self.fp32 {
+                let grid = (GRAM_SPLITS as u32, heads, n);
+                let args = [&[Ptr(gram), Ptr(c.qkv)], &size[..]].concat();
+                self.launch(K::Gram, c.stream, grid, 256, args)?;
+            }
             let args = [attn, gram, table].map(Ptr).to_vec();
             self.launch(K::ChannelSoftmax, c.stream, (30 * heads, n, 1), 32, args)?;
             if self.fp32 {
                 let grid = (cdiv(c.area, 128), heads, n);
                 let args = [&[Ptr(c.qkv), Ptr(attn)], &size[..]].concat();
-                self.launch(K::ChannelApply, c.stream, grid, threads, args)?;
+                self.launch(K::ChannelApply, c.stream, grid, 256, args)?;
                 branch(0)?;
             }
             return Ok(gate0);
@@ -291,20 +292,19 @@ impl FdatSession {
 
     /// One block after `start_group`. `x_in` is its input: the group's for the first block, `c.x`
     /// later. `next` is the following block of the group, whose first steps are included. The last
-    /// block leaves the group convolution's input in `c.x` (FP32) or the Q plane.
+    /// block leaves the group convolution's input in `c.x` (FP32) or plane 2.
     fn block(&self, c: Ctx, block: &Block, next: Option<&Block>, x_in: CUdeviceptr) -> Result<()> {
         let gate = self.attention(c, block)?;
         if self.fp32 {
             return self.finish_f32(c, block, next, x_in, gate);
         }
         let weight = |offset| Ptr(self.weight(offset));
-        let hidden = c.plane(4);
         let k = if block.spatial {
             K::ProjFc1Spatial
         } else {
             K::ProjFc1Channel
         };
-        let mut args = [c.x, x_in, c.qkv, hidden, gate].map(Ptr).to_vec();
+        let mut args = [c.x, x_in, c.qkv, gate].map(Ptr).to_vec();
         args.extend([block.branch, block.proj_w, block.proj_b].map(weight));
         args.extend(block.norm2.map(weight));
         args.push(weight(block.fc1));
@@ -313,19 +313,25 @@ impl FdatSession {
         }
         self.window(k, c, args)?;
 
-        let mut args = [c.x, c.qkv, hidden].map(Ptr).to_vec();
-        args.extend([block.smix, block.fc2].map(weight));
-        let mut k = K::Fc2;
-        if let Some(next) = next {
-            args.extend(next.norm1.map(weight));
-            args.push(weight(next.qkv));
-            k = K::Fc2Qkv;
-            if next.spatial {
-                args.push(weight(next.table));
-                k = K::Fc2Attn;
-            }
+        let mut args = [c.x, c.qkv].map(Ptr).to_vec();
+        let ffn = [block.smix, block.fc2].map(weight);
+        let Some(next) = next else {
+            args.extend(ffn);
+            return self.window(K::Fc2, c, args);
+        };
+        if !next.spatial {
+            args.push(Ptr(self.arena_ptr(self.buffers.gram)));
         }
-        self.window(k, c, args)
+        args.extend(ffn);
+        args.extend(next.norm1.map(weight));
+        args.push(weight(next.qkv));
+        if next.spatial {
+            args.push(weight(next.table));
+            return self.window(K::Fc2Attn, c, args);
+        }
+        args.extend([c.n, c.h, c.w].map(I32));
+        let grid = (GRAM_SPLITS as u32, c.n as u32, 1);
+        self.launch(K::Fc2Gram, c.stream, grid, 64 * self.net.spec.heads, args)
     }
 
     /// The FP32 block after its attention and depthwise branch.
@@ -403,7 +409,7 @@ impl FdatSession {
         self.conv(stream, first, in_packed, c.x, first_w)?;
         self.sum(K::Init, c, [c.res, c.x, 0, first_b])?;
 
-        let conv_in = if self.fp32 { c.x } else { c.qkv };
+        let conv_in = if self.fp32 { c.x } else { c.plane(2) };
         let conv_out = c.plane(1);
         for index in 0..self.net.groups.len() {
             let group = &self.net.groups[index];
