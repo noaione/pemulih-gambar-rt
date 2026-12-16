@@ -72,6 +72,7 @@ class AjiImgBuffer(ctypes.Structure):
     ]
 
 
+@torch.no_grad()
 def export_dynamic_onnx(checkpoint: Path, onnx_path: Path, dtype: torch.dtype) -> None:
     if onnx_path.is_file():
         return
