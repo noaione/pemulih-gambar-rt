@@ -175,8 +175,53 @@ __device__ void inception_bands(half2 *out, const half2 *in, const half2 *weight
 
 } // namespace
 
+// Four waves share a weight panel while processing consecutive pixel tiles.
+extern "C" __global__ void conv1x1_512_2560_lds(half *out, const half *input, const half *weight,
+                                                const half *bias, int pixels, int stride) {
+    constexpr int cin = 512, cout = 2560, panel = 128, filters = 32, block_threads = 128;
+    __shared__ uint4 stage[panel / 16][filters][2];
+    const int t = threadIdx.x, lane = t % 32, k_half = pgrt_wmma::operand_start(lane);
+    const int pixel = blockIdx.x * 64 + t / 32 * 16 + lane % 16;
+    const int base = blockIdx.y * filters;
+    Float8 accum[2]{};
+#pragma unroll 1
+    for (int k = 0; k < cin; k += panel) {
+        for (int i = t; i < filters * (panel / 16); i += block_threads) {
+            const int oc = i % filters, part = i / filters;
+            const auto *src = reinterpret_cast<const uint4 *>(weight + (base + oc) * cin + k + part * 16);
+            stage[part][oc][0] = src[0];
+            stage[part][oc][1] = src[1];
+        }
+        __syncthreads();
+#pragma unroll
+        for (int part = 0; part < panel / 16; ++part) {
+            const int channel = k + part * 16 + k_half;
+            const Operand b =
+                pixel < pixels ? pgrt_wmma::load(input + pixel * stride + channel, 16 - k_half) : Operand{};
+#pragma unroll
+            for (int tile = 0; tile < 2; ++tile) {
+                const auto *src = reinterpret_cast<const half *>(stage[part][tile * 16 + lane % 16]);
+                accum[tile] = pgrt_wmma::mma(pgrt_wmma::load(src + k_half, 16 - k_half), b, accum[tile]);
+            }
+        }
+        if (k + panel < cin)
+            __syncthreads();
+    }
+
+    if (pixel >= pixels)
+        return;
+#pragma unroll
+    for (int tile = 0; tile < 2; ++tile) {
+        const int oc = base + tile * 16 + lane / 16 * 8;
+        auto values = pgrt_wmma::contiguous_rows(accum[tile], lane);
+        if (bias)
+            values += __builtin_convertvector(pgrt_wmma::load_vector(bias + oc), Float8);
+        store8(out + pixel * cout + oc, values);
+    }
+}
+
 extern "C" __global__ void mean_project_batch1(half *out, const float *partial, const half *weight,
-                                                const half *bias, int pixels, int channels, int chunks) {
+                                               const half *bias, int pixels, int channels, int chunks) {
     // Replicate the small vector of half-rounded means to let multiple
     // workgroups project four output channels each.
     const int first = blockIdx.x * 4;

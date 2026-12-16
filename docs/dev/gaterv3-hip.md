@@ -189,3 +189,9 @@ full-resolution sites, summed GPU time was 0.854 ms at batch 16 versus
 1.806 ms after the channel-projection change. Page throughput rose from
 7.331 to 7.481 MPx/s and the three float32 outputs remained bit-identical.
 The report and trace are in `output/hip/tune-conv96/`.
+
+For the 512-to-2,560 latent projection, four waves share each 128-channel
+weight panel in LDS. Across the 12 sites, summed GPU time fell from 1.690
+to 1.364 ms at batch 16 and from 0.260 to 0.241 ms at batch 1. Page
+throughput was 7.572 MPx/s and the float32 pages remained bit-identical.
+The report and trace are in `output/hip/tune-latent-lds/`.

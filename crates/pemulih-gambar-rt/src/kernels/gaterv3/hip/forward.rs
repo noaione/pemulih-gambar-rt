@@ -134,6 +134,22 @@ impl Plan {
                     let spatial = op.x == 3;
                     let stride = source.c;
                     let cin = stride - op.y;
+                    if !spatial && cin == 512 && o.c == 2560 {
+                        list.push(
+                            "conv1x1_512_2560_lds",
+                            [groups(sites, 64), groups(o.c, 32), 1],
+                            CONV_THREADS,
+                            vec![
+                                y.into(),
+                                a.wrapping_byte_add(op.y as usize * 2).into(),
+                                w0.into(),
+                                w1.into(),
+                                sites.into(),
+                                stride.into(),
+                            ],
+                        )?;
+                        continue;
+                    }
                     let tiles = if spatial {
                         groups(o.w, 16) * (batch * o.h) as u32
                     } else {
