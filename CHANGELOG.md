@@ -7,7 +7,7 @@
 - **ESRGAN** (RRDBNet) on CUDA in `fp32`, `mixed` and `fp16`, including pixel-unshuffle 2× models, with `pemulih-gambar-cli export --kernel esrgan` and `EsrganModel` inspection. `fp16` is faster than TensorRT-RTX FP16 on the tested 2× and 4× MangaJaNai checkpoints.
 - **DAT2** 4× on CUDA in `fp32`, `mixed` and `fp16`, with `pemulih-gambar-cli export --kernel dat2` and `Dat2Model` inspection.
 - **SPAN** 2× (SPAN-S, 48 channels) on CUDA in `fp32`, `mixed` and `fp16`, with `pemulih-gambar-cli export --kernel span` and `SpanModel` inspection.
-- **FDAT** 2× and 4× (FDAT-M, 120 channels, `transpose+conv` upsampler) on CUDA in `fp32`, `mixed` and `fp16`, with `pemulih-gambar-cli export --kernel fdat` and `FdatModel` inspection.
+- **FDAT** 2× and 4× (FDAT-M and FDAT-XL, 120 and 180 channels, `transpose+conv` upsampler) on CUDA in `fp32`, `mixed` and `fp16`, with `pemulih-gambar-cli export --kernel fdat` and `FdatModel` inspection.
 - ESRGAN, DAT2, SPAN and FDAT have no Vulkan kernels yet: `backend="vulkan"` raises an error for them.
 - **Vulkan backend** (`SessionOptions(backend="vulkan")`) for GateRV3, GateRV2, MoESR, GFISRv2, SMoSR, FiGSR and MoSR, in `fp32`, `mixed` and `fp16`.
   - Runs on any Vulkan 1.2+ GPU with FP16 storage (NVIDIA, AMD, Intel, and macOS through MoltenVK) using only cross-vendor extensions.

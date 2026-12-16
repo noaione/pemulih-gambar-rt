@@ -388,7 +388,7 @@ More detail: [SPAN measurements](dev/handoff-span.md).
 - **Scale & precisions:** 2× (pixel-unshuffle models) and 4× · `"fp32"`, `"mixed"`, `"fp16"`
 - **Input constraints:** Any positive spatial dimensions; 2× models need at least 2×2 pixels
 - **Backend:** CUDA only
-- **Models:** FDAT-M (120 channels). FDAT-XL packages are rejected when the session opens
+- **Models:** FDAT-M (120 channels) and FDAT-XL (180 channels)
 
 | Option | Default | Description |
 | --- | ---: | --- |

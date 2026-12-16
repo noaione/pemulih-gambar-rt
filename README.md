@@ -25,7 +25,7 @@ Native GPU inference runtime for image restoration and upscaling models: the [Um
 | **ESRGAN** | 1×–8× | `fp32`, `mixed`, `fp16` | CUDA only; RRDBNet, including pixel-unshuffle 2× models (2× and 4× MangaJaNai tested) |
 | **DAT2** | 4× | `fp32`, `mixed`, `fp16` | CUDA only; fused Tensor Core attention and linear kernels (IllustrationJaNai DAT2 tested) |
 | **SPAN** | 2× | `fp32`, `mixed`, `fp16` | CUDA only; SPAN-S with fused Tensor Core convolutions (IllustrationJaNai SPAN-S tested) |
-| **FDAT** | 2×/4× | `fp32`, `mixed`, `fp16` | CUDA only; FDAT-M with fused Tensor Core attention and linear kernels (IllustrationJaNai 2× unshuffle and 4× tested) |
+| **FDAT** | 2×/4× | `fp32`, `mixed`, `fp16` | CUDA only; FDAT-M and FDAT-XL with fused Tensor Core attention and linear kernels (IllustrationJaNai 2× unshuffle, 4× and 4× XL tested) |
 
 Precision modes above are for CUDA. The Vulkan backend runs every family except ESRGAN, DAT2, SPAN and FDAT, in all three modes.
 
