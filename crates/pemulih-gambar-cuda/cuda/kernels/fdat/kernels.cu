@@ -1375,7 +1375,7 @@ __device__ __forceinline__ void upsample_rgb_impl(__half* out, const __half* in,
 
 #define KERNEL extern "C" __global__
 // Two blocks per SM hide the fetch latency; the bound caps the registers so both fit.
-#define LIN_KERNEL(H) extern "C" __global__ __launch_bounds__(H * 64, H > 4 ? 1 : 2)
+#define LIN_KERNEL(H) extern "C" __global__ __launch_bounds__(H * 64, 2)
 
 #define RGB_KERNEL extern "C" __global__ __launch_bounds__(256, 2)
 
