@@ -113,3 +113,5 @@ The older `UMZI_*` names still work; a `PGRT_*` variable wins when both are set.
 | `PGRT_HIP_ROOT` | ROCm tree to build HIP kernels with, checked before `ROCM_PATH`, `HIP_PATH`, and `ROCM_HOME`; `HIPCXX` overrides the `hipcc` path directly. |
 | `PGRT_HIP_VARIANT` | `auto` (default) selects the no-matrix-core variant for `gfx10-*` targets; `no-matmul` forces that variant on other targets for testing. |
 | `PGRT_SKIP_HIP` | Set to `1` to build the `hip` feature without embedding HIP code images. |
+
+With the `hip` feature, `backend="hip"` runs GateRV3, SPAN, SMoSR, ESRGAN and MoSR in FP16 or mixed precision (each family has a gfx11/gfx12 WMMA image and a gfx10 scalar fallback); FP32 paths are still CUDA-only.
