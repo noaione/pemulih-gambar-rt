@@ -281,7 +281,7 @@ VRAM is a device-wide reading, and other programs grew during the session (the s
 
 #### Tried: 184-channel rows
 
-Branch `dat2-pack-184`, not merged. It packs every half-mode activation row to 184 channels and converts the weights at load, so packages stay the same. Parity holds and the arena drops to 116 MiB (`fp16`) and 162 MiB (`mixed`), but it is slower. Best graph times over four interleaved runs: `fp16` 225–229 → 234–253 ms, `mixed` 272–275 → 276–286 ms.
+Reverted because it was slower. It packed every half-mode activation row to 184 channels and converted the weights at load, so packages stayed the same. Parity held and the arena dropped to 116 MiB (`fp16`) and 162 MiB (`mixed`). Best graph times over four interleaved runs: `fp16` 225–229 → 234–253 ms, `mixed` 272–275 → 276–286 ms.
 
 368-byte rows are not sector-aligned, heads no longer load as whole 16-byte chunks, and the cuDNN 184 → 184 convolution is slower than 192 → 192 (2.16 against 1.80 ms). Aligning five of the six head tails, writing outputs contiguously, and keeping linear weights 192 wide did not recover the loss.
 
