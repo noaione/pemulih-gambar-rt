@@ -863,5 +863,7 @@ impl KernelSession for Gfisrv2Session {
     }
 }
 
+#[cfg(feature = "hip")]
+pub(super) mod hip;
 #[cfg(feature = "vulkan")]
 pub(super) mod vulkan;

@@ -150,6 +150,10 @@ impl Module {
         Self::load_images(device, DAT2_IMAGES, "DAT2")
     }
 
+    pub fn gfisrv2(device: Device) -> Result<Self> {
+        Self::load_images(device, GFISRV2_IMAGES, "GFISRv2")
+    }
+
     pub fn no_matmul(&self) -> bool {
         self.no_matmul
     }
