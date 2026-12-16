@@ -192,6 +192,41 @@ The GPU path was 1.8% faster than the host page path while retaining the
 before opening the session was 57.1 MiB. The reports are
 `output/hip/page-host-shared.json` and `output/hip/page-gpu-shared.json`.
 
+## IDC variant check
+
+`models/1x_umzi_idc_gaterv3.safetensors` (SHA-256
+`6856db3dc48c3aa793a7032d4799fb2dad6706573032d7b961a43bf49e04876d`) was
+exported to `output/hip/idc.ummodel` with
+`pemulih-gambar-cli export ... --kernel gaterv3`. Its GateRV3 package reports
+1× scale, 0 context, and 8-pixel alignment, so the 273×259 stress page plans a
+96×96 tile while the 1,404×2,000 pages still plan 128×128 at batch 16.
+
+The GPU page output on the three `samples/input/` pages at Even tiling,
+overlap 0, batch 16 matched the previous host tiling path bit for bit in
+float32. Against Vulkan, those three pages measured 74.224, 72.921, and
+72.326 dB raw PSNR. A 273×259 stress page at batch 4, tile 128, black
+background covered all fixed, variable, even, and fewest-even layouts with
+overlap 0, 19, and 40 and centered and linear feathering; all 24 combinations
+were finite and measured 73.397–75.213 dB raw PSNR against Vulkan, with uint8
+output within one level of rounding the float32 output. Tiny, odd, and repeated
+shape-switch pages also passed. Logs are `output/hip/verify-idc.log` and the
+host reference pages in `output/hip/idc-host/`.
+
+The tensor benchmark on the same three pages measured:
+
+| Backend | Batch-16 total (ms) | Batch-16 MPx/s | Batch-1 mean tile (ms) | Raw PSNR (dB) | SSIMULACRA2 mean / min | Peak VRAM (MiB) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Torch ROCm FP32 | 3,650.12 | 2.308 | 16.558 | Reference | — | 1,092.7 |
+| Vulkan FP16 | 1,036.69 | 8.126 | 2.433 | 71.748 | 92.067 / 91.018 | 226.3 |
+| HIP FP16 | 831.36 | 10.133 | 2.561 | 71.822 | 92.009 / 90.861 | 392.3 |
+
+Per-page `run_tiled` timings with Even tiling, overlap 0, batch 16, and
+float32 output after one warmup and five timed calls were 274.90, 274.74, and
+274.69 ms for HIP (10.219 MPx/s, 432.2 MiB peak) versus 323.76, 319.91, and
+319.53 ms for Vulkan (8.746 MPx/s, 266.6 MiB peak). Device background was
+57.1 MiB. The reports are `output/hip/idc/{torch,vulkan,hip}/report.json`,
+`output/hip/page-idc-hip.json`, and `output/hip/page-idc-vulkan.json`.
+
 ## Rust runner and RDNA3 verification
 
 The ROCm 10.2.0 build produced both the default bundle and a single-target
