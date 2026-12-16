@@ -369,7 +369,7 @@ More detail: [ESRGAN measurements](dev/handoff-esrgan.md).
 | --- | ---: | --- | --- | --- |
 | `workspace_mib` | `512` | `0` to `4096` | All | Max temporary cuDNN workspace (MiB) used during tuning. Part of the `dat2_<key>.umplan` cache key. |
 
-- **Diagnostics (`get_session_info()["diagnostics"]`):** `timed_plans`, `workspace_bytes`, `peak_workspace_bytes`.
+- **Diagnostics (`get_session_info()["diagnostics"]`):** `timed_plans`, `workspace_bytes`, `peak_workspace_bytes`. `buffer_bytes["rgb_io"]` is always 0: the I/O buffers are part of `activations`.
 
 More detail: [DAT2 measurements](dev/handoff-dat2.md).
 

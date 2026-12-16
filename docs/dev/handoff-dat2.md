@@ -4,7 +4,7 @@ Status: export, the CUDA runtime in `fp32`, `mixed` and `fp16`, Python bindings 
 
 Where things stand:
 
-- `fp16` takes 24.84 s for the four test images (258.7 ms per 256×256 tile), against a 35.26 s mean for libaji. `mixed` takes 29.46 s.
+- `fp16` renders the four test pages in 22.5–23.6 s at overlap 32 and peaks at 156 MiB of VRAM, against 34.7–35.4 s and 340 MiB for libaji. See [Pass 2](#pass-2-vram-2026-12-16).
 - The [full comparison](#full-comparison-samples4x-test-4-images-96--256256-tiles) and its per-image tables are from before optimization. Current numbers, limits, and next candidates are in the [Optimization log](#optimization-log).
 - User-facing options are in the [quickstart](../quickstart.md#dat2).
 
@@ -17,13 +17,15 @@ Same checkpoint and images, tile 256, **overlap 32**, batch 1. Each side tiles t
 | libaji FP16 | 34.27 / 34.19 / 34.15 | 34.19 | 8.55 | 0.142 | 87.37 / 87.26 / 87.32 | 63.62 / 66.71 / 62.83 / 60.87 | 332 |
 | native `fp16` | 23.99 / 23.92 / 24.62 | 23.99 | 5.99 | 0.203 | 87.26 / 87.31 / 87.28 | 63.38 / 66.46 / 62.57 / 60.69 | 390 |
 
-Native `fp16` takes 30% less time at the same SSIMULACRA2.
+Native `fp16` takes 30% less time at the same SSIMULACRA2. These runs predate [Pass 2](#pass-2-vram-2026-12-16), which is faster and uses less VRAM.
 
 ```powershell
 C:\Python314\python.exe scripts/benchmark_esrgan.py dat2-4x fp32 --output output/page-baselines
 C:\Python314\python.exe scripts/benchmark_esrgan_aji.py dat2-4x --output output/page-baselines
 C:\Python314\python.exe scripts/benchmark_esrgan.py dat2-4x native-fp16 --native-model output/native/illustjanai_dat2_4x.ummodel --native-cache-dir output/dat2-cache --gpu-tiled --output output/page-baselines
 ```
+
+For repeated rounds, save images and scores in the first round only and pass `--timing-only` (with a different `--tag`) to the others.
 
 ## Workload
 
@@ -63,21 +65,21 @@ Each residual group alternates spatial (DSTB) and channel (DCTB) dual-aggregatio
   - `before_RG`, final norm, and block norms stay as FP32 gamma/beta tables. Block `norm1` is folded into QKV weight/bias, `norm2` into FC1 weight/bias, BatchNorm into the depthwise/channel/spatial first convolutions, and DynamicPosBias MLPs are evaluated into FP32 `[945][3]` tables at export.
   - Each block also stores channel-interaction `w1 [22, 192]`, `b1 [22]`, `w2 [192, 22]`, `b2 [192]` and spatial-interaction `w1 [11, 192]`, `b1 [11]`, `w2 [11]`, `b2 [1]`; SGFN stores `fc1 [384, 192]`, `fc2 [192, 192]` with biases.
 - **Native CUDA runtime (`crates/pemulih-gambar-rt/src/kernels/dat2/` and `crates/pemulih-gambar-cuda/cuda/kernels/dat2/kernels.cu`):**
-  - 50 NVRTC kernels. The half modes (`mixed`, `fp16`) run each block as: QKV → attention (spatial Tensor Core windows, or Tensor Core channel Gram/softmax/apply) and depthwise branch → `proj_fc1_*` → `gate_half` → `fc2_ln_qkv_*`, which already produces the next block's QKV. `fp32` keeps one kernel per step.
+  - 53 NVRTC kernels. The half modes (`mixed`, `fp16`) run each block as: QKV → attention (spatial Tensor Core windows, or Tensor Core channel Gram/softmax/apply) and depthwise branch → `proj_fc1_*` → `gate_half` → `fc2_ln_qkv_*`, which already produces the next block's QKV. Their Q, K and V are separate planes that later stages reuse in place; see [Pass 2](#pass-2-vram-2026-12-16). `fp32` keeps one kernel per step.
   - `proj_fc1_*` fuses branch interaction, projection, residual, LayerNorm, fc1, GELU, and the gate's LayerNorm on x2. `fc2_ln_qkv_*` fuses fc2, residual, LayerNorm, and QKV. Both use 64-token × 192-channel tiles with 384 threads and 48 KiB of shared memory; `__launch_bounds__(384, 2)` keeps two blocks resident per SM.
   - In the half modes `res` holds the group residual for the whole group. The first block reads it and writes `x`, the last `fc2_*` writes the group convolution input directly, and the next group's `ln_qkv_*` adds the convolution output to `res`.
   - Dense convolutions use cuDNN backend plans (`CudnnBackendPlan`); FP32 linears use cuBLASLt plans. Plan choices are stored in `dat2_<key>.umplan` (`PLAN_SCHEMA = 2`); cuDNN candidate collection is capped at 8.
   - `workspace_mib` (default 512, max 4096) bounds cuDNN tuning workspace; diagnostics expose `timed_plans`, `workspace_bytes`, `peak_workspace_bytes`.
-  - CUDA graph capture replays all kernel launches and cuDNN/cuBLASLt calls. `Dat2Session::execute` uses staging copies when `enqueue_device` receives pointers different from the captured `stage_in`/`stage_out` buffers (needed by `run_tiled`).
+  - CUDA graph capture replays all kernel launches and cuDNN/cuBLASLt calls. `Dat2Session::execute` uses staging copies when `enqueue_device` receives pointers different from the captured `stage_in`/`stage_out` regions of the arena (needed by `run_tiled`).
   - `run_tiled` handles fixed 256×256 no-overlap pages with white edge padding; the attention kernels internally pad to multiples of 32 windows for arbitrary input dimensions.
 
 | Mode | cuDNN | Linear layers | Attention / pointwise | I/O | Activation arena at 256×256 |
 | --- | --- | --- | --- | --- | ---: |
-| `fp32` | FP32 NHWC (`io FLOAT`) | cuBLASLt FP32 | FP32 custom kernels | FP32 NCHW | 594 MiB (was 1,042) |
-| `mixed` | FP16 NHWC (`io HALF`, `fp16_compute=false`) | fused half TC, FP32 accumulation, FP32 LN/residual | FP32 custom kernels | FP32 NCHW | 297 MiB (was 545) |
-| `fp16` | FP16 NHWC (`io HALF`, `fp16_compute=true`) | fused half TC, FP16 accumulation, FP32 LN/residual | FP32 custom kernels | FP16 NCHW | 297 MiB (was 545) |
+| `fp32` | FP32 NHWC (`io FLOAT`) | cuBLASLt FP32 | FP32 custom kernels | FP32 NCHW | about 339 MiB, calculated (was 594) |
+| `mixed` | FP16 NHWC (`io HALF`, `fp16_compute=false`) | fused half TC, FP32 accumulation, FP32 LN/residual | FP32 custom kernels | FP32 NCHW | 169 MiB (was 297) |
+| `fp16` | FP16 NHWC (`io HALF`, `fp16_compute=true`) | fused half TC, FP16 accumulation, FP32 LN, FP16 residual | FP32 custom kernels | FP16 NCHW | 121 MiB (was 297) |
 
-All modes also hold the 50,962,208-byte FP32 weight buffer; `mixed`/`fp16` hold an additional FP16-packed weight copy for the fused tensor-core kernels. Runtime plan/session details are saved in each report's `setup.session_info`.
+`fp32` also holds the 50,962,208-byte FP32 weight buffer; `mixed`/`fp16` hold one 26,890,016-byte copy with the large matrices in FP16. Runtime plan/session details are saved in each report's `setup.session_info`.
 
 ## Parity checks (RTX 3050 Laptop, 4 GiB)
 
@@ -247,19 +249,50 @@ Aimed at GPUs with more SMs and more bandwidth per SM. Only the RTX 3050 Laptop 
 
 Four interleaved runs per build, median ms per 256×256 tile: `fp16` 256.2–258.6 → 253.7–258.0, `mixed` 289.1–294.6 → 292.7–299.2. This is break-even on the 3050. Full `fp16` benchmark (`native-fp16-opt2`): 24.84 s, 258.7 ms/tile, 62.76 dB raw PSNR, SSIMULACRA2 87.29 / 86.15.
 
+### Pass 2: VRAM (2026-12-16)
+
+At 256×256, batch 1:
+
+| | `fp16` before | `fp16` now | `mixed` before | `mixed` now |
+| --- | ---: | ---: | ---: | ---: |
+| Activation arena (MiB) | 297 | 121 | 297 | 169 |
+| Weights (MiB) | 49 + 24 | 26 | 49 + 24 | 26 |
+| I/O staging (MiB) | 6 | in the arena | 13 | in the arena |
+| CUDA graph median (ms) | 249 | 228 | 280 | 276–294 |
+
+What changed:
+
+- **Planar Q, K, V in the half modes.** The three are separate `[tokens][192]` planes, and later stages overwrite the dead ones: attention writes Q, the depthwise branch K, the SGFN halves Q and K, the gate V, and the group convolution reads Q and writes K. Every tensor in these planes must keep the same row width and token order, or blocks overwrite tokens that other blocks still read.
+- **Strip upsampling.** The last two stages run in 4 strips (`UP_STRIPS`) per batch item with a 2-row halo.
+- **Shallow features are recomputed** after the trunk (0.3 ms) instead of held through it.
+- **One weight copy.** The half modes store the large matrices only in FP16.
+- **FP16 residual stream in `fp16` mode**, scaled by 1/64. 243 → 228 ms; parity against native FP32 at 256×256 went from 68.52 to 68.49 dB. `mixed` keeps FP32.
+- `fp32` shares buffers the same way where cuBLASLt's interleaved layout allows. Its arena should be about 339 MiB (was 594) by calculation; its speed was not re-measured.
+
+Page benchmark, same setup as [Overlap 32 against libaji](#overlap-32-against-libaji-2026-12-16), three interleaved rounds:
+
+| Backend | Total s per run | SSIMULACRA2 mean per run | PNG PSNR dB per image | VRAM MiB, lowest run |
+| --- | --- | --- | --- | ---: |
+| libaji FP16 | 34.67 / 35.16 / 35.44 | 87.33 / 87.34 / 87.33 | 63.61 / 66.27 / 62.15 / 60.56 | 340 |
+| native `fp16` before | 24.23 / 24.94 / 25.66 | 87.29 / 87.34 / 87.31 | 63.13 / 65.84 / 61.73 / 60.09 | 416 (390 in warm-up) |
+| native `fp16` now | 22.49 / 23.44 / 23.63 | 87.31 / 87.27 / 87.31 | 63.09 / 65.80 / 61.68 / 60.09 | 156 |
+
+VRAM is a device-wide reading, and other programs grew during the session (the same builds read up to 297 and 749 MiB in round 3), so only the lowest run is useful. The Torch reference was regenerated for this run.
+
+#### Tried: 184-channel rows
+
+Branch `dat2-pack-184`, not merged. It packs every half-mode activation row to 184 channels and converts the weights at load, so packages stay the same. Parity holds and the arena drops to 116 MiB (`fp16`) and 162 MiB (`mixed`), but it is slower. Best graph times over four interleaved runs: `fp16` 225–229 → 234–253 ms, `mixed` 272–275 → 276–286 ms.
+
+368-byte rows are not sector-aligned, heads no longer load as whole 16-byte chunks, and the cuDNN 184 → 184 convolution is slower than 192 → 192 (2.16 against 1.80 ms). Aligning five of the six head tails, writing outputs contiguously, and keeping linear weights 192 wide did not recover the loss.
+
 ### Next candidates
 
-- **Reduce VRAM use.** Not started. At tile 256, overlap 32, batch 1, native `fp16` peaks at 390 MiB above the background, against 332 MiB for libaji. Start with `buffer_bytes` in `get_session_info()`, which splits weights, activations and workspace, then look for activation buffers that can share memory. Check that speed and parity hold.
+Estimates are unmeasured unless stated. White padding in the fixed grid is expected and stays.
 
-Estimates are unmeasured unless stated.
-
-1. **Stop computing white padding.** The fixed grid runs 6.29 M pixels for 4.86 M source pixels, so 23% of the work is padding. A 900×1350 page divides into 4×6 tiles of 225×225 with none. This is the largest remaining gain and needs no kernel work, but it changes the workload and needs its own FP32 reference.
-2. **FP16 residual stream in `fp16` mode.** The FP32 `x` accounts for roughly 200 MB of DRAM traffic per block. Halving it could save 15–30 ms per tile. Check PSNR first: the group convolution already needs a 1/64 scale to keep `x` in range.
-3. **Measure on a wide GPU** (40/50-series): run `profile_dat2_stages`, then tune tile or batch size if SMs sit idle. See [Wide-GPU changes](#wide-gpu-changes-2026-12-15).
-4. **Fuse the gate into `fc2_ln_qkv_*`.** This removes the 25 MB `gated` write and read per block. The 3×3 halo makes the token tile two-dimensional, so it needs a new tile shape.
-5. **Pack 180 instead of 192 channels.** This cuts about 6% of traffic everywhere, but touches the package layout and every kernel.
-6. **Revisit the 8-candidate cuDNN cap.** It was chosen while tuning ran off-stream. With real timings the early cutoff works, so a wider search may be affordable. Convolutions are about 20 ms (`fp16`) and 31 ms (`mixed`) per tile.
-7. **Lower priority: batching or multi-tile schedules.** `run_tiled` is already within 1.2% of the per-tile total, and the kernels are bound by DRAM and latency, so larger batches should gain little.
+1. **Revisit the 8-candidate cuDNN cap.** It was chosen while tuning ran off-stream. With real timings the early cutoff works, so a wider search may be affordable. Convolutions are about 20 ms (`fp16`) and 31 ms (`mixed`) per tile.
+2. **Measure on a wide GPU** (40/50-series): run `profile_dat2_stages`, then tune tile or batch size if SMs sit idle. See [Wide-GPU changes](#wide-gpu-changes-2026-12-15).
+3. **Fuse the gate into `fc2_ln_qkv_*`.** Saves about 6–7 ms per tile in `fp16`. It needs 8×8 token tiles for the 3×3 halo, and x2 must move to a plane of its own (+24 MiB), because the kernel would overwrite the plane its neighbours still read.
+4. **Lower priority: batching or multi-tile schedules.** The kernels are bound by DRAM and latency, so larger batches should gain little.
 
 DAT2 has no Vulkan kernel; `backend="auto"` stays on CUDA for DAT2 packages.
 
