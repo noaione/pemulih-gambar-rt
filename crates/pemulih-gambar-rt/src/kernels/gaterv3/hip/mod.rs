@@ -1,7 +1,8 @@
 //! GateRV3 HIP adapter for the shared schedule and even page layout.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 
+use half::f16;
 use pemulih_gambar_common::model::{Dtype, IoDesc, TensorDesc};
 use pemulih_gambar_common::{
     ModelInfo, ModelPackage, Precision, Shape, TilingConstraints, TilingOptions,
@@ -29,6 +30,7 @@ struct HipSession {
     page_memory: PageMemory,
     stream: Stream,
     model: ModelFile,
+    winograd_weights: HashMap<i32, usize>,
     weights: DeviceBuffer,
     module: Module,
     device: Device,
@@ -72,10 +74,14 @@ pub(in crate::kernels) fn open(
     }
     let device = Device::open(options.device_id).map_err(hip_error)?;
     let module = Module::gaterv3(device).map_err(hip_error)?;
-    let mut weights = DeviceBuffer::new(device, model.weight_bytes).map_err(hip_error)?;
-    weights
-        .upload(&model.weights_fp16(package))
-        .map_err(hip_error)?;
+    let mut weights_data = model.weights_fp16(package).into_owned();
+    let winograd_weights = if module.no_matmul() {
+        append_winograd_weights(&model, &mut weights_data)?
+    } else {
+        HashMap::new()
+    };
+    let mut weights = DeviceBuffer::new(device, weights_data.len()).map_err(hip_error)?;
+    weights.upload(&weights_data).map_err(hip_error)?;
     let stream = Stream::new(device).map_err(hip_error)?;
     Ok(Box::new(HipSession {
         plans: VecDeque::new(),
@@ -86,10 +92,83 @@ pub(in crate::kernels) fn open(
         },
         stream,
         model,
+        winograd_weights,
         weights,
         module,
         device,
     }))
+}
+
+fn transform_filter(source: &[u8], input_channels: usize, out: usize, input: usize) -> [f32; 16] {
+    let load = |y: usize, x: usize| {
+        let index = ((out * 9 + y * 3 + x) * input_channels + input) * 2;
+        f16::from_le_bytes([source[index], source[index + 1]]).to_f32()
+    };
+    let transform = |a: f32, b: f32, c: f32| [a, (a + b + c) * 0.5, (a - b + c) * 0.5, c];
+    let rows: [[f32; 4]; 3] =
+        std::array::from_fn(|y| transform(load(y, 0), load(y, 1), load(y, 2)));
+    let mut result = [0.0f32; 16];
+    for x in 0..4 {
+        let column = transform(rows[0][x], rows[1][x], rows[2][x]);
+        for y in 0..4 {
+            result[y * 4 + x] = column[y];
+        }
+    }
+    result
+}
+
+/// Appends Winograd F(2x2,3x3) weights for 32->32 3x3 convolutions in the no-matmul
+/// variant, laid out as [out_block][component][input_pair][out_local] half2 pairs.
+fn append_winograd_weights(
+    model: &ModelFile,
+    weights: &mut Vec<u8>,
+) -> Result<HashMap<i32, usize>> {
+    let original_len = weights.len();
+    let mut map = HashMap::new();
+    for op in &model.ops {
+        if op.kind != OpKind::Conv || op.x != 3 || op.y != 0 || op.weight[0] < 0 {
+            continue;
+        }
+        if model.channels(op.input[0]) != 32 || model.channels(op.out) != 32 {
+            continue;
+        }
+        let offset = op.weight[0] as usize;
+        let size = 32 * 32 * 9 * 2;
+        if offset
+            .checked_add(size)
+            .is_none_or(|end| end > original_len)
+        {
+            continue;
+        }
+        if map.contains_key(&op.weight[0]) {
+            continue;
+        }
+        let source = weights[offset..offset + size].to_vec();
+        let transformed_len = 32 * 32 * 16 * 2;
+        let aligned = (weights.len() + 15) & !15;
+        weights.resize(aligned, 0);
+        let start = weights.len();
+        weights.resize(start + transformed_len, 0);
+        let mut transform = vec![[0.0f32; 16]; 32];
+        for out_channel in 0..32 {
+            for in_pair in 0..16 {
+                for pair_part in 0..2 {
+                    let input = in_pair * 2 + pair_part;
+                    transform[input] = transform_filter(&source, 32, out_channel, input);
+                }
+                for comp in 0..16 {
+                    let low = f16::from_f32(transform[in_pair * 2][comp]);
+                    let high = f16::from_f32(transform[in_pair * 2 + 1][comp]);
+                    let index = ((comp * 16 + in_pair) * 32 + out_channel) * 4;
+                    weights[start + index..start + index + 2].copy_from_slice(&low.to_le_bytes());
+                    weights[start + index + 2..start + index + 4]
+                        .copy_from_slice(&high.to_le_bytes());
+                }
+            }
+        }
+        map.insert(op.weight[0], start);
+    }
+    Ok(map)
 }
 
 fn rgb_io(shape: Shape, bytes: u64) -> IoDesc {

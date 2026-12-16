@@ -127,7 +127,7 @@ impl Plan {
             let pairs = total / 2;
             let channels2 = o.c / 2;
             let [a, b, c, d] = op.input.map(act);
-            let [w0, w1, _] = op.weight.map(wt);
+            let [mut w0, w1, _] = op.weight.map(wt);
             let y = act(op.out);
             let norm_blocks = groups(sites, if o.c == 32 { 16 } else { 8 });
             i += 1;
@@ -157,7 +157,7 @@ impl Plan {
                     let tiles = groups(sites, 16);
                     let mut out = y;
                     let mut skip = ptr::null_mut();
-                    let (name, tile_channels) = match (spatial, cin, o.c) {
+                    let (mut name, tile_channels) = match (spatial, cin, o.c) {
                         (true, 32, 32) => {
                             let (plain, silu, span) = if o.h == 128 && o.w == 128 {
                                 (
@@ -199,6 +199,20 @@ impl Plan {
                         (false, _, cout) if cout % 32 == 0 => ("conv1x1_32", 32),
                         (false, _, _) => ("conv1x1_16", 16),
                     };
+                    if spatial
+                        && cin == 32
+                        && o.c == 32
+                        && session.module.no_matmul()
+                        && let Some(&offset) = session.winograd_weights.get(&op.weight[0])
+                    {
+                        w0 = session.weights.at(offset);
+                        name = match name {
+                            "conv3x3_32_32_halo" | "conv3x3_32_32" => "winograd32",
+                            "conv3x3_32_32_halo_silu" | "conv3x3_32_32_silu" => "winograd32_silu",
+                            "conv3x3_32_32_halo_span" | "conv3x3_32_32_span" => "winograd32_span",
+                            _ => name,
+                        };
+                    }
                     let a = a.wrapping_byte_add(op.y as usize * 2);
                     let grid = [
                         tiles.div_ceil(CONV_THREADS / 32),

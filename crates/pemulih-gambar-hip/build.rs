@@ -172,7 +172,8 @@ fn main() {
 
     let mut generated = String::from("pub(crate) static GATERV3_IMAGES: &[KernelImage] = &[\n");
     for (index, arch) in arches.iter().enumerate() {
-        let source = source_dir.join(if use_no_matmul_variant(arch) {
+        let no_matmul = use_no_matmul_variant(arch);
+        let source = source_dir.join(if no_matmul {
             "kernels_gfx10.hip"
         } else {
             "kernels.hip"
@@ -181,7 +182,7 @@ fn main() {
         let dest = kernel_out.join(&file_name);
         compile(&compiler, &source, &dest, arch);
         generated.push_str(&format!(
-            "    KernelImage {{ arch: {arch:?}, data: include_bytes!(concat!(env!(\"OUT_DIR\"), \"/hip/{file_name}\")) }},\n"
+            "    KernelImage {{ arch: {arch:?}, no_matmul: {no_matmul}, data: include_bytes!(concat!(env!(\"OUT_DIR\"), \"/hip/{file_name}\")) }},\n"
         ));
     }
     generated.push_str("];\n");

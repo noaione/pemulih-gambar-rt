@@ -209,6 +209,17 @@ GFX10_CONV(conv3x3_32_32_halo_silu, 3, Silu)
 GFX10_CONV(conv3x3_32_32_halo_span, 3, Span)
 #undef GFX10_CONV
 
+#define GFX10_WINOGRAD(NAME, POST)                                                                       \
+    extern "C" __global__ void NAME(half *y, const half *x, const half *weights, const half *bias, int h, \
+                                    int w, int stride, int, int cout, int batch, const half *skip) {    \
+        pgrt_non_matmul::winograd32<32, pgrt_non_matmul::Epilogue::POST>(y, x, weights, bias, h, w, stride, \
+                                                                         cout, batch, skip);            \
+    }
+GFX10_WINOGRAD(winograd32, None)
+GFX10_WINOGRAD(winograd32_silu, Silu)
+GFX10_WINOGRAD(winograd32_span, Span)
+#undef GFX10_WINOGRAD
+
 #define INCEPTION(C, W)                                                                                  \
     extern "C" __global__ void inception_bands##C(half2 *y, const half2 *x, const half2 *weights,        \
                                                   const half2 *bias, int pixels) {                       \

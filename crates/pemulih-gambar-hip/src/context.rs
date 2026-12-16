@@ -12,6 +12,7 @@ const CAPTURE_THREAD_LOCAL: i32 = 1;
 
 pub(crate) struct KernelImage {
     pub(crate) arch: &'static str,
+    pub(crate) no_matmul: bool,
     pub(crate) data: &'static [u8],
 }
 
@@ -68,6 +69,7 @@ impl Device {
 pub struct Module {
     device: Device,
     raw: Handle,
+    no_matmul: bool,
 }
 
 // SAFETY: The module has exclusive ownership and is scoped to the selected device.
@@ -88,7 +90,11 @@ impl Module {
             // SAFETY: image.data is an embedded code object that lives for the program.
             let code = unsafe { (device.api.module_load)(&mut raw, image.data.as_ptr().cast()) };
             if code == 0 {
-                return Ok(Self { device, raw });
+                return Ok(Self {
+                    device,
+                    raw,
+                    no_matmul: image.no_matmul,
+                });
             }
             // SAFETY: HIP returns an immutable, NUL-terminated error string.
             let reason = unsafe { CStr::from_ptr((device.api.error_string)(code)) };
@@ -102,6 +108,10 @@ impl Module {
             "Could not load a GateRV3 HIP code image for this device: {}",
             errors.join("; ")
         )))
+    }
+
+    pub fn no_matmul(&self) -> bool {
+        self.no_matmul
     }
 
     pub fn kernel(&self, name: &CStr) -> Result<Kernel<'_>> {
