@@ -714,6 +714,8 @@ impl Dat2Session {
             .map_err(|_| InferError::InvalidArgument("DAT2 token count is too large".into()))?;
         let ln_init = if self.fp32 {
             K::LnInitFloat
+        } else if self.fp16 {
+            K::LnInitFp16
         } else {
             K::LnInitHalf
         };
@@ -774,6 +776,8 @@ impl Dat2Session {
             }
             let grad = if self.fp32 {
                 K::GroupResidualFloat
+            } else if self.fp16 {
+                K::GroupResidualFp16
             } else {
                 K::GroupResidualHalf
             };
@@ -797,6 +801,8 @@ impl Dat2Session {
         let up_in = arena + b.up_in as u64;
         let ln_final = if self.fp32 {
             K::LnAffineF32
+        } else if self.fp16 {
+            K::LnAffineFp16
         } else {
             K::LnAffineToHalf
         };

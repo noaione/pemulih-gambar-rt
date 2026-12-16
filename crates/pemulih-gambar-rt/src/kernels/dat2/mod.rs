@@ -46,7 +46,7 @@ const UP_STRIPS: usize = 4;
 /// Extra rows per strip side for the 3x3 convolutions before and after the last shuffle.
 const STRIP_HALO: usize = 2;
 
-const KERNELS: usize = 50;
+const KERNELS: usize = 53;
 const KERNEL_NAMES: [&str; KERNELS] = [
     "pack_input_f32",
     "pack_input_f16",
@@ -98,6 +98,9 @@ const KERNEL_NAMES: [&str; KERNELS] = [
     "spatial_attn_fp16_shifted",
     "spatial_attn_f32",
     "spatial_attn_f32_shifted",
+    "ln_init_fp16",
+    "ln_affine_fp16",
+    "group_residual_fp16",
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -153,6 +156,9 @@ pub(super) enum K {
     SpatialFp16Shifted = 47,
     SpatialF32 = 48,
     SpatialF32Shifted = 49,
+    LnInitFp16 = 50,
+    LnAffineFp16 = 51,
+    GroupResidualFp16 = 52,
 }
 
 struct SharedResources {
@@ -231,8 +237,11 @@ pub(super) struct Buffers {
 }
 
 impl Buffers {
-    pub fn new(shape: Dat2Shape, fp32: bool, io_elem: usize) -> Self {
+    pub fn new(shape: Dat2Shape, precision: Precision) -> Self {
+        let fp32 = precision == Precision::Fp32;
         let elem = if fp32 { 4 } else { 2 };
+        // Residual stream and I/O element; `fp16` keeps both in half precision.
+        let wide = if precision == Precision::Fp16 { 2 } else { 4 };
         let tokens = shape.tokens();
         let n = shape.n as usize;
         let mut bytes = 0usize;
@@ -248,8 +257,8 @@ impl Buffers {
         let cmap = take(n * 192 * 4);
         let gram = take(n * 6 * GRAM_SPLITS as usize * 960 * 4);
         let attn_mat = take(n * 5400 * 4);
-        let x = take(tokens * 192 * 4);
-        let res = take(tokens * 192 * 4);
+        let x = take(tokens * 192 * wide);
+        let res = take(tokens * 192 * wide);
         let qkv = take(3 * plane);
         // The half modes overwrite the Q, K and V planes in place.
         let (att, cv) = if fp32 {
@@ -276,7 +285,7 @@ impl Buffers {
         let up_big = take_strip(strip_tokens * 256 * elem);
         let up_out = take_strip(strip_tokens * 256 * elem);
         let up_last = take_strip(strip_tokens * 4 * 8 * elem);
-        let stage_out = take_strip(tokens * 48 * io_elem);
+        let stage_out = take_strip(tokens * 48 * wide);
         let up_in = end.max(qkv);
         let up_end = up_in + tokens * 256 * elem;
         take(up_end.saturating_sub(trunk));
@@ -569,6 +578,16 @@ impl Dat2Session {
         if self.fp16 { 2 } else { 4 }
     }
 
+    const fn precision(&self) -> Precision {
+        if self.fp32 {
+            Precision::Fp32
+        } else if self.fp16 {
+            Precision::Fp16
+        } else {
+            Precision::Mixed
+        }
+    }
+
     fn stage_in(&self) -> CUdeviceptr {
         self.arena_ptr(self.buffers.stage_in)
     }
@@ -584,7 +603,7 @@ impl Dat2Session {
         let t0 = Instant::now();
         self.release_shape();
         self.shape = shape;
-        self.buffers = Buffers::new(shape, self.fp32, self.io_elem());
+        self.buffers = Buffers::new(shape, self.precision());
         self.activation_bytes = self.buffers.bytes;
         let ctx = self.shared.primary.context;
         let dev = self.shared.primary.device;
@@ -783,7 +802,7 @@ impl KernelSession for Dat2Session {
         let shape = Dat2Shape::from_shape(request)?;
         let _scope = self.shared.primary.scope()?;
         let vram = device_vram_info(self.shared.primary.device)?;
-        let buffers = Buffers::new(shape, self.fp32, self.io_elem());
+        let buffers = Buffers::new(shape, self.precision());
         Ok(MemoryInfo {
             buffer_bytes: [
                 self.layout.bytes as u64,
@@ -976,7 +995,13 @@ mod tests {
     #[test]
     #[ignore = "needs a CUDA GPU and the exported DAT2 package"]
     fn dat2_precision_parity() -> Result<()> {
-        for shape in [(1, 64, 64), (2, 5, 9), (1, 45, 83), (2, 32, 40), (1, SIDE, SIDE)] {
+        for shape in [
+            (1, 64, 64),
+            (2, 5, 9),
+            (1, 45, 83),
+            (2, 32, 40),
+            (1, SIDE, SIDE),
+        ] {
             let reference = run(Precision::Fp32, shape)?;
             for (precision, floor) in [(Precision::Mixed, 60.0), (Precision::Fp16, 48.0)] {
                 let got = run(precision, shape)?;

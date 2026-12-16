@@ -58,6 +58,13 @@ __device__ __forceinline__ void store_pair(float* p, float a, float b) {
     *reinterpret_cast<float2*>(p) = make_float2(a, b);
 }
 
+// Residual stream elements: FP32, or FP16 scaled by 1/64 to stay in range. The
+// group convolution uses the same scale.
+__device__ __forceinline__ float load_residual(const float* p) { return *p; }
+__device__ __forceinline__ float load_residual(const __half* p) { return 64.0f * __half2float(*p); }
+__device__ __forceinline__ void store_residual(float* p, float v) { *p = v; }
+__device__ __forceinline__ void store_residual(__half* p, float v) { *p = __float2half_rn(v * (1.0f / 64.0f)); }
+
 __device__ __forceinline__ void load_matrix_x4_trans(unsigned (&r)[4], const half* pointer) {
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0, %1, %2, %3}, [%4];\n"
                  : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
@@ -147,8 +154,8 @@ extern "C" __global__ void unpack_float_to_float(float* out, const float* raw, c
 // LayerNorm kernels (head-slot layout, 180 valid of 192 slots)
 // -----------------------------------------------------------------------------
 
-template<typename S>
-__device__ __forceinline__ void ln_init_impl(float* x, const S* fea, const float* bias, const float* gamma,
+template<typename S, typename R>
+__device__ __forceinline__ void ln_init_impl(R* x, const S* fea, const float* bias, const float* gamma,
                                              const float* beta, int tokens) {
     const int lane = threadIdx.x & 31;
     const int token = blockIdx.x * 8 + (threadIdx.x >> 5);
@@ -178,11 +185,15 @@ __device__ __forceinline__ void ln_init_impl(float* x, const S* fea, const float
 #pragma unroll
     for (int k = 0; k < 6; ++k) {
         const int slot = k * 32 + lane;
-        x[size_t(token) * 192 + slot] = (lane < 30) ? (v[k] - mean) * inv * gamma[slot] + beta[slot] : 0.0f;
+        store_residual(x + size_t(token) * 192 + slot, (lane < 30) ? (v[k] - mean) * inv * gamma[slot] + beta[slot] : 0.0f);
     }
 }
 
 extern "C" __global__ void ln_init_half(float* x, const __half* fea, const float* bias, const float* gamma,
+                                        const float* beta, int tokens) {
+    ln_init_impl<__half>(x, fea, bias, gamma, beta, tokens);
+}
+extern "C" __global__ void ln_init_fp16(__half* x, const __half* fea, const float* bias, const float* gamma,
                                         const float* beta, int tokens) {
     ln_init_impl<__half>(x, fea, bias, gamma, beta, tokens);
 }
@@ -191,8 +202,8 @@ extern "C" __global__ void ln_init_float(float* x, const float* fea, const float
     ln_init_impl<float>(x, fea, bias, gamma, beta, tokens);
 }
 
-template<typename D>
-__device__ __forceinline__ void ln_affine_impl(D* out, const float* x, const float* gamma, const float* beta, int tokens) {
+template<typename D, typename R>
+__device__ __forceinline__ void ln_affine_impl(D* out, const R* x, const float* gamma, const float* beta, int tokens) {
     const int lane = threadIdx.x & 31;
     const int token = blockIdx.x * 8 + (threadIdx.x >> 5);
     if (token >= tokens) return;
@@ -200,7 +211,7 @@ __device__ __forceinline__ void ln_affine_impl(D* out, const float* x, const flo
 #pragma unroll
     for (int k = 0; k < 6; ++k) {
         const int slot = k * 32 + lane;
-        v[k] = (lane < 30) ? x[size_t(token) * 192 + slot] : 0.0f;
+        v[k] = (lane < 30) ? load_residual(x + size_t(token) * 192 + slot) : 0.0f;
     }
     float sum = 0.0f;
 #pragma unroll
@@ -226,6 +237,10 @@ __device__ __forceinline__ void ln_affine_impl(D* out, const float* x, const flo
 
 extern "C" __global__ void ln_affine_to_half(__half* out, const float* x, const float* gamma, const float* beta,
                                              int tokens) {
+    ln_affine_impl<__half>(out, x, gamma, beta, tokens);
+}
+extern "C" __global__ void ln_affine_fp16(__half* out, const __half* x, const float* gamma, const float* beta,
+                                          int tokens) {
     ln_affine_impl<__half>(out, x, gamma, beta, tokens);
 }
 extern "C" __global__ void ln_affine_f32(float* out, const float* x, const float* gamma, const float* beta,
@@ -272,18 +287,22 @@ extern "C" __global__ void convert_x_float(float* out, const float* x, int count
     if (idx < count) out[idx] = x[idx] * (1.0f / 64.0f);
 }
 
-template<typename T>
-__device__ __forceinline__ void group_residual_impl(float* x, const float* res, const T* conv, const float* bias,
+template<typename T, typename R>
+__device__ __forceinline__ void group_residual_impl(R* x, const R* res, const T* conv, const float* bias,
                                                     int count) {
     const int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= count) return;
     float c;
     if constexpr (sizeof(T) == 2) c = __half2float(reinterpret_cast<const __half*>(conv)[idx]);
     else c = reinterpret_cast<const float*>(conv)[idx];
-    x[idx] = res[idx] + 64.0f * c + bias[idx % 192];
+    store_residual(x + idx, load_residual(res + idx) + 64.0f * c + bias[idx % 192]);
 }
 
 extern "C" __global__ void group_residual_half(float* x, const float* res, const __half* conv, const float* bias,
+                                               int count) {
+    group_residual_impl<__half>(x, res, conv, bias, count);
+}
+extern "C" __global__ void group_residual_fp16(__half* x, const __half* res, const __half* conv, const float* bias,
                                                int count) {
     group_residual_impl<__half>(x, res, conv, bias, count);
 }
@@ -1206,7 +1225,8 @@ __device__ __forceinline__ void normalize_row(float (&v)[6]) {
 }
 
 // asmem = LN(x). With `conv`, first finishes the group residual x += 64 * conv + bias.
-__device__ __forceinline__ void stage_layernorm(__half* asmem, float* x, const __half* conv, const float* bias, int m0,
+template<typename R>
+__device__ __forceinline__ void stage_layernorm(__half* asmem, R* x, const __half* conv, const float* bias, int m0,
                                                 int tokens) {
     const int lane = threadIdx.x & 31;
     for (int row = threadIdx.x >> 5; row < LIN_M; row += LIN_WARPS) {
@@ -1216,10 +1236,10 @@ __device__ __forceinline__ void stage_layernorm(__half* asmem, float* x, const _
             v[k] = 0.0f;
             if (m0 + row >= tokens) continue;
             const size_t at = size_t(m0 + row) * 192 + k * 32 + lane;
-            v[k] = x[at];
+            v[k] = load_residual(x + at);
             if (conv) {
                 v[k] += 64.0f * __half2float(conv[at]) + bias[k * 32 + lane];
-                x[at] = v[k];
+                store_residual(x + at, v[k]);
             }
         }
         normalize_row(v);
@@ -1229,12 +1249,11 @@ __device__ __forceinline__ void stage_layernorm(__half* asmem, float* x, const _
 }
 
 // sum = x + acc + bias over the whole row tile.
-// FP32 output: writes the residual stream and leaves LN(sum) in asmem for the next layer.
-// FP16 output: writes sum / 64, the input of the group convolution.
-template<bool HalfAcc, typename T>
-__device__ __forceinline__ void add_residual(__half* smem, T* out, const float* x, const LinearTile<HalfAcc>& acc,
+// With `Norm`, also leaves LN(sum) in asmem for the next layer. The last fc2 of a
+// group skips it and writes sum / 64, the input of the group convolution.
+template<bool HalfAcc, bool Norm, typename T, typename R>
+__device__ __forceinline__ void add_residual(__half* smem, T* out, const R* x, const LinearTile<HalfAcc>& acc,
                                              const float* bias, int m0, int tokens) {
-    constexpr bool Norm = sizeof(T) == sizeof(float);
     float* stage = reinterpret_cast<float*>(smem);
     stage_output<false, HalfAcc>(stage, acc, bias);
     __syncthreads();
@@ -1248,12 +1267,9 @@ __device__ __forceinline__ void add_residual(__half* smem, T* out, const float* 
         if (row < LIN_M && m0 + row < tokens) {
             const size_t at = size_t(m0 + row) * 192 + lane;
 #pragma unroll
-            for (int k = 0; k < 6; ++k) v[k] = x[at + k * 32] + stage[stage_offset(stage, row, k * 32 + lane)];
+            for (int k = 0; k < 6; ++k) v[k] = load_residual(x + at + k * 32) + stage[stage_offset(stage, row, k * 32 + lane)];
 #pragma unroll
-            for (int k = 0; k < 6; ++k) {
-                if constexpr (Norm) out[at + k * 32] = v[k];
-                else out[at + k * 32] = __float2half_rn(v[k] * (1.0f / 64.0f));
-            }
+            for (int k = 0; k < 6; ++k) store_residual(out + at + k * 32, v[k]);
         }
         if constexpr (Norm) {
             normalize_row(v);
@@ -1358,8 +1374,8 @@ __device__ __forceinline__ void project_qkv(__half* smem, __half* qkv, const __h
 // Two blocks per SM hide the weight fetch latency; cap registers so both fit.
 #define LIN_BOUNDS __launch_bounds__(LIN_THREADS, 2)
 
-#define DAT2_QKV_KERNELS(SUFFIX, HALF_ACC)                                                                        \
-    extern "C" __global__ LIN_BOUNDS void ln_qkv_##SUFFIX(__half* qkv, float* x, const __half* w, const float* bias,\
+#define DAT2_QKV_KERNELS(SUFFIX, HALF_ACC, R)                                                                     \
+    extern "C" __global__ LIN_BOUNDS void ln_qkv_##SUFFIX(__half* qkv, R* x, const __half* w, const float* bias,    \
                                                           const __half* conv, const float* conv_b, int tokens) {  \
         __shared__ __align__(16) __half smem[LIN_A + LIN_B];                                                      \
         const int m0 = blockIdx.x * LIN_M;                                                                        \
@@ -1368,17 +1384,17 @@ __device__ __forceinline__ void project_qkv(__half* smem, __half* qkv, const __h
         project_qkv<HALF_ACC>(smem, qkv, w, bias, m0, tokens);                                                    \
     }                                                                                                             \
     /* Last fc2 of a group, emitting the group convolution input. */                                              \
-    extern "C" __global__ LIN_BOUNDS void fc2_##SUFFIX(__half* out, const float* x, const __half* gated,          \
+    extern "C" __global__ LIN_BOUNDS void fc2_##SUFFIX(__half* out, const R* x, const __half* gated,              \
                                                        const __half* w, const float* bias, int tokens) {          \
         __shared__ __align__(16) __half smem[LIN_A + LIN_B];                                                      \
         const int m0 = blockIdx.x * LIN_M;                                                                        \
         stage_copy(smem, gated, m0, tokens);                                                                      \
         LinearTile<HALF_ACC> acc;                                                                                 \
         multiply<HALF_ACC>(smem, smem + LIN_A, w, acc);                                                           \
-        add_residual<HALF_ACC>(smem, out, x, acc, bias, m0, tokens);                                              \
+        add_residual<HALF_ACC, false>(smem, out, x, acc, bias, m0, tokens);                                       \
     }                                                                                                             \
     /* fc2 of one block and the QKV projection of the next. */                                                    \
-    extern "C" __global__ LIN_BOUNDS void fc2_ln_qkv_##SUFFIX(float* x, const __half* gated, const __half* w,     \
+    extern "C" __global__ LIN_BOUNDS void fc2_ln_qkv_##SUFFIX(R* x, const __half* gated, const __half* w,         \
                                                    const float* bias, __half* qkv, const __half* qkv_w,           \
                                                    const float* qkv_b, int tokens) {                              \
         __shared__ __align__(16) __half smem[LIN_A + LIN_B];                                                      \
@@ -1387,17 +1403,17 @@ __device__ __forceinline__ void project_qkv(__half* smem, __half* qkv, const __h
         {                                                                                                         \
             LinearTile<HALF_ACC> acc;                                                                             \
             multiply<HALF_ACC>(smem, smem + LIN_A, w, acc);                                                       \
-            add_residual<HALF_ACC>(smem, x, x, acc, bias, m0, tokens);                                            \
+            add_residual<HALF_ACC, true>(smem, x, x, acc, bias, m0, tokens);                                      \
         }                                                                                                         \
         project_qkv<HALF_ACC>(smem, qkv, qkv_w, qkv_b, m0, tokens);                                               \
     }
-DAT2_QKV_KERNELS(mixed, false)
-DAT2_QKV_KERNELS(fp16, true)
+DAT2_QKV_KERNELS(mixed, false, float)
+DAT2_QKV_KERNELS(fp16, true, __half)
 
 // x_in is the group residual for the first block of a group, otherwise x itself.
 // Branch interaction, projection, residual, LN, fc1 and GELU, then the gate's LN on x2.
-template<bool HalfAcc, bool SpatialMode>
-__device__ __forceinline__ void proj_fc1_impl(float* x, const float* x_in, const __half* att, const __half* cv, const float* cmap,
+template<bool HalfAcc, bool SpatialMode, typename R>
+__device__ __forceinline__ void proj_fc1_impl(R* x, const R* x_in, const __half* att, const __half* cv, const float* cmap,
                                               const float* si_w1, const float* si_b1, const float* si_w2,
                                               const float* si_b2, const __half* proj_w, const float* proj_b,
                                               __half* hidden, const __half* fc1_w, const float* fc1_b,
@@ -1410,7 +1426,7 @@ __device__ __forceinline__ void proj_fc1_impl(float* x, const float* x_in, const
     {
         LinearTile<HalfAcc> acc;
         multiply<HalfAcc>(smem, bsmem, proj_w, acc);
-        add_residual<HalfAcc>(smem, x, x_in, acc, proj_b, m0, tokens);
+        add_residual<HalfAcc, true>(smem, x, x_in, acc, proj_b, m0, tokens);
     }
     {
         LinearTile<HalfAcc> acc;
@@ -1436,8 +1452,8 @@ __device__ __forceinline__ void proj_fc1_impl(float* x, const float* x_in, const
     }
 }
 
-#define DAT2_PROJ_FC1_KERNEL(NAME, HALF_ACC, SPATIAL)                                                             \
-    extern "C" __global__ LIN_BOUNDS void NAME(float* x, const float* x_in, const __half* att, const __half* cv, const float* cmap,\
+#define DAT2_PROJ_FC1_KERNEL(NAME, HALF_ACC, SPATIAL, R)                                                          \
+    extern "C" __global__ LIN_BOUNDS void NAME(R* x, const R* x_in, const __half* att, const __half* cv, const float* cmap,        \
                                     const float* si_w1, const float* si_b1, const float* si_w2,                   \
                                     const float* si_b2, const __half* proj_w, const float* proj_b,                \
                                     __half* hidden, const __half* fc1_w, const float* fc1_b, const float* gamma,  \
@@ -1445,10 +1461,10 @@ __device__ __forceinline__ void proj_fc1_impl(float* x, const float* x_in, const
         proj_fc1_impl<HALF_ACC, SPATIAL>(x, x_in, att, cv, cmap, si_w1, si_b1, si_w2, si_b2, proj_w, proj_b, hidden,\
                                          fc1_w, fc1_b, gamma, beta, tokens, area);                                \
     }
-DAT2_PROJ_FC1_KERNEL(proj_fc1_mixed_spatial, false, true)
-DAT2_PROJ_FC1_KERNEL(proj_fc1_mixed_channel, false, false)
-DAT2_PROJ_FC1_KERNEL(proj_fc1_fp16_spatial, true, true)
-DAT2_PROJ_FC1_KERNEL(proj_fc1_fp16_channel, true, false)
+DAT2_PROJ_FC1_KERNEL(proj_fc1_mixed_spatial, false, true, float)
+DAT2_PROJ_FC1_KERNEL(proj_fc1_mixed_channel, false, false, float)
+DAT2_PROJ_FC1_KERNEL(proj_fc1_fp16_spatial, true, true, __half)
+DAT2_PROJ_FC1_KERNEL(proj_fc1_fp16_channel, true, false, __half)
 
 // -----------------------------------------------------------------------------
 // Spatial window attention (half, tensor cores)
