@@ -10,57 +10,11 @@ __device__ half2 __hmax2(half2 a, half2 b) {
 #include "../../../../pemulih-gambar-cuda/cuda/kernels/gaterv3/kernels.cu"
 #undef PGRT_NO_MATMUL
 #undef __shfl_xor_sync
+#include "../../common/non_matmul.hpp"
 
 namespace {
 
 constexpr int threads = 256;
-
-enum class Epilogue { None, Silu, Span };
-
-template <int Filter, Epilogue Post>
-__device__ void convolute_scalar(half *output, const half *input, const half *weight, const half *bias,
-                                 int h, int w, int stride, int cin, int cout, int batch, const half *skip) {
-    constexpr int taps = Filter * Filter;
-    const int sites = batch * h * w;
-    const long long total = static_cast<long long>(sites) * cout;
-    const long long block = static_cast<long long>(blockIdx.y) * gridDim.x + blockIdx.x;
-    const long long step = static_cast<long long>(gridDim.x) * gridDim.y * blockDim.x;
-    for (long long index = block * blockDim.x + threadIdx.x; index < total; index += step) {
-        const int pixel = static_cast<int>(index / cout);
-        const int oc = static_cast<int>(index % cout);
-        const int px = Filter == 3 ? pixel % w : 0;
-        const int py = Filter == 3 ? pixel / w % h : 0;
-        float value = 0.0f;
-#pragma unroll
-        for (int tap = 0; tap < taps; ++tap) {
-            int source = pixel;
-            if constexpr (Filter == 3) {
-                const int dy = tap / 3 - 1, dx = tap % 3 - 1;
-                if (px + dx < 0 || px + dx >= w || py + dy < 0 || py + dy >= h)
-                    continue;
-                source += dy * w + dx;
-            }
-            const half *src = input + static_cast<long long>(source) * stride;
-            const half *wt = weight + (static_cast<long long>(oc) * taps + tap) * cin;
-            for (int k = 0; k < cin; k += 2) {
-                const float2 a = __half22float2(*reinterpret_cast<const half2 *>(src + k));
-                const float2 b = __half22float2(*reinterpret_cast<const half2 *>(wt + k));
-                value = fmaf(a.x, b.x, value);
-                value = fmaf(a.y, b.y, value);
-            }
-        }
-        if (bias)
-            value += __half2float(bias[oc]);
-        if constexpr (Post == Epilogue::Silu) {
-            value *= sigmoid(value);
-        } else if constexpr (Post == Epilogue::Span) {
-            const float rounded = __half2float(__float2half_rn(value));
-            const float residual = __half2float(skip[static_cast<long long>(pixel) * cout + oc]);
-            value = (rounded + residual) * (sigmoid(rounded) - 0.5f);
-        }
-        output[static_cast<long long>(pixel) * cout + oc] = __float2half_rn(value);
-    }
-}
 
 template <int C, int W>
 __device__ void inception_bands(half2 *out, const half2 *in, const half2 *weight, const half2 *bias,
@@ -187,7 +141,8 @@ extern "C" __global__ void attention(half *out, const half *in) {
 
 extern "C" __global__ void conv1x1_512_2560_lds(half *y, const half *x, const half *weights,
                                                 const half *bias, int sites, int stride) {
-    convolute_scalar<1, Epilogue::None>(y, x, weights, bias, 1, 1, stride, 512, 2560, sites, nullptr);
+    pgrt_non_matmul::convolute<1, pgrt_non_matmul::Epilogue::None>(
+        y, x, weights, bias, 1, 1, stride, 512, 2560, sites, nullptr);
 }
 
 extern "C" __global__ void mean_project_batch1(half *out, const float *partial, const half *weight,
@@ -237,8 +192,8 @@ extern "C" __global__ void mean_partial_dynamic_hip(float *out, const half *in, 
 #define GFX10_CONV(NAME, FILTER, POST)                                                                   \
     extern "C" __global__ void NAME(half *y, const half *x, const half *weights, const half *bias, int h, \
                                     int w, int stride, int cin, int cout, int batch, const half *skip) { \
-        convolute_scalar<FILTER, Epilogue::POST>(y, x, weights, bias, h, w, stride, cin, cout, batch,     \
-                                                 skip);                                                   \
+        pgrt_non_matmul::convolute<FILTER, pgrt_non_matmul::Epilogue::POST>(y, x, weights, bias, h, w,    \
+                                                                            stride, cin, cout, batch, skip); \
     }
 GFX10_CONV(conv1x1_16, 1, None)
 GFX10_CONV(conv1x1_32, 1, None)

@@ -32,11 +32,20 @@ graphs. The GateRV3 runner in `pemulih-gambar-rt` resolves kernel symbols,
 binds arguments, and captures and replays the graph in Rust.
 
 `gfx10-*` targets compile `kernels_gfx10.hip`, a no-matrix-core variant that
-uses scalar FP32-accumulating convolutions and spatial attention instead of
-WMMA. It shares the non-conv kernels from `kernels.cu` (with the WMMA attention
-excluded) and the same non-conv HIP helpers. Set
-`PGRT_HIP_VARIANT=no-matmul` to force this variant on other targets for
-testing.
+uses scalar FP32-accumulating spatial attention and the shared tiled GEMM
+fallback in `hip/common/non_matmul.hpp` instead of WMMA. The fallback tiles
+64×32 outputs per block with 64-channel shared-memory K tiles and
+`v_dot2_f32_f16` fused half-pair dot products, so future model kernels can
+reuse it with their own kernel entry points and epilogues. It shares the
+non-conv kernels from `kernels.cu` (with the WMMA attention excluded) and the
+same non-conv HIP helpers. Set `PGRT_HIP_VARIANT=no-matmul` to force this
+variant on other targets for testing.
+
+On the RX 9060 XT with the variant forced, warmed tiled pages measured about
+585 ms (original) and 466 ms (IDC), versus 489/389 ms for Vulkan with
+`cooperative_matrix=0, fp16_accumulation=1`, 328/262 ms for the WMMA HIP path,
+and 8,492/5,426 ms for the previous naive scalar fallback. Raw output matched
+the WMMA path at 97.9 dB PSNR (original) and 73.2–74.9 dB (IDC).
 
 Convolution and fixed-size spatial attention use FP16 WMMA operands and
 accumulate in FP32.
