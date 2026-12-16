@@ -159,6 +159,15 @@ impl Plan {
                     let mut skip = ptr::null_mut();
                     let (name, tile_channels) = match (spatial, cin, o.c) {
                         (true, 32, 32) => {
+                            let (plain, silu, span) = if o.h == 128 && o.w == 128 {
+                                (
+                                    "conv3x3_32_32_halo",
+                                    "conv3x3_32_32_halo_silu",
+                                    "conv3x3_32_32_halo_span",
+                                )
+                            } else {
+                                ("conv3x3_32_32", "conv3x3_32_32_silu", "conv3x3_32_32_span")
+                            };
                             let next = &ops[i];
                             let target = tensors[next.out as usize];
                             let fused = uses[op.out as usize] == 1
@@ -167,7 +176,7 @@ impl Plan {
                             let name = if fused && next.kind == OpKind::Silu {
                                 out = act(next.out);
                                 i += 1;
-                                "conv3x3_32_32_silu"
+                                silu
                             } else if fused
                                 && next.kind == OpKind::Span
                                 && !overlaps(tensors[next.input[1] as usize], target)
@@ -175,9 +184,9 @@ impl Plan {
                                 out = act(next.out);
                                 skip = act(next.input[1]);
                                 i += 1;
-                                "conv3x3_32_32_span"
+                                span
                             } else {
-                                "conv3x3_32_32"
+                                plain
                             };
                             (name, 32)
                         }

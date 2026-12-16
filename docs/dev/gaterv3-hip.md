@@ -195,3 +195,24 @@ weight panel in LDS. Across the 12 sites, summed GPU time fell from 1.690
 to 1.364 ms at batch 16 and from 0.260 to 0.241 ms at batch 1. Page
 throughput was 7.572 MPx/s and the float32 pages remained bit-identical.
 The report and trace are in `output/hip/tune-latent-lds/`.
+
+The 128×128 3×3 convolutions with 32 input and 32 output channels now load
+a 34×4 halo into LDS for each 32×2 output block. Four waves reuse that
+halo across the filter taps. The plain, SiLU, and Span variants preserve
+their existing epilogues. Other shapes continue to use the direct kernel.
+Across the full-resolution sites, GPU time fell from 2.999 to 2.319 ms at
+batch 16 and from 0.374 to 0.171 ms at batch 1. The report and trace are in
+`output/hip/tune-halo/`.
+
+| RX 9060 XT run | Batch-16 MPx/s | Batch-1 mean tile (ms) |
+| --- | ---: | ---: |
+| Before tuning | 7.156 | 4.820 |
+| Split batch-1 projection | 7.331 | 4.423 |
+| Reuse 32-to-96 input fragments | 7.481 | 4.405 |
+| Share 512-to-2,560 weight panels | 7.572 | 4.407 |
+| Share the full-resolution 3×3 halo | 7.686 | 4.206 |
+
+The final float32 batch-16 pages, a batch-1 tile, and the float32 output from
+the Even page API matched the originals bit for bit. The final bundle
+compiled for `gfx11-generic`, `gfx1200`, and `gfx1201`; execution and timing
+were verified on `gfx1200`.
