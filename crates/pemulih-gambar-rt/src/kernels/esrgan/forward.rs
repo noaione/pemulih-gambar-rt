@@ -1,7 +1,7 @@
 //! Forward pass for the NHWC FP16/mixed ESRGAN path.
 
 use super::memory::RdbPath;
-use super::network::{Filter, tail_strips};
+use super::network::{EsrganShape, Filter, tail_strips};
 use super::plan::PlanKind;
 use super::{EsrganSession, KernelFn, RGB_OUT_LANES_I32, THREADS, lanes_i32};
 use crate::error::Result;
@@ -13,42 +13,46 @@ use std::collections::hash_map::Entry;
 use std::ffi::c_void;
 
 impl EsrganSession {
-    #[allow(clippy::too_many_arguments)]
+    /// Runs growth convolution `index` (0..4) over residual features at `x`.
     pub(super) fn launch_direct_rdb_conv(
         &self,
         stream: CUstream,
-        cat_buf: CUdeviceptr,
+        x: CUdeviceptr,
         filter: Filter,
-        h: i32,
-        w: i32,
-        s_cat: i32,
-        dst_off: i32,
-        half_acc: bool,
+        index: usize,
     ) -> Result<()> {
-        let mut cat = cat_buf;
+        // cuDNN conv5 reads all 192 channels interleaved; the direct one reads 32-channel planes.
+        let (mut stride, mut group) = if self.use_direct_c5() {
+            (32i32, self.shape.body_pixels() * 32)
+        } else {
+            (self.arch.cat_channels() as i32, 32)
+        };
+        let mut x = x;
+        let mut growth = self.growth_buf;
+        let mut dst = growth + (index * group * 2) as u64;
         let mut pw = self.weights + filter.tail_weight as u64;
         let mut b = self.weights + filter.bias as u64;
-        let mut n_arg = self.shape.n;
-        let mut h_arg = h;
-        let mut w_arg = w;
-        let mut cin_arg = filter.cin as i32;
-        let mut scat_arg = s_cat;
-        let mut doff_arg = dst_off;
-        let mut params: [*mut c_void; 9] = [
-            (&mut cat as *mut u64).cast(),
+        let EsrganShape {
+            mut n,
+            hb: mut h,
+            wb: mut w,
+            ..
+        } = self.shape;
+        let mut cin = filter.cin as i32;
+        let mut params: [*mut c_void; 11] = [
+            (&mut x as *mut u64).cast(),
+            (&mut growth as *mut u64).cast(),
+            (&mut dst as *mut u64).cast(),
             (&mut pw as *mut u64).cast(),
             (&mut b as *mut u64).cast(),
-            (&mut n_arg as *mut i32).cast(),
-            (&mut h_arg as *mut i32).cast(),
-            (&mut w_arg as *mut i32).cast(),
-            (&mut cin_arg as *mut i32).cast(),
-            (&mut scat_arg as *mut i32).cast(),
-            (&mut doff_arg as *mut i32).cast(),
+            (&mut n as *mut i32).cast(),
+            (&mut h as *mut i32).cast(),
+            (&mut w as *mut i32).cast(),
+            (&mut cin as *mut i32).cast(),
+            (&mut stride as *mut i32).cast(),
+            (&mut group as *mut usize).cast(),
         ];
-        let gx = ((w + 15) / 16) as u32;
-        let gy = ((h + 7) / 8) as u32;
-        let gz = self.shape.n as u32;
-        let kernel = if half_acc {
+        let kernel = if self.direct_rdb_opt == 2 {
             KernelFn::Direct3x3StridedXyF16
         } else {
             KernelFn::Direct3x3StridedXyF32
@@ -56,7 +60,7 @@ impl EsrganSession {
         launch_kernel(
             self.shared.functions[kernel as usize],
             stream,
-            (gx, gy, gz),
+            (((w + 15) / 16) as u32, ((h + 7) / 8) as u32, n as u32),
             (128, 1, 1),
             0,
             &mut params,
@@ -64,57 +68,54 @@ impl EsrganSession {
         Ok(())
     }
 
+    /// Convolves planar `x` (and the growth planes) to 64 channels, scales it and adds `res`.
+    /// `planar` gives the layout of `res` and `dst`; `rrdb` is always planar.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn launch_conv64_res(
         &self,
         stream: CUstream,
-        src: CUdeviceptr,
-        res_in: CUdeviceptr,
+        x: CUdeviceptr,
+        res: CUdeviceptr,
         dst: CUdeviceptr,
-        rrdb_buf: CUdeviceptr,
+        rrdb: CUdeviceptr,
         filter: Filter,
-        h: i32,
-        w: i32,
-        src_stride: i32,
-        res_stride: i32,
-        dst_stride: i32,
+        planar: bool,
         conv_scale: f32,
-        half_acc: bool,
     ) -> Result<()> {
-        let mut s = src;
-        let mut ri = res_in;
-        let mut d = dst;
-        let mut rr = rrdb_buf;
+        let (mut stride, mut group) = if planar {
+            (32i32, self.shape.body_pixels() * 32)
+        } else {
+            (64, 32)
+        };
+        let (mut x, mut res, mut dst, mut rrdb) = (x, res, dst, rrdb);
+        let mut growth = self.growth_buf;
         let mut pw = self.weights + filter.tail_weight as u64;
         let mut b = self.weights + filter.bias as u64;
-        let mut n_arg = self.shape.n;
-        let mut h_arg = h;
-        let mut w_arg = w;
-        let mut cin_arg = filter.cin as i32;
-        let mut ss = src_stride;
-        let mut rs = res_stride;
-        let mut ds = dst_stride;
-        let mut sc = conv_scale;
+        let EsrganShape {
+            mut n,
+            hb: mut h,
+            wb: mut w,
+            ..
+        } = self.shape;
+        let mut cin = filter.cin as i32;
+        let mut scale = conv_scale;
         let mut params: [*mut c_void; 14] = [
-            (&mut s as *mut u64).cast(),
-            (&mut ri as *mut u64).cast(),
-            (&mut d as *mut u64).cast(),
-            (&mut rr as *mut u64).cast(),
+            (&mut x as *mut u64).cast(),
+            (&mut growth as *mut u64).cast(),
+            (&mut res as *mut u64).cast(),
+            (&mut dst as *mut u64).cast(),
+            (&mut rrdb as *mut u64).cast(),
             (&mut pw as *mut u64).cast(),
             (&mut b as *mut u64).cast(),
-            (&mut n_arg as *mut i32).cast(),
-            (&mut h_arg as *mut i32).cast(),
-            (&mut w_arg as *mut i32).cast(),
-            (&mut cin_arg as *mut i32).cast(),
-            (&mut ss as *mut i32).cast(),
-            (&mut rs as *mut i32).cast(),
-            (&mut ds as *mut i32).cast(),
-            (&mut sc as *mut f32).cast(),
+            (&mut n as *mut i32).cast(),
+            (&mut h as *mut i32).cast(),
+            (&mut w as *mut i32).cast(),
+            (&mut cin as *mut i32).cast(),
+            (&mut stride as *mut i32).cast(),
+            (&mut group as *mut usize).cast(),
+            (&mut scale as *mut f32).cast(),
         ];
-        let gx = ((w + 15) / 16) as u32;
-        let gy = ((h + 7) / 8) as u32;
-        let gz = self.shape.n as u32;
-        let kernel = if half_acc {
+        let kernel = if self.direct_c5_opt == 2 {
             KernelFn::Conv64ResF16
         } else {
             KernelFn::Conv64ResF32
@@ -122,7 +123,7 @@ impl EsrganSession {
         launch_kernel(
             self.shared.functions[kernel as usize],
             stream,
-            (gx, gy, gz),
+            (((w + 15) / 16) as u32, ((h + 7) / 8) as u32, n as u32),
             (128, 1, 1),
             0,
             &mut params,
@@ -510,8 +511,17 @@ impl EsrganSession {
         }
 
         // 3. Copy fea_buf -> rrdb_buf and fea_buf -> cat_buf[0..nf]
-        self.copy_strided_nhwc(stream, self.rrdb_buf, nf, 0, self.fea_buf, nf, 0, nf, pb)?;
-        self.copy_strided_nhwc(stream, self.cat_buf, s_cat, 0, self.fea_buf, nf, 0, nf, pb)?;
+        let (rrdb, cat, fea) = (self.rrdb_buf, self.cat_buf, self.fea_buf);
+        if self.use_direct_c5() {
+            let plane = (pb * 32) as u64 * 2;
+            for dst in [rrdb, cat] {
+                self.copy_strided_nhwc(stream, dst, 32, 0, fea, nf, 0, 32, pb)?;
+                self.copy_strided_nhwc(stream, dst + plane, 32, 0, fea, nf, 32, 32, pb)?;
+            }
+        } else {
+            self.copy_strided_nhwc(stream, rrdb, nf, 0, fea, nf, 0, nf, pb)?;
+            self.copy_strided_nhwc(stream, cat, s_cat, 0, fea, nf, 0, nf, pb)?;
+        }
 
         // 4-8. Trunk, upsample, and HR tail
         let num_blocks = self.device_model.blocks.len();
@@ -654,24 +664,12 @@ impl EsrganSession {
             let mut cat_cur = self.cat_buf;
             let mut cat_alt = self.tmp_gc_buf;
             let direct_c5 = self.use_direct_c5();
-            let c5_half = self.direct_c5_opt == 2;
             for b_idx in 0..num_blocks {
                 let rrdb = self.device_model.blocks[b_idx];
                 for (rdb_idx, &rdb) in rrdb.rdbs.iter().enumerate() {
                     if self.use_direct_rdb() {
-                        let half_acc = self.direct_rdb_opt == 2;
                         for (i, &c) in rdb.convs.iter().enumerate().take(4) {
-                            let dst_off_elem = (i as i32) * gc + nf;
-                            self.launch_direct_rdb_conv(
-                                stream,
-                                cat_cur,
-                                c,
-                                hb,
-                                wb,
-                                s_cat,
-                                dst_off_elem,
-                                half_acc,
-                            )?;
+                            self.launch_direct_rdb_conv(stream, cat_cur, c, i)?;
                         }
                     } else {
                         for (i, &c) in rdb.convs.iter().enumerate().take(4) {
@@ -807,29 +805,14 @@ impl EsrganSession {
                     }
                     let c5 = rdb.convs[4];
                     if direct_c5 {
-                        if rdb_idx < 2 {
-                            self.launch_conv64_res(
-                                stream, cat_cur, cat_cur, cat_alt, 0, c5, hb, wb, s_cat, s_cat,
-                                s_cat, 0.2, c5_half,
-                            )?;
+                        let (dst, rrdb) = if rdb_idx < 2 {
+                            (cat_alt, 0)
+                        } else if b_idx + 1 < num_blocks {
+                            (cat_alt, self.rrdb_buf)
                         } else {
-                            let cdst = if b_idx + 1 < num_blocks { cat_alt } else { 0 };
-                            self.launch_conv64_res(
-                                stream,
-                                cat_cur,
-                                cat_cur,
-                                cdst,
-                                self.rrdb_buf,
-                                c5,
-                                hb,
-                                wb,
-                                s_cat,
-                                s_cat,
-                                s_cat,
-                                0.2,
-                                c5_half,
-                            )?;
-                        }
+                            (0, self.rrdb_buf)
+                        };
+                        self.launch_conv64_res(stream, cat_cur, cat_cur, dst, rrdb, c5, true, 0.2)?;
                         std::mem::swap(&mut cat_cur, &mut cat_alt);
                     } else {
                         self.conv(self.conv5_buf, cat_cur, hb, wb, c5, PlanKind::Unfused, 0)?;
@@ -898,13 +881,8 @@ impl EsrganSession {
                     body_out,
                     0,
                     cb,
-                    hb,
-                    wb,
-                    nf,
-                    nf,
-                    nf,
+                    false,
                     1.0,
-                    c5_half,
                 )?;
             } else {
                 self.conv(

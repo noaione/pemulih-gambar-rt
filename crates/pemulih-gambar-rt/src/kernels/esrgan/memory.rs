@@ -30,6 +30,7 @@ pub(super) struct ArenaLayout {
     fea: usize,
     rrdb: usize,
     cat: usize,
+    growth: usize,
     conv5: usize,
     tmp_gc: usize,
     packed_in: usize,
@@ -55,13 +56,16 @@ impl EsrganSession {
             let fea = 0;
             let rrdb = fea + pb * nf * elem;
             let cat = rrdb + pb * nf * elem;
-            let tmp_gc = cat + pb * s_cat * elem;
+            let mut tmp_gc = cat + pb * s_cat * elem;
             let packed_in = tmp_gc + pb * gc * elem;
             let conv5 = packed_in + pb * packed * elem;
-            let body = if self.use_direct_c5() {
-                conv5
+            let (growth, body) = if self.use_direct_c5() {
+                // Two residual buffers take turns at `cat` and `tmp_gc`; they share the growth.
+                tmp_gc = cat + pb * nf * elem;
+                let growth = tmp_gc + pb * nf * elem;
+                (growth, growth + pb * 4 * gc * elem)
             } else {
-                conv5 + pb * nf * elem
+                (cat + nf * elem, conv5 + pb * nf * elem)
             };
             let row = shape.wb as usize * iscale * iscale * nf * elem;
             let fit = ((body - rrdb) / (2 * row)) as i32 / 8 * 8;
@@ -72,6 +76,7 @@ impl EsrganSession {
                 fea,
                 rrdb,
                 cat,
+                growth,
                 conv5,
                 tmp_gc,
                 packed_in,
@@ -97,11 +102,18 @@ impl EsrganSession {
         let cat = conv5 + pb * nf * elem;
         let tmp_gc = cat + pb * s_cat * elem;
         let packed_in = tmp_gc + pb * gc * elem;
+        // The planar trunk's second residual buffer is at `tmp_gc`, so `cat` has room for growth.
+        let growth = if self.use_direct_c5() {
+            cat + pb * nf * elem
+        } else {
+            cat + nf * elem
+        };
         ArenaLayout {
             rgb: 0,
             fea,
             rrdb,
             cat,
+            growth,
             conv5,
             tmp_gc,
             packed_in,
@@ -126,6 +138,7 @@ impl EsrganSession {
         self.fea_buf = 0;
         self.rrdb_buf = 0;
         self.cat_buf = 0;
+        self.growth_buf = 0;
         self.conv5_buf = 0;
         self.tmp_gc_buf = 0;
         self.packed_in_buf = 0;
@@ -220,6 +233,7 @@ impl EsrganSession {
         self.fea_buf = arena_ptr + layout.fea as u64;
         self.rrdb_buf = arena_ptr + layout.rrdb as u64;
         self.cat_buf = arena_ptr + layout.cat as u64;
+        self.growth_buf = arena_ptr + layout.growth as u64;
         self.conv5_buf = arena_ptr + layout.conv5 as u64;
         self.tmp_gc_buf = arena_ptr + layout.tmp_gc as u64;
         self.packed_in_buf = arena_ptr + layout.packed_in as u64;

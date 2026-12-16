@@ -162,6 +162,8 @@ pub struct EsrganSession {
     fea_buf: CUdeviceptr,
     rrdb_buf: CUdeviceptr,
     cat_buf: CUdeviceptr,
+    /// First of the four growth groups: inside `cat_buf`, or shared planes with direct conv5.
+    growth_buf: CUdeviceptr,
     conv5_buf: CUdeviceptr,
     tmp_gc_buf: CUdeviceptr,
     packed_in_buf: CUdeviceptr,
@@ -404,6 +406,7 @@ impl EsrganSession {
             fea_buf: 0,
             rrdb_buf: 0,
             cat_buf: 0,
+            growth_buf: 0,
             conv5_buf: 0,
             tmp_gc_buf: 0,
             packed_in_buf: 0,
@@ -763,6 +766,7 @@ impl KernelSession for EsrganSession {
             fea_buf: 0,
             rrdb_buf: 0,
             cat_buf: 0,
+            growth_buf: 0,
             conv5_buf: 0,
             tmp_gc_buf: 0,
             packed_in_buf: 0,
@@ -986,26 +990,11 @@ mod tests {
                     sess.prepare(shape)?;
                 }
                 let iters = 60;
-                let hb = shape.hb;
-                let wb = shape.wb;
-                let nf = sess.arch.num_filters;
-                let gc = sess.arch.growth_channels;
-                let s_cat = sess.arch.cat_channels() as i32;
                 let rdb = sess.device_model.blocks[0].rdbs[0];
                 let mut c_ms = [0.0f64; 4];
                 for (i, &c) in rdb.convs.iter().enumerate().take(4) {
-                    let dst_off_elem = (i as i32) * gc + nf;
                     c_ms[i] = time_op(&mut sess, iters, |s| {
-                        s.launch_direct_rdb_conv(
-                            s.stream.raw(),
-                            s.cat_buf,
-                            c,
-                            hb,
-                            wb,
-                            s_cat,
-                            dst_off_elem,
-                            true,
-                        )
+                        s.launch_direct_rdb_conv(s.stream.raw(), s.cat_buf, c, i)
                     })?;
                 }
                 let c5 = rdb.convs[4];
@@ -1014,8 +1003,8 @@ mod tests {
                         s.conv(
                             s.conv5_buf,
                             s.cat_buf,
-                            hb,
-                            wb,
+                            shape.hb,
+                            shape.wb,
                             c5,
                             plan::PlanKind::Unfused,
                             0,
@@ -1030,13 +1019,8 @@ mod tests {
                             s.tmp_gc_buf,
                             0,
                             c5,
-                            hb,
-                            wb,
-                            s_cat,
-                            s_cat,
-                            s_cat,
+                            true,
                             0.2,
-                            direct_c5 == 2,
                         )
                     })?
                 };
