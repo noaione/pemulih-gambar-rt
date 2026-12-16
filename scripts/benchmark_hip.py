@@ -50,9 +50,25 @@ def open_runner(args: argparse.Namespace) -> tuple[Runner, dict[str, Any]]:
 
     from pemulih_gambar import InferenceSession, SessionOptions, vulkan_devices
 
+    kernel_options: dict[str, int] = {}
+    for entry in args.kernel_options:
+        name, separator, raw = entry.partition("=")
+        if not separator or not name:
+            msg = f"Expected NAME=VALUE for --kernel-option, got {entry!r}"
+            raise ValueError(msg)
+        try:
+            kernel_options[name] = int(raw)
+        except ValueError as error:
+            msg = f"Kernel option {name!r} needs an integer value, got {raw!r}"
+            raise ValueError(msg) from error
     session = InferenceSession(
         args.model,
-        sess_options=SessionOptions(backend=args.backend, precision="fp16", device_id=args.device),
+        sess_options=SessionOptions(
+            backend=args.backend,
+            precision="fp16",
+            device_id=args.device,
+            kernel_options=kernel_options,
+        ),
     )
     active = session.get_backend()
     if active != args.backend:
@@ -62,7 +78,12 @@ def open_runner(args: argparse.Namespace) -> tuple[Runner, dict[str, Any]]:
     def infer(sample: Array) -> Array:
         return np.asarray(session.run(None, {"input": sample})[0], dtype=np.float32)
 
-    return infer, {"backend": active, "device_index": args.device, "vulkan_devices": vulkan_devices()}
+    return infer, {
+        "backend": active,
+        "device_index": args.device,
+        "kernel_options": kernel_options,
+        "vulkan_devices": vulkan_devices(),
+    }
 
 
 def even_axis(length: int) -> tuple[int, int]:
@@ -239,4 +260,12 @@ if __name__ == "__main__":
     parser.add_argument("--vram-path", type=Path, default=Path("/sys/class/drm/card0/device/mem_info_vram_used"))
     parser.add_argument("--ssimulacra2", default="ssimulacra2")
     parser.add_argument("--warmup", type=int, default=3)
+    parser.add_argument(
+        "--kernel-option",
+        action="append",
+        default=[],
+        dest="kernel_options",
+        metavar="NAME=VALUE",
+        help="native session kernel_options entry; may be repeated",
+    )
     benchmark(parser.parse_args())
