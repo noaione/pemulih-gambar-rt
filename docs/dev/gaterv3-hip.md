@@ -9,12 +9,18 @@ host I/O. Page inference supports fixed, variable, even, and fewest-even
 layouts with centered or linear overlap feathering, white or black background,
 and uint8 or float32 output.
 
-The default build bundles wave32 code for `gfx11-generic`, `gfx1200`, and
-`gfx1201`. HIP selects the matching code object when opening a session. Set
-`PGRT_HIP_ARCH=gfx11-generic`, `gfx1200`, or `gfx1201` to build a single
-target. The generic image requires a ROCm toolchain and runtime that support
-generic code objects. [LLVM's AMDGPU target documentation](https://llvm.org/docs/AMDGPUUsage.html#generic-processors)
+The default build compiles one code object per generic wave32 target,
+`gfx11-generic` and `gfx12-generic`, embeds them in the extension, and selects
+the first image the runtime accepts when opening a session. `PGRT_HIP_ARCHES`
+accepts a space- or comma-separated target list, including specific targets
+such as `gfx1200`; the older `PGRT_HIP_ARCH` still selects a single target,
+and `PGRT_HIP_ARCHES=none` or `PGRT_SKIP_HIP=1` embeds no images. The generic
+images require a ROCm toolchain and runtime that support generic code objects.
+[LLVM's AMDGPU target documentation](https://llvm.org/docs/AMDGPUUsage.html#generic-processors)
 lists the processors covered by each target.
+
+The build script resolves `hipcc` from `HIPCXX`, then `PGRT_HIP_ROOT`,
+`ROCM_PATH`, `HIP_PATH`, or `ROCM_HOME` (`bin/hipcc`), then `PATH`.
 
 The source tree mirrors the CUDA layout. `hip/kernels/gaterv3/` holds the model
 kernels, `hip/common/` holds shared device code, and `hip/tiling/` includes the
@@ -229,11 +235,13 @@ float32 output after one warmup and five timed calls were 274.90, 274.74, and
 
 ## Rust runner and RDNA3 verification
 
-The ROCm 10.2.0 build produced both the default bundle and a single-target
-`PGRT_HIP_ARCH=gfx11-generic` bundle. The generic code object reports
-`gfx11-generic`, wavefront size 32, and FP32-accumulating WMMA instructions.
+The earlier ROCm 10.2.0 run produced a specific-target default bundle and a
+single-target `PGRT_HIP_ARCH=gfx11-generic` bundle. The generic `gfx11-generic`
+code object reports wavefront size 32 and FP32-accumulating WMMA instructions.
 The local RX 9060 XT exercised the RDNA4 image. An RDNA3 GPU is still needed
-to verify execution, fidelity, and performance on the generic image.
+to execute the generic `gfx11-generic` image; the current RX 9060 XT default
+build selects `gfx12-generic` and matched the previous specific `gfx1200`
+outputs bit for bit in the page verification.
 
 With the Rust runner, the RX 9060 XT produced float32 outputs bit-for-bit equal
 to the original HIP prototype on all three pages. A repeat of the tensor
@@ -286,6 +294,7 @@ batch 16 and from 0.374 to 0.171 ms at batch 1. The report and trace are in
 | Share the full-resolution 3×3 halo | 7.686 | 4.206 |
 
 The final float32 batch-16 pages, a batch-1 tile, and the float32 output from
-the Even page API matched the originals bit for bit. The final bundle
+the Even page API matched the originals bit for bit. The tuning run's bundle
 compiled for `gfx11-generic`, `gfx1200`, and `gfx1201`; execution and timing
-were verified on `gfx1200`.
+were verified on `gfx1200`. The build script now defaults to the generic
+`gfx11-generic` and `gfx12-generic` code objects described above.

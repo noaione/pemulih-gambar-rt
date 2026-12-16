@@ -1,47 +1,151 @@
 use std::env;
-use std::path::PathBuf;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+
+const DEFAULT_ARCHES: [&str; 2] = ["gfx11-generic", "gfx12-generic"];
+
+#[cfg(windows)]
+const HIPCC_REL: &str = "bin/hipcc.exe";
+#[cfg(not(windows))]
+const HIPCC_REL: &str = "bin/hipcc";
+
+/// Reads a `PGRT_*` build setting, or its older `UMZI_*` name.
+fn build_setting(name: &str) -> Option<std::ffi::OsString> {
+    env::var_os(format!("PGRT_{name}")).or_else(|| env::var_os(format!("UMZI_{name}")))
+}
+
+fn parse_arches() -> Vec<String> {
+    let raw = build_setting("HIP_ARCHES").or_else(|| build_setting("HIP_ARCH"));
+    match raw {
+        Some(value) if value.to_string_lossy().trim().eq_ignore_ascii_case("none") => Vec::new(),
+        Some(value) if !value.to_string_lossy().trim().is_empty() => value
+            .to_string_lossy()
+            .replace(',', " ")
+            .split_whitespace()
+            .map(ToString::to_string)
+            .collect(),
+        _ => DEFAULT_ARCHES
+            .iter()
+            .map(|arch| (*arch).to_string())
+            .collect(),
+    }
+}
+
+fn find_compiler() -> PathBuf {
+    if let Some(explicit) = env::var_os("HIPCXX") {
+        return PathBuf::from(explicit);
+    }
+    let mut roots = Vec::new();
+    if let Some(root) = build_setting("HIP_ROOT") {
+        roots.push(PathBuf::from(root));
+    }
+    for var in ["ROCM_PATH", "HIP_PATH", "ROCM_HOME"] {
+        if let Some(value) = env::var_os(var) {
+            roots.push(PathBuf::from(value));
+        }
+    }
+    for root in roots {
+        let candidate = root.join(HIPCC_REL);
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    PathBuf::from("hipcc")
+}
+
+fn safe_file_name(arch: &str) -> String {
+    arch.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+fn emit_stub(out_file: &Path) {
+    fs::write(
+        out_file,
+        "pub(crate) static GATERV3_IMAGES: &[KernelImage] = &[];\n",
+    )
+    .expect("write embedded_kernels.rs");
+}
+
+fn compile(compiler: &Path, source: &Path, dest: &Path, arch: &str) {
+    let output = Command::new(compiler)
+        .args(["-std=c++17", "-O3", "--genco"])
+        .arg(source)
+        .arg("-o")
+        .arg(dest)
+        .arg(format!("--offload-arch={arch}"))
+        .output()
+        .unwrap_or_else(|error| {
+            panic!(
+                "Failed to run HIP compiler {} (set HIPCXX, PGRT_HIP_ROOT, or ROCM_PATH): {error}",
+                compiler.display()
+            )
+        });
+    if !output.status.success() {
+        panic!(
+            "HIP compiler failed for {arch} with {}:\n{}\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    for stream in [&output.stdout, &output.stderr] {
+        for line in String::from_utf8_lossy(stream).lines() {
+            if !line.trim().is_empty() {
+                println!("cargo:warning=hipcc({arch}): {line}");
+            }
+        }
+    }
+}
 
 fn main() {
     if !cfg!(feature = "rocm") {
         return;
     }
 
-    for name in ["HIPCXX", "PGRT_HIP_ARCH", "ROCM_PATH"] {
-        println!("cargo:rerun-if-env-changed={name}");
+    for var in ["HIPCXX", "ROCM_PATH", "HIP_PATH", "ROCM_HOME"] {
+        println!("cargo:rerun-if-env-changed={var}");
+    }
+    for name in ["HIP_ARCHES", "HIP_ARCH", "HIP_ROOT", "SKIP_HIP"] {
+        println!("cargo:rerun-if-env-changed=PGRT_{name}");
+        println!("cargo:rerun-if-env-changed=UMZI_{name}");
     }
     println!("cargo:rerun-if-changed=hip");
     println!("cargo:rerun-if-changed=../pemulih-gambar-cuda/cuda/kernels/gaterv3");
     println!("cargo:rerun-if-changed=../pemulih-gambar-cuda/cuda/common/resize_rgb.cuh");
     println!("cargo:rerun-if-changed=../pemulih-gambar-cuda/cuda/tiling");
 
-    let root = env::var_os("ROCM_PATH").map(PathBuf::from);
-    let compiler = env::var_os("HIPCXX").map_or_else(
-        || {
-            root.as_ref()
-                .map_or_else(|| "hipcc".into(), |p| p.join("bin/hipcc"))
-        },
-        PathBuf::from,
-    );
-    const TARGETS: [&str; 3] = ["gfx11-generic", "gfx1200", "gfx1201"];
-    let selected = env::var("PGRT_HIP_ARCH").ok();
-    let targets = match selected.as_deref() {
-        Some(arch) if TARGETS.contains(&arch) => vec![arch],
-        Some(arch) => panic!("Unsupported PGRT_HIP_ARCH {arch:?}; expected one of {TARGETS:?}"),
-        None => TARGETS.to_vec(),
-    };
-    let out = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo OUT_DIR"));
-    let status = Command::new(compiler)
-        .args([
-            "-std=c++17",
-            "-O3",
-            "--genco",
-            "hip/kernels/gaterv3/kernels.hip",
-            "-o",
-        ])
-        .arg(out.join("gaterv3.hsaco"))
-        .args(targets.iter().map(|arch| format!("--offload-arch={arch}")))
-        .status()
-        .expect("run HIP compiler (set HIPCXX or ROCM_PATH)");
-    assert!(status.success(), "HIP device compiler failed");
+    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
+    let out_dir = PathBuf::from(env::var("OUT_DIR").expect("Cargo OUT_DIR"));
+    let embedded_rs = out_dir.join("embedded_kernels.rs");
+    let arches = parse_arches();
+    let skip = build_setting("SKIP_HIP").is_some_and(|value| value == "1");
+    if skip || arches.is_empty() {
+        emit_stub(&embedded_rs);
+        return;
+    }
+
+    let source = manifest_dir.join("hip/kernels/gaterv3/kernels.hip");
+    let compiler = find_compiler();
+    let kernel_out = out_dir.join("hip");
+    fs::create_dir_all(&kernel_out).expect("create OUT_DIR/hip");
+
+    let mut generated = String::from("pub(crate) static GATERV3_IMAGES: &[KernelImage] = &[\n");
+    for (index, arch) in arches.iter().enumerate() {
+        let file_name = format!("gaterv3-{index}-{}.hsaco", safe_file_name(arch));
+        let dest = kernel_out.join(&file_name);
+        compile(&compiler, &source, &dest, arch);
+        generated.push_str(&format!(
+            "    KernelImage {{ arch: {arch:?}, data: include_bytes!(concat!(env!(\"OUT_DIR\"), \"/hip/{file_name}\")) }},\n"
+        ));
+    }
+    generated.push_str("];\n");
+    fs::write(&embedded_rs, generated).expect("write embedded_kernels.rs");
 }

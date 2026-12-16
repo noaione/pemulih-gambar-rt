@@ -10,6 +10,13 @@ use crate::{Error, Result};
 const STREAM_NON_BLOCKING: u32 = 1;
 const CAPTURE_THREAD_LOCAL: i32 = 1;
 
+pub(crate) struct KernelImage {
+    pub(crate) arch: &'static str,
+    pub(crate) data: &'static [u8],
+}
+
+include!(concat!(env!("OUT_DIR"), "/embedded_kernels.rs"));
+
 #[derive(Clone, Copy)]
 pub struct Device {
     pub(crate) api: &'static Api,
@@ -68,14 +75,33 @@ unsafe impl Send for Module {}
 
 impl Module {
     pub fn gaterv3(device: Device) -> Result<Self> {
-        static IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gaterv3.hsaco"));
+        if GATERV3_IMAGES.is_empty() {
+            return Err(Error::Load(
+                "No HIP code images were built; unset PGRT_HIP_ARCHES/PGRT_SKIP_HIP or build with a HIP compiler"
+                    .into(),
+            ));
+        }
         device.select()?;
-        let mut raw = ptr::null_mut();
-        // SAFETY: IMAGE is a complete HIP code object or bundle and lives for the program.
-        device.check("hipModuleLoadData (GateRV3)", unsafe {
-            (device.api.module_load)(&mut raw, IMAGE.as_ptr().cast())
-        })?;
-        Ok(Self { device, raw })
+        let mut errors = Vec::with_capacity(GATERV3_IMAGES.len());
+        for image in GATERV3_IMAGES {
+            let mut raw = ptr::null_mut();
+            // SAFETY: image.data is an embedded code object that lives for the program.
+            let code = unsafe { (device.api.module_load)(&mut raw, image.data.as_ptr().cast()) };
+            if code == 0 {
+                return Ok(Self { device, raw });
+            }
+            // SAFETY: HIP returns an immutable, NUL-terminated error string.
+            let reason = unsafe { CStr::from_ptr((device.api.error_string)(code)) };
+            errors.push(format!(
+                "{}: {} ({code})",
+                image.arch,
+                reason.to_string_lossy()
+            ));
+        }
+        Err(Error::Load(format!(
+            "Could not load a GateRV3 HIP code image for this device: {}",
+            errors.join("; ")
+        )))
     }
 
     pub fn kernel(&self, name: &CStr) -> Result<Kernel<'_>> {
