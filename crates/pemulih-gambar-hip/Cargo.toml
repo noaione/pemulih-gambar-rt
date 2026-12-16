@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-description = "Experimental HIP execution backend for GateRV3"
+description = "HIP execution backend for image restoration and upscaling models"
 
 [features]
 rocm = ["dep:libloading"]

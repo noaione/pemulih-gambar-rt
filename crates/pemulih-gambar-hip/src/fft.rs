@@ -1,99 +1,16 @@
-//! Minimal dynamically loaded hipFFT plan wrapper used by the FiGSR HIP path.
+//! hipFFT plan wrapper for the FiGSR and GFISRv2 HIP paths.
 
 use std::ffi::c_void;
-use std::path::PathBuf;
-use std::sync::OnceLock;
 
-use libloading::Library;
-
+use crate::loader::HipRuntime;
+use crate::sys::hipfft::{FftResult, HIPFFT_C2R, HIPFFT_R2C, HIPFFT_SUCCESS};
 use crate::{Error, Result, Stream};
 
-type Handle = *mut c_void;
-type FftResult = i32;
-
-pub const R2C: i32 = 0x2a;
-pub const C2R: i32 = 0x2c;
-
-macro_rules! fft_bind {
-    ($( $name:ident: $symbol:ident($($arg:ty),* $(,)?) -> $ret:ty; )*) => {
-        struct Api {
-            $( $name: unsafe extern "C" fn($($arg),*) -> $ret, )*
-            _library: Library,
-        }
-
-        impl Api {
-            fn load(library: Library) -> Result<Self> {
-                Ok(Self {
-                    $( $name: {
-                        // SAFETY: The symbol is looked up with the hipFFT C signature and
-                        // the library is retained for the lifetime of the table.
-                        let symbol = unsafe { library.get(concat!(stringify!($symbol), "\0").as_bytes()) }
-                            .map_err(|e| Error::Load(format!("Missing hipFFT symbol {}: {e}", stringify!($symbol))))?;
-                        *symbol
-                    }, )*
-                    _library: library,
-                })
-            }
-        }
-    };
-}
-
-fft_bind! {
-    create: hipfftCreate(*mut Handle) -> FftResult;
-    destroy: hipfftDestroy(Handle) -> FftResult;
-    set_auto_allocation: hipfftSetAutoAllocation(Handle, i32) -> FftResult;
-    make_plan_many: hipfftMakePlanMany(
-        Handle, i32, *mut i32, *mut i32, i32, i32, *mut i32, i32, i32, i32, i32, *mut usize,
-    ) -> FftResult;
-    set_work_area: hipfftSetWorkArea(Handle, *mut c_void) -> FftResult;
-    set_stream: hipfftSetStream(Handle, Handle) -> FftResult;
-    exec_r2c: hipfftExecR2C(Handle, *mut c_void, *mut c_void) -> FftResult;
-    exec_c2r: hipfftExecC2R(Handle, *mut c_void, *mut c_void) -> FftResult;
-}
-
-static API: OnceLock<Api> = OnceLock::new();
-
-fn api() -> Result<&'static Api> {
-    if let Some(api) = API.get() {
-        return Ok(api);
-    }
-    let mut candidates = Vec::new();
-    if let Some(path) = std::env::var_os("PGRT_HIPFFT_LIBRARY") {
-        candidates.push(PathBuf::from(path));
-    }
-    for var in ["ROCM_PATH", "HIP_PATH", "ROCM_HOME"] {
-        if let Some(root) = std::env::var_os(var) {
-            let lib = PathBuf::from(root).join("lib");
-            candidates.push(lib.join("libhipfft.so.0"));
-            candidates.push(lib.join("libhipfft.so"));
-        }
-    }
-    candidates.push(PathBuf::from("libhipfft.so.0"));
-    candidates.push(PathBuf::from("libhipfft.so"));
-    let mut failures = Vec::new();
-    for path in candidates {
-        // SAFETY: This loads the ROCm hipFFT runtime dependency.
-        match unsafe { Library::new(&path) } {
-            Ok(library) => match Api::load(library) {
-                Ok(api) => {
-                    let _ = API.set(api);
-                    return API
-                        .get()
-                        .ok_or_else(|| Error::Load("hipFFT table missing".into()));
-                }
-                Err(error) => failures.push(format!("{}: {error}", path.display())),
-            },
-            Err(error) => failures.push(format!("{}: {error}", path.display())),
-        }
-    }
-    Err(Error::Load(format!(
-        "Could not load hipFFT ({})",
-        failures.join("; ")
-    )))
-}
+pub const R2C: i32 = HIPFFT_R2C;
+pub const C2R: i32 = HIPFFT_C2R;
 
 fn check(status: FftResult, operation: &'static str) -> Result<()> {
-    if status == 0 {
+    if status == HIPFFT_SUCCESS {
         Ok(())
     } else {
         Err(Error::Status {
@@ -105,16 +22,17 @@ fn check(status: FftResult, operation: &'static str) -> Result<()> {
 }
 
 pub struct FftPlan {
-    handle: Handle,
+    handle: *mut c_void,
 }
 
 // SAFETY: The plan handle is exclusively owned and only used with GPU operations.
 unsafe impl Send for FftPlan {}
+unsafe impl Sync for FftPlan {}
 
 impl FftPlan {
     pub fn make_2d(dims: [i32; 2], fft_type: i32, batch: i32) -> Result<(Self, usize)> {
-        let api = api()?;
-        let mut handle: Handle = std::ptr::null_mut();
+        let api = HipRuntime::hipfft()?;
+        let mut handle: *mut c_void = std::ptr::null_mut();
         check(
             // SAFETY: handle is writable for the duration of the call.
             unsafe { (api.create)(&mut handle) },
@@ -152,7 +70,7 @@ impl FftPlan {
     }
 
     pub fn set_work_area(&self, workspace: *mut c_void) -> Result<()> {
-        let api = api()?;
+        let api = HipRuntime::hipfft()?;
         // SAFETY: workspace outlives the plan's execution in the caller.
         check(
             unsafe { (api.set_work_area)(self.handle, workspace) },
@@ -161,7 +79,7 @@ impl FftPlan {
     }
 
     pub fn set_stream(&self, stream: &Stream) -> Result<()> {
-        let api = api()?;
+        let api = HipRuntime::hipfft()?;
         // SAFETY: the plan and stream belong to the same device.
         check(
             unsafe { (api.set_stream)(self.handle, stream.raw()) },
@@ -170,7 +88,7 @@ impl FftPlan {
     }
 
     pub fn exec_r2c(&self, input: *mut c_void, output: *mut c_void) -> Result<()> {
-        let api = api()?;
+        let api = HipRuntime::hipfft()?;
         // SAFETY: both pointers address live device buffers of the planned shape.
         check(
             unsafe { (api.exec_r2c)(self.handle, input, output) },
@@ -179,7 +97,7 @@ impl FftPlan {
     }
 
     pub fn exec_c2r(&self, input: *mut c_void, output: *mut c_void) -> Result<()> {
-        let api = api()?;
+        let api = HipRuntime::hipfft()?;
         // SAFETY: both pointers address live device buffers of the planned shape.
         check(
             unsafe { (api.exec_c2r)(self.handle, input, output) },
@@ -190,7 +108,7 @@ impl FftPlan {
 
 impl Drop for FftPlan {
     fn drop(&mut self) {
-        if let Ok(api) = api() {
+        if let Ok(api) = HipRuntime::hipfft() {
             // SAFETY: the handle is live and owned by this plan.
             unsafe {
                 (api.destroy)(self.handle);

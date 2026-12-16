@@ -1,1 +1,2 @@
-pub(crate) mod hip;
+pub mod hip;
+pub mod hipfft;

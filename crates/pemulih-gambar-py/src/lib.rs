@@ -1045,6 +1045,90 @@ fn vulkan_devices(py: Python<'_>) -> PyResult<Vec<Bound<'_, PyDict>>> {
         .collect()
 }
 
+/// Lists HIP GPUs in `device_id` order for `backend="hip"` sessions; empty in a
+/// build without the HIP backend.
+#[cfg(not(feature = "hip"))]
+#[pyfunction]
+fn hip_devices(_py: Python<'_>) -> PyResult<Vec<Bound<'_, PyDict>>> {
+    Ok(Vec::new())
+}
+
+/// Lists HIP GPUs in `device_id` order for `backend="hip"` sessions.
+#[cfg(feature = "hip")]
+#[pyfunction]
+fn hip_devices(py: Python<'_>) -> PyResult<Vec<Bound<'_, PyDict>>> {
+    let devices =
+        pemulih_gambar_rt::hip_adapters().map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+    devices
+        .into_iter()
+        .map(|d| {
+            let dict = PyDict::new(py);
+            dict.set_item("index", d.index)?;
+            dict.set_item("device_name", d.device_name)?;
+            dict.set_item("driver_version", d.driver_version)?;
+            dict.set_item("runtime_version", d.runtime_version)?;
+            dict.set_item("compute_capability_major", d.compute_capability_major)?;
+            dict.set_item("compute_capability_minor", d.compute_capability_minor)?;
+            dict.set_item("multiprocessor_count", d.multiprocessor_count)?;
+            dict.set_item("warp_size", d.warp_size)?;
+            dict.set_item("max_threads_per_block", d.max_threads_per_block)?;
+            dict.set_item(
+                "max_threads_per_multiprocessor",
+                d.max_threads_per_multiprocessor,
+            )?;
+            dict.set_item(
+                "max_blocks_per_multiprocessor",
+                d.max_blocks_per_multiprocessor,
+            )?;
+            dict.set_item("clock_rate_khz", d.clock_rate_khz)?;
+            dict.set_item("memory_clock_rate_khz", d.memory_clock_rate_khz)?;
+            dict.set_item("memory_bus_width_bits", d.memory_bus_width_bits)?;
+            dict.set_item("l2_cache_size_bytes", d.l2_cache_size_bytes)?;
+            dict.set_item("max_shared_memory_per_block", d.max_shared_memory_per_block)?;
+            dict.set_item(
+                "shared_memory_per_multiprocessor",
+                d.shared_memory_per_multiprocessor,
+            )?;
+            dict.set_item("pci_bus_id", d.pci_bus_id)?;
+            dict.set_item("pci_device_id", d.pci_device_id)?;
+            dict.set_item("pci_domain_id", d.pci_domain_id)?;
+            dict.set_item("integrated", d.integrated)?;
+            dict.set_item("total_memory_bytes", d.total_memory_bytes)?;
+            dict.set_item("free_memory_bytes", d.free_memory_bytes)?;
+            Ok(dict)
+        })
+        .collect()
+}
+
+/// Returns current free/used/total VRAM for one HIP device.
+#[cfg(not(feature = "hip"))]
+#[pyfunction]
+#[pyo3(signature = (device_id = 0))]
+fn hip_device_memory(_py: Python<'_>, device_id: i32) -> PyResult<Bound<'_, PyDict>> {
+    let _ = device_id;
+    Err(PyRuntimeError::new_err(
+        "This build has no HIP backend; rebuild with the `hip` feature",
+    ))
+}
+
+/// Returns current free/used/total VRAM for one HIP device.
+#[cfg(feature = "hip")]
+#[pyfunction]
+#[pyo3(signature = (device_id = 0))]
+fn hip_device_memory(py: Python<'_>, device_id: i32) -> PyResult<Bound<'_, PyDict>> {
+    let info = pemulih_gambar_rt::hip_device_vram_info(device_id)
+        .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+    let dict = PyDict::new(py);
+    dict.set_item("device_id", device_id)?;
+    dict.set_item("free_bytes", info.free_bytes)?;
+    dict.set_item("total_bytes", info.total_bytes)?;
+    dict.set_item(
+        "used_bytes",
+        info.total_bytes.saturating_sub(info.free_bytes),
+    )?;
+    Ok(dict)
+}
+
 #[pymodule]
 fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
@@ -1068,5 +1152,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(peek_model, m)?)?;
     m.add_function(wrap_pyfunction!(whole_page_tile, m)?)?;
     m.add_function(wrap_pyfunction!(vulkan_devices, m)?)?;
+    m.add_function(wrap_pyfunction!(hip_devices, m)?)?;
+    m.add_function(wrap_pyfunction!(hip_device_memory, m)?)?;
     Ok(())
 }

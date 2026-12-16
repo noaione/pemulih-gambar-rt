@@ -3,11 +3,38 @@
 use std::ffi::c_void;
 use std::ptr::{self, NonNull};
 
-use crate::sys::hip::Handle;
+use crate::sys::hip::{HIP_MEMCPY_DEVICE_TO_HOST, HIP_MEMCPY_HOST_TO_DEVICE, Handle};
 use crate::{Device, Result, Stream};
 
-const HOST_TO_DEVICE: i32 = 1;
-const DEVICE_TO_HOST: i32 = 2;
+/// Free and total device memory in bytes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VramInfo {
+    pub free_bytes: usize,
+    pub total_bytes: usize,
+}
+
+pub fn device_vram_info(device: Device) -> Result<VramInfo> {
+    device.vram_info()
+}
+
+pub fn device_used_bytes(device: Device) -> Result<u64> {
+    device.used_bytes()
+}
+
+pub fn require_device_memory(required: usize, what: &'static str, device: Device) -> Result<()> {
+    if required == 0 {
+        return Ok(());
+    }
+    let info = device.vram_info()?;
+    if required > info.free_bytes {
+        return Err(crate::Error::Status {
+            operation: what,
+            code: crate::sys::hip::HIP_ERROR_OUT_OF_MEMORY,
+            reason: "not enough free device memory".into(),
+        });
+    }
+    Ok(())
+}
 
 pub struct DeviceBuffer {
     device: Device,
@@ -18,13 +45,17 @@ pub struct DeviceBuffer {
 // SAFETY: Ownership is exclusive. Operations select the owning device, and
 // access to device memory through the pointer is only possible in unsafe code.
 unsafe impl Send for DeviceBuffer {}
+// SAFETY: device pointers are opaque and all access is externally synchronized.
+unsafe impl Sync for DeviceBuffer {}
 
 impl DeviceBuffer {
     pub fn new(device: Device, bytes: usize) -> Result<Self> {
         device.select()?;
         let mut ptr = ptr::null_mut();
         // SAFETY: HIP writes the allocation pointer to a live local.
-        device.check("hipMalloc", unsafe { (device.api.malloc)(&mut ptr, bytes) })?;
+        device.check("hipMalloc", unsafe {
+            (device.api.hip_malloc)(&mut ptr, bytes)
+        })?;
         Ok(Self {
             device,
             ptr: NonNull::new(ptr).expect("nonempty HIP allocation"),
@@ -37,17 +68,39 @@ impl DeviceBuffer {
         self.device.select()?;
         // SAFETY: The source and destination are valid for this synchronous copy.
         self.device.check("hipMemcpy", unsafe {
-            (self.device.api.memcpy)(
+            (self.device.api.hip_memcpy)(
                 self.as_ptr(),
                 data.as_ptr().cast(),
                 data.len(),
-                HOST_TO_DEVICE,
+                HIP_MEMCPY_HOST_TO_DEVICE,
+            )
+        })
+    }
+
+    pub fn upload_at(&mut self, offset: usize, data: &[u8]) -> Result<()> {
+        assert!(offset <= self.bytes && data.len() <= self.bytes - offset);
+        self.device.select()?;
+        // SAFETY: The source and destination ranges are valid for the copy.
+        self.device.check("hipMemcpy", unsafe {
+            (self.device.api.hip_memcpy)(
+                self.at(offset),
+                data.as_ptr().cast(),
+                data.len(),
+                HIP_MEMCPY_HOST_TO_DEVICE,
             )
         })
     }
 
     pub fn capacity(&self) -> usize {
         self.bytes
+    }
+
+    pub fn len(&self) -> usize {
+        self.bytes
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.bytes == 0
     }
 
     pub fn as_ptr(&self) -> Handle {
@@ -64,7 +117,7 @@ impl Drop for DeviceBuffer {
     fn drop(&mut self) {
         if self.device.select().is_ok() {
             // SAFETY: This allocation belongs to this buffer.
-            unsafe { (self.device.api.free)(self.as_ptr()) };
+            unsafe { (self.device.api.hip_free)(self.as_ptr()) };
         }
     }
 }
@@ -85,7 +138,7 @@ impl PinnedBuffer {
         let mut ptr = ptr::null_mut();
         // SAFETY: HIP writes the allocation pointer to a live local.
         device.check("hipHostMalloc", unsafe {
-            (device.api.host_malloc)(&mut ptr, bytes, 0)
+            (device.api.hip_host_malloc)(&mut ptr, bytes, 0)
         })?;
         Ok(Self {
             device,
@@ -96,6 +149,14 @@ impl PinnedBuffer {
 
     pub fn capacity(&self) -> usize {
         self.bytes
+    }
+
+    pub fn len(&self) -> usize {
+        self.bytes
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.bytes == 0
     }
 
     /// # Safety
@@ -123,7 +184,7 @@ impl Drop for PinnedBuffer {
     fn drop(&mut self) {
         if self.device.select().is_ok() {
             // SAFETY: This allocation belongs to this buffer.
-            unsafe { (self.device.api.host_free)(self.as_ptr()) };
+            unsafe { (self.device.api.hip_host_free)(self.as_ptr()) };
         }
     }
 }
@@ -160,11 +221,11 @@ impl Stream {
         // SAFETY: The caller guarantees lifetime and ordering, and sizes match.
         self.device
             .check("hipMemcpyAsync (host to device)", unsafe {
-                (self.device.api.memcpy_async)(
+                (self.device.api.hip_memcpy_async)(
                     destination.at(offset),
                     source.as_ptr(),
                     bytes,
-                    HOST_TO_DEVICE,
+                    HIP_MEMCPY_HOST_TO_DEVICE,
                     self.raw,
                 )
             })
@@ -201,11 +262,11 @@ impl Stream {
         // SAFETY: The caller guarantees lifetime and ordering, and sizes match.
         self.device
             .check("hipMemcpyAsync (device to host)", unsafe {
-                (self.device.api.memcpy_async)(
+                (self.device.api.hip_memcpy_async)(
                     destination.as_ptr(),
                     source.at(offset),
                     bytes,
-                    DEVICE_TO_HOST,
+                    HIP_MEMCPY_DEVICE_TO_HOST,
                     self.raw,
                 )
             })
@@ -224,7 +285,41 @@ impl Stream {
         assert_eq!(buffer.device.ordinal, self.device.ordinal);
         // SAFETY: The caller guarantees lifetime and ordering, and the range fits.
         self.device.check("hipMemsetAsync", unsafe {
-            (self.device.api.memset_async)(buffer.at(offset), 0, bytes, self.raw)
+            (self.device.api.hip_memset_async)(buffer.at(offset), 0, bytes, self.raw)
         })
     }
+}
+
+/// Converts an IEEE-754 f32 to IEEE-754 binary16 with round-to-nearest-even.
+pub fn float_to_half(value: f32) -> u16 {
+    let bits = value.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let magnitude = bits & 0x7fff_ffff;
+    if magnitude >= 0x7f80_0000 {
+        return sign | 0x7c00 | if magnitude > 0x7f80_0000 { 0x0200 } else { 0 };
+    }
+    if magnitude >= 0x477f_f000 {
+        return sign | 0x7c00;
+    }
+    if magnitude < 0x3880_0000 {
+        if magnitude < 0x3300_0000 {
+            return sign;
+        }
+        let exponent = magnitude >> 23;
+        let mantissa = (magnitude & 0x007f_ffff) | 0x0080_0000;
+        let shift = 126 - exponent;
+        let mut result = mantissa >> shift;
+        let rest = mantissa & ((1u32 << shift) - 1);
+        let halfway = 1u32 << (shift - 1);
+        if rest > halfway || (rest == halfway && (result & 1) != 0) {
+            result += 1;
+        }
+        return sign | u16::try_from(result).unwrap_or(0x7c00);
+    }
+    let mut result = (magnitude - 0x3800_0000) >> 13;
+    let rest = magnitude & 0x1fff;
+    if rest > 0x1000 || (rest == 0x1000 && (result & 1) != 0) {
+        result += 1;
+    }
+    sign | u16::try_from(result).unwrap_or(0x7c00)
 }

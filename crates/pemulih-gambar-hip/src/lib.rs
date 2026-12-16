@@ -1,54 +1,44 @@
-//! HIP module, memory, stream, and graph API backed by a dynamically loaded runtime.
+//! HIP module, memory, stream, graph, and device-info API backed by a dynamically loaded runtime.
 
 #![cfg(feature = "rocm")]
 
-use std::fmt;
-
+pub mod error;
 pub mod fft;
-pub use context::{Device, GraphExec, Kernel, Module, Stream};
-pub use fft::FftPlan;
-pub use memory::{DeviceBuffer, PinnedBuffer};
+pub mod loader;
+pub mod sys;
 
 mod context;
 mod memory;
-mod sys;
 
-#[derive(Debug)]
-pub enum Error {
-    Load(String),
-    Status {
-        operation: &'static str,
-        code: i32,
-        reason: String,
-    },
-}
+pub use context::{
+    Device, DeviceInfo, Event, GraphExec, Kernel, Module, Stream, device_count, enumerate_devices,
+};
+pub use error::{Error, Result};
+pub use fft::FftPlan;
+pub use loader::HipRuntime;
+pub use memory::{
+    DeviceBuffer, PinnedBuffer, VramInfo, device_used_bytes, device_vram_info, float_to_half,
+    require_device_memory,
+};
 
-impl fmt::Display for Error {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Load(message) => f.write_str(message),
-            Self::Status {
-                operation,
-                code,
-                reason,
-            } => write!(f, "{operation}: {reason} ({code})"),
-        }
-    }
-}
-
-impl std::error::Error for Error {}
-
-impl Error {
-    pub fn is_out_of_memory(&self) -> bool {
-        const HIP_ERROR_OUT_OF_MEMORY: i32 = 2;
-        matches!(
-            self,
-            Self::Status {
-                code: HIP_ERROR_OUT_OF_MEMORY,
-                ..
-            }
-        )
-    }
-}
-
-pub type Result<T> = std::result::Result<T, Error>;
+// Every RAII wrapper can move to another thread; only immutable or
+// driver-synchronized ones are also Sync. This stops compiling if a field
+// change silently drops either guarantee.
+const _: () = {
+    const fn send<T: Send>() {}
+    const fn sync<T: Sync>() {}
+    send::<Device>();
+    send::<DeviceInfo>();
+    send::<Module>();
+    send::<Stream>();
+    send::<GraphExec>();
+    send::<Event>();
+    send::<DeviceBuffer>();
+    send::<PinnedBuffer>();
+    send::<FftPlan>();
+    sync::<Device>();
+    sync::<Module>();
+    sync::<Event>();
+    sync::<DeviceBuffer>();
+    sync::<FftPlan>();
+};

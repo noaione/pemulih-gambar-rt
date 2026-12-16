@@ -116,3 +116,5 @@ The older `UMZI_*` names still work; a `PGRT_*` variable wins when both are set.
 | `PGRT_HIPFFT_LIBRARY` | Override the hipFFT library path used by the FiGSR and GFISRv2 HIP paths (defaults to `libhipfft.so.0` / `libhipfft.so` in the ROCm lib directories). |
 
 With the `hip` feature, `backend="hip"` runs GateRV3, GateRV2, SPAN, SMoSR, ESRGAN, MoSR, MoESR, FiGSR, FDAT, DAT2 and GFISRv2 in FP16 or mixed precision (each family has a gfx11/gfx12 WMMA image and a gfx10 scalar fallback); FP32 paths are still CUDA-only.
+
+On a HIP build, `hip_devices()` lists the HIP adapters (`index`, name, versions, compute capability, CU count, clocks, L2/shared-memory limits and current free/total memory) and `hip_device_memory(device_id)` returns the current free/used/total bytes for one device. Rust callers have the matching `pemulih_gambar_rt::{hip_adapters, hip_device_vram_info}` and `pemulih_gambar_hip::{Device, DeviceInfo, VramInfo, Event, enumerate_devices, device_vram_info, device_used_bytes, require_device_memory}` APIs.

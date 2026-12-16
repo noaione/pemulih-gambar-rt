@@ -1,81 +1,108 @@
+//! HIP runtime C ABI types, constants, and function table.
+//!
+//! Mirrors the layout of the CUDA sys module: the loader populates this table
+//! once from libamdhip64 and all safe wrappers go through it.
+
 use std::ffi::{c_char, c_void};
-use std::path::PathBuf;
-use std::sync::OnceLock;
 
-use libloading::Library;
+pub type Handle = *mut c_void;
+pub type HipError = i32;
+pub type HipDevice = i32;
+pub type HipStream = Handle;
+pub type HipEvent = Handle;
+pub type HipModule = Handle;
+pub type HipFunction = Handle;
+pub type HipGraph = Handle;
+pub type HipGraphExec = Handle;
 
-use crate::{Error, Result};
+pub const HIP_SUCCESS: HipError = 0;
+pub const HIP_ERROR_OUT_OF_MEMORY: HipError = 2;
+pub const HIP_ERROR_NO_DEVICE: HipError = 100;
 
-pub(crate) type Handle = *mut c_void;
+pub const HIP_STREAM_DEFAULT: u32 = 0;
+pub const HIP_STREAM_NON_BLOCKING: u32 = 1;
+pub const HIP_EVENT_DEFAULT: u32 = 0;
+pub const HIP_EVENT_DISABLE_TIMING: u32 = 2;
+pub const HIP_STREAM_CAPTURE_MODE_THREAD_LOCAL: i32 = 1;
 
-// The table mirrors the HIP C ABI. Handles are opaque pointers.
-macro_rules! bind {
-    ($( $name:ident: $symbol:ident($($arg:ty),* $(,)?) -> $ret:ty; )*) => {
-        pub(crate) struct Api {
-            $(pub(crate) $name: unsafe extern "C" fn($($arg),*) -> $ret,)*
-            _library: Library,
-        }
+pub const HIP_HOST_MALLOC_DEFAULT: u32 = 0;
+pub const HIP_MEMCPY_HOST_TO_DEVICE: i32 = 1;
+pub const HIP_MEMCPY_DEVICE_TO_HOST: i32 = 2;
 
-        impl Api {
-            fn load(library: Library) -> Result<Self> {
-                Ok(Self {
-                    $($name: {
-                        // SAFETY: The signature is the HIP C declaration, and the
-                        // library is retained for the lifetime of the API table.
-                        let symbol = unsafe { library.get(concat!(stringify!($symbol), "\0").as_bytes()) }
-                            .map_err(|e| Error::Load(format!("Missing HIP symbol {}: {e}", stringify!($symbol))))?;
-                        *symbol
-                    },)*
-                    _library: library,
-                })
-            }
-        }
-    };
-}
+// Values from hipDeviceAttribute_t in hip_runtime_api.h.
+pub const HIP_DEVICE_ATTRIBUTE_CLOCK_RATE: i32 = 5;
+pub const HIP_DEVICE_ATTRIBUTE_INTEGRATED: i32 = 16;
+pub const HIP_DEVICE_ATTRIBUTE_L2_CACHE_SIZE: i32 = 19;
+pub const HIP_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR: i32 = 23;
+pub const HIP_DEVICE_ATTRIBUTE_MAX_BLOCKS_PER_MULTIPROCESSOR: i32 = 25;
+pub const HIP_DEVICE_ATTRIBUTE_MAX_THREADS_PER_BLOCK: i32 = 56;
+pub const HIP_DEVICE_ATTRIBUTE_MAX_THREADS_PER_MULTIPROCESSOR: i32 = 57;
+pub const HIP_DEVICE_ATTRIBUTE_MEMORY_BUS_WIDTH: i32 = 59;
+pub const HIP_DEVICE_ATTRIBUTE_MEMORY_CLOCK_RATE: i32 = 60;
+pub const HIP_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR: i32 = 61;
+pub const HIP_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT: i32 = 63;
+pub const HIP_DEVICE_ATTRIBUTE_PCI_BUS_ID: i32 = 67;
+pub const HIP_DEVICE_ATTRIBUTE_PCI_DEVICE_ID: i32 = 68;
+pub const HIP_DEVICE_ATTRIBUTE_PCI_DOMAIN_ID: i32 = 69;
+pub const HIP_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK: i32 = 74;
+pub const HIP_DEVICE_ATTRIBUTE_SHARED_MEMORY_PER_MULTIPROCESSOR: i32 = 76;
+pub const HIP_DEVICE_ATTRIBUTE_WARP_SIZE: i32 = 87;
 
-bind! {
-    set_device: hipSetDevice(i32) -> i32;
-    error_string: hipGetErrorString(i32) -> *const c_char;
-    mem_info: hipMemGetInfo(*mut usize, *mut usize) -> i32;
-    malloc: hipMalloc(*mut Handle, usize) -> i32;
-    free: hipFree(Handle) -> i32;
-    host_malloc: hipHostMalloc(*mut Handle, usize, u32) -> i32;
-    host_free: hipHostFree(Handle) -> i32;
-    memcpy: hipMemcpy(Handle, *const c_void, usize, i32) -> i32;
-    memcpy_async: hipMemcpyAsync(Handle, *const c_void, usize, i32, Handle) -> i32;
-    memset_async: hipMemsetAsync(Handle, i32, usize, Handle) -> i32;
-    stream_create: hipStreamCreateWithFlags(*mut Handle, u32) -> i32;
-    stream_destroy: hipStreamDestroy(Handle) -> i32;
-    stream_sync: hipStreamSynchronize(Handle) -> i32;
-    begin_capture: hipStreamBeginCapture(Handle, i32) -> i32;
-    end_capture: hipStreamEndCapture(Handle, *mut Handle) -> i32;
-    graph_destroy: hipGraphDestroy(Handle) -> i32;
-    graph_instantiate: hipGraphInstantiate(*mut Handle, Handle, *mut Handle, *mut c_char, usize) -> i32;
-    exec_destroy: hipGraphExecDestroy(Handle) -> i32;
-    graph_launch: hipGraphLaunch(Handle, Handle) -> i32;
-    module_load: hipModuleLoadData(*mut Handle, *const c_void) -> i32;
-    module_unload: hipModuleUnload(Handle) -> i32;
-    module_function: hipModuleGetFunction(*mut Handle, Handle, *const c_char) -> i32;
-    kernel_launch: hipModuleLaunchKernel(
-        Handle, u32, u32, u32, u32, u32, u32, u32, Handle, *mut Handle, *mut Handle,
-    ) -> i32;
-}
-
-static API: OnceLock<Api> = OnceLock::new();
-
-pub(crate) fn api() -> Result<&'static Api> {
-    if let Some(api) = API.get() {
-        return Ok(api);
-    }
-    let path = std::env::var_os("PGRT_HIP_LIBRARY")
-        .map_or_else(|| PathBuf::from("libamdhip64.so.7"), PathBuf::from);
-    // SAFETY: This is the HIP runtime dependency, with the path override provided by the caller.
-    let library = unsafe { Library::new(&path) }.map_err(|err| {
-        Error::Load(format!(
-            "Could not load HIP runtime {}: {err}",
-            path.display()
-        ))
-    })?;
-    let api = Api::load(library)?;
-    Ok(API.get_or_init(|| api))
+pub struct HipApi {
+    pub hip_set_device: unsafe extern "C" fn(HipDevice) -> HipError,
+    pub hip_get_device: unsafe extern "C" fn(*mut HipDevice) -> HipError,
+    pub hip_get_device_count: unsafe extern "C" fn(*mut i32) -> HipError,
+    pub hip_device_get_name: unsafe extern "C" fn(*mut c_char, i32, HipDevice) -> HipError,
+    pub hip_device_get_attribute: unsafe extern "C" fn(*mut i32, i32, HipDevice) -> HipError,
+    pub hip_device_total_mem: unsafe extern "C" fn(*mut usize, HipDevice) -> HipError,
+    pub hip_driver_get_version: unsafe extern "C" fn(*mut i32) -> HipError,
+    pub hip_runtime_get_version: unsafe extern "C" fn(*mut i32) -> HipError,
+    pub hip_get_error_string: unsafe extern "C" fn(HipError) -> *const c_char,
+    pub hip_mem_get_info: unsafe extern "C" fn(*mut usize, *mut usize) -> HipError,
+    pub hip_malloc: unsafe extern "C" fn(*mut Handle, usize) -> HipError,
+    pub hip_free: unsafe extern "C" fn(Handle) -> HipError,
+    pub hip_host_malloc: unsafe extern "C" fn(*mut Handle, usize, u32) -> HipError,
+    pub hip_host_free: unsafe extern "C" fn(Handle) -> HipError,
+    pub hip_memcpy: unsafe extern "C" fn(Handle, *const c_void, usize, i32) -> HipError,
+    pub hip_memcpy_async:
+        unsafe extern "C" fn(Handle, *const c_void, usize, i32, HipStream) -> HipError,
+    pub hip_memset_async: unsafe extern "C" fn(Handle, i32, usize, HipStream) -> HipError,
+    pub hip_memset_d8_async: unsafe extern "C" fn(Handle, u8, usize, HipStream) -> HipError,
+    pub hip_memset_d16_async: unsafe extern "C" fn(Handle, u16, usize, HipStream) -> HipError,
+    pub hip_memset_d32_async: unsafe extern "C" fn(Handle, i32, usize, HipStream) -> HipError,
+    pub hip_stream_create_with_flags: unsafe extern "C" fn(*mut Handle, u32) -> HipError,
+    pub hip_stream_destroy: unsafe extern "C" fn(Handle) -> HipError,
+    pub hip_stream_synchronize: unsafe extern "C" fn(Handle) -> HipError,
+    pub hip_stream_wait_event: unsafe extern "C" fn(HipStream, HipEvent, u32) -> HipError,
+    pub hip_stream_begin_capture: unsafe extern "C" fn(Handle, i32) -> HipError,
+    pub hip_stream_end_capture: unsafe extern "C" fn(Handle, *mut Handle) -> HipError,
+    pub hip_event_create_with_flags: unsafe extern "C" fn(*mut Handle, u32) -> HipError,
+    pub hip_event_destroy: unsafe extern "C" fn(Handle) -> HipError,
+    pub hip_event_record: unsafe extern "C" fn(Handle, Handle) -> HipError,
+    pub hip_event_synchronize: unsafe extern "C" fn(Handle) -> HipError,
+    pub hip_event_elapsed_time: unsafe extern "C" fn(*mut f32, Handle, Handle) -> HipError,
+    pub hip_graph_destroy: unsafe extern "C" fn(Handle) -> HipError,
+    pub hip_graph_instantiate:
+        unsafe extern "C" fn(*mut Handle, Handle, *mut Handle, *mut c_char, usize) -> HipError,
+    pub hip_graph_exec_destroy: unsafe extern "C" fn(Handle) -> HipError,
+    pub hip_graph_launch: unsafe extern "C" fn(Handle, Handle) -> HipError,
+    pub hip_module_load_data: unsafe extern "C" fn(*mut Handle, *const c_void) -> HipError,
+    pub hip_module_unload: unsafe extern "C" fn(Handle) -> HipError,
+    pub hip_module_get_function:
+        unsafe extern "C" fn(*mut Handle, Handle, *const c_char) -> HipError,
+    pub hip_module_launch_kernel: unsafe extern "C" fn(
+        Handle,
+        u32,
+        u32,
+        u32,
+        u32,
+        u32,
+        u32,
+        u32,
+        Handle,
+        *mut Handle,
+        *mut Handle,
+    ) -> HipError,
+    pub hip_func_get_attribute: unsafe extern "C" fn(*mut i32, i32, Handle) -> HipError,
+    pub hip_func_set_attribute: unsafe extern "C" fn(Handle, i32, i32) -> HipError,
 }
