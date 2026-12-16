@@ -15,15 +15,15 @@ use crate::error::{InferError, Result};
 
 /// Kernel names without their `_h{heads}_{precision}` suffix, and whether FP32 and the half modes
 /// have them.
-pub(super) const KERNELS: usize = 23;
+pub(super) const KERNELS: usize = 25;
 pub(super) const KERNEL_NAMES: [(&str, [bool; 2]); KERNELS] = [
     ("pack", [true, true]),
     ("unpack", [true, true]),
     ("init", [true, true]),
     ("trunk_sum", [true, true]),
     ("body_sum", [true, true]),
-    ("shuffle_gelu", [true, true]),
-    ("shuffle", [true, true]),
+    ("shuffle_gelu", [true, false]),
+    ("shuffle", [true, false]),
     ("branch", [true, true]),
     ("smix", [true, false]),
     ("channel_map", [true, true]),
@@ -40,6 +40,8 @@ pub(super) const KERNEL_NAMES: [(&str, [bool; 2]); KERNELS] = [
     ("fc2", [false, true]),
     ("fc2_qkv", [false, true]),
     ("fc2_attn", [false, true]),
+    ("upsample_gelu", [false, true]),
+    ("upsample_rgb", [false, true]),
 ];
 
 /// Positions in `KERNEL_NAMES`.
@@ -69,6 +71,8 @@ pub(super) enum K {
     Fc2,
     Fc2Qkv,
     Fc2Attn,
+    UpsampleGelu,
+    UpsampleRgb,
 }
 
 #[derive(Clone, Copy)]
@@ -436,19 +440,24 @@ impl FdatSession {
             net.up0_w, net.up0_b, net.up1_w, net.up1_b, net.last_w, net.last_b,
         ]
         .map(|offset| self.weight(offset));
-        let [up0_raw, up1_raw, up1, last] =
-            [b.up0_raw, b.up1_raw, b.up1, b.last].map(|offset| self.arena_ptr(offset));
+        let [up0, up0_raw, up1_raw, up1, last] =
+            [b.up0, b.up0_raw, b.up1_raw, b.up1, b.last].map(|offset| self.arena_ptr(offset));
         let (n, lanes, rgb) = (c.n, UP1_LANES as i32, RGB_LANES as i32);
 
-        let key = [n, c.h, c.w, pad, 4 * pad];
-        self.conv(c.stream, key, c.x, up0_raw, up0_w)?;
-        let size = [n, c.h, c.w, pad, pad];
-        self.shuffle(K::ShuffleGelu, c, [c.x, up0_raw, up0_b], size)?;
-
         let (h, w) = (2 * c.h, 2 * c.w);
-        self.conv(c.stream, [n, h, w, pad, 4 * lanes], c.x, up1_raw, up1_w)?;
-        let size = [n, h, w, lanes, rgb];
-        self.shuffle(K::Shuffle, c, [up1, up1_raw, up1_b], size)?;
+        if self.fp32 {
+            self.conv(c.stream, [n, c.h, c.w, pad, 4 * pad], c.x, up0_raw, up0_w)?;
+            let size = [n, c.h, c.w, pad, pad];
+            self.shuffle(K::ShuffleGelu, c, [up0, up0_raw, up0_b], size)?;
+            self.conv(c.stream, [n, h, w, pad, 4 * lanes], up0, up1_raw, up1_w)?;
+            let size = [n, h, w, lanes, rgb];
+            self.shuffle(K::Shuffle, c, [up1, up1_raw, up1_b], size)?;
+        } else {
+            let args = [up0, c.x, up0_w, up0_b].map(Ptr).to_vec();
+            self.window(K::UpsampleGelu, c, args)?;
+            let args = [up1, up0, up1_w, up1_b].map(Ptr).to_vec();
+            self.window(K::UpsampleRgb, Ctx { h, w, ..c }, args)?;
+        }
 
         self.conv(c.stream, [n, 2 * h, 2 * w, rgb, rgb], up1, last, last_w)?;
         let (oh, ow) = (self.shape.h * scale, self.shape.w * scale);

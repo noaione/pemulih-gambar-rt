@@ -117,6 +117,8 @@ pub(super) struct Buffers {
     pub res: usize,
     /// The Q, K, V and N planes, then two for the hidden channels in the half modes.
     pub qkv: usize,
+    pub up0: usize,
+    /// Before the pixel shuffle, FP32 only.
     pub up0_raw: usize,
     pub up1_raw: usize,
     pub up1: usize,
@@ -150,12 +152,20 @@ impl Buffers {
         let planes = if precision == Precision::Fp32 { 4 } else { 6 };
         let qkv = place(&mut end, planes * plane);
 
-        // The upsampler reuses the trunk: `up0_raw` leaves `x` alive, then the first shuffle
-        // writes four planes from `x` on and the RGB buffers follow them.
+        // The upsampler reuses the trunk from `x` on. FP32 shuffles `up0_raw` into `up0` over `x`;
+        // the half modes write `up0` and `up1` straight from their inputs.
+        let fp32 = precision == Precision::Fp32;
         let mut tail = x;
-        place(&mut tail, 4 * plane);
+        if !fp32 {
+            place(&mut tail, plane);
+        }
+        let up0 = place(&mut tail, 4 * plane);
         let up0_raw = tail;
-        let up1_raw = place(&mut tail, tokens * 4 * 4 * UP1_LANES * elem);
+        let raw = if fp32 { 4 * plane } else { 0 };
+        let up1_raw = place(
+            &mut tail,
+            tokens * 4 * 4 * UP1_LANES * if fp32 { elem } else { 0 },
+        );
         let up1 = place(&mut tail, tokens * 16 * RGB_LANES * elem);
         let last = place(&mut tail, tokens * 16 * RGB_LANES * elem);
         let stage_out = place(&mut tail, shape.pixels() * scale * scale * 3 * wide);
@@ -170,11 +180,12 @@ impl Buffers {
             x,
             res,
             qkv,
+            up0,
             up0_raw,
             up1_raw,
             up1,
             last,
-            bytes: end.max(up0_raw + 4 * plane).max(tail),
+            bytes: end.max(up0_raw + raw).max(tail),
         }
     }
 }
@@ -463,13 +474,15 @@ impl FdatSession {
         let up1 = [n, 2 * fh, 2 * fw, slots, 4 * UP1_LANES as i32];
         // The planes after Q; the trunk's convolutions read Q and write K.
         let conv_out = b.qkv + shape.tokens() * net.slots * if self.fp32 { 4 } else { 2 };
-        let convs = [
+        let mut convs = vec![
             (first, b.in_packed, b.x, net.first_w),
             ([n, fh, fw, slots, slots], b.qkv, conv_out, net.after_w),
-            ([n, fh, fw, slots, 4 * slots], b.x, b.up0_raw, net.up0_w),
-            (up1, b.x, b.up1_raw, net.up1_w),
             ([n, 4 * fh, 4 * fw, rgb, rgb], b.up1, b.last, net.last_w),
         ];
+        if self.fp32 {
+            convs.push(([n, fh, fw, slots, 4 * slots], b.x, b.up0_raw, net.up0_w));
+            convs.push((up1, b.up0, b.up1_raw, net.up1_w));
+        }
         for (key, input, output, weight) in convs {
             self.make_conv_plan(
                 key,
@@ -754,7 +767,8 @@ mod tests {
     }
 
     fn open(precision: Precision) -> Result<FdatSession> {
-        let package = ModelPackage::open(root().join("output/native/fdat_m_2x.ummodel"))?;
+        let model = std::env::var("FDAT_TEST_MODEL").unwrap_or_else(|_| "fdat_m_2x".into());
+        let package = ModelPackage::open(root().join(format!("output/native/{model}.ummodel")))?;
         FdatSession::open(
             &package,
             &SessionOptions {

@@ -128,6 +128,27 @@ impl Packer<'_> {
         self.push(&out, false)
     }
 
+    /// The half modes' form of `transposed`: only the taps that each phase reads. `to` maps the
+    /// output row and column, the tap row and column, and the output channel to one of `rows` rows.
+    fn upsample(
+        &mut self,
+        [cin, cout]: [usize; 2],
+        rows: usize,
+        to: impl Fn([usize; 4], usize) -> usize,
+        slots: usize,
+    ) -> usize {
+        let source = self.next(cin * cout * 16);
+        let mut out = vec![0.0; rows * slots];
+        for at in 0..16usize {
+            let [py, px, ty, tx] = [at / 8, at / 4 % 2, at / 2 % 2, at % 2];
+            let tap = (3 - py - 2 * ty) * 4 + 3 - px - 2 * tx;
+            for (c, i) in (0..cout * cin).map(|at| (at / cin, at % cin)) {
+                out[to([py, px, ty, tx], c) * slots + slot(i)] = source[(i * cout + c) * 16 + tap];
+            }
+        }
+        self.push(&out, true)
+    }
+
     /// A 4x4 transposed convolution of stride 2 and padding 1, package `[in][out][4][4]`, as a
     /// 3x3 convolution with one set of `lanes` outputs per phase of the 2x2 upsampling.
     fn transposed(&mut self, [cin, cout]: [usize; 2], lanes: Lanes, slots: usize) -> usize {
@@ -145,7 +166,7 @@ impl Packer<'_> {
                 out[to] = source[(i * cout + c) * 16 + row * 4 + col];
             }
         }
-        self.push(&out, self.half)
+        self.push(&out, false)
     }
 }
 
@@ -236,9 +257,22 @@ impl Network {
             groups.push(Group { blocks, conv });
         }
         let after_w = p.matrix([d, 9, d], padded, padded);
-        let up0_w = p.transposed([d, d], padded, slots);
+        let up0_w = if half {
+            let row =
+                |[py, px, ty, tx]: [usize; 4], c| (py * 8 + px * 4 + ty * 2 + tx) * slots + slot(c);
+            p.upsample([d, d], 16 * slots, row, slots)
+        } else {
+            p.transposed([d, d], padded, slots)
+        };
         let up0_b = p.vector(d, padded);
-        let up1_w = p.transposed([d, 3], (UP1_LANES, same), slots);
+        let up1_w = if half {
+            let row = |[py, px, ty, tx]: [usize; 4], c| {
+                (((ty * 2 + py) * 3 + px + tx) * 2 + px) * UP1_LANES + c
+            };
+            p.upsample([d, 3], 24 * UP1_LANES, row, slots)
+        } else {
+            p.transposed([d, 3], (UP1_LANES, same), slots)
+        };
         let up1_b = p.vector(3, rgb);
         let last_w = p.matrix([3, 9, 3], rgb, rgb);
         let last_b = p.vector(3, rgb);

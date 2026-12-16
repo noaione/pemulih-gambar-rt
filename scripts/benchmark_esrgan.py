@@ -96,6 +96,15 @@ PRESETS: dict[str, Preset] = {
         batch=1,
         overlap=32,
     ),
+    "fdat-m-4x": Preset(
+        checkpoint="illustjanai/4x_IllustrationJaNai_V3detail_FDAT_M_40k_fp16.safetensors",
+        model_class="FDAT",
+        samples="4x-test",
+        scale=4,
+        tile=256,
+        batch=1,
+        overlap=32,
+    ),
     "span-2x": Preset(
         checkpoint="illustjanai/2x_IllustrationJaNai_V3detail_SPAN_S_40k_fp16.safetensors",
         model_class="SPAN",
