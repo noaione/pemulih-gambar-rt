@@ -21,8 +21,8 @@ pub(super) enum RdbPath {
     PackedUnfused = 4,
 }
 
-/// Shortest tail strip; its halo adds about 14% to the tail.
-const MIN_STRIP_ROWS: i32 = 32;
+/// Shortest tail strip. Its halo adds a third to the tail, which costs under 1% of a tile.
+const MIN_STRIP_ROWS: i32 = 16;
 
 /// Byte offsets into the activation arena.
 pub(super) struct ArenaLayout {
@@ -56,13 +56,12 @@ impl EsrganSession {
             let fea = 0;
             let rrdb = fea + pb * nf * elem;
             let cat = rrdb + pb * nf * elem;
-            let mut tmp_gc = cat + pb * s_cat * elem;
+            let tmp_gc = cat + pb * s_cat * elem;
             let packed_in = tmp_gc + pb * gc * elem;
             let conv5 = packed_in + pb * packed * elem;
             let (growth, body) = if self.use_direct_c5() {
-                // Two residual buffers take turns at `cat` and `tmp_gc`; they share the growth.
-                tmp_gc = cat + pb * nf * elem;
-                let growth = tmp_gc + pb * nf * elem;
+                // `cat` and `fea` take turns as the residual planes and share the growth planes.
+                let growth = cat + pb * nf * elem;
                 (growth, growth + pb * 4 * gc * elem)
             } else {
                 (cat + nf * elem, conv5 + pb * nf * elem)
@@ -102,7 +101,6 @@ impl EsrganSession {
         let cat = conv5 + pb * nf * elem;
         let tmp_gc = cat + pb * s_cat * elem;
         let packed_in = tmp_gc + pb * gc * elem;
-        // The planar trunk's second residual buffer is at `tmp_gc`, so `cat` has room for growth.
         let growth = if self.use_direct_c5() {
             cat + pb * nf * elem
         } else {

@@ -427,25 +427,12 @@ impl EsrganSession {
             }
     }
 
-    pub(super) fn forward(
-        &mut self,
-        input: CUdeviceptr,
-        output: CUdeviceptr,
-        stream: CUstream,
-    ) -> Result<()> {
-        if self.fp32 {
-            return self.forward_fp32(input, output, stream);
-        }
-        let n = self.shape.n;
-        let h = self.shape.h;
-        let w = self.shape.w;
-        let hb = self.shape.hb;
-        let wb = self.shape.wb;
+    /// Packs the input into `rgb_buf` and writes the first-layer features to `fea_buf`.
+    fn stem(&mut self, input: CUdeviceptr, stream: CUstream) -> Result<()> {
+        let EsrganShape { n, h, w, hb, wb } = self.shape;
         let pb = self.shape.body_pixels_i32();
         let sf = self.arch.shuffle_factor;
         let nf = self.arch.num_filters;
-        let gc = self.arch.growth_channels;
-        let s_cat = self.arch.cat_channels() as i32;
         let in_lanes = lanes_i32(self.arch.in_nc_internal() as i32);
 
         // 1. Pack + optional pixel_unshuffle into rgb_buf [N, hb, wb, in_lanes]
@@ -509,6 +496,29 @@ impl EsrganSession {
                 ],
             )?;
         }
+        Ok(())
+    }
+
+    pub(super) fn forward(
+        &mut self,
+        input: CUdeviceptr,
+        output: CUdeviceptr,
+        stream: CUstream,
+    ) -> Result<()> {
+        if self.fp32 {
+            return self.forward_fp32(input, output, stream);
+        }
+        let n = self.shape.n;
+        let h = self.shape.h;
+        let w = self.shape.w;
+        let hb = self.shape.hb;
+        let wb = self.shape.wb;
+        let pb = self.shape.body_pixels_i32();
+        let nf = self.arch.num_filters;
+        let gc = self.arch.growth_channels;
+        let s_cat = self.arch.cat_channels() as i32;
+
+        self.stem(input, stream)?;
 
         // 3. Copy fea_buf -> rrdb_buf and fea_buf -> cat_buf[0..nf]
         let (rrdb, cat, fea) = (self.rrdb_buf, self.cat_buf, self.fea_buf);
@@ -662,7 +672,7 @@ impl EsrganSession {
             other_ptr
         } else {
             let mut cat_cur = self.cat_buf;
-            let mut cat_alt = self.tmp_gc_buf;
+            let mut cat_alt = self.fea_buf;
             let direct_c5 = self.use_direct_c5();
             for b_idx in 0..num_blocks {
                 let rrdb = self.device_model.blocks[b_idx];
@@ -874,6 +884,8 @@ impl EsrganSession {
 
             // 5. conv_body + shortcut -> body_out
             if direct_c5 {
+                // The trunk reused `fea_buf`.
+                self.stem(input, stream)?;
                 self.launch_conv64_res(
                     stream,
                     self.rrdb_buf,

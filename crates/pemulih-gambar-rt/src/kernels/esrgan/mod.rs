@@ -1016,7 +1016,7 @@ mod tests {
                             s.stream.raw(),
                             s.cat_buf,
                             s.cat_buf,
-                            s.tmp_gc_buf,
+                            s.fea_buf,
                             0,
                             c5,
                             true,
