@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import os
 import statistics
 import threading
 import time
+from pathlib import Path
 from typing import Any
 
 MIB = 2**20
@@ -18,22 +20,34 @@ class _MemoryInfo(ctypes.Structure):
 
 class Nvml:
     def __init__(self, uuid: str | None = None) -> None:
-        self.library = ctypes.CDLL("C:/Windows/System32/nvml.dll" if os.name == "nt" else "libnvidia-ml.so.1")
-        self.library.nvmlInit_v2.restype = ctypes.c_int
-        self.library.nvmlDeviceGetHandleByIndex_v2.argtypes = [ctypes.c_uint, ctypes.POINTER(ctypes.c_void_p)]
-        self.library.nvmlDeviceGetHandleByUUID.argtypes = [ctypes.c_char_p, ctypes.POINTER(ctypes.c_void_p)]
-        self.library.nvmlDeviceGetMemoryInfo.argtypes = [ctypes.c_void_p, ctypes.POINTER(_MemoryInfo)]
-        self._check(self.library.nvmlInit_v2())
+        self.library: ctypes.CDLL | None = None
         self.handle = ctypes.c_void_p()
+        self._sysfs: tuple[str, str] | None = None
         try:
-            if uuid is None:
-                status = self.library.nvmlDeviceGetHandleByIndex_v2(0, ctypes.byref(self.handle))
-            else:
-                status = self.library.nvmlDeviceGetHandleByUUID(uuid.encode(), ctypes.byref(self.handle))
-            self._check(status)
-        except BaseException:
-            self.close()
-            raise
+            self.library = ctypes.CDLL("C:/Windows/System32/nvml.dll" if os.name == "nt" else "libnvidia-ml.so.1")
+            self.library.nvmlInit_v2.restype = ctypes.c_int
+            self.library.nvmlDeviceGetHandleByIndex_v2.argtypes = [ctypes.c_uint, ctypes.POINTER(ctypes.c_void_p)]
+            self.library.nvmlDeviceGetHandleByUUID.argtypes = [ctypes.c_char_p, ctypes.POINTER(ctypes.c_void_p)]
+            self.library.nvmlDeviceGetMemoryInfo.argtypes = [ctypes.c_void_p, ctypes.POINTER(_MemoryInfo)]
+            self._check(self.library.nvmlInit_v2())
+            try:
+                if uuid is None:
+                    status = self.library.nvmlDeviceGetHandleByIndex_v2(0, ctypes.byref(self.handle))
+                else:
+                    status = self.library.nvmlDeviceGetHandleByUUID(uuid.encode(), ctypes.byref(self.handle))
+                self._check(status)
+            except BaseException:
+                self.close()
+                raise
+        except Exception:
+            if self.library is not None:
+                with contextlib.suppress(Exception):
+                    self.library.nvmlShutdown()
+                self.library = None
+            cards = sorted(Path("/sys/class/drm").glob("card*/device/mem_info_vram_used"))
+            if not cards:
+                raise
+            self._sysfs = (str(cards[0]), str(cards[0].with_name("mem_info_vram_total")))
 
     @staticmethod
     def _check(status: int) -> None:
@@ -41,12 +55,19 @@ class Nvml:
             raise RuntimeError(f"NVML memory query failed ({status})")
 
     def read(self) -> dict[str, float]:
+        if self._sysfs is not None:
+            used, total = (int(Path(path).read_text().strip()) for path in self._sysfs)
+            return {"used_mib": used / MIB, "total_mib": total / MIB}
+        assert self.library is not None
         info = _MemoryInfo()
         self._check(self.library.nvmlDeviceGetMemoryInfo(self.handle, ctypes.byref(info)))
         return {"used_mib": info.used / MIB, "total_mib": info.total / MIB}
 
     def close(self) -> None:
+        if self.library is None:
+            return
         self._check(self.library.nvmlShutdown())
+        self.library = None
 
 
 class NvmlSampler:

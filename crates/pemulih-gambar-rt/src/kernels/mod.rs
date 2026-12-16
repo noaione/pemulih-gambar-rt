@@ -5,6 +5,8 @@ pub mod figsr;
 pub mod gaterv2;
 pub mod gaterv3;
 pub mod gfisrv2;
+#[cfg(feature = "hip")]
+pub(crate) mod hip_page;
 pub mod moesr;
 pub mod mosr;
 pub mod smosr;
@@ -27,11 +29,13 @@ pub fn open_kernel(
 ) -> Result<Box<dyn KernelSession>> {
     if options.backend == Backend::Hip {
         #[cfg(feature = "hip")]
-        if package.family == ModelFamily::GateRV3 {
-            return gaterv3::hip::open(package, options);
+        match package.family {
+            ModelFamily::GateRV3 => return gaterv3::hip::open(package, options),
+            ModelFamily::SPAN => return span::hip::open(package, options),
+            _ => {}
         }
         return Err(InferError::Unimplemented(
-            "HIP requires GateRV3 and the `hip` feature",
+            "No HIP kernel is implemented for this model family",
         ));
     }
     if options.backend == Backend::Vulkan {

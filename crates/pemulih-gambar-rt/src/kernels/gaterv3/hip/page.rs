@@ -193,6 +193,7 @@ impl TileOps for HipPage<'_> {
             output,
             self.sums,
             self.weights,
+            self.result,
             region.first,
             region.real,
             region.left,

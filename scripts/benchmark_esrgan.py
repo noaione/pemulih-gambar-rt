@@ -11,7 +11,7 @@ import time
 import traceback
 from contextlib import ExitStack
 from dataclasses import dataclass, replace
-from importlib.metadata import version
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import Any
 
@@ -20,6 +20,7 @@ import torch
 from benchmark import IMAGE_EXTS, ROOT, image_tensor
 from benchmark_architectures import (
     BACKENDS,
+    HIP_BACKENDS,
     NATIVE_BACKENDS,
     RTX_BACKENDS,
     VULKAN_BACKENDS,
@@ -38,6 +39,13 @@ from torch.nn import functional
 from pemulih_gambar import InferenceSession, SessionOptions, peek_model, vulkan_devices
 
 SHAPE_BUCKET = 16
+
+
+def package_version(name: str) -> str | None:
+    try:
+        return version(name)
+    except PackageNotFoundError:
+        return None
 
 
 @dataclass(frozen=True)
@@ -304,8 +312,9 @@ def session_options(args: argparse.Namespace, kernel_options: dict[str, int]) ->
         if adapter is None:
             raise RuntimeError("The CUDA reference benchmark requires an NVIDIA Vulkan device")
         device_id = adapter["index"]
+    backend = "vulkan" if vulkan else "hip" if args.backend in HIP_BACKENDS else "cuda"
     return SessionOptions(
-        backend="vulkan" if vulkan else "cuda",
+        backend=backend,
         device_id=device_id,
         precision=args.backend.split("-", 1)[1],
         cache_dir=args.native_cache_dir,
@@ -410,10 +419,10 @@ def main() -> None:
             "torch": torch.__version__,
             "cuda": torch.version.cuda,
             "cudnn": torch.backends.cudnn.version(),
-            "resselt": version("resselt"),
-            "onnx": version("onnx"),
-            "ort": version("onnxruntime-gpu"),
-            "ort_rtx_plugin": version("onnxruntime-ep-nv-tensorrt-rtx-cu13"),
+            "resselt": package_version("resselt"),
+            "onnx": package_version("onnx"),
+            "ort": package_version("onnxruntime-gpu"),
+            "ort_rtx_plugin": package_version("onnxruntime-ep-nv-tensorrt-rtx-cu13"),
             "device": torch.cuda.get_device_name(0),
             "vram_bytes": torch.cuda.get_device_properties(0).total_memory,
         },

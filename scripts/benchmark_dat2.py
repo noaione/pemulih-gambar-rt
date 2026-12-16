@@ -436,7 +436,7 @@ def run_libaji_backend(
         onnx_path.parent.mkdir(parents=True, exist_ok=True)
         export_dat2_onnx(args.model, onnx_path)
     report["onnx"] = {"path": str(onnx_path), "sha256": digest(onnx_path)}
-    os.add_dll_directory(str(AJI_DIR.resolve()))
+    os.add_dll_directory(str(AJI_DIR.resolve()))  # pyrefly: ignore[missing-attribute]
     lib = ctypes.CDLL(str((AJI_DIR / "aji.dll").resolve()))
     lib.aji_img_create.argtypes = [ctypes.POINTER(AjiImgCreateParams), ctypes.c_char_p, ctypes.c_size_t]
     lib.aji_img_create.restype = ctypes.c_void_p

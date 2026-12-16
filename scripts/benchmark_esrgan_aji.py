@@ -136,7 +136,7 @@ def main() -> None:
         export_dat2_onnx(checkpoint, onnx_path)
     export_dynamic_onnx(checkpoint, onnx_path, torch.float16 if args.dtype == "fp16" else torch.float32)
 
-    os.add_dll_directory(str(AJI_DIR.resolve()))
+    os.add_dll_directory(str(AJI_DIR.resolve()))  # pyrefly: ignore[missing-attribute]
     os.environ["AJI_IMG_PROFILE"] = "1"
     lib = ctypes.CDLL(str((AJI_DIR / "aji.dll").resolve()))
     lib.aji_img_create.argtypes = [ctypes.POINTER(AjiImgCreateParams), ctypes.c_char_p, ctypes.c_size_t]

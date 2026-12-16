@@ -120,6 +120,47 @@ impl Network {
         (weight, bias)
     }
 
+    /// FP16 OHWI weights and FP32 biases for the HIP scalar kernels.
+    pub(super) fn hip_weights(&self, source: &Network, data: &[u8]) -> Result<Vec<u8>> {
+        let mut result = vec![0u8; self.bytes];
+        for (index, (from, to)) in source.filters.into_iter().zip(self.filters).enumerate() {
+            if to.taps == 0 {
+                continue;
+            }
+            let (weight, bias) = if index == CONV_2 {
+                source.merge_conv_cat(data)
+            } else {
+                (
+                    Self::floats(data, from.weight, from.elements()),
+                    Self::floats(data, from.bias, from.cout as usize),
+                )
+            };
+            let (taps, from_cin) = (to.taps as usize, from.cin as usize);
+            let (cin, source_cout) = (to.cin as usize, from.cout as usize);
+            let expected = source_cout * taps * from_cin;
+            if weight.len() != expected {
+                return Err(InferError::InvalidArgument(
+                    "Invalid SPAN weight shape for HIP".into(),
+                ));
+            }
+            for (i, value) in weight.into_iter().enumerate() {
+                let (out, tap, in_c) = (i / (taps * from_cin), i / from_cin % taps, i % from_cin);
+                let half = float_to_half(value);
+                if (half & 0x7fff) >= 0x7c00 {
+                    return Err(InferError::InvalidArgument(
+                        "SPAN weights exceed the finite FP16 range".into(),
+                    ));
+                }
+                let dst = to.weight + ((out * taps + tap) * cin + in_c) * 2;
+                result[dst..dst + 2].copy_from_slice(&half.to_le_bytes());
+            }
+            for (i, value) in bias.into_iter().enumerate() {
+                result[to.bias + i * 4..][..4].copy_from_slice(&value.to_le_bytes());
+            }
+        }
+        Ok(result)
+    }
+
     /// FP16 weights for the Tensor Core kernels:
     /// `[tap][16 input channels][output channel][8 swizzled halves]`.
     pub(super) fn half_weights(&self, source: &Network, data: &[u8]) -> Result<Vec<u8>> {

@@ -76,16 +76,16 @@ pub struct Module {
 unsafe impl Send for Module {}
 
 impl Module {
-    pub fn gaterv3(device: Device) -> Result<Self> {
-        if GATERV3_IMAGES.is_empty() {
+    fn load_images(device: Device, images: &[KernelImage], family: &str) -> Result<Self> {
+        if images.is_empty() {
             return Err(Error::Load(
                 "No HIP code images were built; unset PGRT_HIP_ARCHES/PGRT_SKIP_HIP or build with a HIP compiler"
                     .into(),
             ));
         }
         device.select()?;
-        let mut errors = Vec::with_capacity(GATERV3_IMAGES.len());
-        for image in GATERV3_IMAGES {
+        let mut errors = Vec::with_capacity(images.len());
+        for image in images {
             let mut raw = ptr::null_mut();
             // SAFETY: image.data is an embedded code object that lives for the program.
             let code = unsafe { (device.api.module_load)(&mut raw, image.data.as_ptr().cast()) };
@@ -105,9 +105,17 @@ impl Module {
             ));
         }
         Err(Error::Load(format!(
-            "Could not load a GateRV3 HIP code image for this device: {}",
+            "Could not load a {family} HIP code image for this device: {}",
             errors.join("; ")
         )))
+    }
+
+    pub fn gaterv3(device: Device) -> Result<Self> {
+        Self::load_images(device, GATERV3_IMAGES, "GateRV3")
+    }
+
+    pub fn span(device: Device) -> Result<Self> {
+        Self::load_images(device, SPAN_IMAGES, "SPAN")
     }
 
     pub fn no_matmul(&self) -> bool {

@@ -9,7 +9,7 @@
 
 namespace pgrt_non_matmul {
 
-enum class Epilogue { None, Silu, Span };
+enum class Epilogue { None, Silu, Span, SpanGate };
 
 __device__ __forceinline__ float sigmoid(float x) { return 1.0f / (1.0f + __expf(-x)); }
 
@@ -21,6 +21,14 @@ __device__ __forceinline__ half2 half2_from_bits(unsigned int bits) {
     return __builtin_bit_cast(half2, bits);
 }
 
+__device__ __forceinline__ float bias_value(const half *bias, int index) {
+    return __half2float(bias[index]);
+}
+
+__device__ __forceinline__ float bias_value(const float *bias, int index) {
+    return bias[index];
+}
+
 template <Epilogue Post>
 __device__ __forceinline__ float apply_epilogue(float value, int pixel, int oc, int cout, const half *skip) {
     if constexpr (Post == Epilogue::Silu) {
@@ -29,13 +37,18 @@ __device__ __forceinline__ float apply_epilogue(float value, int pixel, int oc, 
         const float rounded = __half2float(__float2half_rn(value));
         const float residual = __half2float(skip[static_cast<long long>(pixel) * cout + oc]);
         return (rounded + residual) * (sigmoid(rounded) - 0.5f);
+    } else if constexpr (Post == Epilogue::SpanGate) {
+        // SPAN's gate keeps the FP32 accumulator before adding the shortcut.
+        const float residual = __half2float(skip[static_cast<long long>(pixel) * cout + oc]);
+        return (value + residual) * 0.5f * tanhf(0.5f * value);
     } else {
         return value;
     }
 }
 
-template <int Filter, Epilogue Post, int BlockThreads = 128, int ThreadM = 4, int ThreadN = 4>
-__device__ void convolute(half *output, const half *input, const half *weight, const half *bias,
+template <int Filter, Epilogue Post, int BlockThreads = 128, int ThreadM = 4, int ThreadN = 4,
+          class Bias = half>
+__device__ void convolute(half *output, const half *input, const half *weight, const Bias *bias,
                           int h, int w, int stride, int cin, int cout, int batch, const half *skip) {
     constexpr int block_threads = BlockThreads;
     constexpr int thread_m = ThreadM, thread_n = ThreadN;
@@ -155,7 +168,7 @@ __device__ void convolute(half *output, const half *input, const half *weight, c
                     continue;
                 float value = acc[i][j];
                 if (bias)
-                    value += __half2float(bias[oc]);
+                    value += bias_value(bias, oc);
                 value = apply_epilogue<Post>(value, pixel, oc, cout, skip);
                 output[static_cast<long long>(pixel) * cout + oc] = __float2half_rn(value);
             }

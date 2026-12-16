@@ -17,7 +17,7 @@ from collections.abc import Callable, Iterator
 from contextlib import ExitStack
 from dataclasses import dataclass, replace
 from hashlib import file_digest
-from importlib.metadata import version
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import Any
 
@@ -35,6 +35,8 @@ from torch.nn import functional
 from pemulih_gambar import InferenceSession, SessionOptions, __version__, peek_model, vulkan_devices
 
 METRIC = Path(r"C:\Tools\imaging\ssimulacra2.exe")
+if not METRIC.is_file():
+    METRIC = Path(shutil.which("ssimulacra2") or "ssimulacra2")
 NATIVE_BACKENDS = (
     "native-mixed",
     "native-fp16",
@@ -42,8 +44,20 @@ NATIVE_BACKENDS = (
     "vulkan-fp16",
     "vulkan-mixed",
     "vulkan-fp32",
+    "hip-fp16",
+    "hip-mixed",
 )
+HIP_BACKENDS = ("hip-fp16", "hip-mixed")
 VULKAN_BACKENDS = ("vulkan-fp16", "vulkan-mixed", "vulkan-fp32")
+
+
+def package_version(name: str) -> str | None:
+    try:
+        return version(name)
+    except PackageNotFoundError:
+        return None
+
+
 WEBGPU_BACKENDS = ("webgpu-fp16", "webgpu-fp32")
 RTX_BACKENDS = ("rtx", "rtx-fp32")
 FIXED_SHAPE_BACKENDS = (*RTX_BACKENDS, *WEBGPU_BACKENDS)
@@ -883,6 +897,8 @@ def main() -> None:
     vulkan = args.backend in VULKAN_BACKENDS
     if vulkan and (not args.native_model or args.native_cache_dir or args.tune_convolutions):
         parser.error("Vulkan requires --native-model and does not use CUDA plan caching or tuning")
+    if args.backend in HIP_BACKENDS and (not args.native_model or args.native_cache_dir or args.tune_convolutions):
+        parser.error("HIP requires --native-model and does not use CUDA plan caching or tuning")
     try:
         vulkan_options = parse_vulkan_options(args.vulkan_option)
     except ValueError as error:
@@ -930,8 +946,6 @@ def main() -> None:
         parser.error("--input must contain images with unique filename stems")
     checkpoint = ROOT / "models" / family.checkpoint
     nvidia_smi = shutil.which("nvidia-smi")
-    if nvidia_smi is None:
-        raise RuntimeError("nvidia-smi is required to record the CUDA driver and device memory")
     base = args.output.resolve() / args.family / f"batch-{batch}"
     if family.tile != FAMILIES[args.family].tile:
         base /= f"tile-{family.tile}"
@@ -962,16 +976,20 @@ def main() -> None:
             "torch": torch.__version__,
             "cuda": torch.version.cuda,
             "cudnn": torch.backends.cudnn.version(),
-            "resselt": version("resselt"),
-            "triton": version("triton-windows"),
-            "onnx": version("onnx"),
-            "ort": version("onnxruntime-gpu"),
-            "ort_rtx_plugin": version("onnxruntime-ep-nv-tensorrt-rtx-cu13"),
+            "resselt": package_version("resselt"),
+            "triton": package_version("triton-windows"),
+            "onnx": package_version("onnx"),
+            "ort": package_version("onnxruntime-gpu"),
+            "ort_rtx_plugin": package_version("onnxruntime-ep-nv-tensorrt-rtx-cu13"),
             "device": torch.cuda.get_device_name(0),
             "vram_bytes": torch.cuda.get_device_properties(0).total_memory,
-            "nvidia_smi": subprocess.check_output(
-                [nvidia_smi, "--query-gpu=driver_version,memory.used,memory.total", "--format=csv"], text=True
-            ).strip(),
+            "nvidia_smi": (
+                subprocess.check_output(
+                    [nvidia_smi, "--query-gpu=driver_version,memory.used,memory.total", "--format=csv"], text=True
+                ).strip()
+                if nvidia_smi is not None
+                else None
+            ),
             "tf32": False,
             "cudnn_benchmark": False,
             "cpu_threads": torch.get_num_threads(),
@@ -1068,7 +1086,7 @@ def main() -> None:
                 device_id = adapter["index"]
                 report["native"]["adapter"] = adapter
             options = SessionOptions(
-                backend="vulkan" if vulkan else "cuda",
+                backend="vulkan" if vulkan else "hip" if args.backend in HIP_BACKENDS else "cuda",
                 device_id=device_id,
                 precision=precision,
                 kernel_options=kernel_options,

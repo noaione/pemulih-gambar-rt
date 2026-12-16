@@ -5,6 +5,10 @@ use std::process::Command;
 
 const DEFAULT_ARCHES: [&str; 3] = ["gfx11-generic", "gfx12-generic", "gfx10-generic"];
 
+/// Model families compiled into HIP code objects. The second entry is the
+/// generated Rust static that holds the embedded images.
+const FAMILIES: [(&str, &str); 2] = [("gaterv3", "GATERV3_IMAGES"), ("span", "SPAN_IMAGES")];
+
 #[cfg(windows)]
 const HIPCC_REL: &str = "bin/hipcc.exe";
 #[cfg(not(windows))]
@@ -94,11 +98,13 @@ fn safe_file_name(arch: &str) -> String {
 }
 
 fn emit_stub(out_file: &Path) {
-    fs::write(
-        out_file,
-        "pub(crate) static GATERV3_IMAGES: &[KernelImage] = &[];\n",
-    )
-    .expect("write embedded_kernels.rs");
+    let mut stub = String::new();
+    for (_, static_name) in FAMILIES {
+        stub.push_str(&format!(
+            "pub(crate) static {static_name}: &[KernelImage] = &[];\n"
+        ));
+    }
+    fs::write(out_file, stub).expect("write embedded_kernels.rs");
 }
 
 fn compile(compiler: &Path, source: &Path, dest: &Path, arch: &str) {
@@ -165,26 +171,32 @@ fn main() {
         return;
     }
 
-    let source_dir = manifest_dir.join("hip/kernels/gaterv3");
     let compiler = find_compiler();
     let kernel_out = out_dir.join("hip");
     fs::create_dir_all(&kernel_out).expect("create OUT_DIR/hip");
 
-    let mut generated = String::from("pub(crate) static GATERV3_IMAGES: &[KernelImage] = &[\n");
-    for (index, arch) in arches.iter().enumerate() {
-        let no_matmul = use_no_matmul_variant(arch);
-        let source = source_dir.join(if no_matmul {
-            "kernels_gfx10.hip"
-        } else {
-            "kernels.hip"
-        });
-        let file_name = format!("gaterv3-{index}-{}.hsaco", safe_file_name(arch));
-        let dest = kernel_out.join(&file_name);
-        compile(&compiler, &source, &dest, arch);
+    let mut generated = String::new();
+    for (family, static_name) in FAMILIES {
+        let source_dir = manifest_dir.join("hip/kernels").join(family);
+        let fallback = source_dir.join("kernels_gfx10.hip");
         generated.push_str(&format!(
-            "    KernelImage {{ arch: {arch:?}, no_matmul: {no_matmul}, data: include_bytes!(concat!(env!(\"OUT_DIR\"), \"/hip/{file_name}\")) }},\n"
+            "pub(crate) static {static_name}: &[KernelImage] = &[\n"
         ));
+        for (index, arch) in arches.iter().enumerate() {
+            let no_matmul = use_no_matmul_variant(arch);
+            let source = if no_matmul && fallback.is_file() {
+                fallback.clone()
+            } else {
+                source_dir.join("kernels.hip")
+            };
+            let file_name = format!("{family}-{index}-{}.hsaco", safe_file_name(arch));
+            let dest = kernel_out.join(&file_name);
+            compile(&compiler, &source, &dest, arch);
+            generated.push_str(&format!(
+                "    KernelImage {{ arch: {arch:?}, no_matmul: {no_matmul}, data: include_bytes!(concat!(env!(\"OUT_DIR\"), \"/hip/{file_name}\")) }},\n"
+            ));
+        }
+        generated.push_str("];\n");
     }
-    generated.push_str("];\n");
     fs::write(&embedded_rs, generated).expect("write embedded_kernels.rs");
 }
