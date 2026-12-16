@@ -15,7 +15,7 @@ use crate::kernel::KernelSession;
 use crate::tiling::{BlendRegion, PageWalk, TileGrid, TileOps, plan_page};
 
 /// Rows per block of the `blend_tiles` kernel, its `blend_rows`.
-const BLEND_ROWS: i32 = 64;
+const BLEND_ROWS: i32 = 16;
 
 struct EdgeEntry {
     shape: Shape,

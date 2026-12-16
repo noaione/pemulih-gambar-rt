@@ -121,8 +121,9 @@ extern "C" __global__ void copy_tiles(TileGrid grid, const void* tiles, void* ou
     }
 }
 
-// Rows per blend_tiles block; `blend` in tiler.rs sizes its grid with this.
-constexpr int blend_rows = 64;
+// Rows per blend_tiles block; `blend` in tiler.rs sizes its grid with this. A thread waits on memory
+// once per row, so short blocks are faster.
+constexpr int blend_rows = 16;
 
 // One tile's share of an output position along one axis. `alone` means that every other tile has
 // zero weight there, so a pixel that is alone on both axes needs no accumulation.

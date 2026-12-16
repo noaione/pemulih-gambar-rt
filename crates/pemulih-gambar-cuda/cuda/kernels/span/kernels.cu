@@ -14,8 +14,10 @@ __device__ void pack_impl(half* output, const T* image, int area, int count) {
     if (i >= count) return;
     const T* source = image + size_t(i / area) * 3 * area + i % area;
     const float r = float(source[0]), g = float(source[area]), b = float(source[2 * size_t(area)]);
-    for (int c = 0; c < 16; c += 2)
-        store_pair(output + size_t(i) * 16 + c, make_float2(c == 0 ? r : c == 2 ? b : 0.f, c == 0 ? g : 0.f));
+    const half2 rgb[4] = {__floats2half2_rn(r, g), __floats2half2_rn(b, 0.f)};
+    uint4* target = reinterpret_cast<uint4*>(output) + size_t(i) * 2;
+    target[0] = *reinterpret_cast<const uint4*>(rgb);
+    target[1] = make_uint4(0u, 0u, 0u, 0u);
 }
 
 __device__ __forceinline__ float span_gate(float value, float shortcut) {
