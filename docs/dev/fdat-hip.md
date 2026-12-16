@@ -1,0 +1,197 @@
+# FDAT HIP migration
+
+Status: FDAT HIP is implemented for the FP16/mixed half-storage NHWC path on
+gfx11/gfx12 (WMMA) and gfx10 (scalar fallback). FP32 NCHW/cuDNN/cuBLASLt stays
+CUDA-only.
+
+## Workload
+
+From [the FDAT handoff](handoff-fdat.md) and the presets in
+`scripts/benchmark_esrgan.py`: batch 1, 256×256 tiles, even tiling with a
+centered overlap of 32. The three models are the available IllustrationJaNai
+checkpoints:
+
+- `2x_IllustrationJaNai_V3detail_FDAT_M_unshuffle_40k_fp16.safetensors`
+  (`fdat-m-2x`, 3 pages in `samples/2x-test`, 96 tiles each).
+- `4x_IllustrationJaNai_V3detail_FDAT_M_40k_fp16.safetensors`
+  (`fdat-m-4x`, 4 pages in `samples/4x-test`, 24 tiles each).
+- `4x_IllustrationJaNai_V3detail_FDAT_XL_27k_bf16.safetensors`
+  (`fdat-xl-4x`, same `samples/4x-test` workload).
+
+Torch ROCm FP32 was measured once per preset; every HIP repeat used
+`--timing-only`.
+
+## Implementation
+
+- `crates/pemulih-gambar-hip/hip/kernels/fdat/common.hpp`: pack/unpack
+  (NCHW RGB with pixel-unshuffle and reflection), residual sums, fused
+  add-conv/norm and fc2-add/norm kernels, tiled depthwise 3×3 with an optional
+  fused branch sum (atomicAdd after zeroing `sums`), channel map, channel Gram
+  and softmax, and spatial/channel interaction + LayerNorm kernels. `fp16`
+  stores residual planes in half; `mixed` keeps residual planes in FP32 while
+  all feature planes stay FP16, matching the CUDA half-mode storage boundaries.
+- `crates/pemulih-gambar-hip/hip/kernels/fdat/kernels.hip`: WMMA kernels for
+  runtime-shape linear projections (`OutTiles` 4/6/8 chosen by output-width
+  divisibility), 3×3 dense convolutions, paired fc2 projection (both hidden
+  halves accumulated in one launch), `upsample_gelu` (four transposed-conv
+  phases), `upsample_rgb`, WMMA spatial attention (QK^T, shared-memory
+  softmax, PV) and WMMA channel attention apply. Shared-memory weight panels
+  are reused by all warps in a block.
+- `crates/pemulih-gambar-hip/hip/kernels/fdat/kernels_gfx10.hip`: scalar
+  `amd_mixed_dot` gemm/conv/upsample/spatial-attention/channel-apply fallback
+  for gfx10 and `PGRT_HIP_VARIANT=no-matmul`.
+- `crates/pemulih-gambar-rt/src/kernels/fdat/hip.rs`: validates the FDAT
+  payload, reuses the existing `layout::Network::pack(..., true)` FP32→FP16
+  package transform (weights half; biases, norms, depthwise taps, gates and
+  attention tables FP32), allocates one arena per plan, captures the forward
+  pass in a single HIP graph per shape, and supports the shared HIP page
+  walker. `layout::Network`/`Block`/`Group` derive `Clone` for plan capture.
+- `crates/pemulih-gambar-hip/build.rs` and `src/context.rs` add
+  `FDAT_IMAGES` / `Module::fdat`; `kernels/mod.rs` dispatches
+  `ModelFamily::FDAT` to `fdat::hip::open`.
+
+The HIP arena currently mirrors the unfused pipeline buffers (packed input,
+residual stream, feature planes, hidden/mix planes, projection FP32 buffer,
+Gram/attention buffers, upsampling planes). It does not yet implement the
+CUDA fused window kernels or the strip/ring aliasing, so VRAM is higher than
+CUDA native (see below).
+
+## Results on RX 9060 XT (gfx1200)
+
+Device-wide VRAM; background before setup was 57.2 MiB. Batch-1 ms/tile is the
+average of individually timed synchronized synchronizations per tile; page
+throughput includes host copies.
+
+### 2× FDAT-M (`fdat-m-2x`)
+
+| Run | Batch-1 ms/tile | Total s | Input MPx/s | Page PSNR dB | SSIM2 mean / min | Peak VRAM MiB (above bg) |
+| --- | ---: | ---: | ---: | ---: | --- | ---: |
+| Torch ROCm FP32 | 65.73 | 18.929 | 0.725 | reference | — | 707.1 (649.9) |
+| HIP FP16 initial | 39.88 | 11.485 | 1.195 | 71.27 | 89.04 / 87.93 | 346.2 (289.0) |
+| HIP FP16 final | 16.24 | 4.676 | 2.935 | 71.28 | 89.03 / 87.86 | 337.8 (280.6) |
+| HIP FP16 repeat (`--timing-only`) | 16.13 | 4.645 | 2.954 | — | — | 337.8 (280.6) |
+
+Per-image raw-float PSNR final: 70.90 / 72.26 / 70.84 dB; SSIMULACRA2
+87.86 / 89.34 / 89.88.
+
+### 4× FDAT-M (`fdat-m-4x`)
+
+| Run | Batch-1 ms/tile | Total s | Input MPx/s | Page PSNR dB | SSIM2 mean / min | Peak VRAM MiB (above bg) |
+| --- | ---: | ---: | ---: | ---: | --- | ---: |
+| Torch ROCm FP32 | 286.05 | 27.460 | 0.177 | reference | — | 1,124.3 (1,067.1) |
+| HIP FP16 initial | 172.44 | 16.555 | 0.294 | 68.33 | 87.40 / 86.20 | 592.3 (535.1) |
+| HIP FP16 final | 75.19 | 7.218 | 0.673 | 68.34 | 87.36 / 86.04 | 583.8 (526.6) |
+| HIP FP16 repeat (`--timing-only`) | 74.90 | 7.191 | 0.676 | — | — | 583.8 (526.6) |
+
+Per-image raw-float PSNR final: 69.81 / 69.68 / 65.96 / 69.21 dB;
+SSIMULACRA2 87.73 / 88.97 / 86.04 / 86.69.
+
+### 4× FDAT-XL (`fdat-xl-4x`)
+
+| Run | Batch-1 ms/tile | Total s | Input MPx/s | Page PSNR dB | SSIM2 mean / min | Peak VRAM MiB (above bg) |
+| --- | ---: | ---: | ---: | ---: | --- | ---: |
+| Torch ROCm FP32 | 1,318.72 | 126.597 | 0.038 | reference | — | 1,492.5 (1,435.3) |
+| HIP FP16 initial | 899.25 | 86.328 | 0.056 | 68.59 | 86.35 / 85.83 | 780.5 (723.3) |
+| HIP FP16 final | 354.51 | 34.033 | 0.143 | 68.63 | 86.37 / 85.84 | 772.1 (714.8) |
+| HIP FP16 repeat (`--timing-only`) | 354.54 | 34.035 | 0.143 | — | — | 772.1 (714.8) |
+
+Per-image raw-float PSNR final: 68.87 / 68.60 / 68.55 / 68.51 dB;
+SSIMULACRA2 86.78 / 86.74 / 86.09 / 85.84.
+
+Final HIP is 4.05× / 3.80× / 3.72× faster per tile than Torch FP32 and
+reduces peak device memory by 369 / 540 / 720 MiB respectively. The final
+numbers are similar to the CUDA handoff's RTX 3050 native tiles (21.3 / 74.7 /
+384.7 ms) even though this path is still unfused.
+
+## Optimization log
+
+All probe timings are one 256×256 tile from `output/hip/fdat_probe.py` unless
+noted; the official page reports are in
+`output/hip/fdat-baseline/<preset>/batch-1/`.
+
+| Pass | Result | Decision |
+| --- | --- | --- |
+| Baseline: unfused global pipeline with direct WMMA gemm/conv3/upsample, thread-per-element depthwise, scalar attention kernels | Page initial 39.88 / 172.44 / 899.25 ms/tile; probe profile depthwise 13.8 ms, gemms 16.1 ms, spatial attention 3.1 ms | kept as baseline |
+| Tiled 8×16×64-channel shared-halo depthwise kernel (half2 compute, optional fused spatial sums with block atomicAdd) | Probe profile depthwise 13.8 → 1.7 ms; 2× probe 39.9 → 29.7 ms; later fused sums saved ~0.6 ms (2× probe 17.67 → 17.06, XL 395 → 386) | kept |
+| LDS weight-panel gemm with `OutTiles=1` (64-column panel shared by 4 warps) | Probe 29.69 → 29.96 ms, no gain over direct WMMA | superseded |
+| LDS weight-panel gemm/conv3 with `OutTiles=4` (64-output block, shared weight panel; later 4/6/8 selected by cout divisibility: 8 for 128/256, 6 for 192) | Probe 29.7 → ~19.9 ms; 2× profile linears ~16 → 6.5 ms; later OutTiles 8/6 cut 2× 18.7 → 18.0, 4×/XL further | kept |
+| Fix WMMA warp divergence: return only after all shared-memory barriers (`contiguous_rows` before guards); round `parts` up and zero-pad partial K chunks for cin=8 first/last convolutions | Broken tail tiles / PSNR 6 dB fixed; conv3 maxerr 0.0015 vs reference; parity restored 72.0/68.8 dB | kept fix |
+| Spatial attention: try half2 dot + transposed shared V | Probe 19.9 → 21.6 ms (slower) | ignored/reverted |
+| Spatial attention: WMMA QK^T + shared softmax + WMMA PV, 4 warps/block, then stage K once in shared | Probe 19.9 → 18.7 ms; with shared K 18.0 ms; profile 3.1 → ~2.2 ms | kept |
+| GEMM 256-thread blocks / 128 rows per block | 2× probe 18.0 → 17.9 ms but 4× 85.4 → 86.6 ms and XL 401 → 400 ms (worse occupancy) | ignored/reverted to 128 threads |
+| WMMA channel-attention apply (32×32 padded attention matrix in shared, 16-token tiles) | 2× probe 17.96 → 17.67; 4× 85.4 → 83.5; XL 401 → 395 | kept |
+| Paired fc2 GEMM kernel (`weight0`, `weight1`, both hidden halves accumulated before one output store) with suffix `_4/_6/_8` wrapper kernels | 2× 17.06 → 16.73; 4× 80.7 → 75.1; XL 386 → 354.7 ms | kept |
+| `spatial_attn`/`channel_apply` scalar-vs-WMMA launch differences and `OutTiles` suffix selection | Scalar fallback parity 65–72 dB vs Torch; official final pages 16.2 / 75.2 / 354.5 ms | kept |
+
+Final `rocprofv3` profile on one 4× XL tile (354 ms kernel sum): `gemm_h`
+52.0 ms, fc2 pair 40.4, spatial attention 39.5, fc2 add+norm 35.9, depthwise
+34.7, fc1 gelu 32.3, Gram 22.4, attention projection 21.9, interactions 39.7,
+conv3 13.0, channel apply 9.5, upsampling 8.7, rest ~5 ms. The linear layers
+run near 17–20 TFLOP/s effective on this device; the remaining large gap to
+the fused CUDA path is mostly unfused intermediate planes and kernel traffic.
+
+## Verification
+
+- Parity against Torch FP32 on the real checkpoints (random inputs):
+  - 2× M: 16×16 mixed 72.78 dB / fp16 69.44; 45×83 72.11 / 68.87;
+    5×9 68.67 / 66.09; batch-2 34×50 72.30 / 68.76.
+  - 4× M: 16×16 68.84 / 65.79; 5×9 65.94 / 61.46; 32×40 68.50 / 65.24.
+  - 4× XL: 16×16 70.62 / 65.26; 5×9 71.62 / 66.32; 32×40 70.56 / 66.12.
+- Scalar `PGRT_HIP_VARIANT=no-matmul` parity vs Torch FP32:
+  - 2× M: 16×16 mixed 70.54 / fp16 67.00; 45×83 72.68 / 69.00;
+    batch-2 17×23 70.35 / 67.98.
+  - 4× M: 5×9 69.36 / 66.29; 32×40 69.32 / 65.89.
+  - 4× XL: 16×16 70.75 / 65.84.
+- Official page stress set all finite; page PSNR/SSIMULACRA2 as reported above.
+- Shared HIP page walker: `run_tiled` with even/centered tiling at tile 32/48/
+  64 and overlap 8/8/16 returned 128×128×3 uint8 finite outputs on a 64×64
+  page for the 2× model.
+- Default-arch build (`gfx11-generic`, `gfx12-generic`, `gfx10-1-generic`,
+  `gfx10-3-generic`), `cargo fmt --all -- --check`, `ruff format/check`, and
+  `pyrefly check` passed.
+
+## Gotchas
+
+- Shared package layout is unchanged; `layout.rs` is shared with CUDA. The
+  `up1_w` row formula packs a phase-dependent column shift
+  (`(((ty*2+py)*3 + px + tx)*2 + px)*4 + c`) and was validated against Torch
+  with a synthetic checkpoint before optimizing.
+- `layernorm_write` indexes `norm[base + k*32]` where `base` already includes
+  the lane; an earlier `base + slot` form double-added the lane and broke norm2.
+- All warps in a WMMA block must reach every `__syncthreads()`; never
+  `return` on a per-warp `tile*16 >= rows` check before the K-panel loop. The
+  `OutTiles` shared weight stage is reused across k panels, so the trailing
+  barrier is required in the paired kernel even on the last iteration.
+- Depthwise first/last convolutions can have `cin=8`; the LDS panel loader
+  rounds `parts` up and zero-fills the missing high uint4.
+- Spatial sums are fused into branch depthwise via block atomicAdd after a
+  tiny `fdat_zero` launch; summation order is not deterministic (same as the
+  CUDA branch atomic) but affects only tiny channel-map rounding.
+- The arena is unfused (no CUDA strip/ring aliasing), which is why VRAM is
+  ~338 / ~584 / ~772 MiB vs CUDA's 42 / 98 / 186 MiB. Porting the fused
+  window kernels / strips, fusing projection+interaction and fc2+add/norm, and
+  scalar gfx10 tuning are the next optimization opportunities.
+
+## Reproduce
+
+```bash
+target/release/pemulih-gambar-cli export \
+  models/illustjanai/2x_IllustrationJaNai_V3detail_FDAT_M_unshuffle_40k_fp16.safetensors \
+  -o output/hip/fdat_m_2x.ummodel --kernel fdat
+target/release/pemulih-gambar-cli export \
+  models/illustjanai/4x_IllustrationJaNai_V3detail_FDAT_M_40k_fp16.safetensors \
+  -o output/hip/fdat_m_4x.ummodel --kernel fdat
+target/release/pemulih-gambar-cli export \
+  models/illustjanai/4x_IllustrationJaNai_V3detail_FDAT_XL_27k_bf16.safetensors \
+  -o output/hip/fdat_xl_4x.ummodel --kernel fdat
+maturin develop --release --features hip --skip-install
+python scripts/benchmark_esrgan.py fdat-m-2x fp32 --output output/hip/fdat-baseline
+python scripts/benchmark_esrgan.py fdat-m-2x hip-fp16 --native-model output/hip/fdat_m_2x.ummodel \
+  --output output/hip/fdat-baseline --tag final
+python scripts/benchmark_esrgan.py fdat-m-2x hip-fp16 --native-model output/hip/fdat_m_2x.ummodel \
+  --output output/hip/fdat-baseline --tag final-timing --timing-only
+# Repeat the export/fp32/HIP commands for fdat-m-4x and fdat-xl-4x.
+```
+
+Reports are under `output/hip/fdat-baseline/<preset>/batch-1/`; profiles under
+`output/hip/fdat-profile*`.

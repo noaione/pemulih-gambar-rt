@@ -142,6 +142,10 @@ impl Module {
         Self::load_images(device, FIGSR_IMAGES, "FiGSR")
     }
 
+    pub fn fdat(device: Device) -> Result<Self> {
+        Self::load_images(device, FDAT_IMAGES, "FDAT")
+    }
+
     pub fn no_matmul(&self) -> bool {
         self.no_matmul
     }

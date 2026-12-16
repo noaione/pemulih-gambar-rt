@@ -1,6 +1,8 @@
 //! FDAT kernel session. Every size comes from the package; head dim 30 and window 8 are fixed.
 
 mod forward;
+#[cfg(feature = "hip")]
+pub(super) mod hip;
 mod layout;
 mod plan;
 #[cfg(feature = "vulkan")]

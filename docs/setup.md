@@ -115,4 +115,4 @@ The older `UMZI_*` names still work; a `PGRT_*` variable wins when both are set.
 | `PGRT_SKIP_HIP` | Set to `1` to build the `hip` feature without embedding HIP code images. |
 | `PGRT_HIPFFT_LIBRARY` | Override the hipFFT library path used by the FiGSR HIP path (defaults to `libhipfft.so.0` / `libhipfft.so` in the ROCm lib directories). |
 
-With the `hip` feature, `backend="hip"` runs GateRV3, GateRV2, SPAN, SMoSR, ESRGAN, MoSR, MoESR and FiGSR in FP16 or mixed precision (each family has a gfx11/gfx12 WMMA image and a gfx10 scalar fallback); FP32 paths are still CUDA-only.
+With the `hip` feature, `backend="hip"` runs GateRV3, GateRV2, SPAN, SMoSR, ESRGAN, MoSR, MoESR, FiGSR and FDAT in FP16 or mixed precision (each family has a gfx11/gfx12 WMMA image and a gfx10 scalar fallback); FP32 paths are still CUDA-only.

@@ -8,6 +8,7 @@ use super::{RGB_LANES, UP1_LANES};
 use crate::error::{InferError, Result};
 
 /// Byte offsets into the device copy.
+#[derive(Clone)]
 pub(super) struct Block {
     pub spatial: bool,
     /// LayerNorm scale and shift.
@@ -26,11 +27,13 @@ pub(super) struct Block {
     pub fc2: usize,
 }
 
+#[derive(Clone)]
 pub(super) struct Group {
     pub blocks: Vec<Block>,
     pub conv: usize,
 }
 
+#[derive(Clone)]
 pub(super) struct Network {
     pub spec: FdatLayoutSpec,
     /// Channels per token with each head padded to 32.

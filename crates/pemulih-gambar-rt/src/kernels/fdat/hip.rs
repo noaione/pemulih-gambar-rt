@@ -1,0 +1,1197 @@
+//! FDAT HIP adapter for the NHWC FP16/mixed half-storage path.
+
+use std::collections::VecDeque;
+use std::ffi::{CString, c_void};
+use std::ptr;
+
+use pemulih_gambar_common::model::{Dtype, IoDesc, TensorDesc};
+use pemulih_gambar_common::schema::FdatLayoutSpec;
+use pemulih_gambar_common::{
+    ModelFamily, ModelInfo, ModelPackage, Precision, Shape, TilingConstraints, TilingOptions,
+};
+use pemulih_gambar_cuda::sys::cuda::CUstream;
+use pemulih_gambar_hip::{Device, DeviceBuffer, GraphExec, Kernel, Module, PinnedBuffer, Stream};
+
+use super::layout::Network;
+use super::{FdatShape, GRAM_SPLITS, RGB_LANES, SUPPORTED_HEADS, minimum_size};
+use crate::error::{InferError, Result};
+use crate::kernel::KernelSession;
+use crate::kernels::hip_page::{self, HipTilerSession, PageMemory};
+use crate::session::{CacheStatus, MemoryInfo, SessionInfo, SessionOptions};
+use crate::tiler::PageBuffers;
+use crate::tiling::plan_page;
+
+fn hip_error(error: pemulih_gambar_hip::Error) -> InferError {
+    if error.is_out_of_memory() {
+        InferError::OutOfMemory(error.to_string())
+    } else {
+        InferError::InvalidArgument(error.to_string())
+    }
+}
+
+fn cdiv(a: usize, b: usize) -> u32 {
+    (a.div_ceil(b).max(1)) as u32
+}
+
+fn grid_x(a: usize, threads: usize) -> [u32; 3] {
+    [cdiv(a, threads), 1, 1]
+}
+
+fn depthwise_grid(h: i32, w: i32, batch: i32, channels: i32) -> [u32; 3] {
+    [
+        cdiv(channels as usize, 64),
+        cdiv(w as usize, 16),
+        (batch as usize * (h as usize).div_ceil(8)) as u32,
+    ]
+}
+
+struct Layout {
+    in_packed: usize,
+    res: usize,
+    x: usize,
+    qkv: usize,
+    norm: usize,
+    branch: usize,
+    kbuf: usize,
+    vbuf: usize,
+    conv_out: usize,
+    proj: usize,
+    hidden: usize,
+    mix: usize,
+    gram: usize,
+    attn: usize,
+    sums: usize,
+    cmap: usize,
+    up0: usize,
+    up1: usize,
+    last: usize,
+    bytes: usize,
+}
+
+fn arena_layout(net: &Network, shape: FdatShape, fp16: bool) -> Layout {
+    let heads = net.spec.heads as usize;
+    let slots = net.slots;
+    let n = shape.n as usize;
+    let tokens = shape.tokens();
+    let wide = if fp16 { 2 } else { 4 };
+    let mut end = 0usize;
+    let mut take = |size: usize| -> usize {
+        let offset = end.next_multiple_of(256);
+        end = offset + size;
+        offset
+    };
+    let in_packed = take(tokens * net.in_lanes * 2);
+    let res = take(tokens * slots * wide);
+    let x = take(tokens * slots * wide);
+    let plane = tokens * slots * 2;
+    let qkv = take(plane);
+    let norm = take(plane);
+    let branch = take(plane);
+    let kbuf = take(plane);
+    let vbuf = take(plane);
+    let conv_out = take(plane);
+    let proj = take(tokens * slots * 4);
+    let hidden = take(tokens * 2 * slots * 2);
+    let mix = take(tokens * 2 * slots * 2);
+    let gram = take(n * heads * GRAM_SPLITS * 960 * 4);
+    let attn = take(n * heads * 900 * 4);
+    let sums = take(n * slots * 4);
+    let cmap = take(n * slots * 4);
+    let up0 = take(4 * tokens * slots * 2);
+    let rgb_plane = 16 * tokens * RGB_LANES * 2;
+    let up1 = take(rgb_plane);
+    let last = take(rgb_plane);
+    Layout {
+        in_packed,
+        res,
+        x,
+        qkv,
+        norm,
+        branch,
+        kbuf,
+        vbuf,
+        conv_out,
+        proj,
+        hidden,
+        mix,
+        gram,
+        attn,
+        sums,
+        cmap,
+        up0,
+        up1,
+        last,
+        bytes: end.max(256),
+    }
+}
+
+enum Arg {
+    Address(*mut c_void),
+    Int(i32),
+}
+
+impl Arg {
+    fn as_param(&mut self) -> *mut c_void {
+        match self {
+            Self::Address(value) => ptr::from_mut(value).cast(),
+            Self::Int(value) => ptr::from_mut(value).cast(),
+        }
+    }
+}
+
+struct Op<'m> {
+    kernel: Kernel<'m>,
+    grid: [u32; 3],
+    threads: u32,
+    args: Vec<Arg>,
+}
+
+struct Launches<'m> {
+    module: &'m Module,
+    kernels: std::collections::HashMap<String, Kernel<'m>>,
+    ops: Vec<Op<'m>>,
+    no_matmul: bool,
+}
+
+impl<'m> Launches<'m> {
+    fn new(module: &'m Module) -> Self {
+        Self {
+            module,
+            kernels: std::collections::HashMap::new(),
+            ops: Vec::new(),
+            no_matmul: module.no_matmul(),
+        }
+    }
+
+    fn push(&mut self, name: &str, grid: [u32; 3], threads: u32, args: Vec<Arg>) -> Result<()> {
+        if grid.iter().any(|v| *v == 0) {
+            return Err(InferError::InvalidArgument("zero FDAT launch grid".into()));
+        }
+        let kernel = if let Some(&kernel) = self.kernels.get(name) {
+            kernel
+        } else {
+            let symbol = CString::new(name).expect("FDAT kernel symbol");
+            let kernel = self.module.kernel(&symbol).map_err(hip_error)?;
+            self.kernels.insert(name.into(), kernel);
+            kernel
+        };
+        self.ops.push(Op {
+            kernel,
+            grid,
+            threads,
+            args,
+        });
+        Ok(())
+    }
+
+    fn enqueue(&mut self, stream: &Stream) -> pemulih_gambar_hip::Result<()> {
+        let mut params = Vec::new();
+        for op in &mut self.ops {
+            params.clear();
+            params.extend(op.args.iter_mut().map(Arg::as_param));
+            // SAFETY: Every launch matches its declared kernel signature and the
+            // captured allocations stay live for the lifetime of the graph.
+            unsafe { stream.launch(op.kernel, op.grid, [op.threads, 1, 1], &mut params)? };
+        }
+        Ok(())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_launches<'m>(
+    module: &'m Module,
+    net: &Network,
+    weights: *mut c_void,
+    arena: &DeviceBuffer,
+    layout: &Layout,
+    input: *mut c_void,
+    output: *mut c_void,
+    shape: FdatShape,
+    fp16: bool,
+) -> Result<Launches<'m>> {
+    let mut list = Launches::new(module);
+    let heads = net.spec.heads as i32;
+    let slots = net.slots as i32;
+    let slots_us = net.slots;
+    let in_lanes = net.in_lanes as i32;
+    let in_lanes_us = net.in_lanes;
+    let n = shape.n;
+    let h = shape.h;
+    let w = shape.w;
+    let fh = shape.fh;
+    let fw = shape.fw;
+    let scale = net.spec.scale as i32;
+    let fp16i = i32::from(fp16);
+    let tokens = shape.tokens();
+    let tokens_i = tokens as i32;
+    let area = shape.area();
+    let area_i = area as i32;
+    let count = tokens * slots_us;
+    let count_i = count as i32;
+    let square_bytes = slots_us * slots_us * 2;
+    let unshuffle = net.spec.unshuffle as i32;
+    let aim = net.spec.aim_dim as i32;
+
+    let wptr = |offset: usize| -> *mut c_void { weights.wrapping_byte_add(offset) };
+    let ap = |offset: usize| -> *mut c_void { arena.at(offset) };
+    let null = ptr::null_mut::<c_void>();
+
+    let [in_packed, res, x, qkv, norm, branch, kbuf, vbuf, conv_out] = [
+        layout.in_packed,
+        layout.res,
+        layout.x,
+        layout.qkv,
+        layout.norm,
+        layout.branch,
+        layout.kbuf,
+        layout.vbuf,
+        layout.conv_out,
+    ]
+    .map(ap);
+    let [proj, hidden, mix] = [layout.proj, layout.hidden, layout.mix].map(ap);
+    let [gram, attn, sums, cmap] = [layout.gram, layout.attn, layout.sums, layout.cmap].map(ap);
+    let [up0, up1, last] = [layout.up0, layout.up1, layout.last].map(ap);
+
+    let push = |list: &mut Launches<'m>,
+                name: &str,
+                grid: [u32; 3],
+                threads: u32,
+                args: Vec<Arg>|
+     -> Result<()> { list.push(name, grid, threads, args) };
+
+    let pack_count = tokens * in_lanes_us;
+    push(
+        &mut list,
+        "fdat_pack",
+        grid_x(pack_count, 256),
+        256,
+        vec![
+            Arg::Address(in_packed),
+            Arg::Address(input),
+            Arg::Int(n),
+            Arg::Int(h),
+            Arg::Int(w),
+            Arg::Int(fh),
+            Arg::Int(fw),
+            Arg::Int(unshuffle),
+            Arg::Int(in_lanes),
+            Arg::Int(fp16i),
+        ],
+    )?;
+
+    let conv3_grid = |ch: i32, cw: i32, batch: i32, cout: i32| -> [u32; 3] {
+        let sites = batch as usize * ch as usize * cw as usize;
+        [cdiv(sites, 64), cdiv(cout as usize, 64), 1]
+    };
+    let scalar_kernels = list.no_matmul;
+    let out_tiles = |cout: i32| -> usize {
+        if cout % 128 == 0 {
+            8
+        } else if cout % 96 == 0 {
+            6
+        } else {
+            4
+        }
+    };
+    let gemm_grid = |cout: i32| -> [u32; 3] {
+        let tiles = out_tiles(cout);
+        [cdiv(tokens, 64), cdiv(cout as usize, 16 * tiles), 1]
+    };
+    let gemm_threads = 128u32;
+
+    push(
+        &mut list,
+        "fdat_conv3",
+        conv3_grid(fh, fw, n, slots),
+        128,
+        vec![
+            Arg::Address(x),
+            Arg::Address(in_packed),
+            Arg::Address(wptr(net.first_w)),
+            Arg::Int(fh),
+            Arg::Int(fw),
+            Arg::Int(n),
+            Arg::Int(in_lanes),
+            Arg::Int(in_lanes),
+            Arg::Int(slots),
+            Arg::Int(slots),
+        ],
+    )?;
+    push(
+        &mut list,
+        "fdat_init_res",
+        grid_x(count, 256),
+        256,
+        vec![
+            Arg::Address(res),
+            Arg::Address(x),
+            Arg::Address(wptr(net.first_b)),
+            Arg::Int(count_i),
+            Arg::Int(slots),
+            Arg::Int(fp16i),
+        ],
+    )?;
+
+    for (group_index, group) in net.groups.iter().enumerate() {
+        let first_block = &group.blocks[0];
+        let conv_prev = if group_index == 0 { null } else { conv_out };
+        push(
+            &mut list,
+            "fdat_add_conv_norm",
+            grid_x(tokens, 8),
+            256,
+            vec![
+                Arg::Address(res),
+                Arg::Address(conv_prev),
+                Arg::Address(norm),
+                Arg::Address(wptr(first_block.norm1[0])),
+                Arg::Address(wptr(first_block.norm1[1])),
+                Arg::Int(tokens_i),
+                Arg::Int(heads),
+                Arg::Int(fp16i),
+            ],
+        )?;
+
+        for (block_index, block) in group.blocks.iter().enumerate() {
+            let slots_tiles = out_tiles(slots);
+            let gemm_h_name = format!("fdat_gemm_h_{slots_tiles}");
+            let gemm_f32_name = format!("fdat_gemm_f32_{slots_tiles}");
+            let gemm_pair_name = format!("fdat_gemm_f32_pair_{slots_tiles}");
+            for (part, plane) in [qkv, kbuf, vbuf].into_iter().enumerate() {
+                push(
+                    &mut list,
+                    &gemm_h_name,
+                    gemm_grid(slots),
+                    gemm_threads,
+                    vec![
+                        Arg::Address(plane),
+                        Arg::Address(norm),
+                        Arg::Address(wptr(block.qkv + part * square_bytes)),
+                        Arg::Int(tokens_i),
+                        Arg::Int(slots),
+                        Arg::Int(slots),
+                        Arg::Int(slots),
+                        Arg::Int(slots),
+                    ],
+                )?;
+            }
+            let do_sums = i32::from(block.spatial);
+            if block.spatial {
+                push(
+                    &mut list,
+                    "fdat_zero",
+                    grid_x(n as usize * slots_us, 256),
+                    256,
+                    vec![Arg::Address(sums), Arg::Int((n as usize * slots_us) as i32)],
+                )?;
+            }
+            push(
+                &mut list,
+                "fdat_depthwise",
+                depthwise_grid(fh, fw, n, slots),
+                256,
+                vec![
+                    Arg::Address(branch),
+                    Arg::Address(norm),
+                    Arg::Address(wptr(block.branch)),
+                    Arg::Address(sums),
+                    Arg::Int(n),
+                    Arg::Int(fh),
+                    Arg::Int(fw),
+                    Arg::Int(slots),
+                    Arg::Int(slots),
+                    Arg::Int(1),
+                    Arg::Int(do_sums),
+                ],
+            )?;
+            if block.spatial {
+                let windows = (fh as usize).div_ceil(8) * (fw as usize).div_ceil(8);
+                let attn_threads = if list.no_matmul { 64 } else { 128 };
+                push(
+                    &mut list,
+                    "fdat_spatial_attn",
+                    [cdiv(windows, 1), cdiv(heads as usize, 1), n as u32],
+                    attn_threads,
+                    vec![
+                        Arg::Address(qkv),
+                        Arg::Address(kbuf),
+                        Arg::Address(vbuf),
+                        Arg::Address(wptr(block.table)),
+                        Arg::Int(n),
+                        Arg::Int(fh),
+                        Arg::Int(fw),
+                        Arg::Int(slots),
+                        Arg::Int(heads),
+                    ],
+                )?;
+                push(
+                    &mut list,
+                    "fdat_channel_map",
+                    [n as u32, 1, 1],
+                    256,
+                    vec![
+                        Arg::Address(cmap),
+                        Arg::Address(sums),
+                        Arg::Address(wptr(block.gate[0])),
+                        Arg::Address(wptr(block.gate[1])),
+                        Arg::Int(n),
+                        Arg::Int(slots),
+                        Arg::Int(aim),
+                        Arg::Int(area_i),
+                    ],
+                )?;
+            } else {
+                push(
+                    &mut list,
+                    "fdat_gram",
+                    [GRAM_SPLITS as u32, heads as u32, n as u32],
+                    256,
+                    vec![
+                        Arg::Address(gram),
+                        Arg::Address(qkv),
+                        Arg::Address(kbuf),
+                        Arg::Int(n),
+                        Arg::Int(heads),
+                        Arg::Int(area_i),
+                    ],
+                )?;
+                push(
+                    &mut list,
+                    "fdat_channel_softmax",
+                    [30 * heads as u32, n as u32, 1],
+                    32,
+                    vec![
+                        Arg::Address(attn),
+                        Arg::Address(gram),
+                        Arg::Address(wptr(block.table)),
+                        Arg::Int(heads),
+                    ],
+                )?;
+                let apply_rows = if scalar_kernels { 128 } else { 64 };
+                let apply_threads = if scalar_kernels { 256 } else { 128 };
+                push(
+                    &mut list,
+                    "fdat_channel_apply",
+                    [cdiv(area, apply_rows), heads as u32, n as u32],
+                    apply_threads,
+                    vec![
+                        Arg::Address(qkv),
+                        Arg::Address(vbuf),
+                        Arg::Address(attn),
+                        Arg::Int(n),
+                        Arg::Int(heads),
+                        Arg::Int(area_i),
+                    ],
+                )?;
+            }
+            push(
+                &mut list,
+                &gemm_f32_name,
+                gemm_grid(slots),
+                gemm_threads,
+                vec![
+                    Arg::Address(proj),
+                    Arg::Address(qkv),
+                    Arg::Address(wptr(block.proj_w)),
+                    Arg::Int(tokens_i),
+                    Arg::Int(slots),
+                    Arg::Int(slots),
+                    Arg::Int(slots),
+                    Arg::Int(slots),
+                    Arg::Int(0),
+                ],
+            )?;
+            let x_in = if block_index == 0 { res } else { x };
+            if block.spatial {
+                push(
+                    &mut list,
+                    "fdat_interact_spatial",
+                    grid_x(tokens, 8),
+                    256,
+                    vec![
+                        Arg::Address(x),
+                        Arg::Address(x_in),
+                        Arg::Address(proj),
+                        Arg::Address(branch),
+                        Arg::Address(wptr(block.proj_b)),
+                        Arg::Address(cmap),
+                        Arg::Address(wptr(block.norm2[0])),
+                        Arg::Address(wptr(block.norm2[1])),
+                        Arg::Address(norm),
+                        Arg::Int(tokens_i),
+                        Arg::Int(heads),
+                        Arg::Int(fh),
+                        Arg::Int(fw),
+                        Arg::Int(fp16i),
+                    ],
+                )?;
+            } else {
+                push(
+                    &mut list,
+                    "fdat_interact_channel",
+                    grid_x(tokens, 8),
+                    256,
+                    vec![
+                        Arg::Address(x),
+                        Arg::Address(x_in),
+                        Arg::Address(proj),
+                        Arg::Address(branch),
+                        Arg::Address(wptr(block.proj_b)),
+                        Arg::Address(wptr(block.gate[0])),
+                        Arg::Address(wptr(block.norm2[0])),
+                        Arg::Address(wptr(block.norm2[1])),
+                        Arg::Address(norm),
+                        Arg::Int(tokens_i),
+                        Arg::Int(heads),
+                        Arg::Int(fp16i),
+                    ],
+                )?;
+            }
+            let hidden_channels = 2 * slots;
+            let hidden_tiles = out_tiles(hidden_channels);
+            let gemm_gelu_name = format!("fdat_gemm_gelu_{hidden_tiles}");
+            push(
+                &mut list,
+                &gemm_gelu_name,
+                gemm_grid(hidden_channels),
+                gemm_threads,
+                vec![
+                    Arg::Address(hidden),
+                    Arg::Address(norm),
+                    Arg::Address(wptr(block.fc1)),
+                    Arg::Int(tokens_i),
+                    Arg::Int(slots),
+                    Arg::Int(slots),
+                    Arg::Int(hidden_channels),
+                    Arg::Int(hidden_channels),
+                ],
+            )?;
+            push(
+                &mut list,
+                "fdat_depthwise",
+                depthwise_grid(fh, fw, n, hidden_channels),
+                256,
+                vec![
+                    Arg::Address(mix),
+                    Arg::Address(hidden),
+                    Arg::Address(wptr(block.smix)),
+                    Arg::Address(null),
+                    Arg::Int(n),
+                    Arg::Int(fh),
+                    Arg::Int(fw),
+                    Arg::Int(slots),
+                    Arg::Int(hidden_channels),
+                    Arg::Int(0),
+                    Arg::Int(0),
+                ],
+            )?;
+            push(
+                &mut list,
+                &gemm_pair_name,
+                gemm_grid(slots),
+                gemm_threads,
+                vec![
+                    Arg::Address(proj),
+                    Arg::Address(mix),
+                    Arg::Address(wptr(block.fc2)),
+                    Arg::Address(wptr(block.fc2 + square_bytes)),
+                    Arg::Int(tokens_i),
+                    Arg::Int(hidden_channels),
+                    Arg::Int(slots),
+                    Arg::Int(slots),
+                    Arg::Int(slots),
+                ],
+            )?;
+            if let Some(next) = group.blocks.get(block_index + 1) {
+                push(
+                    &mut list,
+                    "fdat_fc2_add_norm",
+                    grid_x(tokens, 8),
+                    256,
+                    vec![
+                        Arg::Address(x),
+                        Arg::Address(qkv),
+                        Arg::Address(proj),
+                        Arg::Address(norm),
+                        Arg::Address(wptr(next.norm1[0])),
+                        Arg::Address(wptr(next.norm1[1])),
+                        Arg::Int(tokens_i),
+                        Arg::Int(heads),
+                        Arg::Int(fp16i),
+                    ],
+                )?;
+            } else {
+                push(
+                    &mut list,
+                    "fdat_fc2_add_norm",
+                    grid_x(tokens, 8),
+                    256,
+                    vec![
+                        Arg::Address(x),
+                        Arg::Address(qkv),
+                        Arg::Address(proj),
+                        Arg::Address(null),
+                        Arg::Address(null),
+                        Arg::Address(null),
+                        Arg::Int(tokens_i),
+                        Arg::Int(heads),
+                        Arg::Int(fp16i),
+                    ],
+                )?;
+            }
+        }
+        push(
+            &mut list,
+            "fdat_conv3",
+            conv3_grid(fh, fw, n, slots),
+            128,
+            vec![
+                Arg::Address(conv_out),
+                Arg::Address(qkv),
+                Arg::Address(wptr(group.conv)),
+                Arg::Int(fh),
+                Arg::Int(fw),
+                Arg::Int(n),
+                Arg::Int(slots),
+                Arg::Int(slots),
+                Arg::Int(slots),
+                Arg::Int(slots),
+            ],
+        )?;
+    }
+
+    push(
+        &mut list,
+        "fdat_trunk_sum",
+        grid_x(count, 256),
+        256,
+        vec![
+            Arg::Address(qkv),
+            Arg::Address(conv_out),
+            Arg::Address(res),
+            Arg::Int(count_i),
+            Arg::Int(fp16i),
+        ],
+    )?;
+    push(
+        &mut list,
+        "fdat_conv3",
+        conv3_grid(fh, fw, n, slots),
+        128,
+        vec![
+            Arg::Address(conv_out),
+            Arg::Address(qkv),
+            Arg::Address(wptr(net.after_w)),
+            Arg::Int(fh),
+            Arg::Int(fw),
+            Arg::Int(n),
+            Arg::Int(slots),
+            Arg::Int(slots),
+            Arg::Int(slots),
+            Arg::Int(slots),
+        ],
+    )?;
+    push(
+        &mut list,
+        "fdat_conv3",
+        conv3_grid(fh, fw, n, slots),
+        128,
+        vec![
+            Arg::Address(qkv),
+            Arg::Address(in_packed),
+            Arg::Address(wptr(net.first_w)),
+            Arg::Int(fh),
+            Arg::Int(fw),
+            Arg::Int(n),
+            Arg::Int(in_lanes),
+            Arg::Int(in_lanes),
+            Arg::Int(slots),
+            Arg::Int(slots),
+        ],
+    )?;
+    push(
+        &mut list,
+        "fdat_body_sum",
+        grid_x(count, 256),
+        256,
+        vec![
+            Arg::Address(qkv),
+            Arg::Address(conv_out),
+            Arg::Address(qkv),
+            Arg::Address(wptr(net.first_b)),
+            Arg::Int(count_i),
+            Arg::Int(slots),
+        ],
+    )?;
+
+    let up0_args = |list: &mut Launches<'m>| -> Result<()> {
+        let args = vec![
+            Arg::Address(up0),
+            Arg::Address(qkv),
+            Arg::Address(wptr(net.up0_w)),
+            Arg::Address(wptr(net.up0_b)),
+            Arg::Int(n),
+            Arg::Int(fh),
+            Arg::Int(fw),
+            Arg::Int(slots),
+        ];
+        if list.no_matmul {
+            list.push(
+                "fdat_upsample_gelu",
+                grid_x(
+                    n as usize * (2 * fh) as usize * (2 * fw) as usize * slots_us,
+                    256,
+                ),
+                256,
+                args,
+            )
+        } else {
+            list.push(
+                "fdat_upsample_gelu",
+                [cdiv(tokens, 64), cdiv(slots_us, 16), 4],
+                128,
+                args,
+            )
+        }
+    };
+    up0_args(&mut list)?;
+
+    let up1_args = |list: &mut Launches<'m>| -> Result<()> {
+        let args = vec![
+            Arg::Address(up1),
+            Arg::Address(up0),
+            Arg::Address(wptr(net.up1_w)),
+            Arg::Address(wptr(net.up1_b)),
+            Arg::Int(n),
+            Arg::Int(2 * fh),
+            Arg::Int(2 * fw),
+            Arg::Int(slots),
+        ];
+        if list.no_matmul {
+            list.push(
+                "fdat_upsample_rgb",
+                grid_x(n as usize * (4 * fh) as usize * (4 * fw) as usize, 256),
+                256,
+                args,
+            )
+        } else {
+            list.push("fdat_upsample_rgb", [cdiv(4 * tokens, 64), 1, 4], 128, args)
+        }
+    };
+    up1_args(&mut list)?;
+
+    push(
+        &mut list,
+        "fdat_conv3",
+        conv3_grid(4 * fh, 4 * fw, n, 8),
+        128,
+        vec![
+            Arg::Address(last),
+            Arg::Address(up1),
+            Arg::Address(wptr(net.last_w)),
+            Arg::Int(4 * fh),
+            Arg::Int(4 * fw),
+            Arg::Int(n),
+            Arg::Int(8),
+            Arg::Int(8),
+            Arg::Int(8),
+            Arg::Int(8),
+        ],
+    )?;
+    let oh = h * scale;
+    let ow = w * scale;
+    let output_pixels = n as usize * oh as usize * ow as usize;
+    push(
+        &mut list,
+        "fdat_unpack",
+        grid_x(output_pixels, 256),
+        256,
+        vec![
+            Arg::Address(output),
+            Arg::Address(last),
+            Arg::Address(wptr(net.last_b)),
+            Arg::Int(n),
+            Arg::Int(4 * fh),
+            Arg::Int(4 * fw),
+            Arg::Int(oh),
+            Arg::Int(ow),
+            Arg::Int(fp16i),
+        ],
+    )?;
+    Ok(list)
+}
+
+struct HipPlan {
+    graph: GraphExec,
+    input: DeviceBuffer,
+    output: DeviceBuffer,
+    host_input: PinnedBuffer,
+    host_output: PinnedBuffer,
+    #[allow(dead_code)]
+    arena: DeviceBuffer,
+    device: Device,
+}
+
+impl HipPlan {
+    fn input_ptr(&self) -> *mut c_void {
+        self.input.as_ptr()
+    }
+
+    fn output_ptr(&self) -> *mut c_void {
+        self.output.as_ptr()
+    }
+
+    unsafe fn enqueue(&mut self, stream: &Stream) -> pemulih_gambar_hip::Result<()> {
+        // SAFETY: The caller guarantees the captured allocations stay live.
+        unsafe { self.graph.launch(stream) }
+    }
+
+    fn capture(session: &mut FdatHipSession, shape: FdatShape) -> Result<Self> {
+        let device = session.device;
+        let fp16 = session.fp16;
+        let elem = if fp16 { 2 } else { 4 };
+        let in_bytes = shape.pixels() * 3 * elem;
+        let scale = session.network.spec.scale as usize;
+        let out_bytes = in_bytes * scale * scale;
+        let input = DeviceBuffer::new(device, in_bytes.max(1)).map_err(hip_error)?;
+        let output = DeviceBuffer::new(device, out_bytes.max(1)).map_err(hip_error)?;
+        let host_input = PinnedBuffer::new(device, in_bytes.max(1)).map_err(hip_error)?;
+        let host_output = PinnedBuffer::new(device, out_bytes.max(1)).map_err(hip_error)?;
+        let layout = arena_layout(&session.network, shape, fp16);
+        let arena = DeviceBuffer::new(device, layout.bytes).map_err(hip_error)?;
+        let network = session.network.clone();
+        let weights = session.weights.as_ptr();
+        let mut launches = build_launches(
+            &session.module,
+            &network,
+            weights,
+            &arena,
+            &layout,
+            input.as_ptr(),
+            output.as_ptr(),
+            shape,
+            fp16,
+        )?;
+        let graph = session
+            .stream
+            .capture(|stream| launches.enqueue(stream))
+            .map_err(hip_error)?;
+        Ok(Self {
+            graph,
+            input,
+            output,
+            host_input,
+            host_output,
+            arena,
+            device,
+        })
+    }
+
+    fn run(&mut self, stream: &Stream, input: &[u8], output: &mut [u8]) -> Result<()> {
+        self.device.select().map_err(hip_error)?;
+        // SAFETY: The graph and copies are on one stream. The caller drained
+        // the stream, and the buffers and module outlive the submitted work.
+        unsafe {
+            self.host_input.write(input);
+            let status = stream
+                .upload(&mut self.input, &self.host_input)
+                .and_then(|()| self.graph.launch(stream))
+                .and_then(|()| stream.download(&mut self.host_output, &self.output));
+            let synchronized = stream.synchronize();
+            status.map_err(hip_error)?;
+            synchronized.map_err(hip_error)?;
+            self.host_output.read(output);
+        }
+        Ok(())
+    }
+}
+
+struct FdatHipSession {
+    plans: VecDeque<(Shape, FdatShape, HipPlan, [u64; 4])>,
+    page_memory: PageMemory,
+    stream: Stream,
+    weights: DeviceBuffer,
+    network: Network,
+    module: Module,
+    device: Device,
+    fp16: bool,
+}
+
+pub(in crate::kernels) fn open(
+    package: &ModelPackage,
+    options: &SessionOptions,
+) -> Result<Box<dyn KernelSession>> {
+    if package.schema != ModelFamily::FDAT.expected_schema() {
+        return Err(InferError::InvalidArgument(
+            "Unsupported FDAT model payload version".into(),
+        ));
+    }
+    let spec = FdatLayoutSpec::parse(package.section(1))
+        .ok_or_else(|| InferError::InvalidArgument("Unsupported FDAT model architecture".into()))?;
+    if !package.section(2).is_empty() || package.section(4).len() != 32 {
+        return Err(InferError::InvalidArgument(
+            "Invalid FDAT model metadata".into(),
+        ));
+    }
+    if !SUPPORTED_HEADS.contains(&spec.heads) {
+        return Err(InferError::InvalidArgument(format!(
+            "FDAT models with {} channels are not supported (expected 120 or 180)",
+            spec.embed_dim
+        )));
+    }
+    if !matches!(options.precision, Precision::Fp16 | Precision::Mixed) {
+        return Err(InferError::InvalidArgument(
+            "FDAT HIP requires FP16 or mixed precision".into(),
+        ));
+    }
+    if let Some(name) = options.kernel_options.keys().next() {
+        return Err(InferError::InvalidArgument(format!(
+            "Invalid FDAT kernel option: {name}"
+        )));
+    }
+    let fp16 = options.precision == Precision::Fp16;
+    let (network, packed) = Network::pack(spec, package.section(3), true)?;
+    let device = Device::open(options.device_id).map_err(hip_error)?;
+    let module = Module::fdat(device).map_err(hip_error)?;
+    let mut weights = DeviceBuffer::new(device, packed.len().max(1)).map_err(hip_error)?;
+    weights.upload(&packed).map_err(hip_error)?;
+    let stream = Stream::new(device).map_err(hip_error)?;
+    Ok(Box::new(FdatHipSession {
+        plans: VecDeque::new(),
+        page_memory: PageMemory::default(),
+        stream,
+        weights,
+        network,
+        module,
+        device,
+        fp16,
+    }))
+}
+
+impl FdatHipSession {
+    fn prepare(&mut self, shape: Shape) -> Result<FdatShape> {
+        let requested = FdatShape::from_shape(shape, &self.network.spec)?;
+        if let Some(index) = self.plans.iter().position(|entry| entry.0 == shape) {
+            let entry = self.plans.remove(index).expect("cached plan index");
+            self.plans.push_front(entry);
+            return Ok(requested);
+        }
+        self.stream.synchronize().map_err(hip_error)?;
+        if self.plans.len() == 2 {
+            self.plans.pop_back();
+        }
+        let plan = HipPlan::capture(self, requested)?;
+        let elem = if self.fp16 { 2 } else { 4 };
+        let input_bytes = requested.pixels() * 3 * elem;
+        let scale = self.network.spec.scale as usize;
+        let io = (input_bytes * (1 + scale * scale)) as u64;
+        let layout = arena_layout(&self.network, requested, self.fp16);
+        let buffers = [self.network.bytes as u64, layout.bytes as u64, 0, io];
+        self.plans.push_front((shape, requested, plan, buffers));
+        Ok(requested)
+    }
+}
+
+impl Drop for FdatHipSession {
+    fn drop(&mut self) {
+        let _ = self.stream.synchronize();
+    }
+}
+
+impl HipTilerSession for FdatHipSession {
+    fn page_device(&self) -> Device {
+        self.device
+    }
+
+    fn page_stream(&self) -> &Stream {
+        &self.stream
+    }
+
+    fn page_prepared(&self, shape: Shape) -> bool {
+        self.plans.iter().any(|entry| entry.0 == shape)
+    }
+
+    fn page_prepare(&mut self, shape: Shape) -> Result<()> {
+        self.prepare(shape).map(|_| ())
+    }
+
+    fn page_sync(&mut self) -> Result<()> {
+        self.stream.synchronize().map_err(hip_error)
+    }
+
+    fn page_model_ptrs(&mut self) -> (*mut c_void, *mut c_void) {
+        let plan = &mut self.plans.front_mut().expect("prepared FDAT HIP plan").2;
+        (plan.input_ptr(), plan.output_ptr())
+    }
+
+    fn page_enqueue(&mut self) -> Result<()> {
+        let stream = &self.stream;
+        let plan = &mut self.plans.front_mut().expect("prepared FDAT HIP plan").2;
+        // SAFETY: The plan and its captured allocations remain live on the stream.
+        unsafe { plan.enqueue(stream) }.map_err(hip_error)
+    }
+
+    fn page_launch(
+        &self,
+        name: &std::ffi::CStr,
+        grid: [u32; 3],
+        args: &mut [*mut c_void],
+    ) -> Result<()> {
+        let kernel = self.module.kernel(name).map_err(hip_error)?;
+        // SAFETY: Tiling dispatches match the shared kernel signatures.
+        unsafe { self.stream.launch(kernel, grid, [256, 1, 1], args) }.map_err(hip_error)
+    }
+
+    fn take_page_arena(&mut self, bytes: usize) -> Result<DeviceBuffer> {
+        if let Some(arena) = self.page_memory.arena.take()
+            && arena.capacity() >= bytes
+        {
+            return Ok(arena);
+        }
+        DeviceBuffer::new(self.device, bytes).map_err(hip_error)
+    }
+
+    fn take_page_host(&mut self, bytes: usize) -> Result<PinnedBuffer> {
+        if let Some(host) = self.page_memory.host.take()
+            && host.capacity() >= bytes
+        {
+            return Ok(host);
+        }
+        PinnedBuffer::new(self.device, bytes).map_err(hip_error)
+    }
+
+    fn restore_page_memory(&mut self, memory: PageMemory) {
+        self.page_memory = memory;
+    }
+}
+
+impl KernelSession for FdatHipSession {
+    fn model_info(&self) -> ModelInfo {
+        ModelInfo {
+            kernel: "fdat",
+            scale: self.network.spec.scale,
+            context: 0,
+        }
+    }
+
+    fn tiling_constraints(&self) -> TilingConstraints {
+        TilingConstraints {
+            alignment: 1,
+            minimum: minimum_size(&self.network.spec) as i32,
+            internal_border: 0,
+            fixed_spatial_through: 0,
+        }
+    }
+
+    fn tensors(&self) -> IoDesc {
+        let dtype = if self.fp16 {
+            Dtype::Float16
+        } else {
+            Dtype::Float32
+        };
+        IoDesc {
+            input: TensorDesc {
+                name: "input",
+                shape: Shape::nchw(0, 3, 0, 0),
+                dtype,
+                bytes: 0,
+            },
+            output: TensorDesc {
+                name: "output",
+                shape: Shape::nchw(0, 3, 0, 0),
+                dtype,
+                bytes: 0,
+            },
+        }
+    }
+
+    fn describe(&self, shape: Shape) -> Result<IoDesc> {
+        let s = FdatShape::from_shape(shape, &self.network.spec)?;
+        let elem = if self.fp16 { 2 } else { 4 };
+        let [n, _, h, w] = shape.dimensions;
+        let mut io = self.tensors();
+        io.input.shape = shape;
+        io.input.bytes = (s.pixels() * 3 * elem) as u64;
+        let scale = self.network.spec.scale;
+        io.output.shape = Shape::nchw(n, 3, h * scale, w * scale);
+        io.output.bytes = io.input.bytes * (scale as u64) * (scale as u64);
+        Ok(io)
+    }
+
+    fn estimate_memory(&self, shape: Shape) -> Result<MemoryInfo> {
+        let requested = FdatShape::from_shape(shape, &self.network.spec)?;
+        let layout = arena_layout(&self.network, requested, self.fp16);
+        let (free, total) = self.device.memory().map_err(hip_error)?;
+        let elem = if self.fp16 { 2 } else { 4 };
+        let scale = self.network.spec.scale as usize;
+        let io = if self.plans.front().is_some_and(|entry| entry.0 == shape) {
+            (requested.pixels() * 3 * elem * (1 + scale * scale)) as u64
+        } else {
+            0
+        };
+        Ok(MemoryInfo {
+            buffer_bytes: [self.network.bytes as u64, layout.bytes as u64, 0, io],
+            device_free: free as u64,
+            device_total: total as u64,
+        })
+    }
+
+    fn prepare_shape(&mut self, shape: Shape) -> Result<()> {
+        self.prepare(shape).map(|_| ())
+    }
+
+    fn run_host(&mut self, shape: Shape, input: &[u8], output: &mut [u8]) -> Result<()> {
+        let requested = self.prepare(shape)?;
+        let elem = if self.fp16 { 2 } else { 4 };
+        let in_bytes = requested.pixels() * 3 * elem;
+        let scale = self.network.spec.scale as usize;
+        let out_bytes = in_bytes * scale * scale;
+        let entry = self.plans.front_mut().expect("prepared FDAT HIP plan");
+        entry
+            .2
+            .run(&self.stream, &input[..in_bytes], &mut output[..out_bytes])
+    }
+
+    fn enqueue_device(&mut self, _: Shape, _: u64, _: u64, _: CUstream) -> Result<()> {
+        Err(InferError::Unimplemented("CUDA stream enqueue on HIP"))
+    }
+
+    fn session_info(&self) -> SessionInfo {
+        let mut info = SessionInfo {
+            cache_status: CacheStatus::Disabled,
+            buffer_bytes: [self.network.bytes as u64, 0, 0, 0],
+            ..Default::default()
+        };
+        if let Some((shape, _, _, buffers)) = self.plans.front() {
+            info.prepared_input = Some(*shape);
+            info.buffer_bytes = *buffers;
+        }
+        info
+    }
+
+    fn kernel_message(&self) -> String {
+        if self.fp16 {
+            "FDAT NHWC FP16 (HIP)".into()
+        } else {
+            "FDAT NHWC mixed precision (HIP)".into()
+        }
+    }
+
+    fn run_tiled_native(
+        &mut self,
+        page: PageBuffers<'_>,
+        options: TilingOptions,
+        variable: bool,
+    ) -> Result<()> {
+        let plan = plan_page(
+            self,
+            page.height,
+            page.width,
+            page.input.len(),
+            page.output.len(),
+            options,
+            variable,
+        )?;
+        hip_page::run(self, page, &plan)
+    }
+}
