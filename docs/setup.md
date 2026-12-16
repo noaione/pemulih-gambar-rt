@@ -108,7 +108,8 @@ The older `UMZI_*` names still work; a `PGRT_*` variable wins when both are set.
 | `PGRT_KERNEL_CACHE` | Absolute path of a directory that keeps compiled kernels between builds and target directories, so only changed kernels are compiled again. Old entries are not removed; delete the directory to free space. Off by default. |
 | `PGRT_NVRTC_ROOT` | Use NVRTC from a separate `nvidia/cu13` tree. |
 | `PGRT_CRT_INCLUDE`, `PGRT_CCCL_INCLUDE` | Override CRT and CCCL include directories. |
-| `PGRT_HIP_ARCHES` | Space- or comma-separated HIP offload targets for the opt-in `hip` feature (for example `gfx11-generic,gfx12-generic`, `gfx1200`, or `none` to embed no images). Defaults to `gfx11-generic gfx12-generic`. |
+| `PGRT_HIP_ARCHES` | Space- or comma-separated HIP offload targets for the opt-in `hip` feature (for example `gfx11-generic,gfx12-generic`, `gfx1200`, or `none` to embed no images). Defaults to `gfx11-generic gfx12-generic gfx10-generic`; `gfx10-generic` expands to `gfx10-1-generic gfx10-3-generic`. |
 | `PGRT_HIP_ARCH` | Legacy single-target HIP alias used when `PGRT_HIP_ARCHES` is unset. |
 | `PGRT_HIP_ROOT` | ROCm tree to build HIP kernels with, checked before `ROCM_PATH`, `HIP_PATH`, and `ROCM_HOME`; `HIPCXX` overrides the `hipcc` path directly. |
+| `PGRT_HIP_VARIANT` | `auto` (default) selects the no-matrix-core variant for `gfx10-*` targets; `no-matmul` forces that variant on other targets for testing. |
 | `PGRT_SKIP_HIP` | Set to `1` to build the `hip` feature without embedding HIP code images. |

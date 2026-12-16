@@ -374,6 +374,7 @@ __device__ void attention_softmax(half* p, const half* scores, int query, int la
     p[query * 64 + lane + 32] = __high2half(probabilities);
 }
 
+#if !defined(PGRT_NO_MATMUL)
 template<class Acc>
 __device__ void attend(half* out, const half* in) {
     // A CTA owns one complete head: 64 spatial tokens, 32 channels per token.
@@ -428,6 +429,7 @@ __device__ void attend(half* out, const half* in) {
 extern "C" __global__ void attention(half* y, const half* x) { attend<float>(y, x); }
 #if !defined(__HIPCC__)
 extern "C" __global__ void attention16(half* y, const half* x) { attend<half>(y, x); }
+#endif
 #endif
 
 extern "C" __global__ void gate(half* out, const half* in, const half* attn,

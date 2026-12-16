@@ -3,7 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const DEFAULT_ARCHES: [&str; 2] = ["gfx11-generic", "gfx12-generic"];
+const DEFAULT_ARCHES: [&str; 3] = ["gfx11-generic", "gfx12-generic", "gfx10-generic"];
 
 #[cfg(windows)]
 const HIPCC_REL: &str = "bin/hipcc.exe";
@@ -15,20 +15,47 @@ fn build_setting(name: &str) -> Option<std::ffi::OsString> {
     env::var_os(format!("PGRT_{name}")).or_else(|| env::var_os(format!("UMZI_{name}")))
 }
 
+fn expand_arch(arch: &str, arches: &mut Vec<String>) {
+    if arch.eq_ignore_ascii_case("gfx10-generic") {
+        for target in ["gfx10-1-generic", "gfx10-3-generic"] {
+            if !arches.iter().any(|existing| existing == target) {
+                arches.push(target.into());
+            }
+        }
+    } else if !arches.iter().any(|existing| existing == arch) {
+        arches.push(arch.into());
+    }
+}
+
 fn parse_arches() -> Vec<String> {
     let raw = build_setting("HIP_ARCHES").or_else(|| build_setting("HIP_ARCH"));
     match raw {
         Some(value) if value.to_string_lossy().trim().eq_ignore_ascii_case("none") => Vec::new(),
-        Some(value) if !value.to_string_lossy().trim().is_empty() => value
-            .to_string_lossy()
-            .replace(',', " ")
-            .split_whitespace()
-            .map(ToString::to_string)
-            .collect(),
-        _ => DEFAULT_ARCHES
-            .iter()
-            .map(|arch| (*arch).to_string())
-            .collect(),
+        Some(value) if !value.to_string_lossy().trim().is_empty() => {
+            let mut arches = Vec::new();
+            for arch in value.to_string_lossy().replace(',', " ").split_whitespace() {
+                expand_arch(arch, &mut arches);
+            }
+            arches
+        }
+        _ => {
+            let mut arches = Vec::new();
+            for arch in DEFAULT_ARCHES {
+                expand_arch(arch, &mut arches);
+            }
+            arches
+        }
+    }
+}
+
+fn use_no_matmul_variant(arch: &str) -> bool {
+    match build_setting("HIP_VARIANT")
+        .and_then(|value| value.into_string().ok())
+        .as_deref()
+    {
+        Some("auto" | "default") | None => arch.starts_with("gfx10"),
+        Some("no-matmul" | "scalar") => true,
+        Some(other) => panic!("Unsupported PGRT_HIP_VARIANT {other:?}; expected auto or no-matmul"),
     }
 }
 
@@ -113,7 +140,13 @@ fn main() {
     for var in ["HIPCXX", "ROCM_PATH", "HIP_PATH", "ROCM_HOME"] {
         println!("cargo:rerun-if-env-changed={var}");
     }
-    for name in ["HIP_ARCHES", "HIP_ARCH", "HIP_ROOT", "SKIP_HIP"] {
+    for name in [
+        "HIP_ARCHES",
+        "HIP_ARCH",
+        "HIP_ROOT",
+        "HIP_VARIANT",
+        "SKIP_HIP",
+    ] {
         println!("cargo:rerun-if-env-changed=PGRT_{name}");
         println!("cargo:rerun-if-env-changed=UMZI_{name}");
     }
@@ -132,13 +165,18 @@ fn main() {
         return;
     }
 
-    let source = manifest_dir.join("hip/kernels/gaterv3/kernels.hip");
+    let source_dir = manifest_dir.join("hip/kernels/gaterv3");
     let compiler = find_compiler();
     let kernel_out = out_dir.join("hip");
     fs::create_dir_all(&kernel_out).expect("create OUT_DIR/hip");
 
     let mut generated = String::from("pub(crate) static GATERV3_IMAGES: &[KernelImage] = &[\n");
     for (index, arch) in arches.iter().enumerate() {
+        let source = source_dir.join(if use_no_matmul_variant(arch) {
+            "kernels_gfx10.hip"
+        } else {
+            "kernels.hip"
+        });
         let file_name = format!("gaterv3-{index}-{}.hsaco", safe_file_name(arch));
         let dest = kernel_out.join(&file_name);
         compile(&compiler, &source, &dest, arch);

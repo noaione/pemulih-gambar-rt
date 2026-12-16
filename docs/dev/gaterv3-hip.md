@@ -9,13 +9,16 @@ host I/O. Page inference supports fixed, variable, even, and fewest-even
 layouts with centered or linear overlap feathering, white or black background,
 and uint8 or float32 output.
 
-The default build compiles one code object per generic wave32 target,
-`gfx11-generic` and `gfx12-generic`, embeds them in the extension, and selects
-the first image the runtime accepts when opening a session. `PGRT_HIP_ARCHES`
-accepts a space- or comma-separated target list, including specific targets
-such as `gfx1200`; the older `PGRT_HIP_ARCH` still selects a single target,
-and `PGRT_HIP_ARCHES=none` or `PGRT_SKIP_HIP=1` embeds no images. The generic
-images require a ROCm toolchain and runtime that support generic code objects.
+The default build compiles code objects for the generic wave32 targets,
+`gfx11-generic`, `gfx12-generic`, and `gfx10-generic`, embeds them in the
+extension, and selects the first image the runtime accepts when opening a
+session. Because `hipcc` has no single `gfx10-generic` ISA name, the
+`gfx10-generic` target expands to `gfx10-1-generic` and `gfx10-3-generic`.
+`PGRT_HIP_ARCHES` accepts a space- or comma-separated target list, including
+specific targets such as `gfx1200`; the older `PGRT_HIP_ARCH` still selects a
+single target, and `PGRT_HIP_ARCHES=none` or `PGRT_SKIP_HIP=1` embeds no
+images. The generic images require a ROCm toolchain and runtime that support
+generic code objects.
 [LLVM's AMDGPU target documentation](https://llvm.org/docs/AMDGPUUsage.html#generic-processors)
 lists the processors covered by each target.
 
@@ -27,6 +30,13 @@ kernels, `hip/common/` holds shared device code, and `hip/tiling/` includes the
 shared CUDA tiling kernels. The HIP crate dynamically loads the runtime and exposes Rust types for modules, buffers, streams, and
 graphs. The GateRV3 runner in `pemulih-gambar-rt` resolves kernel symbols,
 binds arguments, and captures and replays the graph in Rust.
+
+`gfx10-*` targets compile `kernels_gfx10.hip`, a no-matrix-core variant that
+uses scalar FP32-accumulating convolutions and spatial attention instead of
+WMMA. It shares the non-conv kernels from `kernels.cu` (with the WMMA attention
+excluded) and the same non-conv HIP helpers. Set
+`PGRT_HIP_VARIANT=no-matmul` to force this variant on other targets for
+testing.
 
 Convolution and fixed-size spatial attention use FP16 WMMA operands and
 accumulate in FP32.
