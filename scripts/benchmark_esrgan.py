@@ -287,6 +287,11 @@ def main() -> None:
     )
     parser.add_argument("--gpu-tiled", action="store_true", help="Benchmark native GPU run_tiled end-to-end")
     parser.add_argument(
+        "--timing-only",
+        action="store_true",
+        help="Record speed and VRAM only: no images, SSIMULACRA2 or PSNR. Use for every round after the first.",
+    )
+    parser.add_argument(
         "--kernel-option",
         action="append",
         default=[],
@@ -294,6 +299,8 @@ def main() -> None:
         help="Pass a native kernel option (e.g. rdb_mode=1). Repeatable.",
     )
     args = parser.parse_args()
+    if args.timing_only and args.backend == "fp32":
+        parser.error("--timing-only cannot produce the FP32 reference")
 
     kernel_options: dict[str, int] = {}
     for entry in args.kernel_option:
@@ -561,10 +568,14 @@ def main() -> None:
                         overlap_method="centered",
                     )
                     elapsed = time.perf_counter() - t_s
-                png = directory / f"{path.stem}.png"
-                Image.fromarray(out_u8, "RGB").save(png)
-                ssim2 = ssimulacra2(fp32_dir / png.name, png)
-                png_psnr = png_psnr_metrics(fp32_dir, path.stem, png)
+                quality: dict[str, float | None] = {}
+                if not args.timing_only:
+                    png = directory / f"{path.stem}.png"
+                    Image.fromarray(out_u8, "RGB").save(png)
+                    quality = {
+                        "ssimulacra2": ssimulacra2(fp32_dir / png.name, png),
+                        **png_psnr_metrics(fp32_dir, path.stem, png),
+                    }
                 vram = memory.report(background["used_mib"])
                 vram["peak_above_setup_background_mib"] = vram.pop("peak_above_pre_context_background_mib")
                 row = {
@@ -576,13 +587,13 @@ def main() -> None:
                     "total_page_seconds": elapsed,
                     "page_ms": elapsed * 1000,
                     "input_mpx_per_second": h * w / elapsed / 1e6,
-                    "ssimulacra2": ssim2,
-                    **png_psnr,
+                    **quality,
                     "vram": vram,
                 }
                 report["pages"].append(row)
                 print(
-                    f"  {path.name}: {elapsed:.3f}s ({row['input_mpx_per_second']:.3f} MPx/s), SSIM2={ssim2:.2f}",
+                    f"  {path.name}: {elapsed:.3f}s ({row['input_mpx_per_second']:.3f} MPx/s)"
+                    + (f", SSIM2={quality['ssimulacra2']:.2f}" if quality else ""),
                     flush=True,
                 )
                 save()
@@ -592,10 +603,11 @@ def main() -> None:
                 "total_page_seconds": total_s,
                 "input_mpx_per_second": total_px / total_s / 1e6,
                 "median_page_ms": statistics.median(p["page_ms"] for p in report["pages"]),
-                "ssimulacra2_mean": statistics.mean(p["ssimulacra2"] for p in report["pages"]),
-                "ssimulacra2_min": min(p["ssimulacra2"] for p in report["pages"]),
                 "peak_page_device_used_mib": max(p["vram"]["device_peak_mib"] for p in report["pages"]),
             }
+            if not args.timing_only:
+                scores = [p["ssimulacra2"] for p in report["pages"]]
+                report["summary"].update(ssimulacra2_mean=statistics.mean(scores), ssimulacra2_min=min(scores))
             report["status"] = "complete"
             save()
             print(f"complete: {directory / 'report.json'}", flush=True)
@@ -663,9 +675,9 @@ def main() -> None:
             else:
                 raw = np.load(fp32_dir / f"{path.stem}.npy", mmap_mode="r")
                 row.update(comparison(output.numpy(), raw))
-            if reference or row["finite"]:
+            if reference or (row["finite"] and not args.timing_only):
                 image_tensor(output).save(png)
-            if not reference and row["finite"]:
+            if not reference and row["finite"] and not args.timing_only:
                 row["ssimulacra2"] = ssimulacra2(fp32_dir / png.name, png)
                 row.update(png_psnr_metrics(fp32_dir, path.stem, png))
             report["pages"].append(row)
@@ -673,7 +685,7 @@ def main() -> None:
                 f"  {path.name}: {row['batch_inference_seconds']:.3f}s"
                 f" ({row['batch_input_mpx_per_second']:.3f} MPx/s), "
                 f"{row['average_batch1_tile_latency_ms']:.3f}ms/tile"
-                + (f", PSNR={row['psnr_db']:.2f}dB, SSIM2={row['ssimulacra2']:.2f}" if not reference else ""),
+                + (f", PSNR={row['psnr_db']:.2f}dB, SSIM2={row['ssimulacra2']:.2f}" if "ssimulacra2" in row else ""),
                 flush=True,
             )
             save()

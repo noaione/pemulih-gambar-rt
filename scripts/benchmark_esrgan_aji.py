@@ -103,6 +103,11 @@ def main() -> None:
     parser.add_argument("--tag")
     parser.add_argument("--fp32-dir", type=Path)
     parser.add_argument("--output", type=Path, default=ROOT / "output/esrgan-baselines")
+    parser.add_argument(
+        "--timing-only",
+        action="store_true",
+        help="Record speed and VRAM only: no images, SSIMULACRA2 or PSNR. Use for every round after the first.",
+    )
     args = parser.parse_args()
 
     preset = PRESETS[args.preset]
@@ -237,10 +242,14 @@ def main() -> None:
             if rc != 0:
                 msg = lib.aji_img_last_error(ctx)
                 raise RuntimeError(f"aji_img_upscale failed ({rc}): {msg.decode(errors='replace') if msg else ''}")
-            png = directory / f"{path.stem}.png"
-            Image.fromarray(out, "RGB").save(png)
-            ssim2 = ssimulacra2(fp32_dir / png.name, png)
-            png_psnr = png_psnr_metrics(fp32_dir, path.stem, png)
+            quality: dict[str, float | None] = {}
+            if not args.timing_only:
+                png = directory / f"{path.stem}.png"
+                Image.fromarray(out, "RGB").save(png)
+                quality = {
+                    "ssimulacra2": ssimulacra2(fp32_dir / png.name, png),
+                    **png_psnr_metrics(fp32_dir, path.stem, png),
+                }
             vram = mem.report(background["used_mib"])
             row = {
                 "image": path.name,
@@ -251,13 +260,13 @@ def main() -> None:
                 "total_page_seconds": elapsed,
                 "page_ms": elapsed * 1000,
                 "input_mpx_per_second": h * w / elapsed / 1e6,
-                "ssimulacra2": ssim2,
-                **png_psnr,
+                **quality,
                 "vram": vram,
             }
             report["pages"].append(row)
             print(
-                f"  {path.name}: {elapsed:.3f}s ({row['input_mpx_per_second']:.3f} MPx/s), SSIM2={ssim2:.2f}",
+                f"  {path.name}: {elapsed:.3f}s ({row['input_mpx_per_second']:.3f} MPx/s)"
+                + (f", SSIM2={quality['ssimulacra2']:.2f}" if quality else ""),
                 flush=True,
             )
 
@@ -267,10 +276,11 @@ def main() -> None:
             "total_page_seconds": total_s,
             "input_mpx_per_second": total_px / total_s / 1e6,
             "median_page_ms": statistics.median(p["page_ms"] for p in report["pages"]),
-            "ssimulacra2_mean": statistics.mean(p["ssimulacra2"] for p in report["pages"]),
-            "ssimulacra2_min": min(p["ssimulacra2"] for p in report["pages"]),
             "peak_device_mib": max(p["vram"]["device_peak_mib"] for p in report["pages"]),
         }
+        if not args.timing_only:
+            scores = [p["ssimulacra2"] for p in report["pages"]]
+            report["summary"].update(ssimulacra2_mean=statistics.mean(scores), ssimulacra2_min=min(scores))
     finally:
         if model:
             m_ptr = ctypes.c_void_p(model)
