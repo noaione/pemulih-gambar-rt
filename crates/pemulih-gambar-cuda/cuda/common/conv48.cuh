@@ -20,6 +20,22 @@ constexpr int halo_pixels = (tile_h + 2) * halo_w;
 
 __device__ __forceinline__ float silu_value(float x) { return x / (1.f + expf(-x)); }
 
+// tanh with about 11 correct bits, from one hardware instruction.
+__device__ __forceinline__ float tanh_fast(float x) {
+    float y;
+    asm("tanh.approx.f32 %0, %1;" : "=f"(y) : "f"(x));
+    return y;
+}
+
+#ifndef CONV48_FAST_SILU
+#define CONV48_FAST_SILU false
+#endif
+// SiLU, through `tanh_fast` if `Fast`.
+template<bool Fast>
+__device__ __forceinline__ float silu_as(float x) {
+    return Fast ? 0.5f * x * (1.f + tanh_fast(0.5f * x)) : silu_value(x);
+}
+
 __device__ __forceinline__ float2 add(float2 a, float2 b) { return make_float2(a.x + b.x, a.y + b.y); }
 
 __device__ __forceinline__ float2 load_pair(const half* p) {
@@ -143,7 +159,7 @@ __device__ __forceinline__ void store_outputs(const Accumulator<HalfAcc> (&acc)[
         for (int g = 0; g < features / 8; ++g) {
             const int c = g * 8 + (threadIdx.x & 3) * 2;
             float2 v = add(acc[r][g].pair(half_row), *reinterpret_cast<const float2*>(bias + c));
-            if (Silu) v = make_float2(silu_value(v.x), silu_value(v.y));
+            if (Silu) v = make_float2(silu_as<HalfAcc && CONV48_FAST_SILU>(v.x), silu_as<HalfAcc && CONV48_FAST_SILU>(v.y));
             store_pair(pixel + c, v);
         }
     });

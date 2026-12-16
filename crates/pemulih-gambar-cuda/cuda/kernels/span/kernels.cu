@@ -1,5 +1,6 @@
 #include <cuda_fp16.h>
 #define CONV48_TILE_H 16
+#define CONV48_FAST_SILU true
 #include "../../common/conv48.cuh"
 
 // mixed and fp16 sessions keep FP16 NHWC features and run every convolution on Tensor Cores, fused
@@ -20,9 +21,10 @@ __device__ void pack_impl(half* output, const T* image, int area, int count) {
     target[1] = make_uint4(0u, 0u, 0u, 0u);
 }
 
+template<bool Fast = false>
 __device__ __forceinline__ float span_gate(float value, float shortcut) {
     // sigmoid(x) - 0.5 == 0.5 * tanh(x / 2), without the cancellation near zero.
-    return (value + shortcut) * 0.5f * tanhf(0.5f * value);
+    return (value + shortcut) * 0.5f * (Fast ? tanh_fast(0.5f * value) : tanhf(0.5f * value));
 }
 
 // output = (value + shortcut) * (sigmoid(value) - 0.5). `output` may be `shortcut`.
@@ -39,7 +41,7 @@ __device__ __forceinline__ void conv_gate_impl(half* output, const half* input, 
             const int c = g * 8 + (threadIdx.x & 3) * 2;
             const float2 v = add(acc[r][g].pair(half_row), *reinterpret_cast<const float2*>(bias + c));
             const float2 s = load_pair(shortcut + pixel + c);
-            store_pair(output + pixel + c, make_float2(span_gate(v.x, s.x), span_gate(v.y, s.y)));
+            store_pair(output + pixel + c, make_float2(span_gate<HalfAcc>(v.x, s.x), span_gate<HalfAcc>(v.y, s.y)));
         }
     });
 }
