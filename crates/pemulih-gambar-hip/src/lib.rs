@@ -4,7 +4,9 @@
 
 use std::fmt;
 
+pub mod fft;
 pub use context::{Device, GraphExec, Kernel, Module, Stream};
+pub use fft::FftPlan;
 pub use memory::{DeviceBuffer, PinnedBuffer};
 
 mod context;

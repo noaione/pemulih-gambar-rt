@@ -1,6 +1,8 @@
 //! FiGSR kernel session: shared CUDA resources, construction, and the `KernelSession` implementation.
 
 mod forward;
+#[cfg(feature = "hip")]
+pub(super) mod hip;
 mod memory;
 mod network;
 mod plan;

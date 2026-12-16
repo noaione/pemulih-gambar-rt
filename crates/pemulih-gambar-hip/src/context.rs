@@ -138,6 +138,10 @@ impl Module {
         Self::load_images(device, GATERV2_IMAGES, "GateRV2")
     }
 
+    pub fn figsr(device: Device) -> Result<Self> {
+        Self::load_images(device, FIGSR_IMAGES, "FiGSR")
+    }
+
     pub fn no_matmul(&self) -> bool {
         self.no_matmul
     }
@@ -182,6 +186,10 @@ pub struct Stream {
 unsafe impl Send for Stream {}
 
 impl Stream {
+    pub(crate) fn raw(&self) -> Handle {
+        self.raw
+    }
+
     pub fn new(device: Device) -> Result<Self> {
         device.select()?;
         let mut raw = ptr::null_mut();
