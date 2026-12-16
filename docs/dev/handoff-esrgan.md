@@ -5,7 +5,7 @@ Status: export, the CUDA runtime in `fp32`, `mixed` and `fp16`, Python bindings 
 Where things stand:
 
 - `fp16` is faster than TensorRT-RTX FP16 and libaji on all three presets, with higher SSIMULACRA2. See [the interleaved comparison](#interleaved-opt6-best-vs-aji-cuda-fp16--rtx) and [the 768 px sweep](#large-tile-sweep-tile768-overlap6496).
-- The VRAM columns in those tables predate the [strip tail](#strip-tail-2026-12-15), which cut the 4x 768 px session from 1,420 to 430 MiB.
+- The VRAM columns in those tables predate the [strip tail](#strip-tail-2026-12-15), which cut the 4x 768 px session from 1,420 to 430 MiB, and the [trunk memory pass](#trunk-memory-2026-12-16).
 - The trunk is limited by GPU power, not bandwidth. See [the investigation](#trunk-bottleneck-investigation-2026-12-15) before planning more kernel work.
 - User-facing options are in the [quickstart](../quickstart.md#esrgan).
 
@@ -269,7 +269,7 @@ The memory column predates the strip tail below.
 
 The fused tail (`fast_tail=1`, `nf = 64`, `mixed` and `fp16`) no longer holds full-resolution features. `forward_tail_strips` runs `upconv -> hr_conv0 -> hr_conv1 + unpack` over short windows of body rows.
 
-- The body output overwrites `fea`. Both strip buffers then live in the dead trunk buffers (`rrdb`, `cat`, `tmp`), so the tail normally adds no memory. `MIN_STRIP_ROWS = 32` can extend the arena slightly for short tiles.
+- The body output overwrites `fea`. Both strip buffers then live in the dead trunk buffers (`rrdb`, `cat`, `tmp`), so the tail normally adds no memory. `MIN_STRIP_ROWS` (32 then, 16 now) can extend the arena for short tiles.
 - Every window has the same height and the last one is shifted up to end at the bottom edge. One cuDNN `hr_conv0` plan therefore serves all strips. Windows keep two body rows of halo on each interior side (`tail_strips` in `network.rs`, with a unit test).
 - Each image of a batch runs its tail separately, so the strip buffers do not grow with batch size.
 - `fp32`, `winograd=1`, `fast_tail=0`, and models with `nf != 64` keep the old full-size tail.
@@ -307,9 +307,32 @@ The default matches the other families, where `mixed` means FP32 accumulation, a
 
 All 14 MangaJaNai checkpoints in `models/mjn/` export and run one 256x256 tile in `fp32`, `mixed`, and `fp16`.
 
+## Trunk memory (2026-12-16)
+
+Three changes to the default `fp16` and `mixed` path:
+
+- **One copy of each weight.** Filters packed for the direct kernels no longer also keep the cuDNN copy: 63.9 to 32.1 MiB. `winograd=1` still keeps both.
+- **Shared growth channels.** With `direct_c5`, trunk features are planes of 32 channels. Two 64-channel residual buffers take turns and share one set of 128 growth channels. `direct_c5=0` keeps the interleaved 192-channel buffer, because cuDNN reads it.
+- **No stored first-layer features.** `fea_buf` is one of the two residual buffers, and `stem` runs again before `conv_body`.
+
+`MIN_STRIP_ROWS` went from 32 to 16, since the old floor set the peak for small 2x tiles.
+
+Session buffers (`buffer_bytes`: weights, activations, staging), batch 1, `fp16`:
+
+| Model | Input | Before (MiB) | After (MiB) |
+| --- | --- | ---: | ---: |
+| `4x-1300` | 240x224 | 121.6 | 70.2 |
+| | 704x480 | 426.7 | 271.2 |
+| `2x-1300` | 256x256 | 83.8 | 44.0 |
+| | 768x768 | 224.8 | 139.0 |
+
+Speed is unchanged within noise on 256 px tiles. Fastest of four interleaved host-call medians, original build against shared growth: `4x` 704x480 646 -> 628 ms in `fp16` and 942 -> 918 ms in `mixed`. The stem rerun and the shorter strips add no measurable time. The 3-7% from the constant-data plane test did not appear.
+
+Output check for shared growth: eight cases with eight fresh plan caches each, and 61 of 64 outputs were byte-identical to one the original build also produces. The build changes the plan-cache key, so compare sets of outputs rather than single runs. Page-crop PSNR against native `fp32` is 63.28 dB (2x) and 58-59 dB (4x) in both builds. `profile_esrgan_stages` prints only 15-24 dB for `fp16` because of its synthetic input; the original build does the same.
+
 ## Future optimization candidates
 
-0. **Share the growth channels between the two concat buffers.** `conv5` only writes the 64 residual channels, so the 128 growth channels need one copy, not two. This would cut the trunk arena by 25%, but both `trunk.cuh` kernels would need a second source pointer.
+0. ~~Share the growth channels between the two concat buffers~~: done in the [trunk memory pass](#trunk-memory-2026-12-16).
 1. **Replace the last 2 cuDNN plans (`stem`, `hr0`) with native Tensor Core kernels:** Only `conv_first` (`stem`) and `hr_conv0` (`hr0`) still use cuDNN (`plans: 101–158 ms` at startup). Replacing `hr_conv0` (`64→64 + LeakyReLU`) and `conv_first` (`3→64` / `12→64`) with custom `trunk.cuh` / `tail.cuh` kernels removes cuDNN graph tuning/plan-cache state altogether.
 2. **Winograd `F(4×4, 3×3)` (or FP32-accumulated `F(2×2, 3×3)`) trunk kernels:** Current `trunk.cuh` executes direct `3×3` convolutions (`9` MMA taps per `K32`). A higher-tile `F(4×4, 3×3)` Winograd kernel with fused transform + strided-xy RDB could reduce trunk arithmetic by `2.25×` once tile reuse amortizes the `__syncthreads()` cost that slowed the Step-2 `winograd.cuh` prototype, while keeping FP32 MMA accumulation where needed to protect FP16 PSNR.
 3. ~~Barrier reduction and multi-tap weight staging in `trunk.cuh`~~: tested in the [bottleneck investigation](#trunk-bottleneck-investigation-2026-12-15) and not worth it.
