@@ -8,7 +8,7 @@ use pemulih_gambar_cuda::{
 };
 
 use super::memory::Buffer;
-use super::network::Filter;
+use super::network::{CONV_1, CONV_2, CONV_CAT, Filter, UPSAMPLER};
 use super::{BLOCKS, FEATURES, SCALE, SpanSession};
 use crate::error::{InferError, Result, narrow};
 
@@ -17,12 +17,12 @@ pub(super) enum KernelFn {
     PackF16 = 0,
     PackF32 = 1,
     ConvRgb = 2,
-    Conv = 3,
+    ConvMixF16 = 3,
     ConvSiluF16 = 4,
     ConvSiluF32 = 5,
     ConvGateF16 = 6,
     ConvGateF32 = 7,
-    Mix = 8,
+    ConvMixF32 = 8,
     ConvTailF16 = 9,
     ConvTailF32 = 10,
     BiasFull = 11,
@@ -36,12 +36,12 @@ pub(super) const KERNEL_NAMES: [&str; KERNELS] = [
     "pack_f16",
     "pack_f32",
     "conv_rgb",
-    "conv",
+    "conv_mix_f16",
     "conv_silu_f16",
     "conv_silu_f32",
     "conv_gate_f16",
     "conv_gate_f32",
-    "mix",
+    "conv_mix_f32",
     "conv_tail_f16",
     "conv_tail_f32",
     "bias_full",
@@ -54,12 +54,6 @@ enum Arg {
     Ptr(CUdeviceptr),
     I32(i32),
 }
-
-// Positions in `Network::filters`; the blocks' filters sit in between.
-const CONV_1: usize = 0;
-const CONV_2: usize = 1 + 3 * BLOCKS;
-const CONV_CAT: usize = CONV_2 + 1;
-const UPSAMPLER: usize = CONV_2 + 2;
 
 impl SpanSession {
     fn launch(
@@ -154,11 +148,12 @@ impl SpanSession {
         output: CUdeviceptr,
         target: CUstream,
     ) -> Result<()> {
-        let (pack, conv_silu, conv_gate, conv_tail) = if self.fp16 {
+        let (pack, conv_silu, conv_gate, conv_mix, conv_tail) = if self.fp16 {
             (
                 KernelFn::PackF16,
                 KernelFn::ConvSiluF16,
                 KernelFn::ConvGateF16,
+                KernelFn::ConvMixF16,
                 KernelFn::ConvTailF16,
             )
         } else {
@@ -166,14 +161,15 @@ impl SpanSession {
                 KernelFn::PackF32,
                 KernelFn::ConvSiluF32,
                 KernelFn::ConvGateF32,
+                KernelFn::ConvMixF32,
                 KernelFn::ConvTailF32,
             )
         };
         let shape = self.shape;
-        // Tiles of 8x16 pixels; `checked_shape` bounds every extent.
+        // Tiles of 16x16 pixels; `checked_shape` bounds every extent.
         let grid = (
             (shape.w as u32).div_ceil(16),
-            (shape.h as u32).div_ceil(8),
+            (shape.h as u32).div_ceil(16),
             shape.n as u32,
         );
         let [first, saved, state, hidden, activated] = [
@@ -194,7 +190,7 @@ impl SpanSession {
             ];
             args.extend(extra.iter().map(|&p| Arg::Ptr(p)));
             args.extend([Arg::I32(shape.h), Arg::I32(shape.w)]);
-            self.launch(target, kernel, grid, 128, args)
+            self.launch(target, kernel, grid, 256, args)
         };
         let filters = &self.net.filters;
 
@@ -215,10 +211,10 @@ impl SpanSession {
             run(conv_gate, out, activated, c3, &[from])?;
         }
         // `hidden` still holds the activated first convolution of the last block.
-        run(KernelFn::Conv, activated, state, filters[CONV_2], &[])?;
-        let joined = [activated, saved, hidden];
-        run(KernelFn::Mix, state, first, filters[CONV_CAT], &joined)?;
-        run(conv_tail, output, state, filters[UPSAMPLER], &[])
+        // One kernel runs `conv_2` and `conv_cat`.
+        let joined = [first, saved, hidden];
+        run(conv_mix, activated, state, filters[CONV_2], &joined)?;
+        run(conv_tail, output, activated, filters[UPSAMPLER], &[])
     }
 
     fn conv_full(&mut self, out: CUdeviceptr, input: CUdeviceptr, filter: Filter) -> Result<()> {

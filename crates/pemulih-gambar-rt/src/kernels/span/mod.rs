@@ -458,8 +458,12 @@ mod tests {
             at(1, ((4 * 3) * 48 + 5) * 16 + 1),
             ((5 * 9 + 4) * 48 + 9) as u16
         );
-        // Output 1, input 100 of the 1x1 mix: plane 6, column 4.
-        assert_eq!(at(20, (6 * 48 + 1) * 16 + 4), (192 + 100) as u16);
+        // Output 1, input 4 of `conv_cat`, which reads `conv_1` and becomes tap 9 of the merged layer.
+        assert_eq!(at(19, ((9 * 3) * 48 + 1) * 16 + 4), (192 + 4) as u16);
+        // Output 0, tap 0, input 0 folds `conv_cat` into `conv_2`.
+        let value = |i: usize| half::f16::from_bits(i as u16).to_f64();
+        let folded: f64 = (0..48).map(|c| value(48 + c) * value(c * 9 * 48)).sum();
+        assert_eq!(at(19, 0), half::f16::from_f64(folded).to_bits());
         // `conv_1` pads its three inputs to 16 lanes with zeros: output 0, tap 0, inputs 2 and 3.
         assert_eq!((at(0, 2), at(0, 3)), (2, 0));
     }

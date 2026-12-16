@@ -1,4 +1,5 @@
 #include <cuda_fp16.h>
+#define CONV48_TILE_H 16
 #include "../../common/conv48.cuh"
 
 // mixed and fp16 sessions keep FP16 NHWC features and run every convolution on Tensor Cores, fused
@@ -69,14 +70,11 @@ extern "C" __global__ void pack_f32(half* output, const float* image, int area, 
     pack_impl(output, image, area, count);
 }
 
-// conv_rgb, conv, mix and the tail accumulate in FP32 in every session. The suffix of the others is
+// conv_rgb and the tail accumulate in FP32 in every session. The suffix of the others is
 // the accumulation type.
 extern "C" __global__ void conv_rgb(half* output, const half* input, const half* weight, const float* bias,
                                     int h, int w) {
     conv_impl<16, false, false>(output, input, weight, bias, h, w);
-}
-extern "C" __global__ void conv(half* output, const half* input, const half* weight, const float* bias, int h, int w) {
-    conv_impl<features, false, false>(output, input, weight, bias, h, w);
 }
 extern "C" __global__ void conv_silu_f16(half* output, const half* input, const half* weight, const float* bias,
                                          int h, int w) {
@@ -103,67 +101,35 @@ extern "C" __global__ void conv_tail_f32(float* output, const half* input, const
     conv_tail_impl(output, input, weight, bias, h, w);
 }
 
-// 1x1 convolution of four concatenated 48-channel inputs, streamed one input at a time through two buffers.
-extern "C" __global__ void mix(half* output, const half* first, const half* weight, const float* bias,
-                               const half* second, const half* third, const half* fourth, int h, int w) {
-    constexpr int pixels = tile_h * tile_w, chunks = features / 8;
-    __shared__ half values[2][pixels * features];
-    __shared__ half weights[2][features * features];
-    Accumulator<false> acc[rows][features / 8];
-    const half* inputs[4] = {first, second, third, fourth};
-    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
-
-    auto load = [&](int stage) {
-        for (int i = tid; i < pixels * chunks; i += threads) {
-            const int pixel = i / chunks, chunk = i % chunks;
-            const int y = blockIdx.y * tile_h + pixel / tile_w, x = blockIdx.x * tile_w + pixel % tile_w;
-            const bool valid = y < h && x < w;
-            const half* source = inputs[stage] + ((size_t(blockIdx.z) * h + y) * w + x) * features + chunk * 8;
-            copy_async(values[stage & 1] + (chunk >> 1) * pixels * 16 + swizzle16(pixel, chunk & 1),
-                       valid ? source : inputs[stage], valid);
-        }
-        for (int i = tid; i < features * features / 8; i += threads)
-            copy_async_always(weights[stage & 1] + i * 8, weight + (stage * features * features + i * 8));
+namespace {
+// 3x3 convolution of `input` plus 1x1 convolutions of three more 48-channel inputs, whose weights
+// follow the nine taps.
+template<bool HalfAcc>
+__device__ __forceinline__ void conv_mix_impl(half* output, const half* input, const half* weight, const float* bias,
+                                              const half* second, const half* third, const half* fourth, int h, int w) {
+    __shared__ Tile<features, features> smem;
+    Accumulator<HalfAcc> acc[rows][features / 8];
+    convolve(acc, smem, input, nullptr, weight, h, w);
+    const half* inputs[3] = {second, third, fourth};
+#pragma unroll
+    for (int i = 0; i < 3; ++i) {
+        __syncthreads();
+        load_pixels(smem, inputs[i], nullptr, h, w);
+        load_weights(smem, weight, 9 + i);
         cp_async_commit();
-    };
-    load(0);
-    cp_async_wait<0>();
-    __syncthreads();
-#pragma unroll
-    for (int stage = 0; stage < 4; ++stage) {
-        if (stage < 3) load(stage + 1);
-#pragma unroll
-        for (int plane = 0; plane < features / 16; ++plane) {
-            unsigned a[rows][4];
-#pragma unroll
-            for (int r = 0; r < rows; ++r)
-                load_matrix_x4(a[r], values[stage & 1] + plane * pixels * 16 +
-                                         swizzle16((warp * rows + r) * tile_w + (lane & 15), lane >> 4));
-            const half* filter = weights[stage & 1] + plane * features * 16;
-#pragma unroll
-            for (int g = 0; g < features / 16; ++g) {
-                unsigned b[4];
-                load_matrix_x4(b, filter + swizzle16(g * 16 + (lane >> 4) * 8 + (lane & 7), (lane >> 3) & 1));
-#pragma unroll
-                for (int r = 0; r < rows; ++r) {
-                    acc[r][g * 2].mma(a[r], b[0], b[1]);
-                    acc[r][g * 2 + 1].mma(a[r], b[2], b[3]);
-                }
-            }
-        }
-        if (stage < 3) {
-            cp_async_wait<0>();
-            __syncthreads();
-        }
+        finish_loads();
+        accumulate(acc, smem, 9 + i, 0, 4);
     }
-    for_outputs(h, w, [&](int y, int x, int r, int half_row) {
-        half* pixel = output + ((size_t(blockIdx.z) * h + y) * w + x) * features;
-#pragma unroll
-        for (int g = 0; g < features / 8; ++g) {
-            const int c = g * 8 + (tid & 3) * 2;
-            store_pair(pixel + c, add(acc[r][g].pair(half_row), *reinterpret_cast<const float2*>(bias + c)));
-        }
-    });
+    store_outputs<false>(acc, output, bias, h, w);
+}
+}
+extern "C" __global__ void conv_mix_f16(half* output, const half* input, const half* weight, const float* bias,
+                                        const half* second, const half* third, const half* fourth, int h, int w) {
+    conv_mix_impl<true>(output, input, weight, bias, second, third, fourth, h, w);
+}
+extern "C" __global__ void conv_mix_f32(half* output, const half* input, const half* weight, const float* bias,
+                                        const half* second, const half* third, const half* fourth, int h, int w) {
+    conv_mix_impl<false>(output, input, weight, bias, second, third, fourth, h, w);
 }
 
 extern "C" __global__ void bias_full(float* output, const float* bias, int silu, int area, int count) {

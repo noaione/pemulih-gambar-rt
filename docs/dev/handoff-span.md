@@ -1,6 +1,10 @@
 # SPAN handoff
 
-Status: not started (written 2026-12-15). Target: **SPAN-S**, to support IllustrationJaNai. CUDA first.
+Status: export, CUDA `fp32`, `mixed` and `fp16`, Python bindings (`SpanModel`) and the benchmarks are done (2026-12-16). CUDA only; Vulkan comes later. Target: **SPAN-S**, to support IllustrationJaNai.
+
+- `fp16` takes 4.28 ms per 256×256 tile, against 6.68 ms for TensorRT-RTX FP16 and 24.3 ms for Torch FP32.
+- On whole pages libaji is still about 13% faster (1.02 s against 1.18 s for three pages). Our kernels are about level with its inference time; the rest is our GPU tiler. See [Next steps](#next-steps).
+- The unit tests and the ignored GPU parity test in `kernels/span/mod.rs` compile but have **not been run**. Parity comes from the benchmark runs below.
 
 SPAN is the smaller of the two planned IllustrationJaNai families ([FDAT](handoff-fdat.md) is the other). It is all convolutions and an elementwise gate, and most kernels exist in some form already.
 
@@ -72,21 +76,73 @@ One centre tile of the first `samples/2x-test` image, Torch on the RTX 3050 Lapt
 
 FP16 stayed finite, including on a black tile. The largest activation seen was 158.4, after `block_1.c2`.
 
-## Suggested implementation
+## Implementation
 
-- **Family:** `ModelFamily::SPAN = 10` (or 11 if FDAT lands first), schema 1, FP32 merged weights, architecture fields for channels, blocks and scale. 205 checkpoint tensors become 22 convolutions with their biases.
-- **Reuse:**
-  - The gate formula is exactly `span_gate` / `span_gate16` in the GateRV3 kernels, and `conv3x3_32_span` fuses it into a convolution. The fused kernel is fixed at 32 channels.
-  - The SMoSR fused Tensor Core kernels (`conv_silu_*`, `conv_gate_*`, `conv_tail_*`) have the same shape of work: convolution plus SiLU, convolution plus gate, and convolution plus pixel shuffle. See the [SMoSR handoff](handoff-smosr.md).
-- **Plan:** `conv+SiLU` for c1 and c2, `conv+span gate` for c3 (it also reads the block input), and a fused tail. 48 channels is three 16-wide Tensor Core tiles, so no channel padding is needed.
-- Get the plain version correct first, then fuse.
-- **Vulkan later.** `nhwc.rs` already has fused convolution kernels, and the same merged package will work.
+- **Package:** family 10, schema 1. The architecture section holds `SPAN_CONFIG`, and the weight section holds 22 merged convolutions (`SPAN_FILTERS`) as FP32 OHWI, each followed by its bias. The exporter merges `Conv3XC` in FP64 with the code SMoSR's `ConvNXC` uses, and rejects checkpoints without `no_norm`.
+- **`fp32`:** NCHW cuDNN convolutions, with small kernels for bias, SiLU, the gate, the 1×1 `conv_cat` and the pixel shuffle.
+- **`mixed` and `fp16`:** NHWC FP16 features and 16×16-pixel Tensor Core tiles. Each convolution is fused with the pointwise work after it (`conv_silu`, `conv_gate`, `conv_tail`). Bias, SiLU and gate math is FP32.
+  - `mixed` accumulates in FP32 and has FP32 input and output.
+  - `fp16` accumulates in FP16, except in `conv_1` and the tail, and has FP16 input and output.
+- **Merged final layer:** `conv_2` and `conv_cat` run as one kernel (`conv_mix`). The part of `conv_cat` that reads `conv_2` folds exactly into the 3×3 weights, and the other three inputs become 1×1 taps. The merge happens when the session opens, so the package is unchanged.
+- **Shared code:** `cuda/common/conv48.cuh` holds the 48-channel Tensor Core convolution for SMoSR and SPAN. SMoSR keeps its 8×16 tile. At that tile size the SPAN kernels gave the same bits before and after the header was refactored.
 
-Integration points are listed in the [FDAT handoff](handoff-fdat.md#integration-points); they are the same for both families.
+## Results
 
-## Order of work
+RTX 3050 Laptop (4 GB), driver 610.62, the workload above. Reports and rendered pages are under `output/page-baselines/span-2x/batch-1/`.
 
-1. Confirm the workload. Run Torch FP32 (merge frozen), TorchInductor FP16 and TensorRT-RTX FP16.
-2. Exporter and `peek_model` support. Check the merged weights against Resselt's.
-3. CUDA `fp32`, then `mixed` and `fp16`, with parity checks at several tile sizes.
-4. Fuse, then benchmark again on the same workload.
+### Tile latency
+
+Each tile is a synchronized batch-1 call. The native rows include host copies; the other rows do not. PSNR is raw float against Torch FP32. VRAM is the sampled device peak above the background before setup.
+
+| Backend | ms/tile per image | Mean | Median | Total s | MPx/s | PSNR dB per image | SSIMULACRA2 per image | VRAM MiB |
+| --- | --- | ---: | ---: | ---: | ---: | --- | --- | ---: |
+| Torch FP32, merge frozen | 24.08 / 24.32 / 24.62 | 24.34 | 23.39 | 7.010 | 1.96 | reference | reference | 208 |
+| TorchInductor FP16 | 9.69 / 10.06 / 10.28 | 10.01 | 9.28 | 2.882 | 4.76 | 70.49 / 70.75 / 70.11 | 87.94 / 89.32 / 89.90 | 50 |
+| TensorRT-RTX FP16 | 6.69 / 6.60 / 6.74 | 6.68 | 6.29 | 1.923 | 7.14 | 61.22 / 62.09 / 62.76 | 87.58 / 89.20 / 89.76 | 140 |
+| native `fp32` | 21.21 / 21.22 / 21.32 | 21.25 | 20.45 | 6.119 | 2.24 | 137.64 / 138.42 / 136.85 | 89.68 / 90.72 / 91.40 | 82 |
+| native `mixed` | 6.20 / 6.24 / 6.18 | 6.21 | 5.82 | 1.788 | 7.68 | 75.80 / 75.87 / 75.66 | 88.06 / 89.46 / 89.99 | 38 |
+| **native `fp16`** | 4.47 / 4.20 / 4.18 | **4.28** | 4.29 | 1.233 | 11.13 | 70.03 / 70.71 / 68.59 | 87.80 / 89.29 / 89.84 | 36 |
+
+Compare SSIMULACRA2 between backends, not with 100: even `fp32` at 137 dB scores about 90 here.
+
+### Whole pages against libaji
+
+Each side tiles the page itself on the GPU: `aji_img_upscale` with even tiles, and `run_tiled(tiling="even")`. Both use 96 tiles per page. Three interleaved runs; the totals cover the three pages.
+
+| Backend | Total s per run | Median s | MPx/s | SSIMULACRA2 per image | VRAM MiB |
+| --- | --- | ---: | ---: | --- | ---: |
+| libaji FP16 | 1.024 / 1.028 / 0.997 | 1.024 | 13.40 | 87.78 / 89.14 / 89.74 | 74 |
+| native `fp16` | 1.199 / 1.175 / 1.136 | 1.175 | 11.68 | 87.89 / 89.28 / 89.89 | 36 |
+| native `mixed` | 1.580 / 1.523 / 1.563 | 1.563 | 8.78 | 88.03 / 89.47 / 89.95 | 38 |
+
+Larger tiles help: `fp16` at tile 512 took 320 ms per page against 376 ms at 256, and the 8-bit output differed by at most 1. libaji was not measured at 512.
+
+## Optimization log
+
+The first working version took 1.230 s for the three pages in `fp16` (median of three runs) and 4.50 ms per tile. Kernel times below are per launch at 256×256 on random data.
+
+| Change | Result |
+| --- | --- |
+| 16×16 tiles instead of 8×16 | `conv_silu_f16` 0.155 → 0.138 ms; kept |
+| `conv_2` and `conv_cat` as one kernel, FP16 accumulation in `fp16` | 0.41 → 0.24 ms; costs about 1.6–2.5 dB raw PSNR in `fp16`; kept |
+| 12×16 tiles, or three taps per barrier | slower |
+| Fast division, `exp2f`, reading the gate's shortcut early, `__launch_bounds__(256, 2)` | within noise; early shortcut reads slow `conv_gate_f32` by 30% |
+| Batch 2 to 8 in `run_tiled` | about 4% faster pages |
+
+## Next steps
+
+1. **GPU tiler.** The whole kernel sequence takes about 3.35 ms per tile, and libaji reports about 3.3 ms of inference. A page costs us about 3.9 ms per tile, so about 0.55 ms goes to extracting, blending and copying tiles. That code is shared by every family, so a gain there helps all of them.
+2. Run the unit tests and the ignored GPU parity test.
+3. Vulkan. `nhwc.rs` already has fused convolution kernels, and the same package will work.
+
+## Reproducing
+
+```powershell
+pemulih-gambar-cli export models/illustjanai/2x_IllustrationJaNai_V3detail_SPAN_S_40k_fp16.safetensors -o output/native/span_s_2x.ummodel --kernel span
+# Per tile: run fp32 first, then inductor, rtx, native-fp32, native-mixed, native-fp16
+C:\Python314\python.exe scripts/benchmark_esrgan.py span-2x fp32 --output output/page-baselines
+C:\Python314\python.exe scripts/benchmark_esrgan.py span-2x native-fp16 --native-model output/native/span_s_2x.ummodel --output output/page-baselines
+# Whole pages
+C:\Python314\python.exe scripts/benchmark_esrgan.py span-2x native-fp16 --native-model output/native/span_s_2x.ummodel --gpu-tiled --output output/page-baselines
+C:\Python314\python.exe scripts/benchmark_esrgan_aji.py span-2x --output output/page-baselines
+```

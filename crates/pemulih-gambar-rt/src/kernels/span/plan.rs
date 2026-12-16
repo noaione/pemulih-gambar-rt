@@ -30,8 +30,8 @@ impl SpanSession {
                     w: shape.w,
                     cin: filter.cin,
                     cout: filter.cout,
-                    kh: filter.k,
-                    kw: filter.k,
+                    kh: 3,
+                    kw: 3,
                 },
                 groups: 1,
                 io_type: CUDNN_DATA_FLOAT,
@@ -46,8 +46,8 @@ impl SpanSession {
             .next()
         else {
             return Err(InferError::InvalidArgument(format!(
-                "No cuDNN SPAN plan for {} to {} channels, kernel {}",
-                filter.cin, filter.cout, filter.k
+                "No cuDNN SPAN plan for {} to {} channels",
+                filter.cin, filter.cout
             )));
         };
         self.workspace_bytes = self.workspace_bytes.max(chosen.workspace);
@@ -67,7 +67,7 @@ impl SpanSession {
         let limit = (device_vram_info(dev)?.free_bytes / 2).min(256usize << 20);
         cudnn_set_stream(self.cudnn_raw()?, self.stream.raw())?;
         // The 1x1 `conv_cat` runs in the `mix_full` kernel.
-        for filter in self.net.filters.into_iter().filter(|f| f.k == 3) {
+        for filter in self.net.filters.into_iter().filter(|f| f.taps == 9) {
             self.prepare_plan(filter, shape, limit)?;
         }
         if self.workspace_bytes > 0 {

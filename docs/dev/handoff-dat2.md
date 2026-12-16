@@ -8,6 +8,23 @@ Where things stand:
 - The [full comparison](#full-comparison-samples4x-test-4-images-96--256256-tiles) and its per-image tables are from before optimization. Current numbers, limits, and next candidates are in the [Optimization log](#optimization-log).
 - User-facing options are in the [quickstart](../quickstart.md#dat2).
 
+## Overlap 32 against libaji (2026-12-16)
+
+Same checkpoint and images, tile 256, **overlap 32**, batch 1. Each side tiles the page itself on the GPU: `aji_img_upscale` with even tiles, and `run_tiled(tiling="even")`. That is 24 tiles per page for both, the same count as at overlap 0. The reference is Torch FP32 on the same even grid. Three interleaved runs; the totals cover the four pages.
+
+| Backend | Total s per run | Median s | Median s/page | MPx/s | SSIMULACRA2 mean per run | PNG PSNR dB per image | VRAM MiB |
+| --- | --- | ---: | ---: | ---: | --- | --- | ---: |
+| libaji FP16 | 34.27 / 34.19 / 34.15 | 34.19 | 8.55 | 0.142 | 87.37 / 87.26 / 87.32 | 63.62 / 66.71 / 62.83 / 60.87 | 332 |
+| native `fp16` | 23.99 / 23.92 / 24.62 | 23.99 | 5.99 | 0.203 | 87.26 / 87.31 / 87.28 | 63.38 / 66.46 / 62.57 / 60.69 | 390 |
+
+Native `fp16` takes 30% less time at the same SSIMULACRA2.
+
+```powershell
+C:\Python314\python.exe scripts/benchmark_esrgan.py dat2-4x fp32 --output output/page-baselines
+C:\Python314\python.exe scripts/benchmark_esrgan_aji.py dat2-4x --output output/page-baselines
+C:\Python314\python.exe scripts/benchmark_esrgan.py dat2-4x native-fp16 --native-model output/native/illustjanai_dat2_4x.ummodel --native-cache-dir output/dat2-cache --gpu-tiled --output output/page-baselines
+```
+
 ## Workload
 
 - Checkpoint: `models/illustjanai/4x_IllustrationJaNai_V3detail_DAT2_28k_bf16.safetensors` (SHA-256 `eb9faf6a37de81406765e0c99e76ad7dafe67e4877f32e186085ac277a0e6181`, 139,793,020 bytes).
