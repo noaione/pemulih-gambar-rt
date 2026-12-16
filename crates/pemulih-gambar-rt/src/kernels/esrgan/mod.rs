@@ -200,7 +200,7 @@ impl EsrganSession {
                 "Invalid ESRGAN metadata".into(),
             ));
         }
-        let model = Network::build(arch, false, false, false, false);
+        let model = Network::build(arch, false, false, false, false, false);
         let data = package.section(3);
         if !package.section(2).is_empty() || data.len() != model.bytes {
             return Err(InferError::InvalidArgument(
@@ -283,8 +283,15 @@ impl EsrganSession {
             && arch.num_filters == 64
             && arch.growth_channels == 32;
         let with_direct_c5 = with_direct_rdb && direct_c5_opt != 0;
-        let device_model =
-            Network::build(arch, !fp32, with_winograd, with_direct_rdb, with_direct_c5);
+        let with_fast_tail = !fp32 && !with_winograd && tail_opt != 0 && arch.num_filters == 64;
+        let device_model = Network::build(
+            arch,
+            !fp32,
+            with_winograd,
+            with_direct_rdb,
+            with_direct_c5,
+            with_fast_tail,
+        );
         let primary = PrimaryContext::retain(options.device_id)?;
         let _scope = primary.scope()?;
         let (cubins, ptx) = kernel_images(ModelFamily::ESRGAN);

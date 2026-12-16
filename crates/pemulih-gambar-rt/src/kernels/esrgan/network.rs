@@ -234,7 +234,6 @@ impl Network {
     ) -> Filter {
         let elem = if nhwc_half { 2 } else { 4 };
         let w_count = cout * cin * 9;
-        let w_off = self.take(w_count * elem);
         let wino_off = if nhwc_half
             && with_winograd
             && cin >= 16
@@ -256,6 +255,12 @@ impl Network {
             (self.take(cin * cout * 9 * 2), 4)
         } else {
             (0, 0)
+        };
+        // The packed copy replaces the cuDNN one: its kernels are the only readers.
+        let w_off = if actual_tail_kind == 0 {
+            self.take(w_count * elem)
+        } else {
+            0
         };
         self.entries.push(NetworkEntry {
             offset: w_off,
@@ -286,6 +291,7 @@ impl Network {
         with_winograd: bool,
         with_direct_rdb: bool,
         with_direct_c5: bool,
+        with_fast_tail: bool,
     ) -> Self {
         let mut net = Self::default();
         let nf = arch.nf();
@@ -295,6 +301,7 @@ impl Network {
         let out_padded = if nhwc_half { lanes(3) } else { 3 };
         let rdb_tk = if with_direct_rdb { 3 } else { 0 };
         let c5_tk = if with_direct_c5 { 4 } else { 0 };
+        let (up_tk, hr1_tk) = if with_fast_tail { (1, 2) } else { (0, 0) };
 
         net.conv_first = net.conv(nhwc_half, with_winograd, 0, in_padded, nf);
         net.blocks.reserve(arch.num_blocks);
@@ -310,11 +317,11 @@ impl Network {
         }
         net.conv_body = net.conv(nhwc_half, with_winograd, c5_tk, nf, nf);
         for _ in 0..arch.upsample_stages {
-            let up = net.conv(nhwc_half, with_winograd, 1, nf, nf);
+            let up = net.conv(nhwc_half, with_winograd, up_tk, nf, nf);
             net.upconvs.push(up);
         }
         net.hr_conv0 = net.conv(nhwc_half, with_winograd, 0, nf, nf);
-        net.hr_conv1 = net.conv(nhwc_half, with_winograd, 2, nf, out_padded);
+        net.hr_conv1 = net.conv(nhwc_half, with_winograd, hr1_tk, nf, out_padded);
         net
     }
 }

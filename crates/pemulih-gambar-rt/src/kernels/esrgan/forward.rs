@@ -326,6 +326,7 @@ impl EsrganSession {
         kind: PlanKind,
         bias: CUdeviceptr,
     ) -> Result<()> {
+        debug_assert_eq!(filter.tail_weight, 0, "no cuDNN copy of packed weights");
         let key = Self::shape_key(h, w, filter.cin, filter.cout, kind)?;
         let weight_ptr = self.weights + (filter.weight as u64);
         let run_bias = if kind.is_fused() { bias } else { 0 };

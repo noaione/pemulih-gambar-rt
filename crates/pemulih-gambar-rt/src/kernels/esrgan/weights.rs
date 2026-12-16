@@ -42,13 +42,15 @@ pub(super) fn pack_half_weights(src: &Network, dst: &Network, raw: &[u8]) -> Res
             }
             continue;
         }
-        let dst_h = &mut out[d.offset..];
-        for o in 0..s.cout {
-            for tap in 0..9 {
-                for i in 0..s.cin {
-                    let val = read_f32(in_f, (o * s.cin + i) * 9 + tap);
-                    let h = checked_half(val)?;
-                    write_u16(dst_h, (o * 9 + tap) * d.cin + i, h);
+        if d.tail_kind == 0 {
+            let dst_h = &mut out[d.offset..];
+            for o in 0..s.cout {
+                for tap in 0..9 {
+                    for i in 0..s.cin {
+                        let val = read_f32(in_f, (o * s.cin + i) * 9 + tap);
+                        let h = checked_half(val)?;
+                        write_u16(dst_h, (o * 9 + tap) * d.cin + i, h);
+                    }
                 }
             }
         }
@@ -87,7 +89,7 @@ pub(super) fn pack_half_weights(src: &Network, dst: &Network, raw: &[u8]) -> Res
                 }
             }
         }
-        if d.tail_offset != 0 {
+        if d.tail_kind != 0 {
             let dst_tail = &mut out[d.tail_offset..];
             if d.tail_kind == 1 {
                 // Fold Nearest2x + Conv3x3(64->64) into 4 quadrants x 4 LR 2x2 taps,
