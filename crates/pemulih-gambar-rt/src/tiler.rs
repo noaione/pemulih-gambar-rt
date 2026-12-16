@@ -1,17 +1,21 @@
 use std::ffi::c_void;
+use std::ops::Range;
 
 use pemulih_gambar_common::Shape;
 use pemulih_gambar_common::tiling::{TileGroup, TilingOptions};
 use pemulih_gambar_cuda::kernels::tiling_images;
 use pemulih_gambar_cuda::sys::cuda::{CUdeviceptr, CUfunction};
 use pemulih_gambar_cuda::{
-    CudaError, CudaModule, CudaStream, DeviceBuffer, PinnedBuffer, PrimaryContext, launch_kernel,
-    memcpy_d_to_h_async, memcpy_h_to_d_async, memset_d32_async,
+    CudaError, CudaEvent, CudaModule, CudaStream, DeviceBuffer, PinnedBuffer, PrimaryContext,
+    launch_kernel, memcpy_d_to_h_async, memcpy_h_to_d_async, memset_d8_async, memset_d32_async,
 };
 
 use crate::error::{InferError, Result, narrow};
 use crate::kernel::KernelSession;
 use crate::tiling::{BlendRegion, PageWalk, TileGrid, TileOps, plan_page};
+
+/// Rows per block of the `blend_tiles` kernel, its `blend_rows`.
+const BLEND_ROWS: i32 = 64;
 
 struct EdgeEntry {
     shape: Shape,
@@ -22,6 +26,8 @@ pub struct PageTiler {
     primary: PrimaryContext,
     _module: CudaModule,
     stream: CudaStream,
+    /// Downloads finished strips while `stream` renders the next tiles.
+    downloads: CudaStream,
     extract: CUfunction,
     copy: CUfunction,
     blend: CUfunction,
@@ -43,10 +49,12 @@ impl PageTiler {
         let finish = module.function("finish_page")?;
         let finish_strip = module.function("finish_strip")?;
         let stream = CudaStream::new_non_blocking(primary.context)?;
+        let downloads = CudaStream::new_non_blocking(primary.context)?;
         Ok(Self {
             primary,
             _module: module,
             stream,
+            downloads,
             extract,
             copy,
             blend,
@@ -130,6 +138,7 @@ impl Drop for PageTiler {
     fn drop(&mut self) {
         if self.primary.scope().is_ok() {
             let _ = self.stream.synchronize();
+            let _ = self.downloads.synchronize();
         }
     }
 }
@@ -179,6 +188,15 @@ struct CudaOps<'a, F> {
     pixels: usize,
     /// The current group runs on `kernel`, else on the newest edge session.
     base: bool,
+    /// Pinned result page that finished strips are downloaded to.
+    host: &'a mut [u8],
+    strips: Vec<Strip>,
+}
+
+/// Result bytes on their way to the host, which hold once `ready` completes.
+struct Strip {
+    ready: CudaEvent,
+    bytes: Range<usize>,
 }
 
 impl<F> TileOps for CudaOps<'_, F>
@@ -283,6 +301,7 @@ where
             mut tile_output,
             mut sums,
             mut weights,
+            mut destination,
             ..
         } = self.launch;
         let BlendRegion {
@@ -293,11 +312,11 @@ where
             width: mut region_width,
             height: mut region_height,
         } = region;
-        let bx = narrow(
-            (1 + (region_width - 1) / 256).min(65535),
-            "GPU tiling blend width",
+        let bx = narrow(1 + (region_width - 1) / 256, "GPU tiling blend width")?;
+        let by = narrow(
+            1 + (region_height - 1) / BLEND_ROWS,
+            "GPU tiling blend height",
         )?;
-        let by = narrow(region_height.min(65535), "GPU tiling blend height")?;
         let mut grid = *grid;
         launch_kernel(
             self.tiler.blend,
@@ -310,6 +329,7 @@ where
                 (&mut tile_output as *mut CUdeviceptr).cast(),
                 (&mut sums as *mut CUdeviceptr).cast(),
                 (&mut weights as *mut CUdeviceptr).cast(),
+                (&mut destination as *mut CUdeviceptr).cast(),
                 (&mut first as *mut u64).cast(),
                 (&mut real as *mut i32).cast(),
                 (&mut left as *mut i32).cast(),
@@ -351,6 +371,24 @@ where
                 (&mut rows as *mut i32).cast(),
             ],
         )?;
+
+        let row_bytes: usize = narrow(out_width * grid.output_channels, "GPU tiling row size")?;
+        let start = narrow::<_, usize>(y_start, "GPU tiling row")? * row_bytes;
+        let bytes = start..start + narrow::<_, usize>(rows, "GPU tiling row count")? * row_bytes;
+        let downloads = self.tiler.downloads.raw();
+        let context = self.tiler.primary.context;
+        let finished = CudaEvent::new(context, true)?;
+        finished.record(stream)?;
+        finished.wait_in(downloads)?;
+        memcpy_d_to_h_async(
+            &mut self.host[bytes.clone()],
+            destination + start as u64,
+            downloads,
+        )
+        .map_err(|e| e.with_operation("Download result strip"))?;
+        let ready = CudaEvent::new(context, true)?;
+        ready.record(downloads)?;
+        self.strips.push(Strip { ready, bytes });
         Ok(())
     }
 
@@ -491,6 +529,10 @@ where
             memset_d32_async(launch.sums, 0, page.accum_values, launch.stream)?;
             memset_d32_async(launch.weights, 0, page.accum_pixels, launch.stream)?;
         }
+        if page.ring_strip {
+            // Neither blending nor finish_strip writes uncovered pixels.
+            memset_d8_async(launch.destination, 0, page.result_size, launch.stream)?;
+        }
         let mut ops = CudaOps {
             kernel,
             tiler: &mut *tiler,
@@ -498,8 +540,18 @@ where
             launch,
             pixels: page.num_pixels,
             base: true,
+            host: &mut host.as_mut_slice()[..page.result_size],
+            strips: Vec::new(),
         };
         PageWalk::new(&page).run(&mut ops)?;
+        if page.ring_strip {
+            // Copy each strip out while the GPU works on the later ones.
+            for Strip { ready, bytes } in ops.strips {
+                ready.synchronize()?;
+                output[bytes.clone()].copy_from_slice(&ops.host[bytes]);
+            }
+            return Ok(());
+        }
         memcpy_d_to_h_async(
             &mut host.as_mut_slice()[..page.result_size],
             launch.destination,
@@ -507,6 +559,7 @@ where
         )
         .map_err(|e| e.with_operation("Download result page"))?;
         tiler.stream.synchronize()?;
+        output[..page.result_size].copy_from_slice(&host.as_slice()[..page.result_size]);
         Ok(())
     };
     let run = run_page();
@@ -514,8 +567,7 @@ where
     if run.is_err() {
         // Copies may still be in flight; wait before `host` is reused or freed.
         let _ = tiler.stream.synchronize();
-    } else {
-        output[..page.result_size].copy_from_slice(&host.as_slice()[..page.result_size]);
+        let _ = tiler.downloads.synchronize();
     }
     if !page.raw {
         tiler.staging = host;

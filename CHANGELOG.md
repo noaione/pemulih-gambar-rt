@@ -21,6 +21,7 @@
 
 ### Changed
 
+- `run_tiled()` on CUDA spends less time outside the model: pages with overlap blend faster, and 8-bit results download while later tiles render. Output is unchanged.
 - **The project is now `pemulih-gambar-rt`** (was `umzi-native`). Uninstall `umzi-native` and install `pemulih-gambar-rt`; existing `.ummodel` files keep working.
   - Python: `import umzi_native` is now `import pemulih_gambar`, and `python -m umzi_native` is now `python -m pemulih_gambar`.
   - CLI: `umzi-cli` is now `pemulih-gambar-cli`.
@@ -28,6 +29,10 @@
   - Environment variables: `UMZI_*` is now `PGRT_*`. The old names still work when the new one is not set.
 - **SMoSR** `mixed` and `fp16` on CUDA run fused Tensor Core convolutions instead of cuDNN, about 1.5x faster, with no plan tuning or workspace. The `tune_convolutions` and `fuse_silu` options no longer have an effect.
 - GateRV3 packages are now schema 2 and store FP32 weights. Schema 1 packages still load in every precision, but re-export the checkpoint for exact `fp32` output.
+
+### Fixed
+
+- Closing a CUDA session no longer crashes the process when nothing else, such as PyTorch, is using CUDA.
 
 ## [0.0.10] - 2026-12-10
 

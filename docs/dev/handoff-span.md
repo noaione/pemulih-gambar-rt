@@ -3,7 +3,7 @@
 Status: export, CUDA `fp32`, `mixed` and `fp16`, Python bindings (`SpanModel`) and the benchmarks are done (2026-12-16). CUDA only; Vulkan comes later. Target: **SPAN-S**, to support IllustrationJaNai.
 
 - `fp16` takes 4.28 ms per 256×256 tile, against 6.68 ms for TensorRT-RTX FP16 and 24.3 ms for Torch FP32.
-- On whole pages libaji is still about 13% faster (1.02 s against 1.18 s for three pages). Our kernels are about level with its inference time; the rest is our GPU tiler. See [Next steps](#next-steps).
+- On whole pages libaji is still about 9% faster (1.02 s against 1.11 s for three pages, after the [GPU tiler changes](#gpu-tiler)). Before those changes it was 13%.
 - The unit tests and the ignored GPU parity test in `kernels/span/mod.rs` compile but have **not been run**. Parity comes from the benchmark runs below.
 
 SPAN is the smaller of the two planned IllustrationJaNai families ([FDAT](handoff-fdat.md) is the other). It is all convolutions and an elementwise gate, and most kernels exist in some form already.
@@ -129,9 +129,33 @@ The first working version took 1.230 s for the three pages in `fp16` (median of 
 | Fast division, `exp2f`, reading the gate's shortcut early, `__launch_bounds__(256, 2)` | within noise; early shortcut reads slow `conv_gate_f32` by 30% |
 | Batch 2 to 8 in `run_tiled` | about 4% faster pages |
 
+## GPU tiler
+
+These changes are in the shared CUDA tiler, so every family gets them. Times are per SPAN page (1733×2600, 96 tiles, 2×).
+
+| Part | Before | After |
+| --- | ---: | ---: |
+| `extract_tiles` | 3.3 ms | 3.1 ms |
+| `blend_tiles` | 21–22 ms | 13.4 ms |
+| `finish_strip` | 11 ms | 2.3 ms |
+| Download and copy into the result array | about 19 ms after the last tile | overlaps with rendering |
+
+- `blend_tiles` writes pixels that belong to one tile straight to the page, and only shared pixels go through the weighted sums. Each block works out a row's weight once instead of once per pixel.
+- Finished strips download on a second stream and are copied out while later tiles render. Raw float output and overlap 0 still download at the end.
+- Output is unchanged: 549 synthetic layouts in a kernel harness and 64 `run_tiled` layouts with the SPAN model were bit-identical to the old tiler.
+
+Same process, three interleaved rounds: 381 → 360 ms per page. Against libaji, three new interleaved runs:
+
+| Backend | Total s per run | Median s | SSIMULACRA2 per image |
+| --- | --- | ---: | --- |
+| libaji FP16 | 0.993 / 1.016 / 1.039 | 1.016 | 87.78 / 89.14 / 89.74 |
+| native `fp16` | 1.101 / 1.176 / 1.111 | 1.111 | 87.89 / 89.28 / 89.89 |
+
+The same work found a crash when a CUDA session closed in a process without another CUDA user such as PyTorch. Every family released the CUDA context before its modules and streams. `InferenceSession` now holds the context until everything else is freed.
+
 ## Next steps
 
-1. **GPU tiler.** The whole kernel sequence takes about 3.35 ms per tile, and libaji reports about 3.3 ms of inference. A page costs us about 3.9 ms per tile, so about 0.55 ms goes to extracting, blending and copying tiles. That code is shared by every family, so a gain there helps all of them.
+1. **GPU tiler.** `blend_tiles` still takes 13 ms per page and `extract_tiles` 3 ms. The Vulkan tiler (`tiling.comp`) has none of the changes above.
 2. Run the unit tests and the ignored GPU parity test.
 3. Vulkan. `nhwc.rs` already has fused convolution kernels, and the same package will work.
 

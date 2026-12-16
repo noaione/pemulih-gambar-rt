@@ -249,6 +249,8 @@ Four interleaved runs per build, median ms per 256×256 tile: `fp16` 256.2–258
 
 ### Next candidates
 
+- **Reduce VRAM use.** Not started. At tile 256, overlap 32, batch 1, native `fp16` peaks at 390 MiB above the background, against 332 MiB for libaji. Start with `buffer_bytes` in `get_session_info()`, which splits weights, activations and workspace, then look for activation buffers that can share memory. Check that speed and parity hold.
+
 Estimates are unmeasured unless stated.
 
 1. **Stop computing white padding.** The fixed grid runs 6.29 M pixels for 4.86 M source pixels, so 23% of the work is padding. A 900×1350 page divides into 4×6 tiles of 225×225 with none. This is the largest remaining gain and needs no kernel work, but it changes the workload and needs its own FP32 reference.
