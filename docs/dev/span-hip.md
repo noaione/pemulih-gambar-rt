@@ -40,14 +40,17 @@ Torch FP32 reference was measured once; later runs use `--timing-only` so only
 latency and VRAM are recorded (no new PNG/NPY artifacts). Logs and reports are
 under `output/hip/span-baseline/span-2x/batch-1/` and `output/hip/span-*.log`.
 
-| SPAN fp16 run | Batch-1 ms/tile | Batch-16 MPx/s equivalent | GPU page ms/page | MPx/s |
-| --- | ---: | ---: | ---: | ---: |
-| Torch ROCm FP32 (reference) | 7.224 / 7.251 / 7.238 | 6.50–6.78 | — | — |
-| HIP scalar baseline (non-matmul) | 9.20–9.27 | 5.07–5.29 | 846–877 | 5.3 |
-| HIP WMMA direct | 3.02–3.10 | 15.1–16.2 | — | — |
-| HIP WMMA + LDS weights | 2.41 | — | — | — |
-| HIP WMMA + LDS weights + halo | 2.15 | — | — | — |
-| HIP WMMA tiled 16x16 (final) | 2.36–2.39 | 19.7–20.8 | 174–202 | 23.3–25.9 |
+Device VRAM below is the sysfs device-wide usage; background before setup was
+57.2 MiB.
+
+| SPAN fp16 run | Batch-1 ms/tile | Batch-16 MPx/s equivalent | GPU page ms/page | MPx/s | Peak VRAM MiB (above bg) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Torch ROCm FP32 (reference) | 7.224 / 7.251 / 7.238 | 6.50–6.78 | — | — | 578.6 (521.4) |
+| HIP scalar baseline (non-matmul) | 9.20–9.27 | 5.07–5.29 | 846–877 | 5.3 | 275.7 (218.5) tensor / 371.8 (314.6) page |
+| HIP WMMA direct | 3.02–3.10 | 15.1–16.2 | — | — | 275.6 (218.4) |
+| HIP WMMA + LDS weights | 2.41 | — | — | — | — |
+| HIP WMMA + LDS weights + halo | 2.15 | — | — | — | — |
+| HIP WMMA tiled 16x16 (final) | 2.36–2.39 | 19.7–20.8 | 174–202 | 23.3–25.9 | 275.6 (218.4) tensor / 371.7 (314.5) page |
 
 Best direct 256x256 session timing was 1.83 ms (1.60 ms summed GPU kernel time
 in `rocprofv3`: conv_silu 78.0 us x12, conv_gate 76.3 us x6, conv_mix 86.0 us,

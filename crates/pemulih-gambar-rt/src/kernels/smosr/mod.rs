@@ -1,6 +1,8 @@
 //! SMoSR kernel session: shared resources, session lifecycle and the `KernelSession` implementation.
 
 mod forward;
+#[cfg(feature = "hip")]
+pub(super) mod hip;
 mod memory;
 mod network;
 mod plan;

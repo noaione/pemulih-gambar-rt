@@ -118,6 +118,10 @@ impl Module {
         Self::load_images(device, SPAN_IMAGES, "SPAN")
     }
 
+    pub fn smosr(device: Device) -> Result<Self> {
+        Self::load_images(device, SMOSR_IMAGES, "SMoSR")
+    }
+
     pub fn no_matmul(&self) -> bool {
         self.no_matmul
     }

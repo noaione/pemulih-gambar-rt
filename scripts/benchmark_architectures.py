@@ -824,6 +824,11 @@ def main() -> None:
     parser.add_argument("--native-model", type=Path, help="Exported native .ummodel")
     parser.add_argument("--native-cache-dir", type=Path, help="Native plan cache directory")
     parser.add_argument("--tag", "--native-tag", help="Suffix for a named benchmark run")
+    parser.add_argument(
+        "--timing-only",
+        action="store_true",
+        help="Record speed and VRAM only: no images, npy, stress validation, or quality metrics",
+    )
     parser.add_argument("--tune-convolutions", action="store_true", help="Time the dominant native convolution plans")
     parser.add_argument("--figsr-fp32-nchw", action="store_true", help="Use NCHW for FiGSR FP32 body convolutions")
     parser.add_argument(
@@ -865,6 +870,8 @@ def main() -> None:
         help="Required GPU vendor ID for WebGPU runs (default: 0x10DE)",
     )
     args = parser.parse_args()
+    if args.timing_only and args.backend == "fp32":
+        parser.error("--timing-only cannot produce the FP32 reference")
     family = FAMILIES[args.family]
     if args.tile is not None:
         if args.tile < 1:
@@ -1107,7 +1114,11 @@ def main() -> None:
             runners = torch_runners(checkpoint, family, batch, args.backend, report)
         if reference:
             report["tiny_inputs"] = check_tiny(runners[1], family.scale)
-        report["stress"] = validate_stress(runners, paths, family, batch, args.backend, base)
+            report["stress"] = validate_stress(runners, paths, family, batch, args.backend, base)
+        elif not args.timing_only:
+            report["stress"] = validate_stress(runners, paths, family, batch, args.backend, base)
+        else:
+            report["stress"] = {}
         stress_comparisons = {label: row for label, row in report["stress"].items() if row.get("mse") is not None}
         if stress_comparisons:
             report["worst_stress_psnr"] = max(stress_comparisons, key=lambda label: stress_comparisons[label]["mse"])
@@ -1162,13 +1173,17 @@ def main() -> None:
                 if not torch.isfinite(output).all():
                     raise ValueError(f"Non-finite FP32 page {path.name}")
                 np.save(directory / f"{path.stem}.npy", output.numpy())
+                image_tensor(output).save(png)
+            elif args.timing_only:
+                if not torch.isfinite(output).all():
+                    raise ValueError(f"Non-finite {args.backend} page {path.name}")
+                row["finite"] = True
             else:
                 raw = np.load(base / "fp32" / f"{path.stem}.npy", mmap_mode="r")
                 row.update(comparison(output.numpy(), raw))
-            if reference or row["finite"]:
-                image_tensor(output).save(png)
-            if not reference and row["finite"]:
-                row["ssimulacra2"] = ssimulacra2(base / "fp32" / png.name, png)
+                if row["finite"]:
+                    image_tensor(output).save(png)
+                    row["ssimulacra2"] = ssimulacra2(base / "fp32" / png.name, png)
             report["pages"].append(row)
             print(
                 f"  {path.name}: {row['batch_inference_seconds']:.3f}s, "

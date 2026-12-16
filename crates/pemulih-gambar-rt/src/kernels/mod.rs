@@ -27,20 +27,17 @@ pub fn open_kernel(
     package: &ModelPackage,
     options: &SessionOptions,
 ) -> Result<Box<dyn KernelSession>> {
-    if options.backend == Backend::Hip {
-        #[cfg(feature = "hip")]
-        match package.family {
-            ModelFamily::GateRV3 => return gaterv3::hip::open(package, options),
-            ModelFamily::SPAN => return span::hip::open(package, options),
-            _ => {}
-        }
-        return Err(InferError::Unimplemented(
-            "No HIP kernel is implemented for this model family",
-        ));
+    match options.backend {
+        Backend::Hip => open_hip(package, options),
+        Backend::Vulkan => open_vulkan(package, options),
+        Backend::Cuda | Backend::Auto => open_cuda(package, options),
     }
-    if options.backend == Backend::Vulkan {
-        return open_vulkan(package, options);
-    }
+}
+
+pub(crate) fn open_cuda(
+    package: &ModelPackage,
+    options: &SessionOptions,
+) -> Result<Box<dyn KernelSession>> {
     match package.family {
         ModelFamily::SMoSR => Ok(Box::new(smosr::SmosrSession::open(package, options)?)),
         ModelFamily::FiGSR => Ok(Box::new(figsr::FigsrSession::open(package, options)?)),
@@ -54,6 +51,25 @@ pub fn open_kernel(
         ModelFamily::SPAN => Ok(Box::new(span::SpanSession::open(package, options)?)),
         ModelFamily::FDAT => Ok(Box::new(fdat::FdatSession::open(package, options)?)),
     }
+}
+
+#[cfg(feature = "hip")]
+fn open_hip(package: &ModelPackage, options: &SessionOptions) -> Result<Box<dyn KernelSession>> {
+    match package.family {
+        ModelFamily::GateRV3 => gaterv3::hip::open(package, options),
+        ModelFamily::SPAN => span::hip::open(package, options),
+        ModelFamily::SMoSR => smosr::hip::open(package, options),
+        _ => Err(InferError::Unimplemented(
+            "No HIP kernel is implemented for this model family",
+        )),
+    }
+}
+
+#[cfg(not(feature = "hip"))]
+fn open_hip(_: &ModelPackage, _: &SessionOptions) -> Result<Box<dyn KernelSession>> {
+    Err(InferError::InvalidArgument(
+        "This build of pemulih-gambar has no HIP backend; rebuild with the `hip` feature".into(),
+    ))
 }
 
 #[cfg(feature = "vulkan")]

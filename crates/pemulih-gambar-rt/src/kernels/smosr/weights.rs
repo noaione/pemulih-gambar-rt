@@ -34,6 +34,51 @@ impl Network {
         result
     }
 
+    /// FP16 OHWI weights and FP32 biases for the HIP scalar/WMMA kernels.
+    pub(super) fn hip_weights(
+        &self,
+        source: &Network,
+        data: &[u8],
+        half_source: bool,
+    ) -> Result<Vec<u8>> {
+        let mut result = vec![0u8; self.bytes];
+        for (from, to) in source.filters().zip(self.filters()) {
+            let taps = (to.k * to.k) as usize;
+            let (cin, cout) = (to.cin as usize, to.cout as usize);
+            for out in 0..cout {
+                for tap in 0..taps {
+                    for in_c in 0..cin {
+                        let from_c = match (to.cin, in_c) {
+                            (64, 0..48) => in_c + 12,
+                            (64, 48..60) => in_c - FEATURES as usize,
+                            _ => in_c,
+                        };
+                        if from_c >= from.cin as usize {
+                            continue;
+                        }
+                        let src = (out * taps + tap) * from.cin as usize + from_c;
+                        let half = if half_source {
+                            let at = from.weight + src * 2;
+                            u16::from_le_bytes([data[at], data[at + 1]])
+                        } else {
+                            let at = from.weight + src * 4;
+                            float_to_half(f32::from_le_bytes(std::array::from_fn(|i| data[at + i])))
+                        };
+                        if (half & 0x7fff) >= 0x7c00 {
+                            return Err(InferError::InvalidArgument(
+                                "SMoSR weights exceed the finite FP16 range".into(),
+                            ));
+                        }
+                        let dst = to.weight + ((out * taps + tap) * cin + in_c) * 2;
+                        result[dst..dst + 2].copy_from_slice(&half.to_le_bytes());
+                    }
+                }
+            }
+            copy_bias(&mut result, to, data, from);
+        }
+        Ok(result)
+    }
+
     /// FP16 weights for the Tensor Core kernels: OHWI for 1x1 filters, and
     /// `[tap][16 input channels][output channel][8 swizzled halves]` for 3x3 filters.
     pub(super) fn half_weights(
