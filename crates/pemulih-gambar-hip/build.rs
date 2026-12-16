@@ -7,7 +7,7 @@ const DEFAULT_ARCHES: [&str; 3] = ["gfx11-generic", "gfx12-generic", "gfx10-gene
 
 /// Model families compiled into HIP code objects. The second entry is the
 /// generated Rust static that holds the embedded images.
-const FAMILIES: [(&str, &str); 9] = [
+const FAMILIES: [(&str, &str); 10] = [
     ("gaterv3", "GATERV3_IMAGES"),
     ("span", "SPAN_IMAGES"),
     ("smosr", "SMOSR_IMAGES"),
@@ -17,6 +17,7 @@ const FAMILIES: [(&str, &str); 9] = [
     ("gaterv2", "GATERV2_IMAGES"),
     ("figsr", "FIGSR_IMAGES"),
     ("fdat", "FDAT_IMAGES"),
+    ("dat2", "DAT2_IMAGES"),
 ];
 
 #[cfg(windows)]

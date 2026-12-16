@@ -42,12 +42,14 @@ pub struct BlockLayout {
     pub fc2_b: usize,
 }
 
+#[derive(Clone)]
 pub struct GroupLayout {
     pub blocks: [BlockLayout; DEPTH],
     pub conv_w: usize,
     pub conv_b: usize,
 }
 
+#[derive(Clone)]
 pub struct NetworkLayout {
     pub conv_first_w: usize,
     pub conv_first_b: usize,

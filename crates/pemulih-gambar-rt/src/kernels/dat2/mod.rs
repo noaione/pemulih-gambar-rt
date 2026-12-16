@@ -1,6 +1,8 @@
 //! DAT2 kernel session.
 
 mod forward;
+#[cfg(feature = "hip")]
+pub(super) mod hip;
 mod layout;
 mod plan;
 #[cfg(feature = "vulkan")]
