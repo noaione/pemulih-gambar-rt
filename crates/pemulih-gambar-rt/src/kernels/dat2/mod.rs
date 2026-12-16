@@ -40,6 +40,12 @@ const SPATIAL_F32_SMEM: usize = 2 * 256 * 32 * 4 + 945 * 4 + 256;
 /// Token ranges per channel Gram, `CA_SPLITS` in `kernels.cu`.
 const GRAM_SPLITS: u32 = 32;
 
+/// The last two upsampler stages run in this many horizontal strips, which keeps
+/// their 64-channel full-resolution buffers below the trunk's peak.
+const UP_STRIPS: usize = 4;
+/// Extra rows per strip side for the 3x3 convolutions before and after the last shuffle.
+const STRIP_HALO: usize = 2;
+
 const KERNELS: usize = 50;
 const KERNEL_NAMES: [&str; KERNELS] = [
     "pack_input_f32",
@@ -153,8 +159,7 @@ struct SharedResources {
     primary: PrimaryContext,
     _module: CudaModule,
     functions: [CUfunction; KERNELS],
-    _weights32: DeviceBuffer,
-    _half_weights: Option<DeviceBuffer>,
+    _weights: DeviceBuffer,
     cudnn_shared: Option<CudnnHandleGuard>,
 }
 
@@ -189,10 +194,19 @@ impl Dat2Shape {
     pub const fn tokens(self) -> usize {
         (self.n as usize) * self.area()
     }
+    /// Rows of an upsampler strip at twice the input height, without and with its halo.
+    pub fn strip_rows(self) -> (usize, usize) {
+        let rows = 2 * self.h as usize;
+        let core = rows.div_ceil(UP_STRIPS);
+        (core, (core + 2 * STRIP_HALO).min(rows))
+    }
 }
 
+/// Arena offsets. Names that share an offset are never live together.
 #[derive(Clone, Copy, Default)]
 pub(super) struct Buffers {
+    pub stage_in: usize,
+    pub stage_out: usize,
     pub in_packed: usize,
     pub fea: usize,
     pub x: usize,
@@ -201,9 +215,14 @@ pub(super) struct Buffers {
     pub att: usize,
     pub cv: usize,
     pub hidden: usize,
-    pub a: usize,
+    pub gated: usize,
+    pub conv_in: usize,
+    pub conv_out: usize,
+    pub up0_out: usize,
+    pub up_in: usize,
     pub up_big: usize,
     pub up_out: usize,
+    pub up_last: usize,
     pub sums: usize,
     pub cmap: usize,
     pub gram: usize,
@@ -212,7 +231,8 @@ pub(super) struct Buffers {
 }
 
 impl Buffers {
-    pub fn new(shape: Dat2Shape, elem: usize, fp32: bool) -> Self {
+    pub fn new(shape: Dat2Shape, fp32: bool, io_elem: usize) -> Self {
+        let elem = if fp32 { 4 } else { 2 };
         let tokens = shape.tokens();
         let n = shape.n as usize;
         let mut bytes = 0usize;
@@ -221,42 +241,65 @@ impl Buffers {
             bytes = (start + count).next_multiple_of(256);
             start
         };
-        // Bytes missing at `end` for a region of `count` bytes from `start`.
-        let pad_to = |end: usize, start: usize, count: usize| (start + count).saturating_sub(end);
+        let plane = tokens * 192 * elem;
+        // Read again after the trunk to recompute the shallow features.
         let in_packed = take(tokens * 8 * elem);
-        // `up_big` is written by the last upsampler convolution, when only its
-        // input in `qkv` is live, so it shares the residual-stream buffers.
-        let x = take(tokens * 192 * 4);
-        let res = take(tokens * 192 * 4);
-        let fea = take(tokens * 192 * elem);
-        let cv = take(tokens * 192 * elem);
-        let up_big = x;
-        let end = take(0);
-        take(pad_to(end, up_big, tokens * 1024 * elem));
-        let att = take(tokens * 192 * elem);
-        // `up_out` is shuffled from `up_big` once `qkv` and `hidden` are dead.
-        let qkv = take(tokens * 576 * elem);
-        let hidden = take(tokens * 384 * elem);
-        let a = if fp32 { take(tokens * 192 * 4) } else { 0 };
-        let up_out = qkv;
-        let end = take(0);
-        take(pad_to(end, up_out, tokens * 1024 * elem));
         let sums = take(n * 192 * 4);
         let cmap = take(n * 192 * 4);
         let gram = take(n * 6 * GRAM_SPLITS as usize * 960 * 4);
         let attn_mat = take(n * 5400 * 4);
+        let x = take(tokens * 192 * 4);
+        let res = take(tokens * 192 * 4);
+        let qkv = take(3 * plane);
+        // The half modes overwrite the Q, K and V planes in place.
+        let (att, cv) = if fp32 {
+            (take(plane), take(plane))
+        } else {
+            (qkv, qkv + plane)
+        };
+        let (gated, conv_in, conv_out) = if fp32 {
+            (att, cv, att)
+        } else {
+            (qkv + 2 * plane, att, cv)
+        };
+        let trunk = take(0);
+
+        // The upsampler reuses the trunk from `x` on: `conv_out` -> `up0_out` ->
+        // `up_in`, then one strip at a time through the buffers below.
+        let mut end = x;
+        let mut take_strip = |count: usize| {
+            let start = end;
+            end = (start + count).next_multiple_of(256);
+            start
+        };
+        let strip_tokens = shape.strip_rows().1 * 2 * shape.w as usize;
+        let up_big = take_strip(strip_tokens * 256 * elem);
+        let up_out = take_strip(strip_tokens * 256 * elem);
+        let up_last = take_strip(strip_tokens * 4 * 8 * elem);
+        let stage_out = take_strip(tokens * 48 * io_elem);
+        let up_in = end.max(qkv);
+        let up_end = up_in + tokens * 256 * elem;
+        take(up_end.saturating_sub(trunk));
         Self {
+            stage_in: x,
+            stage_out,
             in_packed,
-            fea,
+            // Consumed before the buffer it borrows is written, both times.
+            fea: if fp32 { res } else { x },
             x,
             res,
             qkv,
             att,
             cv,
-            hidden,
-            a,
+            hidden: qkv,
+            gated,
+            conv_in,
+            conv_out,
+            up0_out: x,
+            up_in,
             up_big,
             up_out,
+            up_last,
             sums,
             cmap,
             gram,
@@ -269,8 +312,7 @@ impl Buffers {
 pub struct Dat2Session {
     shared: Arc<SharedResources>,
     layout: NetworkLayout,
-    weights32: CUdeviceptr,
-    half: CUdeviceptr,
+    weights: CUdeviceptr,
     cudnn_owned: Option<CudnnHandleGuard>,
     blas: CublasLtHandleGuard,
     stream: CudaStream,
@@ -282,8 +324,6 @@ pub struct Dat2Session {
     pending: bool,
     workspace_limit: u64,
     executable: Option<CudaGraphExec>,
-    stage_in: DeviceBuffer,
-    stage_out: DeviceBuffer,
     scratch: DeviceBuffer,
     arena: DeviceBuffer,
     buffers: Buffers,
@@ -320,16 +360,16 @@ impl Dat2Session {
                 "Invalid DAT2 model metadata".into(),
             ));
         }
-        let layout = NetworkLayout::build()?;
+        let packed = NetworkLayout::build(false)?;
         let data = package.section(3);
-        if data.len() != layout.bytes {
+        if data.len() != packed.bytes {
             return Err(InferError::InvalidArgument(
                 "Invalid DAT2 weight layout".into(),
             ));
         }
         let fp32 = options.precision == Precision::Fp32;
         let fp16 = options.precision == Precision::Fp16;
-        let elem = if fp32 { 4 } else { 2 };
+        let layout = NetworkLayout::build(!fp32)?;
         let mut workspace_limit = DEFAULT_WORKSPACE_MIB << 20;
         for (name, &value) in &options.kernel_options {
             match name.as_str() {
@@ -371,7 +411,6 @@ impl Dat2Session {
             set_func_max_dynamic_shared_size(functions[idx], bytes)?;
             set_func_max_shared_carveout(functions[idx])?;
         }
-        let _ = elem;
 
         let stream = CudaStream::new_non_blocking(primary.context)?;
         let complete = CudaEvent::new(primary.context, true)?;
@@ -382,42 +421,27 @@ impl Dat2Session {
         let cudnn_shared = CudnnHandleGuard::create()?;
         let blas = CublasLtHandleGuard::create()?;
 
-        let weights32 = DeviceBuffer::alloc(
-            primary.context,
-            primary.device,
-            data.len(),
-            "DAT2 FP32 weights",
-        )?;
-        weights32.upload(data)?;
-        let half_weights = if fp32 {
-            None
-        } else {
-            let mut packed = vec![0u8; data.len() / 2];
-            for &(off, floats) in &layout.half_tensors() {
-                let src = &data[off..off + floats * 4];
-                let dst = &mut packed[off / 2..off / 2 + floats * 2];
-                for i in 0..floats {
-                    let value = f32::from_le_bytes([
-                        src[i * 4],
-                        src[i * 4 + 1],
-                        src[i * 4 + 2],
-                        src[i * 4 + 3],
-                    ]);
-                    let bits = float_to_half(value).to_le_bytes();
-                    dst[i * 2..i * 2 + 2].copy_from_slice(&bits);
+        let mut host = vec![0u8; layout.bytes];
+        for (src, dst) in packed.tensors.iter().zip(&layout.tensors) {
+            let from = &data[src.offset..src.offset + src.floats * 4];
+            if dst.half {
+                let to = &mut host[dst.offset..dst.offset + dst.floats * 2];
+                for (h, f) in to
+                    .as_chunks_mut::<2>()
+                    .0
+                    .iter_mut()
+                    .zip(from.as_chunks::<4>().0)
+                {
+                    *h = float_to_half(f32::from_le_bytes(*f)).to_le_bytes();
                 }
+            } else {
+                host[dst.offset..dst.offset + from.len()].copy_from_slice(from);
             }
-            let buf = DeviceBuffer::alloc(
-                primary.context,
-                primary.device,
-                packed.len(),
-                "DAT2 FP16 weights",
-            )?;
-            buf.upload(&packed)?;
-            Some(buf)
-        };
-        let weights_ptr = weights32.as_ptr();
-        let half_ptr = half_weights.as_ref().map_or(0, DeviceBuffer::as_ptr);
+        }
+        let weights =
+            DeviceBuffer::alloc(primary.context, primary.device, host.len(), "DAT2 weights")?;
+        weights.upload(&host)?;
+        let weights_ptr = weights.as_ptr();
 
         let (cache_environment, cache_environment_error) = if let Some(dir) = &options.cache_dir
             && !dir.as_os_str().is_empty()
@@ -448,13 +472,11 @@ impl Dat2Session {
                 primary,
                 _module: module,
                 functions,
-                _weights32: weights32,
-                _half_weights: half_weights,
+                _weights: weights,
                 cudnn_shared: Some(cudnn_shared),
             }),
             layout,
-            weights32: weights_ptr,
-            half: half_ptr,
+            weights: weights_ptr,
             cudnn_owned: None,
             blas,
             stream,
@@ -466,8 +488,6 @@ impl Dat2Session {
             pending: false,
             workspace_limit,
             executable: None,
-            stage_in: DeviceBuffer::empty(ctx),
-            stage_out: DeviceBuffer::empty(ctx),
             scratch: DeviceBuffer::empty(ctx),
             arena: DeviceBuffer::empty(ctx),
             buffers: Buffers::default(),
@@ -522,20 +542,8 @@ impl Dat2Session {
         Ok(())
     }
 
-    pub(super) fn weight32(&self, offset: usize) -> CUdeviceptr {
-        self.weights32 + offset as u64
-    }
-
-    pub(super) fn weight_half(&self, offset: usize) -> CUdeviceptr {
-        self.half + (offset / 2) as u64
-    }
-
-    pub(super) fn conv_weight(&self, offset: usize) -> CUdeviceptr {
-        if self.fp32 {
-            self.weight32(offset)
-        } else {
-            self.weight_half(offset)
-        }
+    pub(super) fn weight(&self, offset: usize) -> CUdeviceptr {
+        self.weights + offset as u64
     }
 
     pub(super) fn arena_ptr(&self, offset: usize) -> CUdeviceptr {
@@ -549,8 +557,6 @@ impl Dat2Session {
         self.gemms.clear();
         self.plan_cache = CudaPlanCache::new(ModelFamily::DAT2.id(), PLAN_SCHEMA, true);
         let ctx = self.shared.primary.context;
-        self.stage_in = DeviceBuffer::empty(ctx);
-        self.stage_out = DeviceBuffer::empty(ctx);
         self.scratch = DeviceBuffer::empty(ctx);
         self.arena = DeviceBuffer::empty(ctx);
         self.buffers = Buffers::default();
@@ -558,19 +564,17 @@ impl Dat2Session {
         self.workspace_bytes = 0;
     }
 
-    fn ensure_staging(&mut self) -> Result<()> {
-        let elem = if self.fp16 { 2 } else { 4 };
-        let in_bytes = self.shape.tokens() * 3 * elem;
-        let out_bytes = in_bytes * 16;
-        let ctx = self.shared.primary.context;
-        let dev = self.shared.primary.device;
-        if self.stage_in.is_empty() {
-            self.stage_in = DeviceBuffer::alloc(ctx, dev, in_bytes, "DAT2 input")?;
-        }
-        if self.stage_out.is_empty() {
-            self.stage_out = DeviceBuffer::alloc(ctx, dev, out_bytes, "DAT2 output")?;
-        }
-        Ok(())
+    /// Bytes per element of the caller's input and output tensors.
+    const fn io_elem(&self) -> usize {
+        if self.fp16 { 2 } else { 4 }
+    }
+
+    fn stage_in(&self) -> CUdeviceptr {
+        self.arena_ptr(self.buffers.stage_in)
+    }
+
+    fn stage_out(&self) -> CUdeviceptr {
+        self.arena_ptr(self.buffers.stage_out)
     }
 
     fn prepare(&mut self, shape: Dat2Shape) -> Result<()> {
@@ -580,8 +584,7 @@ impl Dat2Session {
         let t0 = Instant::now();
         self.release_shape();
         self.shape = shape;
-        let elem = if self.fp32 { 4 } else { 2 };
-        self.buffers = Buffers::new(shape, elem, self.fp32);
+        self.buffers = Buffers::new(shape, self.fp32, self.io_elem());
         self.activation_bytes = self.buffers.bytes;
         let ctx = self.shared.primary.context;
         let dev = self.shared.primary.device;
@@ -594,58 +597,37 @@ impl Dat2Session {
         self.load_plan_cache();
         // Tuning runs convolutions into the arena, so it must be ordered with `stream`.
         self.bind_stream(stream)?;
-        let (h, w) = (shape.h, shape.w);
-        let c_first = self.buffers.in_packed;
-        let fea = self.buffers.fea;
-        let cv = self.buffers.cv;
-        let att = self.buffers.att;
-        let hidden = self.buffers.hidden;
-        let qkv = self.buffers.qkv;
-        let up_big = self.buffers.up_big;
-        let up_out = self.buffers.up_out;
-
-        let wf = self.conv_weight(self.layout.conv_first_w);
-        self.make_conv_plan(
-            (h, w, 8, PAD),
-            self.arena_ptr(c_first),
-            self.arena_ptr(fea),
-            wf,
-        )?;
-        let wg = self.conv_weight(self.layout.groups[0].conv_w);
-        self.make_conv_plan(
-            (h, w, PAD, PAD),
-            self.arena_ptr(cv),
-            self.arena_ptr(att),
-            wg,
-        )?;
-        let wbu = self.conv_weight(self.layout.before_up_w);
-        self.make_conv_plan(
-            (h, w, PAD, 64),
-            self.arena_ptr(cv),
-            self.arena_ptr(att),
-            wbu,
-        )?;
-        let wu0 = self.conv_weight(self.layout.up0_w);
-        self.make_conv_plan(
-            (h, w, 64, 256),
-            self.arena_ptr(att),
-            self.arena_ptr(hidden),
-            wu0,
-        )?;
-        let wu1 = self.conv_weight(self.layout.up1_w);
-        self.make_conv_plan(
-            (2 * h, 2 * w, 64, 256),
-            self.arena_ptr(qkv),
-            self.arena_ptr(up_big),
-            wu1,
-        )?;
-        let wl = self.conv_weight(self.layout.last_w);
-        self.make_conv_plan(
-            (4 * h, 4 * w, 64, 8),
-            self.arena_ptr(up_out),
-            self.arena_ptr(att),
-            wl,
-        )?;
+        let (n, h, w) = (shape.n, shape.h, shape.w);
+        let strip_h = shape.strip_rows().1 as i32;
+        let pad = PAD as i32;
+        let b = self.buffers;
+        let l = &self.layout;
+        let convs = [
+            ([n, h, w, 8, pad], b.in_packed, b.fea, l.conv_first_w),
+            (
+                [n, h, w, pad, pad],
+                b.conv_in,
+                b.conv_out,
+                l.groups[0].conv_w,
+            ),
+            ([n, h, w, pad, 64], b.conv_in, b.conv_out, l.before_up_w),
+            ([n, h, w, 64, 256], b.conv_out, b.up0_out, l.up0_w),
+            ([1, strip_h, 2 * w, 64, 256], b.up_in, b.up_big, l.up1_w),
+            (
+                [1, 2 * strip_h, 4 * w, 64, 8],
+                b.up_out,
+                b.up_last,
+                l.last_w,
+            ),
+        ];
+        for (key, input, output, weight) in convs {
+            self.make_conv_plan(
+                key,
+                self.arena_ptr(input),
+                self.arena_ptr(output),
+                self.weight(weight),
+            )?;
+        }
         if self.fp32 {
             let tokens = shape.tokens();
             let n_i32 = i32::try_from(tokens)
@@ -671,10 +653,8 @@ impl Dat2Session {
 
         if self.graph {
             let t2 = Instant::now();
-            self.ensure_staging()?;
-            let st_in = self.stage_in.as_ptr();
-            let st_out = self.stage_out.as_ptr();
-            let in_bytes = shape.tokens() * 3 * if self.fp16 { 2 } else { 4 };
+            let (st_in, st_out) = (self.stage_in(), self.stage_out());
+            let in_bytes = shape.tokens() * 3 * self.io_elem();
             pemulih_gambar_cuda::memset_d8_async(st_in, 0, in_bytes, stream)?;
             self.forward(st_in, st_out, stream)?;
             self.stream.synchronize()?;
@@ -702,25 +682,15 @@ impl Dat2Session {
             self.complete.wait_in(stream)?;
         }
         if let Some(exec) = &self.executable {
-            let elem = if self.fp16 { 2 } else { 4 };
-            let in_bytes = self.shape.tokens() * 3 * elem;
+            let in_bytes = self.shape.tokens() * 3 * self.io_elem();
             let out_bytes = in_bytes * 16;
-            if input != self.stage_in.as_ptr() {
-                pemulih_gambar_cuda::memcpy_d_to_d_async(
-                    self.stage_in.as_ptr(),
-                    input,
-                    in_bytes,
-                    stream,
-                )?;
+            let (stage_in, stage_out) = (self.stage_in(), self.stage_out());
+            if input != stage_in {
+                pemulih_gambar_cuda::memcpy_d_to_d_async(stage_in, input, in_bytes, stream)?;
             }
             exec.launch(stream)?;
-            if output != self.stage_out.as_ptr() {
-                pemulih_gambar_cuda::memcpy_d_to_d_async(
-                    output,
-                    self.stage_out.as_ptr(),
-                    out_bytes,
-                    stream,
-                )?;
+            if output != stage_out {
+                pemulih_gambar_cuda::memcpy_d_to_d_async(output, stage_out, out_bytes, stream)?;
             }
         } else {
             self.bind_stream(stream)?;
@@ -813,8 +783,7 @@ impl KernelSession for Dat2Session {
         let shape = Dat2Shape::from_shape(request)?;
         let _scope = self.shared.primary.scope()?;
         let vram = device_vram_info(self.shared.primary.device)?;
-        let elem = if self.fp32 { 4 } else { 2 };
-        let buffers = Buffers::new(shape, elem, self.fp32);
+        let buffers = Buffers::new(shape, self.fp32, self.io_elem());
         Ok(MemoryInfo {
             buffer_bytes: [
                 self.layout.bytes as u64,
@@ -824,11 +793,7 @@ impl KernelSession for Dat2Session {
                 } else {
                     self.workspace_limit
                 },
-                if self.graph {
-                    (shape.tokens() * 3 * elem + shape.tokens() * 48 * elem) as u64
-                } else {
-                    0
-                },
+                0, // Staging lives in the activation arena.
             ],
             device_free: vram.free_bytes as u64,
             device_total: vram.total_bytes as u64,
@@ -846,18 +811,15 @@ impl KernelSession for Dat2Session {
         let _scope = self.shared.primary.scope()?;
         self.prepare(shape)?;
         self.wait()?;
-        self.ensure_staging()?;
-        let elem = if self.fp16 { 2 } else { 4 };
-        let in_bytes = shape.tokens() * 3 * elem;
+        let in_bytes = shape.tokens() * 3 * self.io_elem();
         let out_bytes = in_bytes * 16;
         let stream = self.stream.raw();
-        self.stage_in.upload_async(&input[..in_bytes], stream)?;
-        self.execute(self.stage_in.as_ptr(), self.stage_out.as_ptr(), stream)
-            .inspect_err(|_| {
-                let _ = self.stream.synchronize();
-            })?;
-        self.stage_out
-            .download_async(&mut output[..out_bytes], stream)?;
+        let (stage_in, stage_out) = (self.stage_in(), self.stage_out());
+        pemulih_gambar_cuda::memcpy_h_to_d_async(stage_in, &input[..in_bytes], stream)?;
+        self.execute(stage_in, stage_out, stream).inspect_err(|_| {
+            let _ = self.stream.synchronize();
+        })?;
+        pemulih_gambar_cuda::memcpy_d_to_h_async(&mut output[..out_bytes], stage_out, stream)?;
         self.stream.synchronize()?;
         self.pending = false;
         Ok(())
@@ -903,11 +865,6 @@ impl KernelSession for Dat2Session {
             ));
             info.buffer_bytes[1] = self.activation_bytes as u64;
             info.buffer_bytes[2] = self.workspace_bytes as u64;
-            info.buffer_bytes[3] = if self.stage_in.as_ptr() != 0 {
-                (self.shape.tokens() * 3 * if self.fp16 { 2 } else { 4 } * 17) as u64
-            } else {
-                0
-            };
             info.startup_device_used_bytes = self.device_used;
             info.shape_setup_ms = self.setup_ms;
         }
@@ -1019,7 +976,7 @@ mod tests {
     #[test]
     #[ignore = "needs a CUDA GPU and the exported DAT2 package"]
     fn dat2_precision_parity() -> Result<()> {
-        for shape in [(1, 64, 64), (1, 45, 83), (2, 32, 40), (1, SIDE, SIDE)] {
+        for shape in [(1, 64, 64), (2, 5, 9), (1, 45, 83), (2, 32, 40), (1, SIDE, SIDE)] {
             let reference = run(Precision::Fp32, shape)?;
             for (precision, floor) in [(Precision::Mixed, 60.0), (Precision::Fp16, 48.0)] {
                 let got = run(precision, shape)?;
@@ -1052,7 +1009,7 @@ mod tests {
             session.prepare(shape)?;
             let stream = session.stream.raw();
             session.bind_stream(stream)?;
-            let (input, output) = (session.stage_in.as_ptr(), session.stage_out.as_ptr());
+            let (input, output) = (session.stage_in(), session.stage_out());
 
             let mut graph_ms = Vec::new();
             for _ in 0..12 {

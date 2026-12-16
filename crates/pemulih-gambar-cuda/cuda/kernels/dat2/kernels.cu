@@ -1,6 +1,11 @@
 #include "../../common/tensor_core.cuh"
 #include <cuda_fp16.h>
 
+// Half-precision Q, K and V, like the two SGFN halves, are separate [tokens][192]
+// planes. Every consumer then overwrites planes that are already dead: attention
+// writes Q, the depthwise branch K, the SGFN halves Q and K, and the gate V.
+// FP32 interleaves them per token, as cuBLASLt writes them.
+
 // -----------------------------------------------------------------------------
 // Small helpers
 // -----------------------------------------------------------------------------
@@ -109,13 +114,11 @@ extern "C" __global__ void pack_input_fp32(const float* in, float* out, int n, i
     out[idx] = value;
 }
 
+// `count` pixels into the same pixels of three output channels, `plane` elements apart.
 template<typename S, typename D>
-__device__ __forceinline__ void unpack_impl(D* out, const S* raw, const float* bias, int n, int h, int w) {
+__device__ __forceinline__ void unpack_impl(D* out, const S* raw, const float* bias, int plane, int count) {
     const int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    const int total = h * w;
-    if (idx >= n * total) return;
-    const int batch = idx / total;
-    const int local = idx - batch * total;
+    if (idx >= count) return;
     constexpr float mean[3] = {0.4488f, 0.4371f, 0.4040f};
     const S* px = raw + size_t(idx) * 8;
 #pragma unroll
@@ -124,20 +127,20 @@ __device__ __forceinline__ void unpack_impl(D* out, const S* raw, const float* b
         if constexpr (sizeof(S) == 2) v = __half2float(*reinterpret_cast<const __half*>(px + c));
         else v = *reinterpret_cast<const float*>(px + c);
         v += bias[c] + mean[c];
-        const size_t dst = (size_t(batch) * 3 + c) * total + local;
+        const size_t dst = size_t(c) * plane + idx;
         if constexpr (sizeof(D) == 2) reinterpret_cast<__half*>(out)[dst] = __float2half_rn(v);
         else out[dst] = v;
     }
 }
 
-extern "C" __global__ void unpack_half_to_float(float* out, const __half* raw, const float* bias, int n, int h, int w) {
-    unpack_impl<__half, float>(out, raw, bias, n, h, w);
+extern "C" __global__ void unpack_half_to_float(float* out, const __half* raw, const float* bias, int plane, int count) {
+    unpack_impl<__half, float>(out, raw, bias, plane, count);
 }
-extern "C" __global__ void unpack_half_to_half(__half* out, const __half* raw, const float* bias, int n, int h, int w) {
-    unpack_impl<__half, __half>(out, raw, bias, n, h, w);
+extern "C" __global__ void unpack_half_to_half(__half* out, const __half* raw, const float* bias, int plane, int count) {
+    unpack_impl<__half, __half>(out, raw, bias, plane, count);
 }
-extern "C" __global__ void unpack_float_to_float(float* out, const float* raw, const float* bias, int n, int h, int w) {
-    unpack_impl<float, float>(out, raw, bias, n, h, w);
+extern "C" __global__ void unpack_float_to_float(float* out, const float* raw, const float* bias, int plane, int count) {
+    unpack_impl<float, float>(out, raw, bias, plane, count);
 }
 
 // -----------------------------------------------------------------------------
@@ -390,8 +393,10 @@ __device__ __forceinline__ void depthwise_attn_impl(T* out, const T* qkv, const 
     constexpr int SMEM_PIX = SMEM_H * SMEM_W;
     constexpr int EPC = 16 / sizeof(T);
     constexpr int CHUNKS = 64 / EPC;
-    constexpr int STRIDE = Gate ? 384 : 576;
-    constexpr int OFFSET = Gate ? 192 : 384;
+    constexpr bool Planar = sizeof(T) == sizeof(__half);
+    static_assert(Planar || !Gate, "The FP32 gate is gate_impl");
+    constexpr int STRIDE = Planar ? 192 : 576;
+    const T* input = qkv + (Planar ? size_t(n) * h * w * 192 * (Gate ? 1 : 2) : 384);
     __shared__ T smem[SMEM_PIX * 64];
     __shared__ float red[8][64];
 
@@ -414,7 +419,7 @@ __device__ __forceinline__ void depthwise_attn_impl(T* out, const T* qkv, const 
         const int gy = by0 + hy - 1;
         const int gx = bx0 + hx - 1;
         const bool valid = gy >= 0 && gy < h && gx >= 0 && gx < w;
-        const T* src = valid ? (qkv + (size_t(batch) * h * w + size_t(gy) * w + gx) * STRIDE + OFFSET + group * 64 + chunk * EPC)
+        const T* src = valid ? (input + (size_t(batch) * h * w + size_t(gy) * w + gx) * STRIDE + group * 64 + chunk * EPC)
                              : qkv;
         copy_async(reinterpret_cast<__half*>(smem + pix * 64 + chunk * EPC),
                    reinterpret_cast<const __half*>(src), valid);
@@ -453,7 +458,7 @@ __device__ __forceinline__ void depthwise_attn_impl(T* out, const T* qkv, const 
         }
         const size_t token = size_t(batch) * h * w + size_t(gy) * w + gx;
         if constexpr (Gate) {
-            const float2 x1 = load_pair(qkv + token * 384 + slot0);
+            const float2 x1 = load_pair(qkv + token * 192 + slot0);
             a0 *= x1.x;
             a1 *= x1.y;
         } else {
@@ -826,7 +831,8 @@ extern "C" __global__ void channel_gram_half(float* partial, const __half* qkv, 
     const int lane = tid & 31;
     const int start = static_cast<int>(static_cast<long long>(split) * area / CA_SPLITS);
     const int end = static_cast<int>(static_cast<long long>(split + 1) * area / CA_SPLITS);
-    const __half* base = qkv + size_t(batch) * area * 576 + head * 32;
+    const size_t plane = size_t(n) * area * 192;
+    const __half* base = qkv + size_t(batch) * area * 192 + head * 32;
 
     auto load = [&](int pos, int buf) {
         for (int idx = tid; idx < STEP * 8; idx += 128) {
@@ -835,7 +841,7 @@ extern "C" __global__ void channel_gram_half(float* partial, const __half* qkv, 
             const int chunk = idx & 3;
             const bool valid = pos + t < end;
             copy_async(smem + (buf * 2 + part) * STEP * 32 + swizzle32(t, chunk),
-                       valid ? base + size_t(pos + t) * 576 + part * 192 + chunk * 8 : base, valid);
+                       valid ? base + size_t(pos + t) * 192 + part * plane + chunk * 8 : base, valid);
         }
         cp_async_commit();
     };
@@ -1012,12 +1018,12 @@ extern "C" __global__ void channel_apply_half(__half* out, const __half* qkv, co
     const int warp = tid >> 5;
     const int lane = tid & 31;
     const int base = blockIdx.x * 128;
-    const __half* src = qkv + size_t(batch) * area * 576 + 384 + head * 32;
+    const __half* src = qkv + size_t(n + n + batch) * area * 192 + head * 32;
     for (int idx = tid; idx < 128 * 4; idx += 128) {
         const int t = idx >> 2;
         const int chunk = idx & 3;
         const bool valid = base + t < area;
-        copy_async(vs + swizzle32(t, chunk), valid ? src + size_t(base + t) * 576 + chunk * 8 : src, valid);
+        copy_async(vs + swizzle32(t, chunk), valid ? src + size_t(base + t) * 192 + chunk * 8 : src, valid);
     }
     cp_async_commit();
     const float* am = attn + (batch * 6 + head) * 900;
@@ -1168,12 +1174,12 @@ __device__ __forceinline__ void stage_output(T* stage, const LinearTile<HalfAcc>
     }
 }
 
-__device__ __forceinline__ void write_rows(__half* out, int stride, const __half* stage, int m0, int tokens) {
+__device__ __forceinline__ void write_rows(__half* out, const __half* stage, int m0, int tokens) {
     for (int idx = threadIdx.x; idx < LIN_M * 24; idx += LIN_THREADS) {
         const int row = idx / 24;
         const int col = (idx - row * 24) * 8;
         if (m0 + row < tokens)
-            *reinterpret_cast<uint4*>(out + size_t(m0 + row) * stride + col) =
+            *reinterpret_cast<uint4*>(out + size_t(m0 + row) * 192 + col) =
                 *reinterpret_cast<const uint4*>(stage + stage_offset(stage, row, col));
     }
 }
@@ -1344,7 +1350,7 @@ __device__ __forceinline__ void project_qkv(__half* smem, __half* qkv, const __h
         multiply<HalfAcc>(smem, smem + LIN_A, w + part * 192 * 192, acc);
         stage_output<false, HalfAcc>(smem + LIN_A, acc, bias + part * 192);
         __syncthreads();
-        write_rows(qkv + part * 192, 576, smem + LIN_A, m0, tokens);
+        write_rows(qkv + size_t(part) * tokens * 192, smem + LIN_A, m0, tokens);
         __syncthreads();
     }
 }
@@ -1411,7 +1417,7 @@ __device__ __forceinline__ void proj_fc1_impl(float* x, const float* x_in, const
         multiply<HalfAcc>(smem, bsmem, fc1_w, acc);
         stage_output<true, HalfAcc>(bsmem, acc, fc1_b);
         __syncthreads();
-        write_rows(hidden, 384, bsmem, m0, tokens);
+        write_rows(hidden, bsmem, m0, tokens);
         __syncthreads();
     }
     LinearTile<HalfAcc> acc;
@@ -1419,7 +1425,7 @@ __device__ __forceinline__ void proj_fc1_impl(float* x, const float* x_in, const
     stage_output<true, HalfAcc>(bsmem, acc, fc1_b + 192);
     __syncthreads();
     for (int row = threadIdx.x >> 5; row < LIN_M && m0 + row < tokens; row += LIN_WARPS) {
-        __half* x2 = hidden + size_t(m0 + row) * 384 + 192 + lane;
+        __half* x2 = hidden + (size_t(tokens) + m0 + row) * 192 + lane;
         float v[6];
 #pragma unroll
         for (int k = 0; k < 6; ++k) v[k] = __half2float(bsmem[stage_offset(bsmem, row, k * 32 + lane)]);
@@ -1505,14 +1511,15 @@ __device__ __forceinline__ void spatial_attn_half_impl(__half* out, const __half
             if (px >= padded_w) px -= padded_w;
         }
         const bool valid = py < h && px < w;
-        const size_t pixel = size_t(batch) * h * w + size_t(py) * w + px;
+        const __half* src = qkv + (size_t(batch) * h * w + size_t(py) * w + px) * 192 + head_slot + u * 8;
+        const size_t plane = size_t(n) * h * w * 192;
         const uint4 zero = make_uint4(0u, 0u, 0u, 0u);
         uint4 q4 = zero, k4 = zero;
         if (valid) {
-            q4 = *reinterpret_cast<const uint4*>(qkv + pixel * 576 + head_slot + u * 8);
-            k4 = *reinterpret_cast<const uint4*>(qkv + pixel * 576 + 192 + head_slot + u * 8);
+            q4 = *reinterpret_cast<const uint4*>(src);
+            k4 = *reinterpret_cast<const uint4*>(src + plane);
         }
-        v_src[pass] = valid ? qkv + pixel * 576 + 384 + head_slot + u * 8 : nullptr;
+        v_src[pass] = valid ? src + 2 * plane : nullptr;
         *reinterpret_cast<uint4*>(qs + swizzle32(t, u)) = q4;
         *reinterpret_cast<uint4*>(ks + swizzle32(t, u)) = k4;
     }

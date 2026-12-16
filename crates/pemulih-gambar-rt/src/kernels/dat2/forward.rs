@@ -10,8 +10,10 @@ use pemulih_gambar_cuda::{
     memcpy_d_to_d_async, memset_d32_async,
 };
 
-use super::layout::{BlockLayout, HEAD_SLOT, PAD};
-use super::{Dat2Session, GATE_FLOAT_SMEM, GRAM_SPLITS, K, SPATIAL_F32_SMEM, SPATIAL_HALF_SMEM};
+use super::layout::{BlockLayout, PAD};
+use super::{
+    Dat2Session, GATE_FLOAT_SMEM, GRAM_SPLITS, K, SPATIAL_F32_SMEM, SPATIAL_HALF_SMEM, STRIP_HALO,
+};
 use crate::error::{InferError, Result};
 
 /// Tokens and threads per block of the fused linears, as in `kernels.cu`.
@@ -47,9 +49,9 @@ struct Ctx {
     att: CUdeviceptr,
     cv: CUdeviceptr,
     hidden: CUdeviceptr,
-    a: CUdeviceptr,
-    up_big: CUdeviceptr,
-    up_out: CUdeviceptr,
+    gated: CUdeviceptr,
+    conv_in: CUdeviceptr,
+    conv_out: CUdeviceptr,
     sums: CUdeviceptr,
     cmap: CUdeviceptr,
     gram: CUdeviceptr,
@@ -84,19 +86,14 @@ impl Dat2Session {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn conv(
         &mut self,
         stream: CUstream,
-        h: i32,
-        w: i32,
-        cin: usize,
-        cout: usize,
+        key: PlanShape,
         input: CUdeviceptr,
         output: CUdeviceptr,
         weight: CUdeviceptr,
     ) -> Result<()> {
-        let key: PlanShape = [h, w, cin as i32, cout as i32, 0];
         let scratch_ptr = self.scratch.as_ptr();
         let binding = [output, input, weight, 0];
         let cudnn = self.cudnn_raw();
@@ -108,7 +105,10 @@ impl Dat2Session {
         };
         cudnn_backend_execute(cudnn, &self.plans[&key].plan, variant)?;
         #[cfg(test)]
-        self.mark(stream, format!("conv {h}x{w} {cin}->{cout}"))?;
+        self.mark(
+            stream,
+            format!("conv {}x{} {}->{}", key[1], key[2], key[3], key[4]),
+        )?;
         #[cfg(not(test))]
         let _ = stream;
         Ok(())
@@ -154,15 +154,15 @@ impl Dat2Session {
                 (cdiv(c.tokens, 8), 1, 1),
                 256,
                 0,
-                vec![Arg::Ptr(c.a), Arg::Ptr(c.x), Arg::I32(count)],
+                vec![Arg::Ptr(c.att), Arg::Ptr(c.x), Arg::I32(count)],
             )?;
             self.gemm_f32(
                 stream,
                 576,
                 count,
-                c.a,
-                self.weight32(block.qkv_w),
-                self.weight32(block.qkv_b),
+                c.att,
+                self.weight(block.qkv_w),
+                self.weight(block.qkv_b),
                 c.qkv,
                 false,
             )?;
@@ -171,8 +171,8 @@ impl Dat2Session {
         if block.spatial {
             let padded_h = (c.h + 31) / 32 * 32;
             let padded_w = (c.w + 31) / 32 * 32;
-            let table0 = self.weight32(block.pos0);
-            let table1 = self.weight32(block.pos1);
+            let table0 = self.weight(block.pos0);
+            let table1 = self.weight(block.pos1);
             let shifted = block.shifted;
             let k = match (self.fp32, self.fp16, shifted) {
                 (true, _, false) => K::SpatialF32,
@@ -259,8 +259,8 @@ impl Dat2Session {
                 vec![
                     Arg::Ptr(c.cv),
                     Arg::Ptr(c.qkv),
-                    Arg::Ptr(self.weight32(block.dw_w)),
-                    Arg::Ptr(self.weight32(block.dw_b)),
+                    Arg::Ptr(self.weight(block.dw_w)),
+                    Arg::Ptr(self.weight(block.dw_b)),
                     Arg::Ptr(c.sums),
                     Arg::I32(c.n),
                     Arg::I32(c.h),
@@ -280,10 +280,10 @@ impl Dat2Session {
                         Arg::Ptr(c.att),
                         Arg::Ptr(c.cv),
                         Arg::Ptr(c.cmap),
-                        Arg::Ptr(self.weight32(block.si_w1)),
-                        Arg::Ptr(self.weight32(block.si_b1)),
-                        Arg::Ptr(self.weight32(block.si_w2)),
-                        Arg::Ptr(self.weight32(block.si_b2)),
+                        Arg::Ptr(self.weight(block.si_w1)),
+                        Arg::Ptr(self.weight(block.si_b1)),
+                        Arg::Ptr(self.weight(block.si_w2)),
+                        Arg::Ptr(self.weight(block.si_b2)),
                         Arg::I32(count),
                         Arg::I32(c.area as i32),
                     ],
@@ -318,7 +318,7 @@ impl Dat2Session {
                 vec![
                     Arg::Ptr(c.attn_mat),
                     Arg::Ptr(c.gram),
-                    Arg::Ptr(self.weight32(block.temp)),
+                    Arg::Ptr(self.weight(block.temp)),
                     Arg::I32(c.n),
                 ],
             )?;
@@ -361,8 +361,8 @@ impl Dat2Session {
                 vec![
                     Arg::Ptr(c.cv),
                     Arg::Ptr(c.qkv),
-                    Arg::Ptr(self.weight32(block.dw_w)),
-                    Arg::Ptr(self.weight32(block.dw_b)),
+                    Arg::Ptr(self.weight(block.dw_w)),
+                    Arg::Ptr(self.weight(block.dw_b)),
                     Arg::Ptr(c.sums),
                     Arg::I32(c.n),
                     Arg::I32(c.h),
@@ -382,10 +382,10 @@ impl Dat2Session {
                         Arg::Ptr(c.att),
                         Arg::Ptr(c.cv),
                         Arg::Ptr(c.cmap),
-                        Arg::Ptr(self.weight32(block.si_w1)),
-                        Arg::Ptr(self.weight32(block.si_b1)),
-                        Arg::Ptr(self.weight32(block.si_w2)),
-                        Arg::Ptr(self.weight32(block.si_b2)),
+                        Arg::Ptr(self.weight(block.si_w1)),
+                        Arg::Ptr(self.weight(block.si_b1)),
+                        Arg::Ptr(self.weight(block.si_w2)),
+                        Arg::Ptr(self.weight(block.si_b2)),
                         Arg::I32(count),
                         Arg::I32(c.area as i32),
                     ],
@@ -399,8 +399,8 @@ impl Dat2Session {
                 192,
                 count,
                 c.qkv,
-                self.weight32(block.proj_w),
-                self.weight32(block.proj_b),
+                self.weight(block.proj_w),
+                self.weight(block.proj_b),
                 c.x,
                 true,
             )?;
@@ -409,7 +409,7 @@ impl Dat2Session {
     }
 
     /// Half modes: QKV of a group's first block from `c.res`, after adding the
-    /// previous group's convolution output in `c.att` and its bias.
+    /// previous group's convolution output in `c.conv_out` and its bias.
     fn group_qkv(
         &self,
         c: Ctx,
@@ -432,10 +432,10 @@ impl Dat2Session {
             vec![
                 Arg::Ptr(c.qkv),
                 Arg::Ptr(c.res),
-                Arg::Ptr(self.weight_half(block.qkv_w)),
-                Arg::Ptr(self.weight32(block.qkv_b)),
-                Arg::Ptr(conv_bias.map_or(0, |_| c.att)),
-                Arg::Ptr(conv_bias.map_or(0, |offset| self.weight32(offset))),
+                Arg::Ptr(self.weight(block.qkv_w)),
+                Arg::Ptr(self.weight(block.qkv_b)),
+                Arg::Ptr(conv_bias.map_or(0, |_| c.conv_out)),
+                Arg::Ptr(conv_bias.map_or(0, |offset| self.weight(offset))),
                 Arg::I32(count),
             ],
         )
@@ -451,10 +451,10 @@ impl Dat2Session {
             vec![
                 Arg::Ptr(c.cmap),
                 Arg::Ptr(c.sums),
-                Arg::Ptr(self.weight32(block.ci_w1)),
-                Arg::Ptr(self.weight32(block.ci_b1)),
-                Arg::Ptr(self.weight32(block.ci_w2)),
-                Arg::Ptr(self.weight32(block.ci_b2)),
+                Arg::Ptr(self.weight(block.ci_w1)),
+                Arg::Ptr(self.weight(block.ci_b1)),
+                Arg::Ptr(self.weight(block.ci_w2)),
+                Arg::Ptr(self.weight(block.ci_b2)),
                 Arg::I32(c.n),
                 Arg::I32(c.area as i32),
             ],
@@ -463,7 +463,7 @@ impl Dat2Session {
 
     /// The half modes keep the group residual in `c.res`: the first block reads it,
     /// every later block reads `c.x`, and the last one emits the group convolution
-    /// input in `c.cv`. `next` is the following block of the same group, whose QKV
+    /// input in `c.conv_in`. `next` is the following block of the same group, whose QKV
     /// projection they fuse into this block's fc2.
     fn forward_block(
         &mut self,
@@ -483,15 +483,15 @@ impl Dat2Session {
                 (cdiv(c.tokens, 8), 1, 1),
                 256,
                 0,
-                vec![Arg::Ptr(c.a), Arg::Ptr(c.x), Arg::I32(count)],
+                vec![Arg::Ptr(c.att), Arg::Ptr(c.x), Arg::I32(count)],
             )?;
             self.gemm_f32(
                 stream,
                 384,
                 count,
-                c.a,
-                self.weight32(block.fc1_w),
-                self.weight32(block.fc1_b),
+                c.att,
+                self.weight(block.fc1_w),
+                self.weight(block.fc1_b),
                 c.hidden,
                 false,
             )?;
@@ -514,17 +514,17 @@ impl Dat2Session {
                     Arg::Ptr(c.att),
                     Arg::Ptr(c.cv),
                     Arg::Ptr(c.cmap),
-                    Arg::Ptr(self.weight32(block.si_w1)),
-                    Arg::Ptr(self.weight32(block.si_b1)),
-                    Arg::Ptr(self.weight32(block.si_w2)),
-                    Arg::Ptr(self.weight32(block.si_b2)),
-                    Arg::Ptr(self.weight_half(block.proj_w)),
-                    Arg::Ptr(self.weight32(block.proj_b)),
+                    Arg::Ptr(self.weight(block.si_w1)),
+                    Arg::Ptr(self.weight(block.si_b1)),
+                    Arg::Ptr(self.weight(block.si_w2)),
+                    Arg::Ptr(self.weight(block.si_b2)),
+                    Arg::Ptr(self.weight(block.proj_w)),
+                    Arg::Ptr(self.weight(block.proj_b)),
                     Arg::Ptr(c.hidden),
-                    Arg::Ptr(self.weight_half(block.fc1_w)),
-                    Arg::Ptr(self.weight32(block.fc1_b)),
-                    Arg::Ptr(self.weight32(block.sg_norm_g)),
-                    Arg::Ptr(self.weight32(block.sg_norm_b)),
+                    Arg::Ptr(self.weight(block.fc1_w)),
+                    Arg::Ptr(self.weight(block.fc1_b)),
+                    Arg::Ptr(self.weight(block.sg_norm_g)),
+                    Arg::Ptr(self.weight(block.sg_norm_b)),
                     Arg::I32(count),
                     Arg::I32(c.area as i32),
                 ],
@@ -539,12 +539,12 @@ impl Dat2Session {
                 256,
                 GATE_FLOAT_SMEM as u32,
                 vec![
-                    Arg::Ptr(c.att),
+                    Arg::Ptr(c.gated),
                     Arg::Ptr(c.hidden),
-                    Arg::Ptr(self.weight32(block.sg_norm_g)),
-                    Arg::Ptr(self.weight32(block.sg_norm_b)),
-                    Arg::Ptr(self.weight32(block.sg_conv_w)),
-                    Arg::Ptr(self.weight32(block.sg_conv_b)),
+                    Arg::Ptr(self.weight(block.sg_norm_g)),
+                    Arg::Ptr(self.weight(block.sg_norm_b)),
+                    Arg::Ptr(self.weight(block.sg_conv_w)),
+                    Arg::Ptr(self.weight(block.sg_conv_b)),
                     Arg::I32(c.n),
                     Arg::I32(c.h),
                     Arg::I32(c.w),
@@ -559,10 +559,10 @@ impl Dat2Session {
                 256,
                 0,
                 vec![
-                    Arg::Ptr(c.att),
+                    Arg::Ptr(c.gated),
                     Arg::Ptr(c.hidden),
-                    Arg::Ptr(self.weight32(block.sg_conv_w)),
-                    Arg::Ptr(self.weight32(block.sg_conv_b)),
+                    Arg::Ptr(self.weight(block.sg_conv_w)),
+                    Arg::Ptr(self.weight(block.sg_conv_b)),
                     Arg::I32(c.n),
                     Arg::I32(c.h),
                     Arg::I32(c.w),
@@ -574,27 +574,27 @@ impl Dat2Session {
                 stream,
                 192,
                 count,
-                c.att,
-                self.weight32(block.fc2_w),
-                self.weight32(block.fc2_b),
+                c.gated,
+                self.weight(block.fc2_w),
+                self.weight(block.fc2_b),
                 c.x,
                 true,
             )?;
         } else {
             let mut args = vec![Arg::Ptr(c.x)];
             if next.is_none() {
-                args.insert(0, Arg::Ptr(c.cv));
+                args.insert(0, Arg::Ptr(c.conv_in));
             }
             args.extend([
-                Arg::Ptr(c.att),
-                Arg::Ptr(self.weight_half(block.fc2_w)),
-                Arg::Ptr(self.weight32(block.fc2_b)),
+                Arg::Ptr(c.gated),
+                Arg::Ptr(self.weight(block.fc2_w)),
+                Arg::Ptr(self.weight(block.fc2_b)),
             ]);
             let k = if let Some(next) = next {
                 args.extend([
                     Arg::Ptr(c.qkv),
-                    Arg::Ptr(self.weight_half(next.qkv_w)),
-                    Arg::Ptr(self.weight32(next.qkv_b)),
+                    Arg::Ptr(self.weight(next.qkv_w)),
+                    Arg::Ptr(self.weight(next.qkv_b)),
                 ]);
                 if self.fp16 {
                     K::Fc2LnQkvFp16
@@ -647,9 +647,9 @@ impl Dat2Session {
             att: arena + b.att as u64,
             cv: arena + b.cv as u64,
             hidden: arena + b.hidden as u64,
-            a: arena + b.a as u64,
-            up_big: arena + b.up_big as u64,
-            up_out: arena + b.up_out as u64,
+            gated: arena + b.gated as u64,
+            conv_in: arena + b.conv_in as u64,
+            conv_out: arena + b.conv_out as u64,
             sums: arena + b.sums as u64,
             cmap: arena + b.cmap as u64,
             gram: arena + b.gram as u64,
@@ -705,13 +705,10 @@ impl Dat2Session {
         }
         self.conv(
             stream,
-            h,
-            w,
-            8,
-            PAD,
+            [n, h, w, 8, PAD as i32],
             c.in_packed,
             c.fea,
-            self.conv_weight(self.layout.conv_first_w),
+            self.weight(self.layout.conv_first_w),
         )?;
         let tk = i32::try_from(tokens)
             .map_err(|_| InferError::InvalidArgument("DAT2 token count is too large".into()))?;
@@ -729,9 +726,9 @@ impl Dat2Session {
             vec![
                 Arg::Ptr(if self.fp32 { c.x } else { c.res }),
                 Arg::Ptr(c.fea),
-                Arg::Ptr(self.weight32(self.layout.conv_first_b)),
-                Arg::Ptr(self.weight32(self.layout.before_rg_g)),
-                Arg::Ptr(self.weight32(self.layout.before_rg_b)),
+                Arg::Ptr(self.weight(self.layout.conv_first_b)),
+                Arg::Ptr(self.weight(self.layout.before_rg_g)),
+                Arg::Ptr(self.weight(self.layout.before_rg_b)),
                 Arg::I32(tk),
             ],
         )?;
@@ -759,7 +756,7 @@ impl Dat2Session {
                     256,
                     0,
                     vec![
-                        Arg::Ptr(c.cv),
+                        Arg::Ptr(c.conv_in),
                         Arg::Ptr(c.x),
                         Arg::I32(i32::try_from(tokens * 192).unwrap_or(i32::MAX)),
                     ],
@@ -767,13 +764,10 @@ impl Dat2Session {
             }
             self.conv(
                 stream,
-                h,
-                w,
-                PAD,
-                PAD,
-                c.cv,
-                c.att,
-                self.conv_weight(group_w),
+                [n, h, w, PAD as i32, PAD as i32],
+                c.conv_in,
+                c.conv_out,
+                self.weight(group_w),
             )?;
             if !self.fp32 && group_idx + 1 < self.layout.groups.len() {
                 continue; // The next group's QKV kernel adds this residual.
@@ -792,13 +786,15 @@ impl Dat2Session {
                 vec![
                     Arg::Ptr(c.x),
                     Arg::Ptr(c.res),
-                    Arg::Ptr(c.att),
-                    Arg::Ptr(self.weight32(group_b)),
+                    Arg::Ptr(c.conv_out),
+                    Arg::Ptr(self.weight(group_b)),
                     Arg::I32(i32::try_from(tokens * 192).unwrap_or(i32::MAX)),
                 ],
             )?;
         }
 
+        let up0_out = arena + b.up0_out as u64;
+        let up_in = arena + b.up_in as u64;
         let ln_final = if self.fp32 {
             K::LnAffineF32
         } else {
@@ -811,22 +807,27 @@ impl Dat2Session {
             256,
             0,
             vec![
-                Arg::Ptr(c.cv),
+                Arg::Ptr(c.conv_in),
                 Arg::Ptr(c.x),
-                Arg::Ptr(self.weight32(self.layout.final_norm_g)),
-                Arg::Ptr(self.weight32(self.layout.final_norm_b)),
+                Arg::Ptr(self.weight(self.layout.final_norm_g)),
+                Arg::Ptr(self.weight(self.layout.final_norm_b)),
                 Arg::I32(tk),
             ],
         )?;
         self.conv(
             stream,
-            h,
-            w,
-            PAD,
-            PAD,
-            c.cv,
-            c.att,
-            self.conv_weight(self.layout.conv_after_w),
+            [n, h, w, PAD as i32, PAD as i32],
+            c.conv_in,
+            c.conv_out,
+            self.weight(self.layout.conv_after_w),
+        )?;
+        // Recomputing the shallow features costs less than holding them through the trunk.
+        self.conv(
+            stream,
+            [n, h, w, 8, PAD as i32],
+            c.in_packed,
+            c.fea,
+            self.weight(self.layout.conv_first_w),
         )?;
         let body = if self.fp32 {
             K::BodyOutputFloat
@@ -840,23 +841,20 @@ impl Dat2Session {
             256,
             0,
             vec![
-                Arg::Ptr(c.cv),
-                Arg::Ptr(c.att),
-                Arg::Ptr(self.weight32(self.layout.conv_after_b)),
+                Arg::Ptr(c.conv_in),
+                Arg::Ptr(c.conv_out),
+                Arg::Ptr(self.weight(self.layout.conv_after_b)),
                 Arg::Ptr(c.fea),
-                Arg::Ptr(self.weight32(self.layout.conv_first_b)),
+                Arg::Ptr(self.weight(self.layout.conv_first_b)),
                 Arg::I32(i32::try_from(tokens * 192).unwrap_or(i32::MAX)),
             ],
         )?;
         self.conv(
             stream,
-            h,
-            w,
-            PAD,
-            64,
-            c.cv,
-            c.att,
-            self.conv_weight(self.layout.before_up_w),
+            [n, h, w, PAD as i32, 64],
+            c.conv_in,
+            c.conv_out,
+            self.weight(self.layout.before_up_w),
         )?;
         let leaky = if self.fp32 {
             K::BiasLeakyFloat
@@ -870,104 +868,117 @@ impl Dat2Session {
             256,
             0,
             vec![
-                Arg::Ptr(c.att),
-                Arg::Ptr(self.weight32(self.layout.before_up_b)),
+                Arg::Ptr(c.conv_out),
+                Arg::Ptr(self.weight(self.layout.before_up_b)),
                 Arg::I32(i32::try_from(tokens * 64).unwrap_or(i32::MAX)),
             ],
         )?;
         self.conv(
             stream,
-            h,
-            w,
-            64,
-            256,
-            c.att,
-            c.hidden,
-            self.conv_weight(self.layout.up0_w),
+            [n, h, w, 64, 256],
+            c.conv_out,
+            up0_out,
+            self.weight(self.layout.up0_w),
         )?;
-        let shuffle0 = if self.fp32 {
+        let shuffle = if self.fp32 {
             K::ShuffleFloat
         } else {
             K::ShuffleHalf
         };
         self.launch(
-            shuffle0,
+            shuffle,
             stream,
             (cdiv(total_pixels * 64, 256), 1, 1),
             256,
             0,
             vec![
-                Arg::Ptr(c.qkv),
-                Arg::Ptr(c.hidden),
-                Arg::Ptr(self.weight32(self.layout.up0_b)),
+                Arg::Ptr(up_in),
+                Arg::Ptr(up0_out),
+                Arg::Ptr(self.weight(self.layout.up0_b)),
                 Arg::I32(n),
                 Arg::I32(h),
                 Arg::I32(w),
             ],
         )?;
-        self.conv(
-            stream,
-            2 * h,
-            2 * w,
-            64,
-            256,
-            c.qkv,
-            c.up_big,
-            self.conv_weight(self.layout.up1_w),
-        )?;
-        let shuffle1 = if self.fp32 {
-            K::ShuffleFloat
-        } else {
-            K::ShuffleHalf
-        };
-        self.launch(
-            shuffle1,
-            stream,
-            (cdiv(total_pixels * 4 * 64, 256), 1, 1),
-            256,
-            0,
-            vec![
-                Arg::Ptr(c.up_out),
-                Arg::Ptr(c.up_big),
-                Arg::Ptr(self.weight32(self.layout.up1_b)),
-                Arg::I32(n),
-                Arg::I32(2 * h),
-                Arg::I32(2 * w),
-            ],
-        )?;
-        self.conv(
-            stream,
-            4 * h,
-            4 * w,
-            64,
-            8,
-            c.up_out,
-            c.att,
-            self.conv_weight(self.layout.last_w),
-        )?;
-        let unpack = if self.fp32 {
-            K::UnpackFloatToFloat
+        self.forward_strips(up_in, output, stream)
+    }
+
+    /// Last two upsampler stages and the output, one batch item and strip at a time.
+    fn forward_strips(
+        &mut self,
+        up_in: CUdeviceptr,
+        output: CUdeviceptr,
+        stream: CUstream,
+    ) -> Result<()> {
+        let shape = self.shape;
+        let (shuffle, unpack) = if self.fp32 {
+            (K::ShuffleFloat, K::UnpackFloatToFloat)
         } else if self.fp16 {
-            K::UnpackHalfToHalf
+            (K::ShuffleHalf, K::UnpackHalfToHalf)
         } else {
-            K::UnpackHalfToFloat
+            (K::ShuffleHalf, K::UnpackHalfToFloat)
         };
-        self.launch(
-            unpack,
-            stream,
-            (cdiv(total_pixels * 16, 256), 1, 1),
-            256,
-            0,
-            vec![
-                Arg::Ptr(output),
-                Arg::Ptr(c.att),
-                Arg::Ptr(self.weight32(self.layout.last_b)),
-                Arg::I32(n),
-                Arg::I32(4 * h),
-                Arg::I32(4 * w),
-            ],
-        )?;
-        let _ = HEAD_SLOT;
+        let elem = if self.fp32 { 4 } else { 2 };
+        let up_big = self.arena_ptr(self.buffers.up_big);
+        let up_out = self.arena_ptr(self.buffers.up_out);
+        let up_last = self.arena_ptr(self.buffers.up_last);
+        // Strip coordinates are rows and columns at twice the input size.
+        let (rows, cols) = (2 * shape.h as usize, 2 * shape.w as usize);
+        let (core, height) = shape.strip_rows();
+        let pixels = height * cols;
+        let plane = 4 * rows * cols;
+        for item in 0..shape.n as usize {
+            for first in (0..rows).step_by(core) {
+                let last = (first + core).min(rows);
+                let top = first.saturating_sub(STRIP_HALO).min(rows - height);
+                let input = up_in + ((item * rows + top) * cols * 64 * elem) as u64;
+                self.conv(
+                    stream,
+                    [1, height as i32, cols as i32, 64, 256],
+                    input,
+                    up_big,
+                    self.weight(self.layout.up1_w),
+                )?;
+                self.launch(
+                    shuffle,
+                    stream,
+                    (cdiv(pixels * 64, 256), 1, 1),
+                    256,
+                    0,
+                    vec![
+                        Arg::Ptr(up_out),
+                        Arg::Ptr(up_big),
+                        Arg::Ptr(self.weight(self.layout.up1_b)),
+                        Arg::I32(1),
+                        Arg::I32(height as i32),
+                        Arg::I32(cols as i32),
+                    ],
+                )?;
+                self.conv(
+                    stream,
+                    [1, 2 * height as i32, 2 * cols as i32, 64, 8],
+                    up_out,
+                    up_last,
+                    self.weight(self.layout.last_w),
+                )?;
+                let count = 4 * (last - first) * cols;
+                let written = item * 3 * plane + 4 * first * cols;
+                self.launch(
+                    unpack,
+                    stream,
+                    (cdiv(count, 256), 1, 1),
+                    256,
+                    0,
+                    vec![
+                        Arg::Ptr(output + (written * self.io_elem()) as u64),
+                        Arg::Ptr(up_last + (4 * (first - top) * cols * 8 * elem) as u64),
+                        Arg::Ptr(self.weight(self.layout.last_b)),
+                        Arg::I32(plane as i32),
+                        Arg::I32(count as i32),
+                    ],
+                )?;
+            }
+        }
         Ok(())
     }
 }

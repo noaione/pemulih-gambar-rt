@@ -36,19 +36,12 @@ impl Dat2Session {
 
     pub(super) fn make_conv_plan(
         &mut self,
-        dims: (i32, i32, usize, usize),
+        key: PlanShape,
         in_buf: CUdeviceptr,
         out_buf: CUdeviceptr,
         weight_ptr: CUdeviceptr,
     ) -> Result<()> {
-        let (h, w, cin, cout) = dims;
-        let key: PlanShape = [
-            h,
-            w,
-            narrow(cin, "DAT2 input channels")?,
-            narrow(cout, "DAT2 output channels")?,
-            0,
-        ];
+        let [n, h, w, cin, cout] = key;
         if self.plans.contains_key(&key) {
             return Ok(());
         }
@@ -97,7 +90,6 @@ impl Dat2Session {
         } else {
             CUDNN_DATA_HALF
         };
-        let n = self.shape.n;
         let half_compute = self.fp16;
         let make_graph = |fp16_comp: bool| -> Result<CudnnConvGraph> {
             Ok(CudnnConvGraph::new(
@@ -107,8 +99,8 @@ impl Dat2Session {
                         n,
                         h,
                         w,
-                        cin: key[2],
-                        cout: key[3],
+                        cin,
+                        cout,
                         kh: 3,
                         kw: 3,
                     },
