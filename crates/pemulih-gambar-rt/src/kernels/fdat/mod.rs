@@ -154,12 +154,18 @@ impl Buffers {
         let fp32 = precision == Precision::Fp32;
         let strips = Strips::new(shape);
         let row = n * shape.fw as usize * net.slots * elem;
-        let hidden = if strips.ffn == 0 { 2 * plane } else { plane };
+        // With strips the two planes swap, and whole windows can have more rows than the image.
+        let ring = 2 * 8 * strips.ffn as usize * row;
+        let [norm, hidden] = if ring == 0 {
+            [plane, 2 * plane]
+        } else {
+            [plane.max(ring); 2]
+        };
         let qkv = place(&mut end, if fp32 { 4 * plane } else { plane });
         let sides = if fp32 {
             [qkv; 2]
         } else {
-            [place(&mut end, plane), place(&mut end, hidden)]
+            [place(&mut end, norm), place(&mut end, hidden)]
         };
 
         // The upsampler reuses the trunk from `x` on.
@@ -846,6 +852,8 @@ mod tests {
             [1, 45, 83],
             [2, 32, 40],
             [1, 261, 259],
+            [1, 250, 256],
+            [5, 116, 128],
             [1, SIDE, SIDE],
         ] {
             let reference = run(Precision::Fp32, shape)?;
