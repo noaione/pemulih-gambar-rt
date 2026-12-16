@@ -1,17 +1,11 @@
 # GateRV2 HIP migration
 
 Status: GateRV2 HIP is implemented for the FP16/mixed NHWC path on gfx11/gfx12
-(WMMA) and gfx10 (scalar fallback), including FP32 linear attention. Full
-parity/benchmark validation against the official `1x_umzi_dehalftone_gater2_v1_smooth`
-checkpoint is blocked: that checkpoint file in `models/` is truncated
-(2,228,224 bytes; the safetensors header requires 122,409,356 bytes and its
-SHA-256 does not match the expected
-`4330419414db1b5d16d58a682dde8e9378cb912e98f357c891b7a7183ec106e1`). This
-note records validation performed with a generated synthetic checkpoint that
-has the exact 692 tensor names/shapes/dtypes of the official topology; the
-latency/VRAM numbers use the real GateRV2 benchmark workload and layout, while
-numeric fidelity must be rechecked once the full official checkpoint is
-available.
+(WMMA) and gfx10 (scalar fallback), including FP32 linear attention. Validated
+and benchmarked against the official
+`1x_umzi_dehalftone_gater2_v1_smooth.safetensors` checkpoint (SHA-256
+`4330419414db1b5d16d58a682dde8e9378cb912e98f357c891b7a7183ec106e1`), which
+was restored after the earlier truncated copy.
 
 ## Workload
 
@@ -54,23 +48,29 @@ the HIP repeats used `--timing-only`.
   in one `GraphExec`, and supports the shared HIP page walker. Alignment 16
   and minimum 9 match the reflection-padding constraints.
 
-## Results on RX 9060 XT (gfx1200, synthetic matching checkpoint)
+## Results on RX 9060 XT (gfx1200, official checkpoint)
 
-Device-wide VRAM; background before setup was 57.2 MiB. These timings use the
-official 128x128 batch-16/630-tile benchmark with a synthetic checkpoint of the
-same topology, so latency and memory are representative; PSNR/SSIM compare
-against Torch FP32 on that synthetic checkpoint.
+Device-wide VRAM; background before setup was 57.2 MiB. Batch-16 page time is
+the sum of synchronized page calls; batch-1 ms/tile is the average of the 630
+separately timed, synchronized tile calls in the workload.
 
 | Run | Batch-1 ms/tile | Total batch s | Input MPx/s | Median image ms | Raw PSNR dB | SSIM2 mean / min | Peak VRAM MiB (above bg) |
 | --- | ---: | ---: | ---: | ---: | ---: | --- | ---: |
-| Torch ROCm FP32 | 31.30 | 4.404 | 2.097 | 2,202.2 | reference | — | 1,252.4 (1,195.2) |
-| HIP FP16 final | 3.40 | 0.8195 | 11.268 | 409.7 | 75.634 | 91.182 / 90.534 | 483.9 (426.7) |
-| HIP FP16 repeat (`--timing-only`) | 3.36 | 0.8132 | 11.355 | 406.6 | — | — | 481.7 (424.5) |
+| Torch ROCm FP32 | 30.10 | 4.4128 | 2.093 | 2,206.4 | reference | — | 1,237.2 (1,180.0) |
+| HIP FP16 final | 3.38 | 0.8182 | 11.285 | 409.1 | 75.03 | 90.44 / 90.13 | 483.8 (426.6) |
+| HIP FP16 repeat (`--timing-only`) | 3.38 | 0.8092 | 11.411 | 408.5 | — | — | 481.7 (424.5) |
+| HIP mixed final | 3.37 | 0.8468 | 10.904 | 423.5 | 78.15 | 90.56 / 90.20 | 487.8 (430.6) |
+| HIP mixed repeat (`--timing-only`) | 3.37 | 0.8388 | 11.008 | 419.4 | — | — | 485.7 (428.5) |
 
-HIP is 9.2x faster per batch-1 tile than Torch FP32 on this workload and uses
-about 769 MiB less peak device memory. On the synthetic probe, mixed precision
-had the same latency (batch-1 ~3.77 ms, batch-16 ~20.3 ms per call) and higher
-parity (113-114 dB vs Torch FP32).
+Per-image results (FP16 final): page 085 PSNR 74.75 dB / SSIM2 90.74; page 086
+PSNR 75.33 dB / SSIM2 90.13. Mixed final: page 085 77.77 / 90.92, page 086
+78.57 / 90.20. Final HIP is about 8.9x faster per batch-1 tile than Torch
+FP32 and uses 753 MiB less peak device memory (FP16). All 12 stress inputs
+were finite (raw PSNR 40.63-84.58 dB FP16, 40.65-87.36 dB mixed).
+
+Reports: `output/hip/gaterv2-baseline/gaterv2/batch-16/{fp32,hip-fp16-final,hip-fp16-final-timing,hip-mixed-final,hip-mixed-final-timing}/report.json`.
+The earlier synthetic-checkpoint reports are preserved under
+`output/hip/gaterv2-baseline-synthetic/`.
 
 ## Optimization log
 
@@ -118,7 +118,4 @@ python scripts/benchmark_architectures.py gaterv2 hip-fp16 \
   --tag final-timing --timing-only
 ```
 
-The reports currently under `output/hip/gaterv2-baseline/gaterv2/batch-16/`
-are from the synthetic matching checkpoint (`/tmp/opencode/gaterv2-synth.safetensors`,
-SHA-256 `55cd53f4ef0fcbb9ac0950afdd87e0223532b425055ac851b87b19b1380c7b78`);
-replace them after running with the official checkpoint.
+Reports under `output/hip/gaterv2-baseline/gaterv2/batch-16/` are from the official checkpoint; synthetic-checkpoint reports are in `output/hip/gaterv2-baseline-synthetic/`.
