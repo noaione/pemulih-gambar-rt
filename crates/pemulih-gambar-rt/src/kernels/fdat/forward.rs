@@ -29,7 +29,7 @@ pub(super) const KERNEL_NAMES: [(&str, [bool; 2]); KERNELS] = [
     ("channel_map", [true, true]),
     ("channel_softmax", [true, true]),
     ("gram", [true, true]),
-    ("channel_apply", [true, true]),
+    ("channel_apply", [true, false]),
     ("spatial", [true, false]),
     ("norm", [true, false]),
     ("residual_spatial", [true, false]),
@@ -245,7 +245,8 @@ impl FdatSession {
     }
 
     /// Attention into the Q plane and the depthwise branch into the K plane, except for what the half
-    /// modes fuse: the attention of spatial blocks and the branch of channel blocks. Returns the
+    /// modes fuse: the attention of spatial blocks, and the branch and the product with V of channel
+    /// blocks. Returns the
     /// gate of the interaction that follows.
     fn attention(&self, c: Ctx, block: &Block) -> Result<CUdeviceptr> {
         let heads = self.net.spec.heads;
@@ -266,10 +267,10 @@ impl FdatSession {
             self.launch(K::Gram, c.stream, grid, threads, args)?;
             let args = [attn, gram, table].map(Ptr).to_vec();
             self.launch(K::ChannelSoftmax, c.stream, (30 * heads, n, 1), 32, args)?;
-            let grid = (cdiv(c.area, 128), heads, n);
-            let args = [&[Ptr(c.qkv), Ptr(attn)], &size[..]].concat();
-            self.launch(K::ChannelApply, c.stream, grid, threads, args)?;
             if self.fp32 {
+                let grid = (cdiv(c.area, 128), heads, n);
+                let args = [&[Ptr(c.qkv), Ptr(attn)], &size[..]].concat();
+                self.launch(K::ChannelApply, c.stream, grid, threads, args)?;
                 branch(0)?;
             }
             return Ok(gate0);
@@ -307,6 +308,9 @@ impl FdatSession {
         args.extend([block.branch, block.proj_w, block.proj_b].map(weight));
         args.extend(block.norm2.map(weight));
         args.push(weight(block.fc1));
+        if !block.spatial {
+            args.push(Ptr(self.arena_ptr(self.buffers.attn)));
+        }
         self.window(k, c, args)?;
 
         let mut args = [c.x, c.qkv, hidden].map(Ptr).to_vec();
