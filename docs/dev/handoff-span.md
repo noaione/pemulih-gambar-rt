@@ -3,8 +3,8 @@
 Status: export, CUDA `fp32`, `mixed` and `fp16`, Python bindings (`SpanModel`) and the benchmarks are done (2026-12-16). CUDA only; Vulkan comes later. Target: **SPAN-S**, to support IllustrationJaNai.
 
 - `fp16` takes 4.28 ms per 256×256 tile, against 6.68 ms for TensorRT-RTX FP16 and 24.3 ms for Torch FP32.
-- On whole pages libaji is still about 9% faster (1.02 s against 1.11 s for three pages, after the [GPU tiler changes](#gpu-tiler)). Before those changes it was 13%.
-- The unit tests and the ignored GPU parity test in `kernels/span/mod.rs` compile but have **not been run**. Parity comes from the benchmark runs below.
+- On whole pages `fp16` is about 3% faster than libaji (0.951 s against 0.979 s for three pages), after the [second speed pass](#second-speed-pass-2026-12-16). The tile latency table predates that pass.
+- The unit test and the ignored GPU parity test in `kernels/span/mod.rs` pass: 73-80 dB for `mixed` and `fp16` against `fp32` on synthetic input.
 
 SPAN is the smaller of the two planned IllustrationJaNai families ([FDAT](handoff-fdat.md) is the other). It is all convolutions and an elementwise gate, and most kernels exist in some form already.
 
@@ -153,10 +153,33 @@ Same process, three interleaved rounds: 381 → 360 ms per page. Against libaji,
 
 The same work found a crash when a CUDA session closed in a process without another CUDA user such as PyTorch. Every family released the CUDA context before its modules and streams. `InferenceSession` now holds the context until everything else is freed.
 
+## Second speed pass (2026-12-16)
+
+| Change | Per launch | Output |
+| --- | --- | --- |
+| `blend_tiles` blocks of 16 rows instead of 64 (every family) | 126 -> 49 us | bit-identical on 288 `run_tiled` layouts |
+| `pack_f16` / `pack_f32` store 16 bytes at a time | 40 -> 17 us (`pack_f16`) | bit-identical |
+| `tanh.approx.f32` for SiLU and the gate, `fp16` only | `conv_silu_f16` 144 -> 138 us | 69.97 / 70.70 / 68.31 dB against `fp32`, was 70.03 / 70.71 / 68.59 |
+
+`blend_tiles` was waiting on memory latency: a 512x512 output tile had only 16 blocks, each going through 64 rows in order. Eight rows per block was no faster than 16.
+
+Best page time in the same process, first page: 341-345 -> 333 ms after the first two changes, then 333-338 -> 320-322 ms with the fast `tanh`. Batch 8 takes 306 ms.
+
+Whole pages against libaji, four interleaved runs, total of three pages. Only run 1 saved images and scores, and it was slower for both sides:
+
+| Backend | Total s per run | Median of runs 2-4 | SSIMULACRA2 per image |
+| --- | --- | ---: | --- |
+| libaji FP16 | 1.134 / 0.979 / 0.978 / 0.979 | 0.979 | 87.78 / 89.14 / 89.74 |
+| native `fp16` | 0.999 / 0.948 / 0.951 / 0.953 | 0.951 | 87.86 / 89.38 / 89.82 |
+
+Tried and dropped: loading the weights through L1 (`cp.async.ca`), which was no faster.
+
+SMoSR shares `conv48.cuh` but keeps the exact SiLU. Define `CONV48_FAST_SILU` to switch it, after checking its quality.
+
 ## Next steps
 
-1. **GPU tiler.** `blend_tiles` still takes 13 ms per page and `extract_tiles` 3 ms. The Vulkan tiler (`tiling.comp`) has none of the changes above.
-2. Run the unit tests and the ignored GPU parity test.
+1. **GPU tiler.** The Vulkan tiler (`tiling.comp`) has none of the changes above.
+2. **Small kernels.** `conv_gate_f16` takes about 25 us longer than `conv_silu_f16`, and `conv_rgb` and `conv_tail` take 77-88 us for a third of the arithmetic.
 3. Vulkan. `nhwc.rs` already has fused convolution kernels, and the same package will work.
 
 ## Reproducing
