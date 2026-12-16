@@ -8,7 +8,7 @@ members = [
     "crates/pemulih-gambar-py",
     "crates/pemulih-gambar-export",
     "crates/pemulih-gambar-vulkan",
-    "crates/permulih-gambar-hip",
+    "crates/pemulih-gambar-hip",
 ]
 
 [workspace.package]
@@ -24,7 +24,7 @@ pemulih-gambar-cuda = { path = "crates/pemulih-gambar-cuda" }
 pemulih-gambar-rt = { path = "crates/pemulih-gambar-rt" }
 pemulih-gambar-export = { path = "crates/pemulih-gambar-export" }
 pemulih-gambar-vulkan = { path = "crates/pemulih-gambar-vulkan" }
-permulih-gambar-hip = { path = "crates/permulih-gambar-hip" }
+pemulih-gambar-hip = { path = "crates/pemulih-gambar-hip" }
 
 libloading = "0.9.1"
 libc = "0.2.191"

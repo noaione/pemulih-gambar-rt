@@ -2,7 +2,7 @@
 
 The opt-in `hip` feature adds `Backend::Hip` to the Rust runtime and exposes it
 as `backend="hip"` in Python and `--backend hip` in the Rust CLI. The
-`permulih-gambar-hip` crate supplies the HIP kernels and graph replay. The
+`pemulih-gambar-hip` crate supplies the HIP kernels and graph replay. The
 runtime uses the existing GateRV3 package parser and activation arena planner.
 It accepts 1× GateRV3 packages with FP16 weights and activations and FP32 NCHW
 host I/O. Page inference supports fixed, variable, even, and fewest-even

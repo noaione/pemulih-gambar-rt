@@ -13,14 +13,14 @@ thiserror.workspace = true
 pemulih-gambar-common.workspace = true
 pemulih-gambar-cuda.workspace = true
 pemulih-gambar-vulkan = { workspace = true, optional = true }
-permulih-gambar-hip = { workspace = true, optional = true, features = ["rocm"] }
+pemulih-gambar-hip = { workspace = true, optional = true, features = ["rocm"] }
 half.workspace = true
 
 [features]
 default = ["vulkan"]
 # The Vulkan backend; its shaders are precompiled (scripts/compile_shaders.py).
 vulkan = ["dep:pemulih-gambar-vulkan"]
-hip = ["dep:permulih-gambar-hip"]
+hip = ["dep:pemulih-gambar-hip"]
 
 [lints]
 workspace = true

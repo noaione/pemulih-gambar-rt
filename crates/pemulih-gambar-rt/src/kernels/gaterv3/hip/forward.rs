@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::ffi::{CString, c_void};
 use std::ptr;
 
-use permulih_gambar_hip::{
+use pemulih_gambar_hip::{
     Device, DeviceBuffer, GraphExec, Kernel, Module, PinnedBuffer, Result, Stream,
 };
 

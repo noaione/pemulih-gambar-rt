@@ -4,7 +4,7 @@ use std::ffi::{CStr, c_void};
 use std::ptr;
 
 use pemulih_gambar_common::tiling::TileGroup;
-use permulih_gambar_hip::{DeviceBuffer, PinnedBuffer};
+use pemulih_gambar_hip::{DeviceBuffer, PinnedBuffer};
 
 pub(super) struct PageMemory {
     pub(super) arena: Option<DeviceBuffer>,

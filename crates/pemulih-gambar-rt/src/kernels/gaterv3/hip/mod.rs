@@ -7,7 +7,7 @@ use pemulih_gambar_common::{
     ModelInfo, ModelPackage, Precision, Shape, TilingConstraints, TilingOptions,
 };
 use pemulih_gambar_cuda::sys::cuda::CUstream;
-use permulih_gambar_hip::{Device, DeviceBuffer, Module, PinnedBuffer, Stream};
+use pemulih_gambar_hip::{Device, DeviceBuffer, Module, PinnedBuffer, Stream};
 
 use self::forward::Plan;
 use self::page::PageMemory;
@@ -34,7 +34,7 @@ struct HipSession {
     device: Device,
 }
 
-fn hip_error(error: permulih_gambar_hip::Error) -> InferError {
+fn hip_error(error: pemulih_gambar_hip::Error) -> InferError {
     if error.is_out_of_memory() {
         InferError::OutOfMemory(error.to_string())
     } else {

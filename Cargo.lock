@@ -1121,6 +1121,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "pemulih-gambar-hip"
+version = "0.0.10"
+dependencies = [
+ "libloading 0.9.1",
+]
+
+[[package]]
 name = "pemulih-gambar-py"
 version = "0.1.0"
 dependencies = [
@@ -1138,8 +1145,8 @@ dependencies = [
  "half",
  "pemulih-gambar-common",
  "pemulih-gambar-cuda",
+ "pemulih-gambar-hip",
  "pemulih-gambar-vulkan",
- "permulih-gambar-hip",
  "sha2",
  "thiserror 2.0.21",
 ]
@@ -1150,13 +1157,6 @@ version = "0.1.0"
 dependencies = [
  "ash",
  "thiserror 2.0.21",
-]
-
-[[package]]
-name = "permulih-gambar-hip"
-version = "0.0.10"
-dependencies = [
- "libloading 0.9.1",
 ]
 
 [[package]]
