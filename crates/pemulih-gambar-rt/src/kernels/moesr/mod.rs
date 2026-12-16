@@ -1,6 +1,8 @@
 //! MoESR CUDA session: shared resources, session state, and the `KernelSession` implementation.
 
 mod forward;
+#[cfg(feature = "hip")]
+pub(super) mod hip;
 mod memory;
 mod network;
 mod plan;
