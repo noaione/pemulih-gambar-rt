@@ -115,7 +115,7 @@ pub(super) struct Buffers {
     pub attn: usize,
     pub x: usize,
     pub res: usize,
-    /// The Q, K, V and N planes.
+    /// The Q, K, V and N planes, then two for the hidden channels in the half modes.
     pub qkv: usize,
     pub up0_raw: usize,
     pub up1_raw: usize,
@@ -147,7 +147,8 @@ impl Buffers {
         let attn = place(&mut end, n * heads * 900 * 4);
         let x = place(&mut end, tokens * net.slots * wide);
         let res = place(&mut end, tokens * net.slots * wide);
-        let qkv = place(&mut end, 4 * plane);
+        let planes = if precision == Precision::Fp32 { 4 } else { 6 };
+        let qkv = place(&mut end, planes * plane);
 
         // The upsampler reuses the trunk: `up0_raw` leaves `x` alive, then the first shuffle
         // writes four planes from `x` on and the RGB buffers follow them.

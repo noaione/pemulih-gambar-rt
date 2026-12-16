@@ -13,12 +13,9 @@ use super::layout::Block;
 use super::{FdatSession, GRAM_SPLITS, RGB_LANES, UP1_LANES};
 use crate::error::{InferError, Result};
 
-/// Tokens per block of the fused linears, as in `kernels.cu`.
-const LIN_M: usize = 64;
-
 /// Kernel names without their `_h{heads}_{precision}` suffix, and whether FP32 and the half modes
 /// have them.
-pub(super) const KERNELS: usize = 22;
+pub(super) const KERNELS: usize = 23;
 pub(super) const KERNEL_NAMES: [(&str, [bool; 2]); KERNELS] = [
     ("pack", [true, true]),
     ("unpack", [true, true]),
@@ -28,20 +25,21 @@ pub(super) const KERNEL_NAMES: [(&str, [bool; 2]); KERNELS] = [
     ("shuffle_gelu", [true, true]),
     ("shuffle", [true, true]),
     ("branch", [true, true]),
-    ("smix", [true, true]),
+    ("smix", [true, false]),
     ("channel_map", [true, true]),
     ("channel_softmax", [true, true]),
     ("gram", [true, true]),
     ("channel_apply", [true, true]),
-    ("spatial", [true, true]),
+    ("spatial", [true, false]),
     ("norm", [true, false]),
     ("residual_spatial", [true, false]),
     ("residual_channel", [true, false]),
-    ("ln_qkv", [false, true]),
+    ("ln_attn", [false, true]),
     ("proj_fc1_spatial", [false, true]),
     ("proj_fc1_channel", [false, true]),
     ("fc2", [false, true]),
     ("fc2_qkv", [false, true]),
+    ("fc2_attn", [false, true]),
 ];
 
 /// Positions in `KERNEL_NAMES`.
@@ -65,11 +63,12 @@ pub(super) enum K {
     Norm,
     ResidualSpatial,
     ResidualChannel,
-    LnQkv,
+    LnAttn,
     ProjFc1Spatial,
     ProjFc1Channel,
     Fc2,
     Fc2Qkv,
+    Fc2Attn,
 }
 
 #[derive(Clone, Copy)]
@@ -87,7 +86,7 @@ struct Ctx {
     w: i32,
     area: usize,
     tokens: usize,
-    /// Bytes per Q, K, V or N plane.
+    /// Bytes per plane: Q, K, V, N, and two for the hidden channels in the half modes.
     plane_bytes: u64,
     x: CUdeviceptr,
     res: CUdeviceptr,
@@ -97,6 +96,11 @@ struct Ctx {
 impl Ctx {
     const fn plane(&self, index: u64) -> CUdeviceptr {
         self.qkv + index * self.plane_bytes
+    }
+
+    /// 8x8 windows per batch item.
+    const fn windows(&self) -> u32 {
+        cdiv(self.h as usize, 8) * cdiv(self.w as usize, 8)
     }
 }
 
@@ -183,9 +187,11 @@ impl FdatSession {
         (self.net.slots * self.net.slots * if self.fp32 { 4 } else { 2 }) as u64
     }
 
-    fn linear(&self, k: K, c: Ctx, args: Vec<Arg>) -> Result<()> {
+    /// A fused half-precision kernel, which runs one block per 8x8 window.
+    fn window(&self, k: K, c: Ctx, mut args: Vec<Arg>) -> Result<()> {
+        args.extend([c.n, c.h, c.w].map(I32));
         let threads = 64 * self.net.spec.heads;
-        self.launch(k, c.stream, (cdiv(c.tokens, LIN_M), 1, 1), threads, args)
+        self.launch(k, c.stream, (c.windows(), c.n as u32, 1), threads, args)
     }
 
     fn depthwise(&self, k: K, c: Ctx, planes: usize, buffers: [CUdeviceptr; 4]) -> Result<()> {
@@ -208,29 +214,35 @@ impl FdatSession {
         self.launch(k, c.stream, (cdiv(count, 256), 1, 1), 256, args)
     }
 
-    /// N, Q, K and V of a block from `x`. `conv` is the previous group's convolution output, or 0;
-    /// the kernels first add it to `x`.
-    fn norm_qkv(&self, c: Ctx, block: &Block, x: CUdeviceptr, conv: CUdeviceptr) -> Result<()> {
-        let tokens = I32(c.tokens as i32);
-        let [gamma, beta] = block.norm1.map(|offset| Ptr(self.weight(offset)));
-        let qkv = self.weight(block.qkv);
-        if !self.fp32 {
-            let inputs = [c.qkv, x, conv].map(Ptr);
-            let args = [&inputs[..], &[gamma, beta, Ptr(qkv), tokens]].concat();
-            return self.linear(K::LnQkv, c, args);
+    /// The first steps of a group's first block, which is spatial: N = LN(x), then Q, K and V, where
+    /// the half modes already run the attention into Q. `conv` is the previous group's convolution
+    /// output, or 0; the kernels first add it to `x`.
+    fn start_group(&self, c: Ctx, block: &Block, x: CUdeviceptr, conv: CUdeviceptr) -> Result<()> {
+        if self.fp32 {
+            return self.norm_qkv(c, block, x, conv);
         }
-        let inputs = [c.plane(3), x, conv].map(Ptr);
-        let args = [&inputs[..], &[gamma, beta, tokens]].concat();
+        let mut args = [c.qkv, x, conv].map(Ptr).to_vec();
+        let [gamma, beta] = block.norm1;
+        args.extend([gamma, beta, block.qkv, block.table].map(|at| Ptr(self.weight(at))));
+        self.window(K::LnAttn, c, args)
+    }
+
+    /// FP32 N, Q, K and V of a block from `x`.
+    fn norm_qkv(&self, c: Ctx, block: &Block, x: CUdeviceptr, conv: CUdeviceptr) -> Result<()> {
+        let mut args = [c.plane(3), x, conv].map(Ptr).to_vec();
+        args.extend(block.norm1.map(|offset| Ptr(self.weight(offset))));
+        args.push(I32(c.tokens as i32));
         self.launch(K::Norm, c.stream, (cdiv(c.tokens, 8), 1, 1), 256, args)?;
         for part in 0..3 {
-            let weight = qkv + part * self.square_bytes();
+            let weight = self.weight(block.qkv) + part * self.square_bytes();
             self.gemm(c, c.plane(3), weight, c.plane(part), false)?;
         }
         Ok(())
     }
 
-    /// Attention into the Q plane and the depthwise branch into the K plane. Returns the gate of
-    /// the interaction that follows.
+    /// Attention into the Q plane and the depthwise branch into the K plane, except for what the half
+    /// modes fuse: the attention of spatial blocks and the branch of channel blocks. Returns the
+    /// gate of the interaction that follows.
     fn attention(&self, c: Ctx, block: &Block) -> Result<CUdeviceptr> {
         let heads = self.net.spec.heads;
         let n = c.n as u32;
@@ -253,17 +265,15 @@ impl FdatSession {
             let grid = (cdiv(c.area, 128), heads, n);
             let args = [&[Ptr(c.qkv), Ptr(attn)], &size[..]].concat();
             self.launch(K::ChannelApply, c.stream, grid, threads, args)?;
-            branch(0)?;
+            if self.fp32 {
+                branch(0)?;
+            }
             return Ok(gate0);
         }
-        let windows = cdiv(c.h as usize, 8) * cdiv(c.w as usize, 8);
-        let (grid, threads) = if self.fp32 {
-            ((windows, heads, n), 64)
-        } else {
-            ((windows, n, 1), 64 * heads)
-        };
-        let args = vec![Ptr(c.qkv), Ptr(table), I32(c.n), I32(c.h), I32(c.w)];
-        self.launch(K::Spatial, c.stream, grid, threads, args)?;
+        if self.fp32 {
+            let args = vec![Ptr(c.qkv), Ptr(table), I32(c.n), I32(c.h), I32(c.w)];
+            self.launch(K::Spatial, c.stream, (c.windows(), heads, n), 64, args)?;
+        }
         let sums = self.arena_ptr(self.buffers.sums);
         let cmap = self.arena_ptr(self.buffers.cmap);
         memset_d32_async(sums, 0, c.n as usize * self.net.slots, c.stream)?;
@@ -274,65 +284,77 @@ impl FdatSession {
         Ok(cmap)
     }
 
-    /// One block after its Q, K, V and N are ready. `x_in` is its input: the group's for the first
-    /// block, `c.x` later. `next` is the following block of the group, whose `norm_qkv` is included.
-    /// The last block leaves the group convolution's input in `c.x` (FP32) or the Q plane.
+    /// One block after `start_group`. `x_in` is its input: the group's for the first block, `c.x`
+    /// later. `next` is the following block of the group, whose first steps are included. The last
+    /// block leaves the group convolution's input in `c.x` (FP32) or the Q plane.
     fn block(&self, c: Ctx, block: &Block, next: Option<&Block>, x_in: CUdeviceptr) -> Result<()> {
         let gate = self.attention(c, block)?;
-        let weight = |offset| Ptr(self.weight(offset));
-        let norm2 = block.norm2.map(weight);
-        let size = [I32(c.tokens as i32), I32(c.area as i32)];
-        let square = self.square_bytes();
         if self.fp32 {
-            let k = if block.spatial {
-                K::ResidualSpatial
-            } else {
-                K::ResidualChannel
-            };
-            let proj = c.plane(2);
-            self.gemm(c, c.qkv, self.weight(block.proj_w), proj, false)?;
-            let mut args = [c.x, x_in, proj].map(Ptr).to_vec();
-            args.push(weight(block.proj_b));
-            args.extend([c.plane(1), gate, c.plane(3)].map(Ptr));
-            args.extend(norm2);
-            args.extend(size);
-            self.launch(k, c.stream, (cdiv(c.tokens, 8), 1, 1), 256, args)?;
-            for part in 0..2 {
-                let fc1 = self.weight(block.fc1) + part * square;
-                self.gemm(c, c.plane(3), fc1, c.plane(part), false)?;
-            }
+            return self.finish_f32(c, block, next, x_in, gate);
+        }
+        let weight = |offset| Ptr(self.weight(offset));
+        let hidden = c.plane(4);
+        let k = if block.spatial {
+            K::ProjFc1Spatial
         } else {
-            let k = if block.spatial {
-                K::ProjFc1Spatial
-            } else {
-                K::ProjFc1Channel
-            };
-            let mut args = [c.x, x_in, c.qkv, gate].map(Ptr).to_vec();
-            args.extend([weight(block.proj_w), weight(block.proj_b)]);
-            args.extend(norm2);
-            args.push(weight(block.fc1));
-            args.extend(size);
-            self.linear(k, c, args)?;
+            K::ProjFc1Channel
+        };
+        let mut args = [c.x, x_in, c.qkv, hidden, gate].map(Ptr).to_vec();
+        args.extend([block.branch, block.proj_w, block.proj_b].map(weight));
+        args.extend(block.norm2.map(weight));
+        args.push(weight(block.fc1));
+        self.window(k, c, args)?;
+
+        let mut args = [c.x, c.qkv, hidden].map(Ptr).to_vec();
+        args.extend([block.smix, block.fc2].map(weight));
+        let mut k = K::Fc2;
+        if let Some(next) = next {
+            args.extend(next.norm1.map(weight));
+            args.push(weight(next.qkv));
+            k = K::Fc2Qkv;
+            if next.spatial {
+                args.push(weight(next.table));
+                k = K::Fc2Attn;
+            }
+        }
+        self.window(k, c, args)
+    }
+
+    /// The FP32 block after its attention and depthwise branch.
+    fn finish_f32(
+        &self,
+        c: Ctx,
+        block: &Block,
+        next: Option<&Block>,
+        x_in: CUdeviceptr,
+        gate: CUdeviceptr,
+    ) -> Result<()> {
+        let square = self.square_bytes();
+        let k = if block.spatial {
+            K::ResidualSpatial
+        } else {
+            K::ResidualChannel
+        };
+        let proj = c.plane(2);
+        self.gemm(c, c.qkv, self.weight(block.proj_w), proj, false)?;
+        let proj_b = self.weight(block.proj_b);
+        let mut args = [c.x, x_in, proj, proj_b, c.plane(1), gate, c.plane(3)]
+            .map(Ptr)
+            .to_vec();
+        args.extend(block.norm2.map(|offset| Ptr(self.weight(offset))));
+        args.extend([c.tokens as i32, c.area as i32].map(I32));
+        self.launch(k, c.stream, (cdiv(c.tokens, 8), 1, 1), 256, args)?;
+        for part in 0..2 {
+            let fc1 = self.weight(block.fc1) + part * square;
+            self.gemm(c, c.plane(3), fc1, c.plane(part), false)?;
         }
         let buffers = [c.plane(2), c.qkv, self.weight(block.smix), 0];
         self.depthwise(K::Smix, c, 2, buffers)?;
-        if self.fp32 {
-            for part in 0..2 {
-                let fc2 = self.weight(block.fc2) + part * square;
-                self.gemm(c, c.plane(2 + part), fc2, c.x, true)?;
-            }
-            return next.map_or(Ok(()), |next| self.norm_qkv(c, next, c.x, 0));
+        for part in 0..2 {
+            let fc2 = self.weight(block.fc2) + part * square;
+            self.gemm(c, c.plane(2 + part), fc2, c.x, true)?;
         }
-        let mut args = vec![Ptr(c.x), Ptr(c.qkv), weight(block.fc2)];
-        let k = if let Some(next) = next {
-            args.extend(next.norm1.map(weight));
-            args.push(weight(next.qkv));
-            K::Fc2Qkv
-        } else {
-            K::Fc2
-        };
-        args.push(size[0]);
-        self.linear(k, c, args)
+        next.map_or(Ok(()), |next| self.norm_qkv(c, next, c.x, 0))
     }
 
     pub(super) fn forward(
@@ -378,7 +400,7 @@ impl FdatSession {
         for index in 0..self.net.groups.len() {
             let group = &self.net.groups[index];
             let previous = if index == 0 { 0 } else { conv_out };
-            self.norm_qkv(c, &group.blocks[0], c.res, previous)?;
+            self.start_group(c, &group.blocks[0], c.res, previous)?;
             for (i, block) in group.blocks.iter().enumerate() {
                 let x_in = if i == 0 { c.res } else { c.x };
                 self.block(c, block, group.blocks.get(i + 1), x_in)?;

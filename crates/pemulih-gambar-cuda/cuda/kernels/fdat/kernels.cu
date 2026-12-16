@@ -2,9 +2,9 @@
 #include <cuda_fp16.h>
 
 // FDAT on NHWC features. H heads of 30 channels sit in 32-slot lanes, S = 32 * H slots per token
-// with two zero slots per head. One block works on four [tokens][S] planes: Q, K, V and N, the
-// normalized input of the depthwise branch. Consumers overwrite planes that are already dead:
-// attention writes Q, the depthwise branch K, the FFN halves Q and K, then V and N.
+// with two zero slots per head. One block works on [tokens][S] planes: Q, K, V and N, the normalized
+// input of the depthwise branch, and two for the FFN's hidden channels. Attention writes Q and the
+// depthwise branch K, both dead by then.
 // T stores activations and R the residual stream: both FP32, FP16 and FP32, or both FP16.
 
 // -----------------------------------------------------------------------------
@@ -610,153 +610,11 @@ __device__ __forceinline__ void channel_apply_half_impl(__half* qkv, const float
 }
 
 // -----------------------------------------------------------------------------
-// Attention in unshifted 8x8 windows, writing Q in place
+// FP32 attention in unshifted 8x8 windows, writing Q in place
 // -----------------------------------------------------------------------------
 
-// Tokens past the right and bottom edges are zero after the LayerNorm, so their Q, K and V are
-// zero too, but they keep their share of the softmax through the bias table.
 constexpr float ATTN_SCALE = 0.18257418583505536f; // 30^-0.5
 constexpr float LOG2E = 1.4426950408889634f;
-
-// Two warps per head, one per 32 queries. All 64 scores of a query stay in registers until its
-// softmax is normalized, and V then takes over the shared memory of K.
-template<int H, bool HalfScore>
-__device__ __forceinline__ void spatial_half_impl(__half* qkv, const float* table, int n, int h, int w) {
-    constexpr int S = 32 * H;
-    __shared__ __align__(16) __half smem[2 * H * 64 * 32];
-    const int windows_w = (w + 7) / 8;
-    const int y0 = (blockIdx.x / windows_w) * 8;
-    const int x0 = (blockIdx.x % windows_w) * 8;
-    const size_t plane = size_t(n) * h * w * S;
-    __half* base = qkv + size_t(blockIdx.y) * h * w * S;
-    const int tid = threadIdx.x;
-    const int lane = tid & 31;
-    const int head = tid >> 6;
-    const int q0 = ((tid >> 5) & 1) * 32;
-    auto fetch = [&](int part, __half* to) {
-        for (int idx = tid; idx < H * 256; idx += H * 64) {
-            const int hd = idx >> 8;
-            const int t = (idx >> 2) & 63;
-            const int chunk = idx & 3;
-            const int y = y0 + (t >> 3);
-            const int x = x0 + (t & 7);
-            const bool valid = y < h && x < w;
-            copy_async(to + hd * 2048 + swizzle32(t, chunk),
-                       valid ? base + part * plane + (size_t(y) * w + x) * S + hd * 32 + chunk * 8 : base, valid);
-        }
-        cp_async_commit();
-    };
-    fetch(0, smem);
-    fetch(1, smem + H * 2048);
-    cp_async_wait<0>();
-    __syncthreads();
-
-    const __half* qs = smem + head * 2048;
-    const __half* ks = smem + (H + head) * 2048;
-    const float* bias = table + head * 4096;
-    float sc[4][2][2][4];
-    {
-        unsigned qfrag[2][2][4];
-#pragma unroll
-        for (int qt = 0; qt < 2; ++qt) {
-#pragma unroll
-            for (int kk = 0; kk < 2; ++kk)
-                load_matrix_x4(qfrag[qt][kk], qs + swizzle32(q0 + qt * 16 + (lane & 15), kk * 2 + (lane >> 4)));
-        }
-#pragma unroll
-        for (int step = 0; step < 4; ++step) {
-            Accumulator<HalfScore> s[2][2];
-#pragma unroll
-            for (int kk = 0; kk < 2; ++kk) {
-                unsigned kfrag[4];
-                load_matrix_x4(kfrag, ks + swizzle32(step * 16 + (lane & 7) + ((lane >> 4) << 3),
-                                                     kk * 2 + ((lane >> 3) & 1)));
-#pragma unroll
-                for (int qt = 0; qt < 2; ++qt) {
-                    s[qt][0].mma(qfrag[qt][kk], kfrag[0], kfrag[1]);
-                    s[qt][1].mma(qfrag[qt][kk], kfrag[2], kfrag[3]);
-                }
-            }
-#pragma unroll
-            for (int qt = 0; qt < 2; ++qt) {
-#pragma unroll
-                for (int hr = 0; hr < 2; ++hr) {
-                    const float* row = bias + (q0 + qt * 16 + hr * 8 + (lane >> 2)) * 64 + step * 16 + (lane & 3) * 2;
-#pragma unroll
-                    for (int part = 0; part < 2; ++part) {
-                        const float2 raw = s[qt][part].pair(hr);
-                        const float2 add = load_pair(row + part * 8);
-                        sc[step][qt][hr][part * 2] = (raw.x * ATTN_SCALE + add.x) * LOG2E;
-                        sc[step][qt][hr][part * 2 + 1] = (raw.y * ATTN_SCALE + add.y) * LOG2E;
-                    }
-                }
-            }
-        }
-    }
-    __syncthreads();
-    fetch(2, smem + H * 2048);
-
-#pragma unroll
-    for (int qt = 0; qt < 2; ++qt) {
-#pragma unroll
-        for (int hr = 0; hr < 2; ++hr) {
-            float top = -inf_f();
-#pragma unroll
-            for (int i = 0; i < 16; ++i) top = fmaxf(top, sc[i >> 2][qt][hr][i & 3]);
-            top = fmaxf(top, __shfl_xor_sync(0xffffffffu, top, 1));
-            top = fmaxf(top, __shfl_xor_sync(0xffffffffu, top, 2));
-            float sum = 0.0f;
-#pragma unroll
-            for (int i = 0; i < 16; ++i) {
-                float& v = sc[i >> 2][qt][hr][i & 3];
-                v = fast_exp2(v - top);
-                sum += v;
-            }
-            const float inv = 1.0f / quad_sum(sum);
-#pragma unroll
-            for (int i = 0; i < 16; ++i) sc[i >> 2][qt][hr][i & 3] *= inv;
-        }
-    }
-    cp_async_wait<0>();
-    __syncthreads();
-
-    Accumulator<false> o[2][4];
-#pragma unroll
-    for (int step = 0; step < 4; ++step) {
-        unsigned p[2][4];
-#pragma unroll
-        for (int qt = 0; qt < 2; ++qt) {
-#pragma unroll
-            for (int part = 0; part < 4; ++part) {
-                const float* v = sc[step][qt][part & 1] + (part & 2);
-                store_pair(reinterpret_cast<__half*>(&p[qt][part]), v[0], v[1]);
-            }
-        }
-#pragma unroll
-        for (int dp = 0; dp < 2; ++dp) {
-            unsigned v[4];
-            load_matrix_x4_trans(v, ks + swizzle32(step * 16 + (lane & 15), dp * 2 + (lane >> 4)));
-#pragma unroll
-            for (int qt = 0; qt < 2; ++qt) {
-                o[qt][dp * 2].mma(p[qt], v[0], v[1]);
-                o[qt][dp * 2 + 1].mma(p[qt], v[2], v[3]);
-            }
-        }
-    }
-#pragma unroll
-    for (int part = 0; part < 4; ++part) {
-        const int q = q0 + part * 8 + (lane >> 2);
-        const int y = y0 + (q >> 3);
-        const int x = x0 + (q & 7);
-        if (y >= h || x >= w) continue;
-        __half* dst = base + (size_t(y) * w + x) * S + head * 32 + (lane & 3) * 2;
-#pragma unroll
-        for (int c = 0; c < 4; ++c) {
-            const float2 v = o[part >> 1][c].pair(part & 1);
-            store_pair(dst + c * 8, v.x, v.y);
-        }
-    }
-}
 
 // One thread per query of one head.
 template<int H>
@@ -810,8 +668,10 @@ __device__ __forceinline__ void spatial_f32_impl(float* qkv, const float* table,
 }
 
 // -----------------------------------------------------------------------------
-// Fused half-precision linear layers: LIN_M tokens times S output channels per block and pass,
-// as in DAT2. The input and weight stages together hold one FP32 output tile.
+// Fused half-precision blocks. A CUDA block handles one 8x8 window of tokens, so it can also run the
+// window attention and, with a one-pixel halo, the depthwise layers. Memory traffic bounds these
+// kernels, not the Tensor Cores: fusing saves writing planes and reading them back.
+// The input and weight stages together hold one FP32 output tile.
 // -----------------------------------------------------------------------------
 
 constexpr int LIN_M = 64;
@@ -826,11 +686,31 @@ template<int H> struct Lin {
     static_assert((A + B) * sizeof(__half) >= LIN_M * S * sizeof(float), "FP32 tile must fit both stages");
 };
 
+// The 8x8 window of this block: blockIdx.x counts windows, blockIdx.y batch items.
+struct Window {
+    int h, w, y0, x0, batch;
+    size_t first;
+
+    __device__ __forceinline__ Window(int h_, int w_) : h(h_), w(w_), batch(blockIdx.y) {
+        const int columns = (w + 7) / 8;
+        y0 = (blockIdx.x / columns) * 8;
+        x0 = (blockIdx.x % columns) * 8;
+        first = size_t(batch) * h * w;
+    }
+    __device__ __forceinline__ bool valid(int y, int x) const { return y >= 0 && y < h && x >= 0 && x < w; }
+    // Rows 0 to 63 are the tokens of the window; some lie past the right and bottom edges.
+    __device__ __forceinline__ bool valid(int row) const { return y0 + (row >> 3) < h && x0 + (row & 7) < w; }
+    __device__ __forceinline__ size_t token(int row) const {
+        return first + size_t(y0 + (row >> 3)) * w + x0 + (row & 7);
+    }
+};
+
 template<bool HalfAcc> using LinearTile = Accumulator<HalfAcc>[2][4];
 
-// acc += asmem [LIN_M][S] x w [S][S]. Both stages are free on return.
+// acc += asmem [LIN_M][S] x weight [S][S]. Both stages are free on return.
 template<int H, bool HalfAcc>
-__device__ __forceinline__ void multiply(const __half* asmem, __half* bsmem, const __half* w, LinearTile<HalfAcc>& acc) {
+__device__ __forceinline__ void multiply(const __half* asmem, __half* bsmem, const __half* weight,
+                                         LinearTile<HalfAcc>& acc) {
     constexpr int S = 32 * H;
     const int tid = threadIdx.x;
     const int lane = tid & 31;
@@ -841,7 +721,7 @@ __device__ __forceinline__ void multiply(const __half* asmem, __half* bsmem, con
             const int row = idx >> 2;
             const int chunk = idx & 3;
             copy_async_always(bsmem + (ks & 1) * (S * 32) + swizzle32(row, chunk),
-                              w + size_t(row) * S + ks * 32 + chunk * 8);
+                              weight + size_t(row) * S + ks * 32 + chunk * 8);
         }
         cp_async_commit();
     };
@@ -883,6 +763,11 @@ __device__ __forceinline__ int stage_offset(const float*, int row, int col) {
     return row * 32 * H + (col ^ ((row & 3) << 3));
 }
 
+// Input stage layout: one [LIN_M][32] tile per 32 channels, swizzled for ldmatrix.
+__device__ __forceinline__ int tile_offset(int row, int k, int lane) {
+    return k * LIN_M * 32 + swizzle32(row, lane >> 3) + (lane & 7);
+}
+
 template<int H, bool Gelu, bool HalfAcc, typename T>
 __device__ __forceinline__ void stage_output(T* stage, const LinearTile<HalfAcc>& acc) {
     const int lane = threadIdx.x & 31;
@@ -901,52 +786,134 @@ __device__ __forceinline__ void stage_output(T* stage, const LinearTile<HalfAcc>
 }
 
 template<int H>
-__device__ __forceinline__ void write_rows(__half* out, const __half* stage, int m0, int tokens) {
+__device__ __forceinline__ void write_rows(__half* out, const __half* stage, const Window& win) {
     for (int idx = threadIdx.x; idx < LIN_M * 4 * H; idx += Lin<H>::THREADS) {
         const int row = idx / (4 * H);
         const int col = (idx - row * 4 * H) * 8;
-        if (m0 + row < tokens)
-            *reinterpret_cast<uint4*>(out + size_t(m0 + row) * 32 * H + col) =
+        if (win.valid(row))
+            *reinterpret_cast<uint4*>(out + win.token(row) * 32 * H + col) =
                 *reinterpret_cast<const uint4*>(stage + stage_offset<H>(stage, row, col));
     }
 }
 
-__device__ __forceinline__ __half& a_slot(__half* asmem, int row, int k, int lane) {
-    return asmem[k * LIN_M * 32 + swizzle32(row, lane >> 3) + (lane & 7)];
-}
-
 template<int H>
-__device__ __forceinline__ void stage_copy(__half* asmem, const __half* input, int m0, int tokens) {
+__device__ __forceinline__ void stage_copy(__half* asmem, const __half* input, const Window& win) {
     for (int idx = threadIdx.x; idx < H * LIN_M * 4; idx += Lin<H>::THREADS) {
         const int chunk = idx & 3;
         const int row = (idx >> 2) % LIN_M;
         const int ks = (idx >> 2) / LIN_M;
-        const bool valid = m0 + row < tokens;
+        const bool valid = win.valid(row);
         copy_async(asmem + ks * LIN_M * 32 + swizzle32(row, chunk),
-                   valid ? input + size_t(m0 + row) * 32 * H + ks * 32 + chunk * 8 : input, valid);
+                   valid ? input + win.token(row) * 32 * H + ks * 32 + chunk * 8 : input, valid);
     }
     cp_async_commit();
     cp_async_wait<0>();
     __syncthreads();
 }
 
-// Runs `row_values(row, v)` for every token of the tile, then leaves LN(v) in asmem and, when
-// given, in the N plane. The rows wait in registers because `row_values` may read both stages.
+// The window and its halo, [10][10][64] channels of `group`, zero outside the image.
+template<int H>
+__device__ __forceinline__ void stage_halo(__half* stage, const __half* input, int group, const Window& win) {
+    static_assert(Lin<H>::B >= 100 * 64, "The halo must fit the weight stage");
+    const __half* base = input + win.first * 32 * H + group * 64;
+    for (int idx = threadIdx.x; idx < 800; idx += Lin<H>::THREADS) {
+        const int pixel = idx >> 3;
+        const int chunk = idx & 7;
+        const int y = win.y0 + pixel / 10 - 1;
+        const int x = win.x0 + pixel % 10 - 1;
+        const bool valid = win.valid(y, x);
+        copy_async(stage + pixel * 64 + chunk * 8,
+                   valid ? base + (size_t(y) * win.w + x) * 32 * H + chunk * 8 : input, valid);
+    }
+    cp_async_commit();
+    cp_async_wait<0>();
+    __syncthreads();
+}
+
+// asmem = depthwise 3x3 of one S-channel plane, FP32 sums.
+template<int H>
+__device__ __forceinline__ void stage_depthwise(__half* asmem, __half* scratch, const __half* input,
+                                                const float* weight, const Window& win) {
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+#pragma unroll 1
+    for (int group = 0; group < H / 2; ++group) {
+        stage_halo<H>(scratch, input, group, win);
+        float2 taps[9];
+#pragma unroll
+        for (int tap = 0; tap < 9; ++tap) taps[tap] = load_pair(weight + tap * 32 * H + group * 64 + lane * 2);
+        for (int row = warp; row < LIN_M; row += Lin<H>::WARPS) {
+            const __half* corner = scratch + ((row >> 3) * 10 + (row & 7)) * 64 + lane * 2;
+            float2 sum = make_float2(0.0f, 0.0f);
+#pragma unroll
+            for (int tap = 0; tap < 9; ++tap) {
+                const float2 v = load_pair(corner + (tap / 3 * 10 + tap % 3) * 64);
+                sum.x += v.x * taps[tap].x;
+                sum.y += v.y * taps[tap].y;
+            }
+            store_pair(asmem + tile_offset(row, group * 2 + (lane >> 4), (lane & 15) * 2), sum.x, sum.y);
+        }
+        __syncthreads();
+    }
+}
+
+// GELU(depthwise 3x3) of the normalized input, kept in registers for the rows of this warp.
+template<int H>
+__device__ __forceinline__ void hold_branch(__half2 (&hold)[Lin<H>::ROWS][H / 2], __half* scratch,
+                                            const __half* input, const float* weight, const Window& win) {
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+#pragma unroll
+    for (int group = 0; group < H / 2; ++group) {
+        stage_halo<H>(scratch, input, group, win);
+        float2 taps[9];
+#pragma unroll
+        for (int tap = 0; tap < 9; ++tap) {
+            const float* at = weight + tap * 32 * H + group * 64 + lane;
+            taps[tap] = make_float2(at[0], at[32]);
+        }
+#pragma unroll
+        for (int i = 0; i < Lin<H>::ROWS; ++i) {
+            const int row = warp + i * Lin<H>::WARPS;
+            float2 sum = make_float2(0.0f, 0.0f);
+            if (row < LIN_M) {
+                const __half* corner = scratch + ((row >> 3) * 10 + (row & 7)) * 64 + lane;
+#pragma unroll
+                for (int tap = 0; tap < 9; ++tap) {
+                    const __half* at = corner + (tap / 3 * 10 + tap % 3) * 64;
+                    sum.x += __half2float(at[0]) * taps[tap].x;
+                    sum.y += __half2float(at[32]) * taps[tap].y;
+                }
+            }
+            hold[i][group] = __floats2half2_rn(gelu<__half>(sum.x), gelu<__half>(sum.y));
+        }
+        __syncthreads();
+    }
+}
+
+__device__ __forceinline__ float half_of(const __half2& v, int k) {
+    return __half2float((k & 1) ? __high2half(v) : __low2half(v));
+}
+
+// Runs `row_values(i, row, at, v)` for this warp's i-th row, whose first element is `at`, then leaves
+// LN(v) in asmem and, when given, in the N plane. The rows wait in registers because `row_values`
+// may read both stages. Tokens outside the image become zero after the LayerNorm.
 template<int H, typename F>
-__device__ __forceinline__ void stage_norm(__half* smem, __half* norm, const float* gamma, const float* beta, int m0,
-                                           int tokens, F row_values) {
+__device__ __forceinline__ void stage_norm(__half* asmem, __half* norm, const float* gamma, const float* beta,
+                                           const Window& win, F row_values) {
     const int lane = threadIdx.x & 31;
     __half2 hold[Lin<H>::ROWS][H / 2];
 #pragma unroll
     for (int i = 0; i < Lin<H>::ROWS; ++i) {
         const int row = (threadIdx.x >> 5) + i * Lin<H>::WARPS;
         float v[H] = {};
-        if (row < LIN_M && m0 + row < tokens) {
-            row_values(row, v);
+        if (row < LIN_M && win.valid(row)) {
+            const size_t at = win.token(row) * 32 * H + lane;
+            row_values(i, row, at, v);
             layernorm<H>(v, gamma, beta);
             if (norm) {
 #pragma unroll
-                for (int k = 0; k < H; ++k) store(norm + size_t(m0 + row) * 32 * H + k * 32 + lane, v[k]);
+                for (int k = 0; k < H; ++k) store(norm + at + k * 32, v[k]);
             }
         }
 #pragma unroll
@@ -959,37 +926,158 @@ __device__ __forceinline__ void stage_norm(__half* smem, __half* norm, const flo
         if (row >= LIN_M) break;
 #pragma unroll
         for (int k = 0; k < H; ++k)
-            a_slot(smem, row, k, lane) = (k & 1) ? __high2half(hold[i][k >> 1]) : __low2half(hold[i][k >> 1]);
+            asmem[tile_offset(row, k, lane)] = (k & 1) ? __high2half(hold[i][k >> 1]) : __low2half(hold[i][k >> 1]);
     }
     __syncthreads();
 }
 
-// Q, K and V from the normalized rows in asmem.
+// Q, K and V planes from the normalized rows in asmem.
 template<int H, bool HalfAcc>
-__device__ __forceinline__ void project_qkv(__half* smem, __half* qkv, const __half* w, int m0, int tokens) {
+__device__ __forceinline__ void project_qkv(__half* smem, __half* qkv, size_t plane, const __half* weight,
+                                            const Window& win) {
     constexpr int S = 32 * H;
     __half* bsmem = smem + Lin<H>::A;
 #pragma unroll 1
     for (int part = 0; part < 3; ++part) {
         LinearTile<HalfAcc> acc;
-        multiply<H, HalfAcc>(smem, bsmem, w + part * S * S, acc);
+        multiply<H, HalfAcc>(smem, bsmem, weight + part * S * S, acc);
         stage_output<H, false, HalfAcc>(bsmem, acc);
         __syncthreads();
-        write_rows<H>(qkv + size_t(part) * tokens * S, bsmem, m0, tokens);
+        write_rows<H>(qkv + part * plane, bsmem, win);
         __syncthreads();
     }
 }
 
-// First block of a group: x += conv (if given), N = LN(x) and the QKV projection.
-template<int H, bool HalfAcc, typename R>
-__device__ __forceinline__ void ln_qkv_impl(__half* qkv, R* x, const __half* conv, const float* gamma,
-                                            const float* beta, const __half* w, int tokens) {
+// -----------------------------------------------------------------------------
+// Attention in unshifted 8x8 windows. Tokens past the right and bottom edges have zero Q, K and V
+// but keep their share of the softmax through the bias table.
+// -----------------------------------------------------------------------------
+
+// Projects the normalized rows in asmem and writes the attention output. A warp holds 32 queries of
+// one head, the same tile as its linear output; only the fragments it still needs stay in registers.
+template<int H, bool HalfAcc>
+__device__ __forceinline__ void project_attention(__half* smem, __half* out, const __half* weight,
+                                                  const float* table, const Window& win) {
     constexpr int S = 32 * H;
-    __shared__ __align__(16) __half smem[Lin<H>::A + Lin<H>::B];
-    const int m0 = blockIdx.x * LIN_M;
+    __half* bsmem = smem + Lin<H>::A;
     const int lane = threadIdx.x & 31;
-    stage_norm<H>(smem, qkv + 3 * size_t(tokens) * S, gamma, beta, m0, tokens, [&](int row, float (&v)[H]) {
-        const size_t at = size_t(m0 + row) * S + lane;
+    const int head = threadIdx.x >> 6;
+    const int q0 = ((threadIdx.x >> 5) & 1) * 32;
+    const __half* tile = bsmem + head * LIN_M * 32;
+    auto project = [&](int part) {
+        LinearTile<HalfAcc> acc;
+        multiply<H, HalfAcc>(smem, bsmem, weight + part * S * S, acc);
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+#pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                const float2 v = acc[r >> 1][c].pair(r & 1);
+                store_pair(bsmem + tile_offset(q0 + r * 8 + (lane >> 2), head, c * 8 + (lane & 3) * 2), v.x, v.y);
+            }
+        }
+        __syncthreads();
+    };
+
+    unsigned q[2][2][4];
+    project(0);
+#pragma unroll
+    for (int qt = 0; qt < 2; ++qt) {
+#pragma unroll
+        for (int kk = 0; kk < 2; ++kk)
+            load_matrix_x4(q[qt][kk], tile + swizzle32(q0 + qt * 16 + (lane & 15), kk * 2 + (lane >> 4)));
+    }
+    __syncthreads();
+
+    project(1);
+    unsigned p[4][2][4];
+    {
+        const float* bias = table + (head * 64 + q0 + (lane >> 2)) * 64 + (lane & 3) * 2;
+        float score[4][2][2][4];
+#pragma unroll
+        for (int step = 0; step < 4; ++step) {
+            Accumulator<HalfAcc> s[2][2];
+#pragma unroll
+            for (int kk = 0; kk < 2; ++kk) {
+                unsigned k[4];
+                load_matrix_x4(k, tile + swizzle32(step * 16 + (lane & 7) + ((lane >> 4) << 3),
+                                                   kk * 2 + ((lane >> 3) & 1)));
+#pragma unroll
+                for (int qt = 0; qt < 2; ++qt) {
+                    s[qt][0].mma(q[qt][kk], k[0], k[1]);
+                    s[qt][1].mma(q[qt][kk], k[2], k[3]);
+                }
+            }
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int qt = i >> 2, hr = (i >> 1) & 1, part = i & 1;
+                const float2 raw = s[qt][part].pair(hr);
+                const float2 add = load_pair(bias + (qt * 16 + hr * 8) * 64 + step * 16 + part * 8);
+                score[step][qt][hr][part * 2] = (raw.x * ATTN_SCALE + add.x) * LOG2E;
+                score[step][qt][hr][part * 2 + 1] = (raw.y * ATTN_SCALE + add.y) * LOG2E;
+            }
+        }
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            const int qt = r >> 1, hr = r & 1;
+            float top = -inf_f();
+#pragma unroll
+            for (int i = 0; i < 16; ++i) top = fmaxf(top, score[i >> 2][qt][hr][i & 3]);
+            top = fmaxf(top, __shfl_xor_sync(0xffffffffu, top, 1));
+            top = fmaxf(top, __shfl_xor_sync(0xffffffffu, top, 2));
+            float sum = 0.0f;
+#pragma unroll
+            for (int i = 0; i < 16; ++i) {
+                float& v = score[i >> 2][qt][hr][i & 3];
+                v = fast_exp2(v - top);
+                sum += v;
+            }
+            const float inv = 1.0f / quad_sum(sum);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const float* v = score[i >> 1][qt][hr] + (i & 1) * 2;
+                store_pair(reinterpret_cast<__half*>(&p[i >> 1][qt][(i & 1) * 2 + hr]), v[0] * inv, v[1] * inv);
+            }
+        }
+    }
+    __syncthreads();
+
+    project(2);
+    Accumulator<false> o[2][4];
+#pragma unroll
+    for (int step = 0; step < 4; ++step) {
+#pragma unroll
+        for (int dp = 0; dp < 2; ++dp) {
+            unsigned v[4];
+            load_matrix_x4_trans(v, tile + swizzle32(step * 16 + (lane & 15), dp * 2 + (lane >> 4)));
+#pragma unroll
+            for (int qt = 0; qt < 2; ++qt) {
+                o[qt][dp * 2].mma(p[step][qt], v[0], v[1]);
+                o[qt][dp * 2 + 1].mma(p[step][qt], v[2], v[3]);
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        const int row = q0 + r * 8 + (lane >> 2);
+        if (!win.valid(row)) continue;
+        __half* dst = out + win.token(row) * S + head * 32 + (lane & 3) * 2;
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            const float2 v = o[r >> 1][c].pair(r & 1);
+            store_pair(dst + c * 8, v.x, v.y);
+        }
+    }
+}
+
+// First block of a group, which is spatial: x += conv (if given), N = LN(x) and Q = attention.
+template<int H, bool HalfAcc, typename R>
+__device__ __forceinline__ void ln_attn_impl(__half* qkv, R* x, const __half* conv, const float* gamma,
+                                             const float* beta, const __half* qkv_w, const float* table, int n, int h,
+                                             int w) {
+    __shared__ __align__(16) __half smem[Lin<H>::A + Lin<H>::B];
+    const Window win(h, w);
+    const size_t plane = size_t(n) * h * w * 32 * H;
+    stage_norm<H>(smem, qkv + 3 * plane, gamma, beta, win, [&](int, int, size_t at, float (&v)[H]) {
 #pragma unroll
         for (int k = 0; k < H; ++k) {
             v[k] = load(x + at + k * 32);
@@ -999,39 +1087,42 @@ __device__ __forceinline__ void ln_qkv_impl(__half* qkv, R* x, const __half* con
             }
         }
     });
-    project_qkv<H, HalfAcc>(smem, qkv, w, m0, tokens);
+    project_attention<H, HalfAcc>(smem, qkv, qkv_w, table, win);
 }
 
-// Projection, interaction, residual, LayerNorm, fc1 and GELU: attention in Q and the depthwise
-// branch in K become the two halves of the FFN input in the same planes.
+// Projection, interaction, residual, LayerNorm, fc1 and GELU. Reads the attention in Q; the depthwise
+// branch comes from K in spatial blocks, whose channel map needed it first, and from N otherwise.
 template<int H, bool HalfAcc, bool Spatial, typename R>
-__device__ __forceinline__ void proj_fc1_impl(R* x, const R* x_in, __half* qkv, const float* gate, const __half* proj_w,
-                                              const float* proj_b, const float* gamma, const float* beta,
-                                              const __half* fc1_w, int tokens, int area) {
+__device__ __forceinline__ void proj_fc1_impl(R* x, const R* x_in, const __half* qkv, __half* hidden, const float* gate,
+                                              const float* branch_w, const __half* proj_w, const float* proj_b,
+                                              const float* gamma, const float* beta, const __half* fc1_w, int n, int h,
+                                              int w) {
     constexpr int S = 32 * H;
     __shared__ __align__(16) __half smem[Lin<H>::A + Lin<H>::B];
     __half* bsmem = smem + Lin<H>::A;
-    const int m0 = blockIdx.x * LIN_M;
+    const Window win(h, w);
     const int lane = threadIdx.x & 31;
-    const size_t plane = size_t(tokens) * S;
+    const size_t plane = size_t(n) * h * w * S;
     float* stage = reinterpret_cast<float*>(smem);
-    stage_copy<H>(smem, qkv, m0, tokens);
+    __half2 branch[Lin<H>::ROWS][H / 2];
+    if constexpr (!Spatial) hold_branch<H>(branch, bsmem, qkv + 3 * plane, branch_w, win);
+    stage_copy<H>(smem, qkv, win);
     {
         LinearTile<HalfAcc> acc;
         multiply<H, HalfAcc>(smem, bsmem, proj_w, acc);
         stage_output<H, false, HalfAcc>(stage, acc);
         __syncthreads();
     }
-    stage_norm<H>(smem, nullptr, gamma, beta, m0, tokens, [&](int row, float (&v)[H]) {
-        const size_t at = size_t(m0 + row) * S + lane;
+    stage_norm<H>(smem, nullptr, gamma, beta, win, [&](int i, int row, size_t at, float (&v)[H]) {
         float p[H], c[H];
 #pragma unroll
         for (int k = 0; k < H; ++k) {
             v[k] = load(x_in + at + k * 32);
             p[k] = stage[stage_offset<H>(stage, row, k * 32 + lane)] + proj_b[k * 32 + lane];
-            c[k] = load(qkv + plane + at + k * 32);
+            if constexpr (Spatial) c[k] = load(qkv + plane + at + k * 32);
+            else c[k] = half_of(branch[i][k >> 1], k);
         }
-        interact<H, Spatial>(v, p, c, Spatial ? gate + ((m0 + row) / area) * S : gate);
+        interact<H, Spatial>(v, p, c, Spatial ? gate + win.batch * S : gate);
 #pragma unroll
         for (int k = 0; k < H; ++k) store(x + at + k * 32, v[k]);
     });
@@ -1041,49 +1132,57 @@ __device__ __forceinline__ void proj_fc1_impl(R* x, const R* x_in, __half* qkv, 
         multiply<H, HalfAcc>(smem, bsmem, fc1_w + part * S * S, acc);
         stage_output<H, true, HalfAcc>(bsmem, acc);
         __syncthreads();
-        write_rows<H>(qkv + part * plane, bsmem, m0, tokens);
+        write_rows<H>(hidden + part * plane, bsmem, win);
         __syncthreads();
     }
 }
 
-// fc2 of the FFN halves in V and N. With `Next`, x += fc2 and the next block's N and QKV follow;
-// otherwise Q = x + fc2, the input of the group convolution.
-template<int H, bool HalfAcc, bool Next, typename R>
-__device__ __forceinline__ void fc2_impl(R* x, __half* qkv, const __half* w, const float* gamma, const float* beta,
-                                         const __half* qkv_w, int tokens) {
+// What follows fc2: nothing, the Q, K and V planes of a channel block, or the attention of a spatial one.
+enum class Next { None, Qkv, Attention };
+
+// The FFN's depthwise layer and fc2. With a next block, x += fc2 and N = LN(x) for it; otherwise
+// Q = x + fc2, the input of the group convolution.
+template<int H, bool HalfAcc, Next Then, typename R>
+__device__ __forceinline__ void fc2_impl(R* x, __half* qkv, const __half* hidden, const float* smix_w,
+                                         const __half* fc2_w, const float* gamma, const float* beta,
+                                         const __half* qkv_w, const float* table, int n, int h, int w) {
     constexpr int S = 32 * H;
     __shared__ __align__(16) __half smem[Lin<H>::A + Lin<H>::B];
-    const int m0 = blockIdx.x * LIN_M;
+    __half* bsmem = smem + Lin<H>::A;
+    const Window win(h, w);
     const int lane = threadIdx.x & 31;
-    const size_t plane = size_t(tokens) * S;
+    const size_t plane = size_t(n) * h * w * S;
     float* stage = reinterpret_cast<float*>(smem);
     {
         LinearTile<HalfAcc> acc;
 #pragma unroll 1
         for (int part = 0; part < 2; ++part) {
-            stage_copy<H>(smem, qkv + (2 + part) * plane, m0, tokens);
-            multiply<H, HalfAcc>(smem, smem + Lin<H>::A, w + part * S * S, acc);
+            stage_depthwise<H>(smem, bsmem, hidden + part * plane, smix_w + part * 9 * S, win);
+            multiply<H, HalfAcc>(smem, bsmem, fc2_w + part * S * S, acc);
         }
         stage_output<H, false, HalfAcc>(stage, acc);
         __syncthreads();
     }
-    auto residual = [&](int row, int k) {
-        return load(x + size_t(m0 + row) * S + k * 32 + lane) + stage[stage_offset<H>(stage, row, k * 32 + lane)];
+    auto residual = [&](int row, size_t at, int k) {
+        return load(x + at + k * 32) + stage[stage_offset<H>(stage, row, k * 32 + lane)];
     };
-    if constexpr (Next) {
-        stage_norm<H>(smem, qkv + 3 * plane, gamma, beta, m0, tokens, [&](int row, float (&v)[H]) {
+    if constexpr (Then == Next::None) {
+        for (int row = threadIdx.x >> 5; row < LIN_M; row += Lin<H>::WARPS) {
+            if (!win.valid(row)) continue;
+            const size_t at = win.token(row) * S + lane;
+#pragma unroll
+            for (int k = 0; k < H; ++k) store(qkv + at + k * 32, residual(row, at, k));
+        }
+    } else {
+        stage_norm<H>(smem, qkv + 3 * plane, gamma, beta, win, [&](int, int row, size_t at, float (&v)[H]) {
 #pragma unroll
             for (int k = 0; k < H; ++k) {
-                v[k] = residual(row, k);
-                store(x + size_t(m0 + row) * S + k * 32 + lane, v[k]);
+                v[k] = residual(row, at, k);
+                store(x + at + k * 32, v[k]);
             }
         });
-        project_qkv<H, HalfAcc>(smem, qkv, qkv_w, m0, tokens);
-    } else {
-        for (int row = threadIdx.x >> 5; row < LIN_M && m0 + row < tokens; row += Lin<H>::WARPS) {
-#pragma unroll
-            for (int k = 0; k < H; ++k) store(qkv + size_t(m0 + row) * S + k * 32 + lane, residual(row, k));
-        }
+        if constexpr (Then == Next::Qkv) project_qkv<H, HalfAcc>(smem, qkv, plane, qkv_w, win);
+        else project_attention<H, HalfAcc>(smem, qkv, qkv_w, table, win);
     }
 }
 
@@ -1124,9 +1223,6 @@ __device__ __forceinline__ void fc2_impl(R* x, __half* qkv, const __half* w, con
     KERNEL void branch_h##H##_##P(T* out, const T* in, const float* weight, float* sums, int n, int h, int w) {      \
         depthwise_impl<H, true>(out, in, weight, sums, n, h, w);                                                     \
     }                                                                                                                \
-    KERNEL void smix_h##H##_##P(T* out, const T* in, const float* weight, float* sums, int n, int h, int w) {        \
-        depthwise_impl<H, false>(out, in, weight, sums, n, h, w);                                                    \
-    }                                                                                                                \
     KERNEL void channel_map_h##H##_##P(float* cmap, const float* sums, const float* w1, const float* w2, int area,   \
                                        int hidden_dim) {                                                             \
         channel_map_impl<H, T>(cmap, sums, w1, w2, area, hidden_dim);                                                \
@@ -1137,6 +1233,9 @@ __device__ __forceinline__ void fc2_impl(R* x, __half* qkv, const __half* w, con
 
 #define FDAT_F32(H)                                                                                                  \
     FDAT_COMMON(H, f32, float, float, float)                                                                         \
+    KERNEL void smix_h##H##_f32(float* out, const float* in, const float* weight, float* sums, int n, int h, int w) {\
+        depthwise_impl<H, false>(out, in, weight, sums, n, h, w);                                                    \
+    }                                                                                                                \
     KERNEL void norm_h##H##_f32(float* out, float* x, const float* conv, const float* gamma, const float* beta,      \
                                 int tokens) {                                                                        \
         norm_f32_impl<H>(out, x, conv, gamma, beta, tokens);                                                         \
@@ -1169,29 +1268,37 @@ __device__ __forceinline__ void fc2_impl(R* x, __half* qkv, const __half* w, con
     KERNEL void channel_apply_h##H##_##P(__half* qkv, const float* attn, int n, int area) {                          \
         channel_apply_half_impl<H>(qkv, attn, n, area);                                                              \
     }                                                                                                                \
-    LIN_KERNEL(H) void spatial_h##H##_##P(__half* qkv, const float* table, int n, int h, int w) {                    \
-        spatial_half_impl<H, HALF_ACC>(qkv, table, n, h, w);                                                         \
+    LIN_KERNEL(H) void ln_attn_h##H##_##P(__half* qkv, R* x, const __half* conv, const float* gamma, const float* beta,\
+                                          const __half* qkv_w, const float* table, int n, int h, int w) {            \
+        ln_attn_impl<H, HALF_ACC>(qkv, x, conv, gamma, beta, qkv_w, table, n, h, w);                                 \
     }                                                                                                                \
-    LIN_KERNEL(H) void ln_qkv_h##H##_##P(__half* qkv, R* x, const __half* conv, const float* gamma,                  \
-                                         const float* beta, const __half* w, int tokens) {                           \
-        ln_qkv_impl<H, HALF_ACC>(qkv, x, conv, gamma, beta, w, tokens);                                              \
+    LIN_KERNEL(H) void proj_fc1_spatial_h##H##_##P(R* x, const R* x_in, const __half* qkv, __half* hidden,           \
+                                                   const float* gate, const float* branch_w, const __half* proj_w,   \
+                                                   const float* proj_b, const float* gamma, const float* beta,       \
+                                                   const __half* fc1_w, int n, int h, int w) {                       \
+        proj_fc1_impl<H, HALF_ACC, true>(x, x_in, qkv, hidden, gate, branch_w, proj_w, proj_b, gamma, beta, fc1_w,   \
+                                         n, h, w);                                                                   \
     }                                                                                                                \
-    LIN_KERNEL(H) void proj_fc1_spatial_h##H##_##P(R* x, const R* x_in, __half* qkv, const float* gate,              \
-                                                   const __half* proj_w, const float* proj_b, const float* gamma,    \
-                                                   const float* beta, const __half* fc1_w, int tokens, int area) {   \
-        proj_fc1_impl<H, HALF_ACC, true>(x, x_in, qkv, gate, proj_w, proj_b, gamma, beta, fc1_w, tokens, area);      \
+    LIN_KERNEL(H) void proj_fc1_channel_h##H##_##P(R* x, const R* x_in, const __half* qkv, __half* hidden,           \
+                                                   const float* gate, const float* branch_w, const __half* proj_w,   \
+                                                   const float* proj_b, const float* gamma, const float* beta,       \
+                                                   const __half* fc1_w, int n, int h, int w) {                       \
+        proj_fc1_impl<H, HALF_ACC, false>(x, x_in, qkv, hidden, gate, branch_w, proj_w, proj_b, gamma, beta, fc1_w,  \
+                                          n, h, w);                                                                  \
     }                                                                                                                \
-    LIN_KERNEL(H) void proj_fc1_channel_h##H##_##P(R* x, const R* x_in, __half* qkv, const float* gate,              \
-                                                   const __half* proj_w, const float* proj_b, const float* gamma,    \
-                                                   const float* beta, const __half* fc1_w, int tokens, int area) {   \
-        proj_fc1_impl<H, HALF_ACC, false>(x, x_in, qkv, gate, proj_w, proj_b, gamma, beta, fc1_w, tokens, area);     \
+    LIN_KERNEL(H) void fc2_h##H##_##P(R* x, __half* qkv, const __half* hidden, const float* smix_w,                  \
+                                      const __half* fc2_w, int n, int h, int w) {                                    \
+        fc2_impl<H, HALF_ACC, Next::None>(x, qkv, hidden, smix_w, fc2_w, nullptr, nullptr, nullptr, nullptr, n, h, w);\
     }                                                                                                                \
-    LIN_KERNEL(H) void fc2_h##H##_##P(R* x, __half* qkv, const __half* w, int tokens) {                              \
-        fc2_impl<H, HALF_ACC, false>(x, qkv, w, nullptr, nullptr, nullptr, tokens);                                  \
+    LIN_KERNEL(H) void fc2_qkv_h##H##_##P(R* x, __half* qkv, const __half* hidden, const float* smix_w,              \
+                                          const __half* fc2_w, const float* gamma, const float* beta,                \
+                                          const __half* qkv_w, int n, int h, int w) {                                \
+        fc2_impl<H, HALF_ACC, Next::Qkv>(x, qkv, hidden, smix_w, fc2_w, gamma, beta, qkv_w, nullptr, n, h, w);       \
     }                                                                                                                \
-    LIN_KERNEL(H) void fc2_qkv_h##H##_##P(R* x, __half* qkv, const __half* w, const float* gamma, const float* beta, \
-                                          const __half* qkv_w, int tokens) {                                         \
-        fc2_impl<H, HALF_ACC, true>(x, qkv, w, gamma, beta, qkv_w, tokens);                                          \
+    LIN_KERNEL(H) void fc2_attn_h##H##_##P(R* x, __half* qkv, const __half* hidden, const float* smix_w,             \
+                                           const __half* fc2_w, const float* gamma, const float* beta,               \
+                                           const __half* qkv_w, const float* table, int n, int h, int w) {           \
+        fc2_impl<H, HALF_ACC, Next::Attention>(x, qkv, hidden, smix_w, fc2_w, gamma, beta, qkv_w, table, n, h, w);   \
     }
 
 // FDAT-M has 4 heads. FDAT-XL needs these at 6 heads, and `SUPPORTED_HEADS` in the session.
