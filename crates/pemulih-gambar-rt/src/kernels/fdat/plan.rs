@@ -10,7 +10,7 @@ use pemulih_gambar_cuda::{
 };
 use sha2::{Digest as Sha2Digest, Sha256};
 
-use super::FdatSession;
+use super::{FdatSession, UP1_LANES};
 use crate::error::{InferError, Result, narrow};
 
 const SAVED_PLAN_MARKER: u32 = 0x4644;
@@ -90,7 +90,8 @@ impl FdatSession {
         } else {
             CUDNN_DATA_HALF
         };
-        let half_compute = self.fp16;
+        // FP32 sums in the RGB tail gain 4 dB in `fp16` and take about 0.1 ms per 256x256 tile.
+        let half_compute = self.fp16 && cout > 4 * UP1_LANES as i32;
         let make_graph = |fp16_comp: bool| -> Result<CudnnConvGraph> {
             Ok(CudnnConvGraph::new(
                 cudnn,
