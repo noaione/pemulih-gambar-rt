@@ -134,6 +134,10 @@ impl Module {
         Self::load_images(device, MOESR_IMAGES, "MoESR")
     }
 
+    pub fn gaterv2(device: Device) -> Result<Self> {
+        Self::load_images(device, GATERV2_IMAGES, "GateRV2")
+    }
+
     pub fn no_matmul(&self) -> bool {
         self.no_matmul
     }

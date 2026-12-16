@@ -1,6 +1,10 @@
 //! GateRV2 session: shared resources, `open`, and the `KernelSession` implementation.
 
 mod forward;
+#[cfg(feature = "hip")]
+pub(super) mod hip;
+#[cfg(feature = "hip")]
+mod hip_weights;
 mod layers;
 mod memory;
 mod network;
