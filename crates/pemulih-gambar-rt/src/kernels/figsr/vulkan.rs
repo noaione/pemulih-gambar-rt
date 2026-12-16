@@ -723,7 +723,7 @@ pub(in crate::kernels) fn open(
     validate_package(package, net.bytes)?;
     let raw = package.section(3);
 
-    let session = NhwcSession::open(options, |precision| {
+    let session = NhwcSession::open(options, |precision, _| {
         let weights = Arc::new(pack_weights(&net, raw, precision)?);
         let graph_weights = Arc::clone(&weights);
         Ok(NhwcModel {
@@ -785,6 +785,7 @@ pub(in crate::kernels) fn open(
                 },
             ],
             needs_fp32_conv_out: false,
+            matrix: false,
             min_workgroup_size: 128,
             silu_kind: None,
             silu_stage: STAGE_CONV,

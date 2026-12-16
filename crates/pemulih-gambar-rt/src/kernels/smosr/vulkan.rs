@@ -147,7 +147,7 @@ pub(in crate::kernels) fn open(
     let source = validate_package(package)?;
     let data = package.section(3);
     let schema = package.schema;
-    let session = NhwcSession::open(options, |weight_precision| {
+    let session = NhwcSession::open(options, |weight_precision, _| {
         let net = Network::new(if weight_precision == WeightPrecision::Fp32 {
             4
         } else {
@@ -170,6 +170,7 @@ pub(in crate::kernels) fn open(
             ops_shader_half: pemulih_gambar_vulkan::shaders::SMOSR_OPS_HALF,
             extra_pipelines: Vec::new(),
             needs_fp32_conv_out: false,
+            matrix: false,
             min_workgroup_size: 128,
             silu_kind: Some(OP_SILU),
             silu_stage: STAGE_SILU,

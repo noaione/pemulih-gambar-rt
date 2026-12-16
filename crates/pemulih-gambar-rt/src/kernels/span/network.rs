@@ -95,7 +95,7 @@ impl Network {
     /// `conv_cat(concat[f, conv_2(x), b1, s])` as one layer: the slice of the 1x1 `conv_cat` that
     /// reads `conv_2` folds into the 3x3 weights, and the slices for `f`, `b1` and `s` become taps
     /// 9 to 11. Returns OHWI weights and the bias.
-    fn merge_conv_cat(&self, data: &[u8]) -> (Vec<f32>, Vec<f32>) {
+    pub(super) fn merge_conv_cat(&self, data: &[u8]) -> (Vec<f32>, Vec<f32>) {
         const C: usize = FEATURES as usize;
         let [(conv, conv_bias), (cat, cat_bias)] = [CONV_2, CONV_CAT].map(|i| {
             let filter = self.filters[i];

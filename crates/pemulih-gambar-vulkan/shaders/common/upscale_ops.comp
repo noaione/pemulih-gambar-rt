@@ -1,0 +1,97 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "quartets.glsl"
+
+// Pointwise NHWC operations of ESRGAN, DAT2, SPAN and FDAT. Channel counts are multiples of 4, and
+// each invocation handles four channels, except in the two planar RGB kinds.
+layout(local_size_x = 64) in;
+
+const int PACK = 0;
+const int RGB = 1;
+const int SILU = 2;
+const int LEAKY = 3;
+const int GELU = 4;
+const int SPAN_GATE = 5;
+const int CONCAT = 6;
+const int ADD = 7;
+const int NEAREST = 8;
+const int SHUFFLE = 9;
+
+int reflectIndex(int i, int extent) {
+    if (i < extent || extent == 1) return min(i, extent - 1);
+    int period = 2 * (extent - 1);
+    i %= period;
+    return i < extent ? i : period - i;
+}
+
+// Planar RGB, reflect-padded at the end to whole cells of `kernelSize` pixels, to NHWC cells. Fills
+// channels past the cell with zeros. Subtracts the RGB mean at weights.x if that is set.
+void pack(int i) {
+    int quads = op.outputChannels / 4;
+    if (i >= op.batch * op.h * op.w * quads) return;
+    int pixel = i / quads, first = i % quads * 4, cell = op.kernelSize * op.kernelSize;
+    int n = pixel / (op.h * op.w), y = pixel / op.w % op.h, x = pixel % op.w;
+    vec4 v = vec4(0);
+    for (int k = 0; k < 4; ++k) {
+        int c = (first + k) / cell, part = (first + k) % cell;
+        if (c >= 3) break;
+        int sy = reflectIndex(y * op.kernelSize + part / op.kernelSize, op.inputH);
+        int sx = reflectIndex(x * op.kernelSize + part % op.kernelSize, op.inputW);
+        v[k] = rgb[op.offsets.x + ((n * 3 + c) * op.inputH + sy) * op.inputW + sx];
+        if (op.weights.x >= 0) v[k] -= paramF32(op.weights.x, c);
+    }
+    store4(op.outputOffset + i * 4, v);
+}
+
+// NHWC to planar RGB through a pixel shuffle of `kernelSize`, cropped to the output.
+void unpack(int i) {
+    int area = op.h * op.w;
+    if (i >= op.batch * 3 * area) return;
+    int x = i % op.w, y = i / op.w % op.h, c = i / area % 3, n = i / (3 * area), s = op.kernelSize;
+    int pixel = (n * op.inputH + y / s) * op.inputW + x / s;
+    float v = loadActivation(op.offsets.x + pixel * op.channels.x + (c * s + y % s) * s + x % s);
+    rgb[op.outputOffset + i] = op.weights.x >= 0 ? v + paramF32(op.weights.x, c) : v;
+}
+
+void main() {
+    int i = 64 * groupIndex() + int(gl_LocalInvocationIndex);
+    if (op.kind == PACK) {
+        pack(i);
+        return;
+    }
+    if (op.kind == RGB) {
+        unpack(i);
+        return;
+    }
+    int quads = op.outputChannels / 4;
+    if (i >= op.batch * op.h * op.w * quads) return;
+    int pixel = i / quads, c = i % quads * 4;
+    int at = op.offsets.x + pixel * op.channels.x + c;
+    vec4 v;
+    if (op.kind == CONCAT) {
+        int slot = 0;
+        while (c >= op.channels[slot]) c -= op.channels[slot++];
+        v = load4(op.offsets[slot] + pixel * op.channels[slot] + c);
+    } else if (op.kind == NEAREST) {
+        int n = pixel / (op.h * op.w), y = pixel / op.w % op.h, x = pixel % op.w;
+        v = load4(op.offsets.x + ((n * op.inputH + y / 2) * op.inputW + x / 2) * op.channels.x + c);
+    } else if (op.kind == SHUFFLE) {
+        int n = pixel / (op.h * op.w), y = pixel / op.w % op.h, x = pixel % op.w;
+        int cell = op.offsets.x + ((n * op.inputH + y / 2) * op.inputW + x / 2) * op.channels.x;
+        for (int k = 0; k < 4; ++k) v[k] = loadActivation(cell + (c + k) * 4 + y % 2 * 2 + x % 2);
+    } else {
+        v = load4(at);
+        if (op.kind == SILU) {
+            v = silu4(v);
+        } else if (op.kind == LEAKY) {
+            v = mix(v, 0.2 * v, lessThan(v, vec4(0)));
+        } else if (op.kind == GELU) {
+            v = gelu4(v);
+        } else if (op.kind == SPAN_GATE) {
+            v = (v + load4(op.offsets.y + pixel * op.channels.y + c)) * 0.5 * tanh(0.5 * v);
+        } else { // ADD: input 0 times the float in `scratch`, plus input 1
+            v = v * intBitsToFloat(op.scratch) + load4(op.offsets.y + pixel * op.channels.y + c);
+        }
+    }
+    store4(op.outputOffset + i * 4, v);
+}

@@ -383,7 +383,7 @@ pub(in crate::kernels) fn open(
         fp16: half,
         coopmat: None,
     };
-    let session = NhwcSession::open(options, |precision| {
+    let session = NhwcSession::open(options, |precision, _| {
         let weights = Arc::new(pack_weights(&model, package, precision)?);
         let (graph_model, graph_weights, shape_model) =
             (Arc::clone(&model), Arc::clone(&weights), Arc::clone(&model));
@@ -409,6 +409,7 @@ pub(in crate::kernels) fn open(
                 pipe(shaders::GATERV3_ATTENTION, shaders::GATERV3_ATTENTION_HALF),
             ],
             needs_fp32_conv_out: false,
+            matrix: false,
             min_workgroup_size: 64,
             silu_kind: Some(OpKind::Silu as i32),
             silu_stage: STAGE_CONV,

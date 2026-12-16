@@ -1,0 +1,69 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// SPAN's 48-channel 3x3 convolutions with the work after them. The default applies SiLU.
+//   GATE: (v + shortcut) * (sigmoid(v) - 0.5), with the shortcut at offsets.y
+//   MIX:  adds 1x1 convolutions of the tensors at offsets.yzw, whose weights are taps 9 to 11
+#define CIN 48
+#define COUT 48
+#include "../common/matrix_conv.glsl"
+
+// Index of the matrix at row block `i` and channel block `j` of a whole-tile read. Rows past an edge
+// read other valid memory of the arena, and their results are not stored.
+uint tileBlock(ConvTile t, int offset, int i, int j) {
+    ivec2 at = rowOrigin(t, i);
+    return uint((offset + ((t.batch * op.h + min(at.y, op.h - 1)) * op.w + at.x) * CIN) / 8 + 2 * j);
+}
+
+float silu(float v) {
+#ifdef FULL_HALF_ACCUMULATION
+    return 0.5 * v * (1.0 + tanh(0.5 * v));
+#else
+    return v / (1.0 + exp(-v));
+#endif
+}
+
+void main() {
+    ConvTile t = convTile();
+    if (t.batch >= op.batch) return;
+    stageHalo(t, op.offsets.x, CIN);
+    SUM_MATRIX sum[ROWS][COLS];
+    CONVOLVE(sum)
+#ifdef MIX
+    [[unroll]] for (int s = 0; s < 3; ++s) [[unroll]]
+        for (int p = 0; p < PLANES; ++p) {
+            coopmat<float16_t, gl_ScopeSubgroup, M, M, gl_MatrixUseA> a[ROWS];
+            [[unroll]] for (int i = 0; i < ROWS; ++i)
+                coopMatLoad(a[i], blocks, tileBlock(t, op.offsets[s + 1], i, p), uint(CIN / 8),
+                            gl_CooperativeMatrixLayoutRowMajor);
+            [[unroll]] for (int j = 0; j < COLS; ++j) {
+                coopmat<float16_t, gl_ScopeSubgroup, M, M, gl_MatrixUseB> b;
+                LOAD_FILTER(b, 9 + s, p, j)
+                [[unroll]] for (int i = 0; i < ROWS; ++i)
+                    sum[i][j] = coopMatMulAdd(a[i], b, sum[i][j]);
+            }
+        }
+#endif
+    HALF_MATRIX result[ROWS][COLS];
+    [[unroll]] for (int j = 0; j < COLS; ++j) {
+        FLOAT_MATRIX bias;
+        LOAD_BIAS(bias, j)
+        [[unroll]] for (int i = 0; i < ROWS; ++i) {
+#ifdef GATE
+            HALF_MATRIX shortcut;
+            coopMatLoad(shortcut, blocks, tileBlock(t, op.offsets.y, i, j), uint(COUT / 8),
+                        gl_CooperativeMatrixLayoutRowMajor);
+#endif
+            [[unroll]] for (int e = 0; e < bias.length(); ++e) {
+                float v = float(sum[i][j][e]) + bias[e];
+#if defined(GATE)
+                // sigmoid(v) - 0.5 == 0.5 * tanh(v / 2), without the cancellation near zero.
+                v = (v + float(shortcut[e])) * 0.5 * tanh(0.5 * v);
+#elif !defined(MIX)
+                v = silu(v);
+#endif
+                result[i][j][e] = float16_t(v);
+            }
+        }
+    }
+    STORE_TILE(result, t, op.outputOffset)
+}

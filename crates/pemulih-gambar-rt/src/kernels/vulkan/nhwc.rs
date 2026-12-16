@@ -108,7 +108,7 @@ impl Graph {
         self.n
     }
 
-    /// Whether `coopmat` extra pipelines exist (FP16 halo cooperative-matrix convolutions).
+    /// Whether the `coopmat` extra pipelines exist; see [`NhwcModel::matrix`].
     pub fn cooperative_matrix(&self) -> bool {
         self.cooperative_matrix
     }
@@ -466,11 +466,8 @@ impl Graph {
                 } else {
                     elems
                 };
-                let align = if tensor.fp32 && element_bytes == 2 {
-                    8
-                } else {
-                    4
-                };
+                // 16 bytes, so shaders can move whole blocks of four words.
+                let align = 16 / element_bytes;
                 let aligned_elems = align_up(slots, align);
                 let mut start = 0usize;
                 for &(_, a, b) in &live {
@@ -563,8 +560,8 @@ pub(in crate::kernels) struct ExtraPipeline {
     pub mixed: &'static [u8],
     pub fp16: &'static [u8],
     /// `Some(fp16-accumulation code)` marks a cooperative-matrix shader (32-wide subgroups)
-    /// whose `fp16` code accumulates in FP32. Built only for FP16-math halo cooperative-matrix
-    /// sessions; check [`Graph::cooperative_matrix`] before dispatching it.
+    /// whose `fp16` and `mixed` code accumulates in FP32. Built only if [`NhwcModel::matrix`] is
+    /// set; check [`Graph::cooperative_matrix`] before dispatching it.
     pub coopmat: Option<&'static [u8]>,
 }
 
@@ -575,6 +572,8 @@ pub(in crate::kernels) struct NhwcModel {
     pub ops_shader_half: &'static [u8],
     pub extra_pipelines: Vec<ExtraPipeline>,
     pub needs_fp32_conv_out: bool,
+    /// Builds the `coopmat` extra pipelines. Only valid if the session offered matrix kernels.
+    pub matrix: bool,
     pub min_workgroup_size: u32,
     pub silu_kind: Option<i32>,
     pub silu_stage: usize,
@@ -904,9 +903,11 @@ impl Drop for NhwcSession {
 }
 
 impl NhwcSession {
+    /// `build_model` gets the weight precision and the shared memory, in bytes, that fused
+    /// cooperative-matrix kernels may use: 0 if the session cannot run them.
     pub fn open<F>(config: &SessionOptions, build_model: F) -> Result<Self>
     where
-        F: FnOnce(WeightPrecision) -> Result<NhwcModel>,
+        F: FnOnce(WeightPrecision, u32) -> Result<NhwcModel>,
     {
         let precision = config.precision;
         let mut options = Options::read(config)?;
@@ -982,7 +983,12 @@ impl NhwcSession {
         } else {
             WeightPrecision::Fp32
         };
-        let mut model = build_model(weight_precision)?;
+        let matrix_shared = if options.coopmat_halo() {
+            limits.max_compute_shared_memory_size
+        } else {
+            0
+        };
+        let mut model = build_model(weight_precision, matrix_shared)?;
         let required_wg = model.min_workgroup_size.max(128);
         if limits.max_compute_work_group_invocations < required_wg
             || limits.max_compute_work_group_size[0] < required_wg
@@ -1549,7 +1555,7 @@ impl NhwcSession {
         self.extra_pipelines.clear();
         for extra in &self.model.extra_pipelines {
             let code = match extra.coopmat {
-                Some(_) if !(o.coopmat_halo() && o.fp16_math()) => {
+                Some(_) if !self.model.matrix => {
                     self.extra_pipelines.push(vk::Pipeline::null());
                     continue;
                 }
@@ -1578,7 +1584,7 @@ impl NhwcSession {
         (self.model.check_shape)(shape)?;
         let [n, _, h, w] = shape.dimensions.map(|v| v as i32);
         let mut g = Graph::new(n, self.model.silu_kind, self.model.silu_stage);
-        g.cooperative_matrix = self.options.coopmat_halo() && self.options.fp16_math();
+        g.cooperative_matrix = self.model.matrix;
         let input = Tensor {
             id: 0,
             c: 3,

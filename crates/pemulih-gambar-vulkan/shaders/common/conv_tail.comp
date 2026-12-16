@@ -1,0 +1,36 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// Last 3x3 convolution and pixel shuffle in one kernel: CIN channels to planar FP32 RGB, cropped to
+// the output. `scratch` is the shuffle factor. Sums and output are FP32 in every precision.
+#undef FULL_HALF_ACCUMULATION
+#include "matrix_conv.glsl"
+
+float result(int lane, int pixel) { return uintBitsToFloat(halo[(pixel * COUT + lane) / 4][lane % 4]); }
+
+void main() {
+    ConvTile t = convTile();
+    if (t.batch >= op.batch) return;
+    stageHalo(t, op.offsets.x, CIN);
+    SUM_MATRIX sum[ROWS][COLS];
+    CONVOLVE(sum)
+    barrier();
+    [[unroll]] for (int j = 0; j < COLS; ++j) {
+        FLOAT_MATRIX bias;
+        LOAD_BIAS(bias, j)
+        [[unroll]] for (int i = 0; i < ROWS; ++i)
+            coopMatStore(sum[i][j] + bias, halo,
+                         uint((ROWS * int(gl_SubgroupID) + i) * TW * (COUT / 4) + 4 * j), uint(COUT / 4),
+                         gl_CooperativeMatrixLayoutRowMajor);
+    }
+    barrier();
+    int s = op.scratch, lanes = 3 * s * s;
+    int outH = op.kernelSize, outW = op.channelOffset;
+    // Neighbouring invocations write neighbouring output pixels.
+    for (int i = int(gl_LocalInvocationIndex); i < TH * TW * lanes; i += 128) {
+        int x = i % (TW * s), row = i / (TW * s), y = row % (TH * s), c = row / (TH * s);
+        int outX = t.x * s + x, outY = t.y * s + y;
+        if (outX >= outW || outY >= outH) continue;
+        rgb[op.outputOffset + ((t.batch * 3 + c) * outH + outY) * outW + outX] =
+            result((c * s + y % s) * s + x % s, y / s * TW + x / s);
+    }
+}

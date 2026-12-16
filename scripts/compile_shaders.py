@@ -164,6 +164,15 @@ VARIANTS: dict[str, tuple[str, str, str]] = {
     "GFISRV2_CONV_PROJECT_FULL_HALF": ("gfisrv2/conv", V13, "HALF_STORAGE HALF_MATH BN=48 FULL_HALF_ACCUMULATION"),
     "GFISRV2_GATE": ("gfisrv2/gate", V12, ""),
     "GFISRV2_GATE_HALF": ("gfisrv2/gate", V12, "HALF_STORAGE"),
+    "COMMON_UPSCALE_OPS": ("common/upscale_ops", V12, ""),
+    "COMMON_UPSCALE_OPS_HALF": ("common/upscale_ops", V12, "HALF_STORAGE"),
+    "SPAN_TAIL": ("common/conv_tail", V13, "HALF_STORAGE HALF_MATH CIN=48 COUT=16"),
+    "SPAN_SILU": ("span/conv", V13, "HALF_STORAGE HALF_MATH"),
+    "SPAN_SILU_FULL_HALF": ("span/conv", V13, "HALF_STORAGE HALF_MATH FULL_HALF_ACCUMULATION"),
+    "SPAN_GATE": ("span/conv", V13, "HALF_STORAGE HALF_MATH GATE"),
+    "SPAN_GATE_FULL_HALF": ("span/conv", V13, "HALF_STORAGE HALF_MATH GATE FULL_HALF_ACCUMULATION"),
+    "SPAN_MIX": ("span/conv", V13, "HALF_STORAGE HALF_MATH MIX"),
+    "SPAN_MIX_FULL_HALF": ("span/conv", V13, "HALF_STORAGE HALF_MATH MIX FULL_HALF_ACCUMULATION"),
     "TILING": ("tiling", V12, ""),
 }
 

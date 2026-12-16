@@ -750,7 +750,7 @@ pub(in crate::kernels) fn open(
         coopmat: Some(acc16),
     };
 
-    let session = NhwcSession::open(options, |precision| {
+    let session = NhwcSession::open(options, |precision, matrix_shared| {
         let weights = Arc::new(pack_weights(&net, raw, precision)?);
         let graph_weights = Arc::clone(&weights);
         Ok(NhwcModel {
@@ -782,6 +782,7 @@ pub(in crate::kernels) fn open(
                 ),
             ],
             needs_fp32_conv_out: false,
+            matrix: matrix_shared > 0 && precision == WeightPrecision::Fp16,
             min_workgroup_size: 256,
             silu_kind: Some(OP_SILU),
             silu_stage: STAGE_CONV,

@@ -59,9 +59,7 @@ fn open_vulkan(package: &ModelPackage, options: &SessionOptions) -> Result<Box<d
         ModelFamily::DAT2 => Err(InferError::InvalidArgument(
             "Vulkan kernel is not implemented for DAT2".into(),
         )),
-        ModelFamily::SPAN => Err(InferError::InvalidArgument(
-            "Vulkan kernel is not implemented for SPAN".into(),
-        )),
+        ModelFamily::SPAN => span::vulkan::open(package, options),
         ModelFamily::FDAT => Err(InferError::InvalidArgument(
             "Vulkan kernel is not implemented for FDAT".into(),
         )),
@@ -81,7 +79,7 @@ pub fn vulkan_supports(family: ModelFamily) -> bool {
     cfg!(feature = "vulkan")
         && !matches!(
             family,
-            ModelFamily::ESRGAN | ModelFamily::DAT2 | ModelFamily::SPAN | ModelFamily::FDAT
+            ModelFamily::ESRGAN | ModelFamily::DAT2 | ModelFamily::FDAT
         )
 }
 

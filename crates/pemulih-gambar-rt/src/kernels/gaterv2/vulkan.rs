@@ -534,7 +534,7 @@ pub(in crate::kernels) fn open(
     let offsets = parameter_offsets(package, &net)?;
     let data = package.section(3);
 
-    let session = NhwcSession::open(options, |weight_precision| {
+    let session = NhwcSession::open(options, |weight_precision, _| {
         let packed = Arc::new(pack_weights(&net, data, &offsets, weight_precision)?);
         let bytes = packed.bytes.clone();
         let build_packed = Arc::clone(&packed);
@@ -597,6 +597,7 @@ pub(in crate::kernels) fn open(
                 },
             ],
             needs_fp32_conv_out: true,
+            matrix: false,
             min_workgroup_size: 256,
             silu_kind: None,
             silu_stage: STAGE_NORM,
