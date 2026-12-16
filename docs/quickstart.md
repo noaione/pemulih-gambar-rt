@@ -1,6 +1,6 @@
 # Python inference quickstart
 
-`pemulih-gambar-rt` runs packed `.ummodel` models through one Python API (`InferenceSession`), on NVIDIA GPUs with CUDA or on other GPUs with the [Vulkan backend](vulkan.md). Supported families: **GateRV3**, **GateRV2**, **MoESR**, **GFISRv2**, **SMoSR**, **FiGSR**, **MoSR**, **ESRGAN**, **DAT2**, and **SPAN** (ESRGAN, DAT2 and SPAN are CUDA only).
+`pemulih-gambar-rt` runs packed `.ummodel` models through one Python API (`InferenceSession`), on NVIDIA GPUs with CUDA or on other GPUs with the [Vulkan backend](vulkan.md). Supported families: **GateRV3**, **GateRV2**, **MoESR**, **GFISRv2**, **SMoSR**, **FiGSR**, **MoSR**, **ESRGAN**, **DAT2**, **SPAN**, and **FDAT** (ESRGAN, DAT2, SPAN and FDAT are CUDA only).
 
 **Prerequisites:**
 
@@ -106,7 +106,7 @@ Pass a `pg.SessionOptions(...)` instance to `InferenceSession` to configure prec
 | `precision` | `"mixed"` | `"mixed"` (FP32 NumPy I/O, half-precision weights/ops where supported), `"fp16"` (FP16 NumPy I/O), or `"fp32"` (every family except GateRV2 and MoESR on CUDA). On Vulkan, every mode takes FP32 NumPy I/O. |
 | `backend` | `"cuda"` | `"cuda"`, `"vulkan"` (see [Vulkan backend](vulkan.md)), or `"auto"`. `"auto"` tries CUDA when the session opens and falls back to Vulkan if CUDA cannot open the model (no NVIDIA driver, device or CUDA libraries, or an option CUDA lacks) and the model has a Vulkan kernel. On macOS it opens Vulkan directly. `session.get_backend()` returns the backend that opened; `get_session_info()` and `repr(session)` also report it (see below). `kernel_options` go to whichever backend opens, so options for the other one raise an error. |
 | `device_id` | `0` | GPU index: a CUDA device (respects `CUDA_VISIBLE_DEVICES`), or a `vulkan_devices()` index on Vulkan, including after an `"auto"` fallback. |
-| `cache_dir` | `None` | Writable directory for saving tuned GPU algorithm choices (`.umplan` files) so subsequent runs skip tuning. Used by GateRV3, GateRV2, MoESR, MoSR, GFISRv2 (`mixed`/`fp16`), FiGSR (`tune_convolutions=1`), ESRGAN, and DAT2. CUDA Graphs are still captured per process. Vulkan sessions of every supported family also keep their compiled pipelines there (`vulkan_<driver cache UUID>_<shader hash>.umpipeline`), so later sessions skip SPIR-V compilation; GPU drivers keep their own shader caches as well. |
+| `cache_dir` | `None` | Writable directory for saving tuned GPU algorithm choices (`.umplan` files) so subsequent runs skip tuning. Used by GateRV3, GateRV2, MoESR, MoSR, GFISRv2 (`mixed`/`fp16`), FiGSR (`tune_convolutions=1`), ESRGAN, DAT2, and FDAT. CUDA Graphs are still captured per process. Vulkan sessions of every supported family also keep their compiled pipelines there (`vulkan_<driver cache UUID>_<shader hash>.umpipeline`), so later sessions skip SPIR-V compilation; GPU drivers keep their own shader caches as well. |
 | `enable_cuda_graph` | `True` | Captures the forward pass into a CUDA Graph and replays it to reduce CPU launch overhead. Set `False` to submit kernels directly. |
 | `kernel_options` | `{}` | Dictionary of `name: int` switches specific to the model family (see below). Unknown names or invalid values raise `RuntimeError`. |
 | `dll_dirs` | `()` | Directories searched in order to load CUDA dependencies (`cublasLt`, `cudnn`, and `cufft` for GFISRv2/FiGSR) before opening the session. Leave empty if PyTorch or `PATH` already loaded them. |
@@ -143,7 +143,7 @@ standalone = pg.SessionOptions(
 
 ## 4. Model-specific `kernel_options`
 
-The `.ummodel` header selects the kernel family automatically (`gaterv3`, `gaterv2`, `moesr`, `gfisrv2`, `smosr`, `figsr`, `mosr`, `esrgan`, `dat2`, or `span`). All `kernel_options` values are integers (`0` or `1` unless a range is noted).
+The `.ummodel` header selects the kernel family automatically (`gaterv3`, `gaterv2`, `moesr`, `gfisrv2`, `smosr`, `figsr`, `mosr`, `esrgan`, `dat2`, `span`, or `fdat`). All `kernel_options` values are integers (`0` or `1` unless a range is noted).
 
 ### GateRV3
 
@@ -383,6 +383,21 @@ SPAN has no kernel options and does not use `cache_dir`. Each output pixel depen
 
 More detail: [SPAN measurements](dev/handoff-span.md).
 
+### FDAT
+
+- **Scale & precisions:** 2× (pixel-unshuffle models) and 4× · `"fp32"`, `"mixed"`, `"fp16"`
+- **Input constraints:** Any positive spatial dimensions; 2× models need at least 2×2 pixels
+- **Backend:** CUDA only
+- **Models:** FDAT-M (120 channels). FDAT-XL packages are rejected when the session opens
+
+| Option | Default | Description |
+| --- | ---: | --- |
+| `workspace_mib` | `512` | Largest cuDNN/cuBLASLt workspace to consider, `0`–`4096` MiB |
+
+Channel attention covers the whole tile, so the output depends slightly on the tile size. Use the same tiles when comparing runs.
+
+More detail: [FDAT measurements](dev/handoff-fdat.md).
+
 ## 5. Inspecting models and sessions
 
 ### Before opening a session (`peek_model`)
@@ -397,7 +412,7 @@ print(info.family_name, info.supported, info.problems)
 ### On an open session
 
 - **`repr(session)`:** model path, kernel, backend (with `requested_backend='auto'` when it was chosen automatically), precision and device, e.g. `InferenceSession(model='…/gaterv3.ummodel', kernel='gaterv3', backend='vulkan', requested_backend='auto', precision='mixed', device_id=0)`.
-- **Properties:** `session.kernel` (`"gaterv3"`, `"gaterv2"`, `"moesr"`, `"gfisrv2"`, `"smosr"`, `"figsr"`, `"mosr"`, `"esrgan"`, `"dat2"`, or `"span"`), `session.scale_factor`, `session.context`, `session.library_path`, `session.closed`.
+- **Properties:** `session.kernel` (`"gaterv3"`, `"gaterv2"`, `"moesr"`, `"gfisrv2"`, `"smosr"`, `"figsr"`, `"mosr"`, `"esrgan"`, `"dat2"`, `"span"`, or `"fdat"`), `session.scale_factor`, `session.context`, `session.library_path`, `session.closed`.
 - **Runtime diagnostics (`session.get_session_info()`):** Call after `prepare()` or `run()` to inspect:
   - `backend`: `"cuda"` or `"vulkan"`, the backend that opened. `requested_backend` is the one asked for (`"cuda"`, `"vulkan"` or `"auto"`), and `backend_fallback` is the CUDA error that made `"auto"` fall back to Vulkan (`None` otherwise).
   - `padded_shape`: actual padded `(N, 3, H, W)` shape running on the GPU (`None` before first prepare).

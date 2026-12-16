@@ -1,6 +1,6 @@
 # FDAT handoff
 
-Status: not started (written 2026-12-15). Target: **FDAT-M**, to support IllustrationJaNai, then FDAT-XL. CUDA first.
+Status (2026-12-16): **stage 1 is done.** 2× FDAT-M runs on CUDA in `fp32`, `mixed` and `fp16`, and native `fp16` beats AJI (libaji). 4× FDAT-M opens and matches Torch but has not been benchmarked or tuned. FDAT-XL exports, and sessions reject it.
 
 Work through the models in this order, finishing each stage before starting the next:
 
@@ -10,13 +10,76 @@ Work through the models in this order, finishing each stage before starting the 
 
 The code must leave room for XL from the start. See [Leave room for FDAT-XL](#leave-room-for-fdat-xl).
 
-## Confirm before starting
+## Workload
 
-[Adding new model kernels](adding-new-kernels.md) requires the user to confirm the workload first. Suggested, not yet confirmed:
+Confirmed by the user: batch 1, 256×256 tiles, even tiling with a centered **overlap of 32**.
 
-- 2× (stage 1): `samples/2x-test/` (three JPEGs; the first is 1733×2600).
-- 4× (stages 2 and 3): `samples/4x-test/` (four 900×1350 images), the same set as DAT2.
-- Batch 1, 256×256 tiles, overlap 0.
+- 2× (stage 1): `samples/2x-test/`, three pages of 1733×2600, 1733×2600 and 1812×2600, 96 tiles each.
+- 4× (stages 2 and 3): `samples/4x-test/`, four 900×1350 images.
+
+## Stage 1 results: 2× FDAT-M
+
+RTX 3050 Laptop, 2026-12-16. Torch FP32 has TF32 turned off.
+
+### Pages against AJI
+
+`run_tiled` against AJI's own tiling, four interleaved rounds in seconds. Only round 1 saved images and scores.
+
+| Page | Native `fp16` | AJI FP16 |
+| --- | --- | --- |
+| 1 | 2.154, 2.157, 2.196, 2.153 | 2.548, 2.573, 2.536, 2.561 |
+| 2 | 2.178, 2.153, 2.166, 2.152 | 2.564, 2.536, 2.544, 2.567 |
+| 3 | 2.191, 2.173, 2.177, 2.170 | 2.573, 2.593, 2.600, 2.560 |
+| Total, median round | **6.50** (2.11 MPx/s) | **7.69** (1.78 MPx/s) |
+
+Native takes about 15% less time and won every round. Three later `mixed` rounds, not interleaved with AJI, took 7.74, 7.43 and 7.28 s.
+
+| | PSNR dB, page 1 / 2 / 3 | SSIMULACRA2, page 1 / 2 / 3 |
+| --- | --- | --- |
+| Native `fp16` | 59.22 / 60.49 / 62.12 | 87.79 / 89.24 / 89.75 |
+| Native `mixed` | 63.18 / 63.84 / 65.72 | 87.98 / 89.53 / 89.96 |
+| AJI FP16 | 58.42 / 59.27 / 61.20 | 87.82 / 89.21 / 89.87 |
+
+- PSNR here compares the 8-bit pages with the FP32 PNG, because AJI only returns 8-bit pages.
+- SSIMULACRA2 is level. Scoring the same native pixels twice gave 87.79 and 87.64, and AJI's own runs spread by up to 0.18.
+- Peak VRAM above each process's background was 43–66 MiB for native and 92–156 MiB for AJI. The two backgrounds are taken at different points, so compare them loosely. The native activation arena is 32 MiB in `fp16` and 40 MiB in `mixed`.
+
+### Individual batch-1 tiles
+
+Raw-float PSNR against Torch FP32, and the average of separately timed, synchronized tile calls. AJI is missing because its API takes whole pages.
+
+| Backend | ms/tile, page 1 / 2 / 3 | PSNR dB | SSIMULACRA2 |
+| --- | --- | --- | --- |
+| Torch FP32 | 137.60 / 152.28 / 143.31 | reference | reference |
+| TorchInductor FP16 | 44.99 / 51.40 / 45.35 | 69.91 / 71.56 / 71.35 | 87.69 / 89.35 / 89.91 |
+| TensorRT-RTX FP16 | 45.53 / 45.21 / 45.66 | 67.82 / 68.61 / 68.47 | 87.87 / 89.25 / 89.87 |
+| Native `fp32` | 73.12 / 73.64 / 76.14 | 134.41 / 138.18 / 127.91 | 89.64 / 90.84 / 91.24 |
+| Native `mixed` | 29.60 / 27.34 / 26.30 | 72.62 / 74.11 / 74.28 | 87.78 / 89.51 / 89.88 |
+| Native `fp16` | 23.63 / 24.21 / 23.86 | 67.49 / 69.40 / 67.68 | 87.64 / 89.31 / 89.83 |
+
+### Parity
+
+Native against Torch FP32 on one crop per size: 256×256, 128×128, 255×251, 45×83, 5×9, and batch 2 at 34×50. `mixed` gave 71–73 dB and `fp16` 66–72 dB. `fp32` is at 138 dB against Torch **FP64**. It shows only 86 dB against Torch FP32 with default settings, because Torch then runs convolutions in TF32.
+
+### What was built and what paid off
+
+| Step | `fp16` tile graph | `fp16` PSNR, 256×256 |
+| --- | ---: | ---: |
+| First version: linears fused with LayerNorm, residual and GELU | 24.7 ms | 66.9 dB |
+| Window attention and depthwise layers fused in | 22.0 ms | 67.2 dB |
+| FP32 sums in the two RGB convolutions | 22.3 ms | 71.0 dB |
+
+PSNR in this table is against native `fp32` on a synthetic pattern (`fdat_precision_parity`).
+
+- **Memory traffic is the limit**, not the Tensor Cores. One CUDA block handles one 8×8 window, so `fc2_attn` runs the FFN's depthwise layer, `fc2`, the residual, LayerNorm, QKV and window attention without writing Q, K or V. Channel blocks compute their depthwise branch inside `proj_fc1_channel`.
+- **The spatial blocks' depthwise branch stays separate**, because the channel map needs its average over the tile first.
+- **FP16 accumulation in the linear layers costs no precision.** Switching them to FP32 left PSNR unchanged and took 0.8–1.9 ms more. All of the loss came from cuDNN's FP16 convolutions, so only the two cheap RGB ones use FP32 sums. Doing the same in every convolution gains another 2 dB for about 1 ms.
+
+### Ideas left
+
+- `128 → 512` convolution plus its shuffle and GELU: about 1 ms of 22. A kernel with only the 2×2 non-zero taps would do less than half of the work and free an 8 MiB buffer.
+- The trunk convolutions, 5 × 0.18 ms, could include the residual sums around them.
+- At 4× the upsampler buffers set the peak memory. DAT2's strips would cut it.
 
 ## Checkpoints
 
@@ -118,33 +181,23 @@ One centre tile per model, Torch on the RTX 3050 Laptop. These are quick checks,
 
 The 2× model works on 128×128 features, so it is about a quarter of the work. FP16 stayed finite, including on black tiles, and the largest activation seen was about 12. Keep the channel-attention norms and dot products in FP32 anyway: they sum over every token in the tile.
 
-## Suggested implementation
+## Implementation
 
-- **Family:** `ModelFamily::FDAT = 10` (or 11 if SPAN lands first), schema 1, FP32 weights. Store embed dim, heads, groups, blocks, window, FFN width, AIM width, scale and the unshuffle factor.
-- **Accept only `transpose+conv`** and reject the other upsamplers with a clear message.
-- **First version:** cuDNN for the dense convolutions, cuBLASLt for linear layers, and separate kernels for the rest.
-- **Then fuse**, following what paid off in DAT2: fold LayerNorm into QKV, join projection, interaction, residual, LayerNorm and `fc1`, then join `fc2`, residual and the next block's LayerNorm and QKV. GELU and the depthwise layer sit between `fc1` and `fc2`.
+- **Package:** `ModelFamily::FDAT = 11`, schema 1, FP32 weights in natural channel order. `FdatLayoutSpec` in `schema.rs` holds every size and the tensor order.
+- **Session:** `rt/src/kernels/fdat/`. `layout.rs` pads heads to 32 slots and turns the transposed convolutions into 3×3 ones when the package is opened. `forward.rs` runs the network.
+- **Kernels:** `cuda/kernels/fdat/kernels.cu`, templated on the head count. Entry points are named `NAME_hHEADS_PRECISION`.
+- **For XL:** add the three macro lines for 6 heads at the end of `kernels.cu`, and `6` to `SUPPORTED_HEADS`. Registers are at 125–128 of the 128 that two blocks per SM allow at 4 heads with 256 threads, so expect to retune the block size.
 
-### Integration points
-
-Follow how `dat2` is wired:
-
-- `crates/pemulih-gambar-common/src/`: `model.rs` (family id, `ALL`, `from_id`, name), `schema.rs` (layout), `inspect.rs` (metadata and validation).
-- `crates/pemulih-gambar-export/src/`: `lib.rs` (detection table), `archs/`, `packers/`.
-- `crates/pemulih-gambar-cuda/`: `build.rs` (`KERNEL_FAMILIES`), `src/kernels.rs`, `cuda/kernels/<family>/`.
-- `crates/pemulih-gambar-rt/src/kernels/`: `mod.rs` (`open_kernel`, and the Vulkan exclusion until shaders exist) and a new `<family>/` folder.
-- `crates/pemulih-gambar-py/src/model_info.rs`, `src/pemulih_gambar/__init__.py` and `_native.pyi`.
-- A benchmark script. `scripts/benchmark_dat2.py` already uses the 4× images and the same tiling.
-- README table, `docs/export.md`, `docs/quickstart.md` and the changelog.
+Run the checks with `cargo test --release -p pemulih-gambar-rt fdat -- --ignored --nocapture`. They need `output/native/fdat_m_2x.ummodel`, and cuDNN and cuBLASLt on `PATH`. The page benchmarks are `scripts/benchmark_esrgan.py fdat-m-2x` and `scripts/benchmark_esrgan_aji.py fdat-m-2x`.
 
 ## Comparing with AJI
 
 Beating AJI is the condition for leaving stage 1, so get its number before optimizing.
 
 - AJI is `output/aji/aji.dll`, run on its CUDA backend from an FP16 ONNX export. `run_libaji_backend` in `scripts/benchmark_dat2.py` has the working setup, including the export with dynamic height and width.
-- **Not checked yet:** whether FDAT exports to ONNX and whether AJI runs it. Try this first. If it does not run, record the error and ask the user what to compare against.
+- FDAT exports to ONNX (opset 20, dynamic size) and AJI runs it on CUDA. `scripts/benchmark_esrgan_aji.py` does both.
 - Compare native `fp16` with AJI FP16, and report `mixed` beside it.
-- Pass each padded tile as its own image. AJI treats `overlap = 0` as its 128-pixel default ([measurement notes](handoff-dat2.md)).
+- AJI treats `overlap = 0` as its 128-pixel default ([measurement notes](handoff-dat2.md)); the overlap of 32 used here is passed through.
 - Interleave the runs. This laptop GPU drifts between sessions: for DAT2, AJI took 40.3 s on one day and 34.7–36.1 s on another.
 - "Better" means a lower total time across repeated runs with PSNR and SSIMULACRA2 no worse than AJI's. Report VRAM too, because AJI used less than native on DAT2.
 
@@ -152,18 +205,12 @@ Beating AJI is the condition for leaving stage 1, so get its number before optim
 
 ### Stage 1: 2× FDAT-M (unshuffle)
 
-1. Confirm the workload. Run Torch FP32, TorchInductor FP16, TensorRT-RTX FP16 and AJI.
-2. Exporter and `peek_model` support, with sizes read from the checkpoint. Export all three models to check it.
-3. CUDA `fp32`, with parity checks at 256×256, at odd sizes, and at sizes that are not multiples of 16.
-4. `mixed` and `fp16`, then fusion and tuning on the same workload.
-5. Continue when native `fp16` beats AJI. Record the results here.
-
-This model runs its blocks on half-resolution features (128×128 for a 256×256 tile), so the attention and FFN batches are small. Check that kernel launches and fixed costs do not dominate.
+Done, see [the results](#stage-1-results-2-fdat-m).
 
 ### Stage 2: 4× FDAT-M
 
 1. Run the same baselines, including AJI, and the stage 1 build unchanged.
-2. Check parity at 256×256 and at sizes that are not multiples of 8.
+2. Parity already holds on the stage 1 build: 67.1 dB in `fp16` and 71.2 dB in `mixed` at 256×256, 62 dB or better at odd and small sizes.
 3. Profile again. A 256×256 tile has four times the tokens here, and the upsampler works at higher resolution, so the hot spots may move.
 4. Re-run stage 1 after every change that is kept, so the 2× model does not get slower.
 
