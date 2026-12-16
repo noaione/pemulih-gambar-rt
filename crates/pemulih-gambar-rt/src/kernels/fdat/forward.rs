@@ -3,6 +3,7 @@
 
 use std::collections::hash_map::Entry;
 use std::ffi::c_void;
+use std::ops::Range;
 
 use pemulih_gambar_cuda::sys::cuda::{CUdeviceptr, CUstream};
 use pemulih_gambar_cuda::{
@@ -10,7 +11,7 @@ use pemulih_gambar_cuda::{
 };
 
 use super::layout::Block;
-use super::{FdatSession, GRAM_SPLITS, RGB_LANES, UP1_LANES};
+use super::{FdatSession, FdatShape, GRAM_SPLITS, RGB_LANES, UP1_LANES};
 use crate::error::{InferError, Result};
 
 /// Kernel names without their `_h{heads}_{precision}` suffix, and whether FP32 and the half modes
@@ -90,11 +91,13 @@ struct Ctx {
     w: i32,
     area: usize,
     tokens: usize,
-    /// Bytes per plane; `kernels.cu` lists what the four planes hold.
     plane_bytes: u64,
     x: CUdeviceptr,
     res: CUdeviceptr,
+    /// The Q, K, V and N planes in FP32. The half modes have the attention output or V, then `sides`.
     qkv: CUdeviceptr,
+    /// Two planes of the half modes. The first holds N, the other the branch of a spatial block.
+    sides: [CUdeviceptr; 2],
 }
 
 impl Ctx {
@@ -102,14 +105,60 @@ impl Ctx {
         self.qkv + index * self.plane_bytes
     }
 
-    /// 8x8 windows per batch item.
-    const fn windows(&self) -> u32 {
-        cdiv(self.h as usize, 8) * cdiv(self.w as usize, 8)
+    /// 8x8 windows per row of windows, and rows of them per batch item.
+    const fn windows(&self) -> [u32; 2] {
+        [cdiv(self.w as usize, 8), cdiv(self.h as usize, 8)]
     }
 }
 
 const fn cdiv(a: usize, b: usize) -> u32 {
     a.div_ceil(b) as u32
+}
+
+/// How the half modes split the FFN and the upsampler into strips of window rows, to save two planes.
+#[derive(Clone, Copy)]
+pub(super) struct Strips {
+    /// Window rows of hidden channels alive at once, or 0 for all: a strip, and one row on each side.
+    /// Half of the rows make both planes of hidden channels fit in one.
+    pub ffn: u32,
+    /// Window rows per strip of the upsampler, or 0 for all.
+    upsample: u32,
+}
+
+impl Strips {
+    /// Small launches leave the GPU idle: strips cost 8% at 256 windows and 1% at 1024.
+    // shortcut: tuned on 16 SMs, larger GPUs may want more windows before they split.
+    pub(super) fn new(shape: FdatShape) -> Self {
+        let [columns, rows] = [shape.fw, shape.fh].map(|side| cdiv(side as usize, 8));
+        if rows < 8 || shape.n as u32 * columns * rows < 1024 {
+            return Self {
+                ffn: 0,
+                upsample: 0,
+            };
+        }
+        Self {
+            ffn: rows / 2,
+            upsample: rows * 3 / 4 - 1,
+        }
+    }
+
+    /// Rows alive in the output of the first upsampling, or 0 for all. It has two window rows for each
+    /// of its input.
+    pub(super) const fn upsample_ring(self) -> u32 {
+        if self.upsample == 0 {
+            0
+        } else {
+            8 * (2 * self.upsample + 2)
+        }
+    }
+}
+
+/// Splits `rows` window rows into strips, or not if `strip` is 0.
+fn split(rows: u32, strip: u32) -> impl Iterator<Item = (u32, u32)> {
+    let strip = if strip == 0 { rows } else { strip };
+    (0..rows)
+        .step_by(strip as usize)
+        .map(move |start| (start, rows.min(start + strip)))
 }
 
 impl FdatSession {
@@ -191,11 +240,25 @@ impl FdatSession {
         (self.net.slots * self.net.slots * if self.fp32 { 4 } else { 2 }) as u64
     }
 
-    /// A fused half-precision kernel, which runs one block per 8x8 window.
-    fn window(&self, k: K, c: Ctx, mut args: Vec<Arg>) -> Result<()> {
-        args.extend([c.n, c.h, c.w].map(I32));
-        let threads = 64 * self.net.spec.heads;
-        self.launch(k, c.stream, (c.windows(), c.n as u32, 1), threads, args)
+    /// A fused half-precision kernel on some rows of 8x8 windows, one block each. `ring` is the
+    /// number of token rows in the ring buffer that it uses, or 0.
+    fn window(&self, k: K, c: Ctx, mut args: Vec<Arg>, rows: Range<u32>, ring: u32) -> Result<()> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let columns = c.windows()[0];
+        let mut blocks = columns * rows.len() as u32;
+        args.extend([c.n, c.h, c.w, (columns * rows.start) as i32, ring as i32].map(I32));
+        if matches!(k, K::Fc2Gram) {
+            args.push(I32(blocks as i32));
+            blocks = GRAM_SPLITS as u32;
+        }
+        let heads = if matches!(k, K::UpsampleRgb) {
+            4
+        } else {
+            self.net.spec.heads
+        };
+        self.launch(k, c.stream, (blocks, c.n as u32, 1), 64 * heads, args)
     }
 
     fn depthwise(&self, k: K, c: Ctx, planes: usize, buffers: [CUdeviceptr; 4]) -> Result<()> {
@@ -225,10 +288,10 @@ impl FdatSession {
         if self.fp32 {
             return self.norm_qkv(c, block, x, conv);
         }
-        let mut args = [c.qkv, x, conv].map(Ptr).to_vec();
+        let mut args = [c.qkv, c.sides[0], x, conv].map(Ptr).to_vec();
         let [gamma, beta] = block.norm1;
         args.extend([gamma, beta, block.qkv, block.table].map(|at| Ptr(self.weight(at))));
-        self.window(K::LnAttn, c, args)
+        self.window(K::LnAttn, c, args, 0..c.windows()[1], 0)
     }
 
     /// FP32 N, Q, K and V of a block from `x`.
@@ -244,17 +307,21 @@ impl FdatSession {
         Ok(())
     }
 
-    /// Attention into the Q plane and the depthwise branch into the K plane, except for what the half
-    /// modes fuse: the attention of spatial blocks, and the branch and the product with V of channel
-    /// blocks. Returns the
-    /// gate of the interaction that follows.
+    /// Attention into the Q plane and the depthwise branch into the K plane. The half modes fuse most
+    /// of this into other kernels: here they only finish the attention matrices of channel blocks and
+    /// pool the branch of spatial ones. Returns the gate of the interaction that follows.
     fn attention(&self, c: Ctx, block: &Block) -> Result<CUdeviceptr> {
         let heads = self.net.spec.heads;
         let n = c.n as u32;
         let [gate0, gate1] = block.gate.map(|offset| self.weight(offset));
         let table = self.weight(block.table);
         let branch = |sums| {
-            let buffers = [c.plane(1), c.plane(3), self.weight(block.branch), sums];
+            let [out, norm] = if self.fp32 {
+                [c.plane(1), c.plane(3)]
+            } else {
+                [c.sides[1], c.sides[0]]
+            };
+            let buffers = [out, norm, self.weight(block.branch), sums];
             self.depthwise(K::Branch, c, 1, buffers)
         };
         if !block.spatial {
@@ -278,7 +345,8 @@ impl FdatSession {
         }
         if self.fp32 {
             let args = vec![Ptr(c.qkv), Ptr(table), I32(c.n), I32(c.h), I32(c.w)];
-            self.launch(K::Spatial, c.stream, (c.windows(), heads, n), 64, args)?;
+            let [columns, rows] = c.windows();
+            self.launch(K::Spatial, c.stream, (columns * rows, heads, n), 64, args)?;
         }
         let sums = self.arena_ptr(self.buffers.sums);
         let cmap = self.arena_ptr(self.buffers.cmap);
@@ -292,11 +360,18 @@ impl FdatSession {
 
     /// One block after `start_group`. `x_in` is its input: the group's for the first block, `c.x`
     /// later. `next` is the following block of the group, whose first steps are included. The last
-    /// block leaves the group convolution's input in `c.x` (FP32) or plane 2.
-    fn block(&self, c: Ctx, block: &Block, next: Option<&Block>, x_in: CUdeviceptr) -> Result<()> {
-        let gate = self.attention(c, block)?;
+    /// block leaves the group convolution's input in `c.x` (FP32) or `c.qkv`.
+    /// Swaps `c.sides` when N moves.
+    fn block(
+        &self,
+        c: &mut Ctx,
+        block: &Block,
+        next: Option<&Block>,
+        x_in: CUdeviceptr,
+    ) -> Result<()> {
+        let gate = self.attention(*c, block)?;
         if self.fp32 {
-            return self.finish_f32(c, block, next, x_in, gate);
+            return self.finish_f32(*c, block, next, x_in, gate);
         }
         let weight = |offset| Ptr(self.weight(offset));
         let k = if block.spatial {
@@ -304,34 +379,53 @@ impl FdatSession {
         } else {
             K::ProjFc1Channel
         };
-        let mut args = [c.x, x_in, c.qkv, gate].map(Ptr).to_vec();
-        args.extend([block.branch, block.proj_w, block.proj_b].map(weight));
-        args.extend(block.norm2.map(weight));
-        args.push(weight(block.fc1));
+        let strips = Strips::new(self.shape);
+        let side = c.sides[usize::from(block.spatial)];
+        // With strips, one plane holds the hidden channels. For a spatial block that is the one of N, which
+        // is dead, and the next N replaces the branch, whose rows `fc1` is past. Otherwise they take two
+        // planes, and may replace the branch.
+        if block.spatial && strips.ffn != 0 {
+            c.sides.swap(0, 1);
+        }
+        let [norm, hidden] = c.sides;
+        let c = *c;
+        let mut fc1 = [c.x, x_in, c.qkv, side, hidden, gate].map(Ptr).to_vec();
+        fc1.extend([block.branch, block.proj_w, block.proj_b].map(weight));
+        fc1.extend(block.norm2.map(weight));
+        fc1.push(weight(block.fc1));
         if !block.spatial {
-            args.push(Ptr(self.arena_ptr(self.buffers.attn)));
+            fc1.push(Ptr(self.arena_ptr(self.buffers.attn)));
         }
-        self.window(k, c, args)?;
 
-        let mut args = [c.x, c.qkv].map(Ptr).to_vec();
-        let ffn = [block.smix, block.fc2].map(weight);
-        let Some(next) = next else {
-            args.extend(ffn);
-            return self.window(K::Fc2, c, args);
+        let mut fc2 = [c.x, c.qkv, norm, hidden].map(Ptr).to_vec();
+        let mut then = K::Fc2;
+        if next.is_some_and(|next| !next.spatial) {
+            fc2.push(Ptr(self.arena_ptr(self.buffers.gram)));
+            then = K::Fc2Gram;
+        }
+        fc2.extend([block.smix, block.fc2].map(weight));
+        if let Some(next) = next {
+            fc2.extend(next.norm1.map(weight));
+            fc2.push(weight(next.qkv));
+            if next.spatial {
+                fc2.push(weight(next.table));
+                then = K::Fc2Attn;
+            }
+        }
+
+        // `fc2` needs the hidden channels one row past its strip, so `fc1` runs one window row ahead.
+        let rows = c.windows()[1];
+        let ring = if strips.ffn == 0 {
+            c.h as u32
+        } else {
+            8 * strips.ffn
         };
-        if !next.spatial {
-            args.push(Ptr(self.arena_ptr(self.buffers.gram)));
+        for (start, end) in split(rows, strips.ffn.saturating_sub(2)) {
+            let ahead = |row| if row == 0 { 0 } else { rows.min(row + 1) };
+            self.window(k, c, fc1.clone(), ahead(start)..ahead(end), ring)?;
+            self.window(then, c, fc2.clone(), start..end, ring)?;
         }
-        args.extend(ffn);
-        args.extend(next.norm1.map(weight));
-        args.push(weight(next.qkv));
-        if next.spatial {
-            args.push(weight(next.table));
-            return self.window(K::Fc2Attn, c, args);
-        }
-        args.extend([c.n, c.h, c.w].map(I32));
-        let grid = (GRAM_SPLITS as u32, c.n as u32, 1);
-        self.launch(K::Fc2Gram, c.stream, grid, 64 * self.net.spec.heads, args)
+        Ok(())
     }
 
     /// The FP32 block after its attention and depthwise branch.
@@ -381,7 +475,7 @@ impl FdatSession {
         let b = self.buffers;
         let slots = self.net.slots;
         let elem = if self.fp32 { 4 } else { 2 };
-        let c = Ctx {
+        let mut c = Ctx {
             stream,
             n: shape.n,
             h: shape.fh,
@@ -392,6 +486,7 @@ impl FdatSession {
             x: self.arena_ptr(b.x),
             res: self.arena_ptr(b.res),
             qkv: self.arena_ptr(b.qkv),
+            sides: b.sides.map(|offset| self.arena_ptr(offset)),
         };
         let in_packed = self.arena_ptr(b.in_packed);
         let (lanes, pad) = (self.net.in_lanes as i32, slots as i32);
@@ -409,15 +504,15 @@ impl FdatSession {
         self.conv(stream, first, in_packed, c.x, first_w)?;
         self.sum(K::Init, c, [c.res, c.x, 0, first_b])?;
 
-        let conv_in = if self.fp32 { c.x } else { c.plane(2) };
-        let conv_out = c.plane(1);
+        let conv_in = if self.fp32 { c.x } else { c.qkv };
+        let conv_out = if self.fp32 { c.plane(1) } else { c.sides[0] };
         for index in 0..self.net.groups.len() {
             let group = &self.net.groups[index];
             let previous = if index == 0 { 0 } else { conv_out };
             self.start_group(c, &group.blocks[0], c.res, previous)?;
             for (i, block) in group.blocks.iter().enumerate() {
                 let x_in = if i == 0 { c.res } else { c.x };
-                self.block(c, block, group.blocks.get(i + 1), x_in)?;
+                self.block(&mut c, block, group.blocks.get(i + 1), x_in)?;
             }
             let weight = self.weight(group.conv);
             self.conv(stream, dense, conv_in, conv_out, weight)?;
@@ -463,10 +558,22 @@ impl FdatSession {
             let size = [n, h, w, lanes, rgb];
             self.shuffle(K::Shuffle, c, [up1, up1_raw, up1_b], size)?;
         } else {
-            let args = [up0, c.x, up0_w, up0_b].map(Ptr).to_vec();
-            self.window(K::UpsampleGelu, c, args)?;
-            let args = [up1, up0, up1_w, up1_b].map(Ptr).to_vec();
-            self.window(K::UpsampleRgb, Ctx { h, w, ..c }, args)?;
+            let up0_args = [up0, c.x, up0_w, up0_b].map(Ptr).to_vec();
+            let up1_args = [up1, up0, up1_w, up1_b].map(Ptr).to_vec();
+            let wide = Ctx { h, w, ..c };
+            let (rows, wide_rows) = (c.windows()[1], wide.windows()[1]);
+            let strips = Strips::new(self.shape);
+            let ring = match strips.upsample_ring() {
+                0 => h as u32,
+                ring => ring,
+            };
+            for (start, end) in split(rows, strips.upsample) {
+                self.window(K::UpsampleGelu, c, up0_args.clone(), start..end, ring)?;
+                // The second convolution reads one row past its windows, so it stays one behind.
+                let first = (2 * start).saturating_sub(1);
+                let last = if end == rows { wide_rows } else { 2 * end - 1 };
+                self.window(K::UpsampleRgb, wide, up1_args.clone(), first..last, ring)?;
+            }
         }
 
         self.conv(c.stream, [n, 2 * h, 2 * w, rgb, rgb], up1, last, last_w)?;

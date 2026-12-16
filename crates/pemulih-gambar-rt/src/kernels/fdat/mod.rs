@@ -23,7 +23,7 @@ use pemulih_gambar_cuda::{
     device_vram_info,
 };
 
-use self::forward::{K, KERNEL_NAMES, KERNELS};
+use self::forward::{K, KERNEL_NAMES, KERNELS, Strips};
 use self::layout::Network;
 use crate::error::{InferError, Result};
 use crate::kernel::KernelSession;
@@ -34,8 +34,8 @@ const DEFAULT_WORKSPACE_MIB: u64 = 512;
 const MAX_WORKSPACE_MIB: u64 = 4096;
 const PLAN_SCHEMA: u32 = 1;
 
-/// Head counts instantiated in `kernels.cu`: FDAT-M.
-const SUPPORTED_HEADS: [u32; 1] = [4];
+/// Head counts instantiated in `kernels.cu`: FDAT-M and FDAT-XL.
+const SUPPORTED_HEADS: [u32; 2] = [4, 6];
 /// Partial sums per channel Gram, `CA_SPLITS` in `kernels.cu`.
 const GRAM_SPLITS: usize = 128;
 /// Channels per phase of the last transposed convolution, and of the RGB features after it.
@@ -115,8 +115,10 @@ pub(super) struct Buffers {
     pub attn: usize,
     pub x: usize,
     pub res: usize,
-    /// Four planes; `kernels.cu` lists what they hold.
+    /// Four planes in FP32, one in the half modes.
     pub qkv: usize,
+    /// N and the hidden channels of the half modes. They swap if there are strips, see `Strips`.
+    pub sides: [usize; 2],
     pub up0: usize,
     /// Before the pixel shuffle, FP32 only.
     pub up0_raw: usize,
@@ -149,10 +151,18 @@ impl Buffers {
         let attn = place(&mut end, n * heads * 900 * 4);
         let x = place(&mut end, tokens * net.slots * wide);
         let res = place(&mut end, tokens * net.slots * wide);
-        let qkv = place(&mut end, 4 * plane);
+        let fp32 = precision == Precision::Fp32;
+        let strips = Strips::new(shape);
+        let row = n * shape.fw as usize * net.slots * elem;
+        let hidden = if strips.ffn == 0 { 2 * plane } else { plane };
+        let qkv = place(&mut end, if fp32 { 4 * plane } else { plane });
+        let sides = if fp32 {
+            [qkv; 2]
+        } else {
+            [place(&mut end, plane), place(&mut end, hidden)]
+        };
 
         // The upsampler reuses the trunk from `x` on.
-        let fp32 = precision == Precision::Fp32;
         let rgb = tokens * 16 * RGB_LANES * elem;
         let output = shape.pixels() * scale * scale * 3 * wide;
         let mut tail = x;
@@ -167,15 +177,21 @@ impl Buffers {
             last = place(&mut tail, rgb);
             stage_out = place(&mut tail, output);
         } else {
-            // `up0` is dead once `up1` is written.
+            // `up0` is a ring. It is dead once `up1` is written, which is dead once `last` is.
             place(&mut tail, plane);
-            up0 = place(&mut tail, 4 * plane);
+            up0 = place(
+                &mut tail,
+                match strips.upsample_ring() as usize {
+                    0 => 4 * plane,
+                    rows => rows * 2 * row,
+                },
+            );
             (up0_raw, up1_raw) = (up0, up0);
             up1 = place(&mut tail, rgb);
             let mut reuse = x;
             last = place(&mut reuse, rgb);
             stage_out = place(&mut reuse, output);
-            debug_assert!(reuse <= up1);
+            end = end.max(reuse);
         }
         Self {
             stage_in: qkv,
@@ -188,6 +204,7 @@ impl Buffers {
             x,
             res,
             qkv,
+            sides,
             up0,
             up0_raw,
             up1_raw,
@@ -254,7 +271,7 @@ impl FdatSession {
         }
         if !SUPPORTED_HEADS.contains(&spec.heads) {
             return Err(InferError::InvalidArgument(format!(
-                "FDAT models with {} channels are not supported yet (expected 120)",
+                "FDAT models with {} channels are not supported yet (expected 120 or 180)",
                 spec.embed_dim
             )));
         }
@@ -480,8 +497,11 @@ impl FdatSession {
         let (slots, rgb) = (net.slots as i32, RGB_LANES as i32);
         let first = [n, fh, fw, net.in_lanes as i32, slots];
         let up1 = [n, 2 * fh, 2 * fw, slots, 4 * UP1_LANES as i32];
-        // The planes after Q; the trunk's convolutions read Q and write K.
-        let conv_out = b.qkv + shape.tokens() * net.slots * if self.fp32 { 4 } else { 2 };
+        let conv_out = if self.fp32 {
+            b.qkv + 4 * shape.tokens() * net.slots
+        } else {
+            b.sides[0]
+        };
         let mut convs = vec![
             (first, b.in_packed, b.x, net.first_w),
             ([n, fh, fw, slots, slots], b.qkv, conv_out, net.after_w),
@@ -825,6 +845,7 @@ mod tests {
             [2, 5, 9],
             [1, 45, 83],
             [2, 32, 40],
+            [1, 261, 259],
             [1, SIDE, SIDE],
         ] {
             let reference = run(Precision::Fp32, shape)?;
