@@ -167,3 +167,18 @@ to the original HIP prototype on all three pages. A repeat of the tensor
 benchmark measured 7.335 MPx/s at batch 16 and 4.794 ms mean batch-1 tile
 latency. The full report is `output/hip/rust-runner/hip/report.json`. Vulkan
 also opened successfully with the HIP runtime path set to a missing file.
+
+## Kernel tuning on RX 9060 XT
+
+The comparisons below use the same three Even-tiled pages and FP32 reference
+as the tensor benchmark above. The per-kernel timings sum GPU dispatch
+durations from four warmed calls using `rocprofv3`; they exclude the gaps
+between dispatches.
+
+Splitting the batch-1 channel-scale projection into four outputs per
+workgroup reduced its summed GPU time from 0.611 to 0.192 ms. Mean batch-1
+tile latency dropped from 4.820 to 4.423 ms across all 528 calls. The batch-16
+projection kept its original workgroup layout and its measured GPU time was
+0.572 ms versus 0.575 ms before the change. The three batch-16 float32 pages
+and a separate batch-1 tile matched the original HIP outputs bit for bit.
+Reports and traces are in `output/hip/tune-baseline/` and `output/hip/tune-mean/`.

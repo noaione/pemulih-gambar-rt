@@ -222,17 +222,18 @@ impl Plan {
                         }
                         let next = &ops[i];
                         i += 1;
-                        launch!(
-                            "mean_project",
-                            batch as u32,
-                            act(next.out),
-                            partial,
-                            wt(next.weight[0]),
-                            wt(next.weight[1]),
-                            pixels,
+                        list.push_mean_project(
+                            batch,
                             o.c,
-                            chunks
-                        );
+                            [
+                                act(next.out),
+                                partial,
+                                wt(next.weight[0]),
+                                wt(next.weight[1]),
+                            ],
+                            pixels,
+                            chunks,
+                        )?;
                     } else if o.h == 4096 / o.c && o.w == o.h {
                         launch!(
                             &format!("local_gate{}", o.c),
@@ -268,17 +269,13 @@ impl Plan {
                         o.c,
                         chunks
                     );
-                    launch!(
-                        "mean_project",
-                        batch as u32,
-                        y,
-                        partial,
-                        w0,
-                        w1,
-                        source.pixels(),
+                    list.push_mean_project(
+                        batch,
                         o.c,
-                        chunks
-                    );
+                        [y, partial, w0, w1],
+                        source.pixels(),
+                        chunks,
+                    )?;
                 }
                 OpKind::LocalSkip | OpKind::GlobalSkip => {
                     let local = op.kind == OpKind::LocalSkip;
@@ -567,6 +564,24 @@ impl<'module> Launches<'module> {
             kernels: HashMap::new(),
             dispatches: Vec::new(),
         }
+    }
+
+    fn push_mean_project(
+        &mut self,
+        batch: i32,
+        channels: i32,
+        buffers: [*mut c_void; 4],
+        pixels: i32,
+        chunks: i32,
+    ) -> Result<()> {
+        let (name, blocks, threads) = if batch == 1 {
+            ("mean_project_batch1", channels as u32 / 4, 128)
+        } else {
+            ("mean_project", batch as u32, THREADS)
+        };
+        let mut args = Vec::from(buffers.map(Arg::from));
+        args.extend([pixels, channels, chunks].map(Arg::from));
+        self.push(name, [blocks, 1, 1], threads, args)
     }
 
     fn push(&mut self, name: &str, grid: [u32; 3], threads: u32, args: Vec<Arg>) -> Result<()> {

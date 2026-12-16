@@ -147,24 +147,30 @@ extern "C" __global__ void mean_partial_dynamic(float* y, const half* x, int pix
     mean_partial_spatial<true>(y, x, pixels, channels, chunks);
 }
 
-extern "C" __global__ void mean_project(half* out, const float* partial, const half* weight,
-                                        const half* bias, int pixels, int channels, int chunks) {
+template<int Threads>
+__device__ void mean_project_group(half* out, const float* partial, const half* weight,
+                                   const half* bias, int pixels, int channels, int chunks,
+                                   int image, int first, int end) {
     __shared__ half average[256];
     int c = threadIdx.x, lane = c % 32, warp = c / 32;
-    int n = blockIdx.x;
-    if (c < channels) {
+    for (; c < channels; c += Threads) {
         float sum = 0.0f;
-        for (int j = 0; j < chunks; ++j) sum += partial[(n * chunks + j) * channels + c];
+        for (int j = 0; j < chunks; ++j) sum += partial[(image * chunks + j) * channels + c];
         average[c] = sum / pixels;
     }
     __syncthreads();
-    for (int output = warp; output < channels; output += 8) {
+    for (int output = first + warp; output < end; output += Threads / 32) {
         float dot = 0.0f;
         for (int i = lane; i < channels; i += 32)
             dot = fmaf(read(average, i), read(weight, output * channels + i), dot);
         dot = warp_sum(dot);
-        if (lane == 0) out[n * channels + output] = dot + read(bias, output);
+        if (lane == 0) out[image * channels + output] = dot + read(bias, output);
     }
+}
+
+extern "C" __global__ void mean_project(half* out, const float* partial, const half* weight,
+                                        const half* bias, int pixels, int channels, int chunks) {
+    mean_project_group<256>(out, partial, weight, bias, pixels, channels, chunks, blockIdx.x, 0, channels);
 }
 
 extern "C" __global__ void local_skip(half2* out, const half2* gated, const half2* scale,

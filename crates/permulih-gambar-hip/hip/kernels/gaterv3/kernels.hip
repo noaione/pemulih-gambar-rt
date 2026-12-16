@@ -175,6 +175,14 @@ __device__ void inception_bands(half2 *out, const half2 *in, const half2 *weight
 
 } // namespace
 
+extern "C" __global__ void mean_project_batch1(half *out, const float *partial, const half *weight,
+                                                const half *bias, int pixels, int channels, int chunks) {
+    // Replicate the small vector of half-rounded means to let multiple
+    // workgroups project four output channels each.
+    const int first = blockIdx.x * 4;
+    mean_project_group<128>(out, partial, weight, bias, pixels, channels, chunks, 0, first, first + 4);
+}
+
 // Stable names for lookup through hipModuleGetFunction.
 #define CONV(NAME, FILTER, TILES, CIN, POST)                                                                 \
     extern "C" __global__ void NAME(half *y, const half *x, const half *weights, const half *bias, int h,    \
