@@ -7,7 +7,7 @@ use pemulih_gambar_common::model::IoDesc;
 use pemulih_gambar_common::{
     Digest, ModelInfo, ModelPackage, Precision, Shape, TileLayout, TilingConstraints, TilingOptions,
 };
-use pemulih_gambar_cuda::load_cuda_libraries;
+use pemulih_gambar_cuda::{PrimaryContext, load_cuda_libraries};
 
 use crate::error::{InferError, Result};
 use crate::kernel::KernelSession;
@@ -92,6 +92,9 @@ pub struct InferenceSession {
     requested_backend: Backend,
     fallback: Option<String>,
     edge_package: Option<Arc<ModelPackage>>,
+    /// Keeps the CUDA context alive until the fields above have freed their modules, streams and
+    /// buffers, so it must stay the last field.
+    _context: Option<PrimaryContext>,
 }
 
 fn open_cuda(package: &ModelPackage, options: &SessionOptions) -> Result<Box<dyn KernelSession>> {
@@ -150,6 +153,10 @@ impl InferenceSession {
             Backend::Cuda => open_cuda(&package, &options)?,
             Backend::Vulkan => open_kernel(&package, &options)?,
         };
+        let context = match options.backend {
+            Backend::Cuda => Some(PrimaryContext::retain(options.device_id)?),
+            _ => None,
+        };
         let model_load_ms = start.elapsed().as_secs_f64() * 1000.0;
         Ok(Self {
             kernel,
@@ -161,6 +168,7 @@ impl InferenceSession {
             requested_backend,
             fallback,
             edge_package: None,
+            _context: context,
         })
     }
 
