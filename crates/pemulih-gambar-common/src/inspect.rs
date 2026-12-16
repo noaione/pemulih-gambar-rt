@@ -7,11 +7,11 @@ use sha2::{Digest as Sha2Digest, Sha256};
 use crate::binary::BinaryReader;
 use crate::model::ModelFamily;
 use crate::schema::{
-    DAT2_ARCHITECTURE_SIZE, DAT2_CONFIG, EsrganLayoutSpec, FIGSR_CONFIG, GATERV2_MAX_LEVELS,
-    GFISRV2_CONFIG, GateRV3Op, MOESR_CONFIG, MosrLayoutSpec, MosrUpsampler, SMOSR_CONFIG,
-    SMOSR_FILTERS, SPAN_CONFIG, SPAN_FILTERS, dat2_parameter_sizes, esrgan_parameter_sizes,
-    figsr_parameter_sizes, gaterv2_parameter_counts, gfisrv2_parameter_sizes,
-    moesr_parameter_sizes, mosr_parameter_sizes,
+    DAT2_ARCHITECTURE_SIZE, DAT2_CONFIG, EsrganLayoutSpec, FIGSR_CONFIG, FdatLayoutSpec,
+    GATERV2_MAX_LEVELS, GFISRV2_CONFIG, GateRV3Op, MOESR_CONFIG, MosrLayoutSpec, MosrUpsampler,
+    SMOSR_CONFIG, SMOSR_FILTERS, SPAN_CONFIG, SPAN_FILTERS, dat2_parameter_sizes,
+    esrgan_parameter_sizes, figsr_parameter_sizes, gaterv2_parameter_counts,
+    gfisrv2_parameter_sizes, moesr_parameter_sizes, mosr_parameter_sizes,
 };
 
 const MAGIC: &[u8; 8] = b"UMZINPKG";
@@ -216,6 +216,13 @@ pub struct SpanMetadata {
     pub checkpoint: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FdatMetadata {
+    pub layout: FdatLayoutSpec,
+    pub weight_bytes: u64,
+    pub checkpoint: String,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum ModelPayload {
     GateRV3(GateRV3Metadata),
@@ -228,6 +235,7 @@ pub enum ModelPayload {
     ESRGAN(EsrganMetadata),
     Dat2(Dat2Metadata),
     Span(SpanMetadata),
+    Fdat(FdatMetadata),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -591,6 +599,15 @@ pub fn inspect_model(path: impl AsRef<Path>) -> Result<PackageModelInfo, Inspect
             &mut problems,
         )
         .map(ModelPayload::Span),
+        Some(ModelFamily::FDAT) => read_fdat(
+            schema,
+            architecture.as_deref(),
+            schedule.as_deref(),
+            weight_bytes,
+            checkpoint.as_deref(),
+            &mut problems,
+        )
+        .map(ModelPayload::Fdat),
     };
 
     Ok(PackageModelInfo {
@@ -1293,6 +1310,40 @@ fn read_span(
     }
     problems.push("Invalid SPAN weight layout".to_string());
     None
+}
+
+fn read_fdat(
+    schema: u32,
+    architecture: Option<&[u8]>,
+    table: Option<&[u8]>,
+    weight_bytes: u64,
+    checkpoint: Option<&[u8]>,
+    problems: &mut Vec<String>,
+) -> Option<FdatMetadata> {
+    if schema != ModelFamily::FDAT.expected_schema() {
+        problems.push("Unsupported FDAT model payload version".to_string());
+        return None;
+    }
+    let layout = architecture.and_then(FdatLayoutSpec::parse);
+    let checkpoint = checkpoint.filter(|c| c.len() == DIGEST_SIZE);
+    let (Some(layout), Some(checkpoint)) = (layout, checkpoint) else {
+        problems.push("Unsupported FDAT model architecture or checkpoint metadata".to_string());
+        return None;
+    };
+    let sizes: Vec<u64> = layout
+        .parameter_counts()
+        .iter()
+        .map(|&count| count as u64 * 4)
+        .collect();
+    if table.is_some() || sum_aligned_256(&sizes) != Some(weight_bytes) {
+        problems.push("Invalid FDAT weight layout".to_string());
+        return None;
+    }
+    Some(FdatMetadata {
+        layout,
+        weight_bytes,
+        checkpoint: hex_lower(checkpoint),
+    })
 }
 
 #[cfg(test)]

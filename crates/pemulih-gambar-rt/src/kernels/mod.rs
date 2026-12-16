@@ -1,5 +1,6 @@
 pub mod dat2;
 pub mod esrgan;
+pub mod fdat;
 pub mod figsr;
 pub mod gaterv2;
 pub mod gaterv3;
@@ -38,6 +39,7 @@ pub fn open_kernel(
         ModelFamily::GateRV3 => Ok(Box::new(gaterv3::Gaterv3Session::open(package, options)?)),
         ModelFamily::DAT2 => Ok(Box::new(dat2::Dat2Session::open(package, options)?)),
         ModelFamily::SPAN => Ok(Box::new(span::SpanSession::open(package, options)?)),
+        ModelFamily::FDAT => Ok(Box::new(fdat::FdatSession::open(package, options)?)),
     }
 }
 
@@ -60,6 +62,9 @@ fn open_vulkan(package: &ModelPackage, options: &SessionOptions) -> Result<Box<d
         ModelFamily::SPAN => Err(InferError::InvalidArgument(
             "Vulkan kernel is not implemented for SPAN".into(),
         )),
+        ModelFamily::FDAT => Err(InferError::InvalidArgument(
+            "Vulkan kernel is not implemented for FDAT".into(),
+        )),
     }
 }
 
@@ -76,7 +81,7 @@ pub fn vulkan_supports(family: ModelFamily) -> bool {
     cfg!(feature = "vulkan")
         && !matches!(
             family,
-            ModelFamily::ESRGAN | ModelFamily::DAT2 | ModelFamily::SPAN
+            ModelFamily::ESRGAN | ModelFamily::DAT2 | ModelFamily::SPAN | ModelFamily::FDAT
         )
 }
 

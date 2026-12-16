@@ -10,6 +10,7 @@ use crate::{Result, unsupported};
 
 pub mod dat2;
 pub mod esrgan;
+pub mod fdat;
 pub mod figsr;
 pub mod gaterv2;
 pub mod gaterv3;

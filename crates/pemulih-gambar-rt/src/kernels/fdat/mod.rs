@@ -1,0 +1,878 @@
+//! FDAT kernel session. Every size comes from the package; head dim 30 and window 8 are fixed.
+
+mod forward;
+mod layout;
+mod plan;
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Instant;
+
+use pemulih_gambar_common::model::{Dtype, IoDesc, TensorDesc};
+use pemulih_gambar_common::schema::FdatLayoutSpec;
+use pemulih_gambar_common::{
+    Digest, ModelFamily, ModelInfo, ModelPackage, Precision, Shape, TilingConstraints,
+};
+use pemulih_gambar_cuda::kernels::kernel_images;
+use pemulih_gambar_cuda::sys::cuda::{CUdeviceptr, CUfunction, CUstream};
+use pemulih_gambar_cuda::{
+    CublasLtGemmPlan, CublasLtHandleGuard, CudaEvent, CudaGraphExec, CudaModule, CudaPlanCache,
+    CudaStream, CudnnBackendPlan, CudnnDescriptor, CudnnHandleGuard, DeviceBuffer, PlanCacheStatus,
+    PlanKeyBuilder, PlanShape, PrimaryContext, cudnn_set_stream, device_used_bytes,
+    device_vram_info,
+};
+
+use self::forward::{K, KERNEL_NAMES, KERNELS};
+use self::layout::Network;
+use crate::error::{InferError, Result};
+use crate::kernel::KernelSession;
+use crate::kernels::{drain_on_failure, mib_option};
+use crate::session::{CacheStatus, MemoryInfo, SessionInfo, SessionOptions};
+
+const DEFAULT_WORKSPACE_MIB: u64 = 512;
+const MAX_WORKSPACE_MIB: u64 = 4096;
+const PLAN_SCHEMA: u32 = 1;
+
+/// Head counts instantiated in `kernels.cu`: FDAT-M.
+const SUPPORTED_HEADS: [u32; 1] = [4];
+/// Token ranges per channel Gram, `CA_SPLITS` in `kernels.cu`.
+const GRAM_SPLITS: usize = 32;
+/// Channels per phase of the last transposed convolution, and of the RGB features after it.
+const UP1_LANES: usize = 4;
+const RGB_LANES: usize = 8;
+
+struct SharedResources {
+    primary: PrimaryContext,
+    _module: CudaModule,
+    functions: [CUfunction; KERNELS],
+    _weights: DeviceBuffer,
+    cudnn_shared: Option<CudnnHandleGuard>,
+}
+
+// SAFETY: only the cuDNN handle is `!Sync`, and only the session that created these resources
+// uses it. Everything else here is `Sync`.
+unsafe impl Sync for SharedResources {}
+
+/// Input size; `fh` and `fw` are the size of the features after the pixel unshuffle.
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub(super) struct FdatShape {
+    pub n: i32,
+    pub h: i32,
+    pub w: i32,
+    pub fh: i32,
+    pub fw: i32,
+}
+
+impl FdatShape {
+    pub fn from_shape(shape: Shape, spec: &FdatLayoutSpec) -> Result<Self> {
+        let d = shape.dimensions;
+        let least = minimum_size(spec);
+        if shape.rank != 4 || d[1] != 3 || d[0] == 0 || d[2] < least || d[3] < least {
+            return Err(InferError::InvalidArgument(format!(
+                "FDAT expects an NCHW input with 3 channels and at least {least}x{least} pixels"
+            )));
+        }
+        let (fh, fw) = (d[2].div_ceil(spec.unshuffle), d[3].div_ceil(spec.unshuffle));
+        // The widest buffers hold 4 * slots channels per token; kernels index them with i32.
+        let widest = [d[0], fh, fw, 4 * 32 * spec.heads]
+            .iter()
+            .try_fold(1u32, |size, &dim| size.checked_mul(dim));
+        if widest.is_none_or(|size| size > i32::MAX as u32) {
+            return Err(InferError::InvalidArgument(
+                "FDAT input is too large".into(),
+            ));
+        }
+        let [n, h, w, fh, fw] = [d[0], d[2], d[3], fh, fw].map(|v| v as i32);
+        Ok(Self { n, h, w, fh, fw })
+    }
+    /// Tokens per batch item.
+    pub const fn area(self) -> usize {
+        (self.fh as usize) * (self.fw as usize)
+    }
+    pub const fn tokens(self) -> usize {
+        (self.n as usize) * self.area()
+    }
+    pub const fn pixels(self) -> usize {
+        (self.n as usize) * (self.h as usize) * (self.w as usize)
+    }
+}
+
+/// Smallest side whose reflection up to a multiple of `unshuffle` stays inside the image.
+const fn minimum_size(spec: &FdatLayoutSpec) -> u32 {
+    spec.unshuffle / 2 + 1
+}
+
+/// Arena offsets. Names that share an offset are never live together.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Buffers {
+    pub stage_in: usize,
+    pub stage_out: usize,
+    pub in_packed: usize,
+    pub sums: usize,
+    pub cmap: usize,
+    pub gram: usize,
+    pub attn: usize,
+    pub x: usize,
+    pub res: usize,
+    /// The Q, K, V and N planes.
+    pub qkv: usize,
+    pub up0_raw: usize,
+    pub up1_raw: usize,
+    pub up1: usize,
+    pub last: usize,
+    pub bytes: usize,
+}
+
+impl Buffers {
+    fn new(shape: FdatShape, net: &Network, precision: Precision) -> Self {
+        let elem = if precision == Precision::Fp32 { 4 } else { 2 };
+        // Residual stream and I/O element; `fp16` keeps both in half precision.
+        let wide = if precision == Precision::Fp16 { 2 } else { 4 };
+        let (n, tokens) = (shape.n as usize, shape.tokens());
+        let heads = net.spec.heads as usize;
+        let scale = net.spec.scale as usize;
+        let plane = tokens * net.slots * elem;
+        let place = |end: &mut usize, count: usize| {
+            let start = *end;
+            *end = (start + count).next_multiple_of(256);
+            start
+        };
+        let mut end = 0usize;
+        // Read again after the trunk to recompute the shallow features.
+        let in_packed = place(&mut end, tokens * net.in_lanes * elem);
+        let sums = place(&mut end, n * net.slots * 4);
+        let cmap = place(&mut end, n * net.slots * 4);
+        let gram = place(&mut end, n * heads * GRAM_SPLITS * 960 * 4);
+        let attn = place(&mut end, n * heads * 900 * 4);
+        let x = place(&mut end, tokens * net.slots * wide);
+        let res = place(&mut end, tokens * net.slots * wide);
+        let qkv = place(&mut end, 4 * plane);
+
+        // The upsampler reuses the trunk: `up0_raw` leaves `x` alive, then the first shuffle
+        // writes four planes from `x` on and the RGB buffers follow them.
+        let mut tail = x;
+        place(&mut tail, 4 * plane);
+        let up0_raw = tail;
+        let up1_raw = place(&mut tail, tokens * 4 * 4 * UP1_LANES * elem);
+        let up1 = place(&mut tail, tokens * 16 * RGB_LANES * elem);
+        let last = place(&mut tail, tokens * 16 * RGB_LANES * elem);
+        let stage_out = place(&mut tail, shape.pixels() * scale * scale * 3 * wide);
+        Self {
+            stage_in: qkv,
+            stage_out,
+            in_packed,
+            sums,
+            cmap,
+            gram,
+            attn,
+            x,
+            res,
+            qkv,
+            up0_raw,
+            up1_raw,
+            up1,
+            last,
+            bytes: end.max(up0_raw + 4 * plane).max(tail),
+        }
+    }
+}
+
+pub struct FdatSession {
+    shared: Arc<SharedResources>,
+    net: Network,
+    weights: CUdeviceptr,
+    cudnn_owned: Option<CudnnHandleGuard>,
+    blas: CublasLtHandleGuard,
+    stream: CudaStream,
+    complete: CudaEvent,
+    timing: [CudaEvent; 2],
+    fp16: bool,
+    fp32: bool,
+    graph: bool,
+    pending: bool,
+    workspace_limit: u64,
+    executable: Option<CudaGraphExec>,
+    scratch: DeviceBuffer,
+    arena: DeviceBuffer,
+    buffers: Buffers,
+    shape: FdatShape,
+    activation_bytes: usize,
+    workspace_bytes: usize,
+    peak_workspace_bytes: usize,
+    timed_plans: i32,
+    setup_ms: [f64; 4],
+    device_used: [u64; 4],
+    cache_dir: Option<PathBuf>,
+    cache_environment: Digest,
+    plan_key: Digest,
+    cache_environment_error: String,
+    plan_cache: CudaPlanCache,
+    warnings: Vec<String>,
+    plans: BTreeMap<PlanShape, CudnnBackendPlan>,
+    variants: HashMap<[CUdeviceptr; 4], CudnnDescriptor>,
+    gemms: BTreeMap<PlanShape, CublasLtGemmPlan>,
+    /// Stage name and completion event of each step, when profiling.
+    #[cfg(test)]
+    trace: std::cell::RefCell<Option<Vec<(String, CudaEvent)>>>,
+}
+
+impl FdatSession {
+    pub fn open(package: &ModelPackage, options: &SessionOptions) -> Result<Self> {
+        if package.schema != ModelFamily::FDAT.expected_schema() {
+            return Err(InferError::InvalidArgument(
+                "Unsupported FDAT model payload version".into(),
+            ));
+        }
+        let spec = FdatLayoutSpec::parse(package.section(1)).ok_or_else(|| {
+            InferError::InvalidArgument("Unsupported FDAT model architecture".into())
+        })?;
+        if !package.section(2).is_empty() || package.section(4).len() != 32 {
+            return Err(InferError::InvalidArgument(
+                "Invalid FDAT model metadata".into(),
+            ));
+        }
+        if !SUPPORTED_HEADS.contains(&spec.heads) {
+            return Err(InferError::InvalidArgument(format!(
+                "FDAT models with {} channels are not supported yet (expected 120)",
+                spec.embed_dim
+            )));
+        }
+        let fp32 = options.precision == Precision::Fp32;
+        let fp16 = options.precision == Precision::Fp16;
+        let (net, host) = Network::pack(spec, package.section(3), !fp32)?;
+        let mut workspace_limit = DEFAULT_WORKSPACE_MIB << 20;
+        for (name, &value) in &options.kernel_options {
+            match name.as_str() {
+                "workspace_mib" => {
+                    workspace_limit = mib_option("FDAT option", name, value, MAX_WORKSPACE_MIB)?;
+                }
+                _ => {
+                    return Err(InferError::InvalidArgument(format!(
+                        "Unknown FDAT option: {name} (expected workspace_mib)"
+                    )));
+                }
+            }
+        }
+        let primary = PrimaryContext::retain(options.device_id)?;
+        let ctx = primary.context;
+        let _scope = primary.scope()?;
+        let (cubins, ptx) = kernel_images(ModelFamily::FDAT);
+        let (module, image) = primary.load_kernel_module(cubins, ptx)?;
+        let suffix = match options.precision {
+            Precision::Fp32 => "f32",
+            Precision::Mixed => "mixed",
+            Precision::Fp16 => "fp16",
+        };
+        let mut functions = [CUfunction::NULL; KERNELS];
+        for (function, (name, modes)) in functions.iter_mut().zip(KERNEL_NAMES) {
+            if modes[usize::from(!fp32)] {
+                *function = module.function(&format!("{name}_h{}_{suffix}", spec.heads))?;
+            }
+        }
+
+        let stream = CudaStream::new_non_blocking(primary.context)?;
+        let complete = CudaEvent::new(primary.context, true)?;
+        let timing = [
+            CudaEvent::new(primary.context, false)?,
+            CudaEvent::new(primary.context, false)?,
+        ];
+        let cudnn_shared = CudnnHandleGuard::create()?;
+        let blas = CublasLtHandleGuard::create()?;
+
+        let weights =
+            DeviceBuffer::alloc(primary.context, primary.device, host.len(), "FDAT weights")?;
+        weights.upload(&host)?;
+        let weights_ptr = weights.as_ptr();
+
+        let (cache_environment, cache_environment_error) = if let Some(dir) = &options.cache_dir
+            && !dir.as_os_str().is_empty()
+        {
+            let mode: u32 = if fp32 {
+                2
+            } else if fp16 {
+                1
+            } else {
+                0
+            };
+            match PlanKeyBuilder::new(
+                ModelFamily::FDAT.id(),
+                PLAN_SCHEMA,
+                &package.digest,
+                image,
+                primary.device,
+            ) {
+                Ok(key) => (key.u32(mode).u64(workspace_limit).finish(), String::new()),
+                Err(e) => ([0u8; 32], e.to_string()),
+            }
+        } else {
+            ([0u8; 32], String::new())
+        };
+
+        Ok(Self {
+            shared: Arc::new(SharedResources {
+                primary,
+                _module: module,
+                functions,
+                _weights: weights,
+                cudnn_shared: Some(cudnn_shared),
+            }),
+            net,
+            weights: weights_ptr,
+            cudnn_owned: None,
+            blas,
+            stream,
+            complete,
+            timing,
+            fp16,
+            fp32,
+            graph: options.enable_cuda_graph,
+            pending: false,
+            workspace_limit,
+            executable: None,
+            scratch: DeviceBuffer::empty(ctx),
+            arena: DeviceBuffer::empty(ctx),
+            buffers: Buffers::default(),
+            shape: FdatShape::default(),
+            activation_bytes: 0,
+            workspace_bytes: 0,
+            peak_workspace_bytes: 0,
+            timed_plans: 0,
+            setup_ms: [0.0; 4],
+            device_used: [0; 4],
+            cache_dir: options
+                .cache_dir
+                .clone()
+                .filter(|p| !p.as_os_str().is_empty()),
+            cache_environment,
+            plan_key: [0u8; 32],
+            cache_environment_error,
+            plan_cache: CudaPlanCache::new(ModelFamily::FDAT.id(), PLAN_SCHEMA, true),
+            warnings: Vec::new(),
+            plans: BTreeMap::new(),
+            variants: HashMap::new(),
+            gemms: BTreeMap::new(),
+            #[cfg(test)]
+            trace: std::cell::RefCell::new(None),
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) fn mark(&self, stream: CUstream, label: String) -> Result<()> {
+        if let Some(trace) = self.trace.borrow_mut().as_mut() {
+            let event = CudaEvent::new(self.shared.primary.context, false)?;
+            event.record(stream)?;
+            trace.push((label, event));
+        }
+        Ok(())
+    }
+
+    fn kernel(&self, k: K) -> CUfunction {
+        self.shared.functions[k as usize]
+    }
+
+    pub(super) fn cudnn_raw(&self) -> pemulih_gambar_cuda::sys::cudnn::CudnnHandle {
+        self.cudnn_owned
+            .as_ref()
+            .or(self.shared.cudnn_shared.as_ref())
+            .expect("cuDNN handle initialized")
+            .raw()
+    }
+
+    pub(super) fn bind_stream(&self, stream: CUstream) -> Result<()> {
+        cudnn_set_stream(self.cudnn_raw(), stream)?;
+        Ok(())
+    }
+
+    pub(super) fn weight(&self, offset: usize) -> CUdeviceptr {
+        self.weights + offset as u64
+    }
+
+    pub(super) fn arena_ptr(&self, offset: usize) -> CUdeviceptr {
+        self.arena.as_ptr() + offset as u64
+    }
+
+    fn release_shape(&mut self) {
+        self.executable = None;
+        self.variants.clear();
+        self.plans.clear();
+        self.gemms.clear();
+        self.plan_cache = CudaPlanCache::new(ModelFamily::FDAT.id(), PLAN_SCHEMA, true);
+        let ctx = self.shared.primary.context;
+        self.scratch = DeviceBuffer::empty(ctx);
+        self.arena = DeviceBuffer::empty(ctx);
+        self.buffers = Buffers::default();
+        self.activation_bytes = 0;
+        self.workspace_bytes = 0;
+    }
+
+    /// Output pixels per input pixel along one axis.
+    const fn upscale(&self) -> usize {
+        self.net.spec.scale as usize
+    }
+
+    /// Bytes per element of the caller's input and output tensors.
+    const fn io_elem(&self) -> usize {
+        if self.fp16 { 2 } else { 4 }
+    }
+
+    const fn precision(&self) -> Precision {
+        if self.fp32 {
+            Precision::Fp32
+        } else if self.fp16 {
+            Precision::Fp16
+        } else {
+            Precision::Mixed
+        }
+    }
+
+    fn stage_in(&self) -> CUdeviceptr {
+        self.arena_ptr(self.buffers.stage_in)
+    }
+
+    fn stage_out(&self) -> CUdeviceptr {
+        self.arena_ptr(self.buffers.stage_out)
+    }
+
+    fn prepare(&mut self, shape: FdatShape) -> Result<()> {
+        if self.shape == shape {
+            return Ok(());
+        }
+        let t0 = Instant::now();
+        self.release_shape();
+        self.shape = shape;
+        self.buffers = Buffers::new(shape, &self.net, self.precision());
+        self.activation_bytes = self.buffers.bytes;
+        let ctx = self.shared.primary.context;
+        let dev = self.shared.primary.device;
+        let stream = self.stream.raw();
+        self.arena = DeviceBuffer::alloc(ctx, dev, self.buffers.bytes, "FDAT arena")?;
+        self.device_used[0] = device_used_bytes()?;
+        self.setup_ms[0] = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let t1 = Instant::now();
+        self.load_plan_cache();
+        // Tuning runs convolutions into the arena, so it must be ordered with `stream`.
+        self.bind_stream(stream)?;
+        let FdatShape { n, fh, fw, .. } = shape;
+        let net = &self.net;
+        let b = self.buffers;
+        let (slots, rgb) = (net.slots as i32, RGB_LANES as i32);
+        let first = [n, fh, fw, net.in_lanes as i32, slots];
+        let up1 = [n, 2 * fh, 2 * fw, slots, 4 * UP1_LANES as i32];
+        // The planes after Q; the trunk's convolutions read Q and write K.
+        let conv_out = b.qkv + shape.tokens() * net.slots * if self.fp32 { 4 } else { 2 };
+        let convs = [
+            (first, b.in_packed, b.x, net.first_w),
+            ([n, fh, fw, slots, slots], b.qkv, conv_out, net.after_w),
+            ([n, fh, fw, slots, 4 * slots], b.x, b.up0_raw, net.up0_w),
+            (up1, b.x, b.up1_raw, net.up1_w),
+            ([n, 4 * fh, 4 * fw, rgb, rgb], b.up1, b.last, net.last_w),
+        ];
+        for (key, input, output, weight) in convs {
+            self.make_conv_plan(
+                key,
+                self.arena_ptr(input),
+                self.arena_ptr(output),
+                self.weight(weight),
+            )?;
+        }
+        if self.fp32 {
+            self.make_gemm_plan(shape.tokens() as i32)?;
+        }
+        self.stream.synchronize()?;
+        self.device_used[1] = device_used_bytes()?;
+        let ws = self.workspace_bytes;
+        self.scratch = DeviceBuffer::empty(ctx);
+        if ws > 0 && !self.scratch.ensure_scratch(stream, ws)? {
+            return Err(InferError::Cuda(
+                pemulih_gambar_cuda::CudaError::OutOfMemory {
+                    operation: "FDAT workspace",
+                },
+            ));
+        }
+        let plan_key = self.plan_key;
+        self.plan_cache.save(&plan_key);
+        self.setup_ms[1] = t1.elapsed().as_secs_f64() * 1000.0;
+
+        if self.graph {
+            let t2 = Instant::now();
+            let (st_in, st_out) = (self.stage_in(), self.stage_out());
+            let in_bytes = shape.pixels() * 3 * self.io_elem();
+            pemulih_gambar_cuda::memset_d8_async(st_in, 0, in_bytes, stream)?;
+            self.forward(st_in, st_out, stream)?;
+            self.stream.synchronize()?;
+            self.setup_ms[2] = t2.elapsed().as_secs_f64() * 1000.0;
+
+            let t3 = Instant::now();
+            let exec = CudaGraphExec::capture(ctx, stream, || {
+                self.forward(st_in, st_out, stream)
+                    .map_err(|e| pemulih_gambar_cuda::CudaError::Unsupported(e.to_string()))
+            })?;
+            self.executable = Some(exec);
+            self.setup_ms[3] = t3.elapsed().as_secs_f64() * 1000.0;
+        }
+        self.device_used[3] = device_used_bytes()?;
+        Ok(())
+    }
+
+    pub(super) fn execute(
+        &mut self,
+        input: CUdeviceptr,
+        output: CUdeviceptr,
+        stream: CUstream,
+    ) -> Result<()> {
+        if self.pending {
+            self.complete.wait_in(stream)?;
+        }
+        if let Some(exec) = &self.executable {
+            let in_bytes = self.shape.pixels() * 3 * self.io_elem();
+            let out_bytes = in_bytes * self.upscale().pow(2);
+            let (stage_in, stage_out) = (self.stage_in(), self.stage_out());
+            if input != stage_in {
+                pemulih_gambar_cuda::memcpy_d_to_d_async(stage_in, input, in_bytes, stream)?;
+            }
+            exec.launch(stream)?;
+            if output != stage_out {
+                pemulih_gambar_cuda::memcpy_d_to_d_async(output, stage_out, out_bytes, stream)?;
+            }
+        } else {
+            self.bind_stream(stream)?;
+            self.forward(input, output, stream)?;
+        }
+        self.pending = true;
+        self.complete.record(stream)?;
+        Ok(())
+    }
+
+    fn wait(&mut self) -> Result<()> {
+        if self.pending {
+            self.complete.synchronize()?;
+            self.pending = false;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for FdatSession {
+    fn drop(&mut self) {
+        if self.shared.primary.scope().is_ok() {
+            if self.pending {
+                let _ = self.complete.synchronize();
+            }
+            let _ = self.stream.synchronize();
+            self.release_shape();
+        }
+    }
+}
+
+impl KernelSession for FdatSession {
+    fn model_info(&self) -> ModelInfo {
+        ModelInfo {
+            kernel: "fdat",
+            scale: self.net.spec.scale,
+            context: 0,
+        }
+    }
+
+    fn tiling_constraints(&self) -> TilingConstraints {
+        TilingConstraints {
+            alignment: 1,
+            minimum: minimum_size(&self.net.spec) as i32,
+            internal_border: 0,
+            fixed_spatial_through: 0,
+        }
+    }
+
+    fn tensors(&self) -> IoDesc {
+        let dtype = if self.fp16 {
+            Dtype::Float16
+        } else {
+            Dtype::Float32
+        };
+        IoDesc {
+            input: TensorDesc {
+                name: "input",
+                shape: Shape {
+                    rank: 4,
+                    dimensions: [0, 3, 0, 0],
+                },
+                dtype,
+                bytes: 0,
+            },
+            output: TensorDesc {
+                name: "output",
+                shape: Shape {
+                    rank: 4,
+                    dimensions: [0, 3, 0, 0],
+                },
+                dtype,
+                bytes: 0,
+            },
+        }
+    }
+
+    fn describe(&self, request: Shape) -> Result<IoDesc> {
+        let s = FdatShape::from_shape(request, &self.net.spec)?;
+        let elem = if self.fp16 { 2 } else { 4 };
+        let [n, _, h, w] = request.dimensions;
+        let mut io = self.tensors();
+        io.input.shape = request;
+        io.input.bytes = (s.pixels() * 3 * elem) as u64;
+        io.output.shape = Shape::nchw(n, 3, h * self.net.spec.scale, w * self.net.spec.scale);
+        io.output.bytes = (s.pixels() * self.upscale().pow(2) * 3 * elem) as u64;
+        Ok(io)
+    }
+
+    fn estimate_memory(&self, request: Shape) -> Result<MemoryInfo> {
+        let shape = FdatShape::from_shape(request, &self.net.spec)?;
+        let _scope = self.shared.primary.scope()?;
+        let vram = device_vram_info(self.shared.primary.device)?;
+        let buffers = Buffers::new(shape, &self.net, self.precision());
+        Ok(MemoryInfo {
+            buffer_bytes: [
+                self.net.bytes as u64,
+                buffers.bytes as u64,
+                if self.shape == shape {
+                    self.workspace_bytes as u64
+                } else {
+                    self.workspace_limit
+                },
+                0, // Staging lives in the activation arena.
+            ],
+            device_free: vram.free_bytes as u64,
+            device_total: vram.total_bytes as u64,
+        })
+    }
+
+    fn prepare_shape(&mut self, request: Shape) -> Result<()> {
+        let shape = FdatShape::from_shape(request, &self.net.spec)?;
+        let _scope = self.shared.primary.scope()?;
+        self.prepare(shape)
+    }
+
+    fn run_host(&mut self, request: Shape, input: &[u8], output: &mut [u8]) -> Result<()> {
+        let shape = FdatShape::from_shape(request, &self.net.spec)?;
+        let _scope = self.shared.primary.scope()?;
+        self.prepare(shape)?;
+        self.wait()?;
+        let in_bytes = shape.pixels() * 3 * self.io_elem();
+        let out_bytes = in_bytes * self.upscale().pow(2);
+        let stream = self.stream.raw();
+        let (stage_in, stage_out) = (self.stage_in(), self.stage_out());
+        pemulih_gambar_cuda::memcpy_h_to_d_async(stage_in, &input[..in_bytes], stream)?;
+        self.execute(stage_in, stage_out, stream).inspect_err(|_| {
+            let _ = self.stream.synchronize();
+        })?;
+        pemulih_gambar_cuda::memcpy_d_to_h_async(&mut output[..out_bytes], stage_out, stream)?;
+        self.stream.synchronize()?;
+        self.pending = false;
+        Ok(())
+    }
+
+    fn enqueue_device(
+        &mut self,
+        request: Shape,
+        input: u64,
+        output: u64,
+        stream: CUstream,
+    ) -> Result<()> {
+        let shape = FdatShape::from_shape(request, &self.net.spec)?;
+        let _scope = self.shared.primary.scope()?;
+        self.prepare(shape)?;
+        self.bind_stream(stream)?;
+        let res = self.execute(input, output, stream);
+        drain_on_failure(res, stream, &mut self.pending, &mut self.warnings)
+    }
+
+    fn session_info(&self) -> SessionInfo {
+        let status = match self.plan_cache.status {
+            PlanCacheStatus::Disabled => CacheStatus::Disabled,
+            PlanCacheStatus::Miss => CacheStatus::Miss,
+            PlanCacheStatus::Hit => CacheStatus::Hit,
+            PlanCacheStatus::Rebuilt => CacheStatus::Rebuilt,
+            PlanCacheStatus::Unavailable => CacheStatus::Unavailable,
+        };
+        let mut info = SessionInfo {
+            cache_status: status,
+            prepared_input: None,
+            buffer_bytes: [self.net.bytes as u64, 0, 0, 0],
+            startup_device_used_bytes: [0; 4],
+            model_load_ms: 0.0,
+            shape_setup_ms: [0.0; 4],
+        };
+        if self.shape.n > 0 {
+            info.prepared_input = Some(Shape::nchw(
+                self.shape.n as u32,
+                3,
+                self.shape.h as u32,
+                self.shape.w as u32,
+            ));
+            info.buffer_bytes[1] = self.activation_bytes as u64;
+            info.buffer_bytes[2] = self.workspace_bytes as u64;
+            info.startup_device_used_bytes = self.device_used;
+            info.shape_setup_ms = self.setup_ms;
+        }
+        info
+    }
+
+    fn cache_message(&self) -> &str {
+        &self.plan_cache.diagnostic
+    }
+
+    fn kernel_message(&self) -> String {
+        format!(
+            "dense=cuDNN backend, linear={}{}, plans={}, timed={}, peak_ws={}MB",
+            if self.fp32 { "cuBLASLt" } else { "fused TC" },
+            if self.fp32 { "" } else { "+LN/residual" },
+            self.plans.len() + self.gemms.len(),
+            self.timed_plans,
+            self.peak_workspace_bytes >> 20
+        )
+    }
+
+    fn diagnostics(&self) -> Vec<(&'static str, i64)> {
+        vec![
+            ("timed_plans", i64::from(self.timed_plans)),
+            ("workspace_bytes", self.workspace_bytes as i64),
+            ("peak_workspace_bytes", self.peak_workspace_bytes as i64),
+        ]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pemulih_gambar_cuda::float_to_half;
+    use std::path::Path;
+
+    const SIDE: u32 = 256;
+
+    fn root() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+    }
+
+    fn open(precision: Precision) -> Result<FdatSession> {
+        let package = ModelPackage::open(root().join("output/native/fdat_m_2x.ummodel"))?;
+        FdatSession::open(
+            &package,
+            &SessionOptions {
+                precision,
+                cache_dir: Some(root().join("output/fdat-cache")),
+                enable_cuda_graph: true,
+                ..Default::default()
+            },
+        )
+    }
+
+    fn run(precision: Precision, [n, h, w]: [u32; 3]) -> Result<Vec<f32>> {
+        // Smooth gradients with hard edges, values in 0..1.
+        let input = (0..n * 3 * h * w).map(|i| {
+            let (x, y, c) = (i % w, i / w % h, i / (w * h));
+            let wave = ((x * (c + 1)) as f32 * 0.05).sin() * (y as f32 * 0.07).cos();
+            0.4 + 0.3 * wave + 0.2 * ((x / 24 + y / 40 + c) % 2) as f32
+        });
+        let half = precision == Precision::Fp16;
+        let bytes: Vec<u8> = if half {
+            input.flat_map(|v| float_to_half(v).to_le_bytes()).collect()
+        } else {
+            input.flat_map(f32::to_le_bytes).collect()
+        };
+        let mut session = open(precision)?;
+        let mut out = vec![0u8; bytes.len() * session.upscale().pow(2)];
+        session.run_host(Shape::nchw(n, 3, h, w), &bytes, &mut out)?;
+        Ok(if half {
+            let values = out.as_chunks::<2>().0.iter();
+            values
+                .map(|b| half::f16::from_le_bytes(*b).to_f32())
+                .collect()
+        } else {
+            let values = out.as_chunks::<4>().0.iter();
+            values.map(|b| f32::from_le_bytes(*b)).collect()
+        })
+    }
+
+    /// Odd sizes, sizes that are not multiples of the window, and batch 2. The Torch comparison of
+    /// `fp32` is in `docs/dev/handoff-fdat.md`.
+    #[test]
+    #[ignore = "needs a CUDA GPU and the exported FDAT package"]
+    fn fdat_precision_parity() -> Result<()> {
+        for shape in [
+            [1, 64, 64],
+            [2, 5, 9],
+            [1, 45, 83],
+            [2, 32, 40],
+            [1, SIDE, SIDE],
+        ] {
+            let reference = run(Precision::Fp32, shape)?;
+            for (precision, floor) in [(Precision::Mixed, 60.0), (Precision::Fp16, 50.0)] {
+                let got = run(precision, shape)?;
+                let pairs = got.iter().zip(&reference);
+                let sum: f64 = pairs.map(|(a, b)| f64::from(a - b).powi(2)).sum();
+                let psnr = -10.0 * (sum / got.len() as f64).log10();
+                println!("PARITY {shape:?} {precision:?}: {psnr:.2} dB");
+                assert!(psnr > floor, "{shape:?} {precision:?}: {psnr:.2} dB");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "needs a CUDA GPU and the exported FDAT package"]
+    fn profile_fdat_stages() -> Result<()> {
+        for precision in [Precision::Fp16, Precision::Mixed] {
+            let mut session = open(precision)?;
+            let shared = Arc::clone(&session.shared);
+            let _scope = shared.primary.scope()?;
+            let request = Shape::nchw(1, 3, SIDE, SIDE);
+            session.prepare(FdatShape::from_shape(request, &session.net.spec)?)?;
+            let stream = session.stream.raw();
+            session.bind_stream(stream)?;
+            let (input, output) = (session.stage_in(), session.stage_out());
+
+            let mut graph_ms = Vec::new();
+            for _ in 0..30 {
+                session.timing[0].record(stream)?;
+                if let Some(exec) = &session.executable {
+                    exec.launch(stream)?;
+                }
+                session.timing[1].record(stream)?;
+                session.timing[1].synchronize()?;
+                graph_ms.push(session.timing[1].elapsed_ms_since(&session.timing[0])?);
+            }
+            graph_ms.sort_by(f32::total_cmp);
+
+            const RUNS: usize = 8;
+            let mut stages: BTreeMap<String, (usize, f64)> = BTreeMap::new();
+            for _ in 0..RUNS {
+                *session.trace.borrow_mut() = Some(Vec::new());
+                session.mark(stream, "start".into())?;
+                session.forward(input, output, stream)?;
+                session.stream.synchronize()?;
+                let trace = session.trace.borrow_mut().take().unwrap_or_default();
+                for pair in trace.windows(2) {
+                    let entry = stages.entry(pair[1].0.clone()).or_default();
+                    entry.0 += 1;
+                    entry.1 += f64::from(pair[1].1.elapsed_ms_since(&pair[0].1)?);
+                }
+            }
+            let mut rows: Vec<_> = stages.into_iter().collect();
+            rows.sort_by(|a, b| b.1.1.total_cmp(&a.1.1));
+            println!(
+                "{precision:?}: graph median {:.2} ms, min {:.2} ms, arena {} MiB",
+                graph_ms[15],
+                graph_ms[0],
+                session.activation_bytes >> 20
+            );
+            for (name, (count, ms)) in rows {
+                println!(
+                    "  {name:<28} x{:<3} {:8.3} ms total {:7.3} ms each",
+                    count / RUNS,
+                    ms / RUNS as f64,
+                    ms / count as f64
+                );
+            }
+        }
+        Ok(())
+    }
+}

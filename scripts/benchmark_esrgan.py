@@ -1,4 +1,4 @@
-"""Benchmark ESRGAN, DAT2 and SPAN checkpoints with even tiling and centered overlap."""
+"""Benchmark ESRGAN, DAT2, SPAN and FDAT checkpoints with even tiling and centered overlap."""
 
 from __future__ import annotations
 
@@ -83,6 +83,15 @@ PRESETS: dict[str, Preset] = {
         model_class="DAT",
         samples="4x-test",
         scale=4,
+        tile=256,
+        batch=1,
+        overlap=32,
+    ),
+    "fdat-m-2x": Preset(
+        checkpoint="illustjanai/2x_IllustrationJaNai_V3detail_FDAT_M_unshuffle_40k_fp16.safetensors",
+        model_class="FDAT",
+        samples="2x-test",
+        scale=2,
         tile=256,
         batch=1,
         overlap=32,

@@ -13,10 +13,11 @@ pub enum ModelFamily {
     ESRGAN = 8,
     DAT2 = 9,
     SPAN = 10,
+    FDAT = 11,
 }
 
 impl ModelFamily {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::GateRV3,
         Self::GFISRv2,
         Self::GateRV2,
@@ -27,6 +28,7 @@ impl ModelFamily {
         Self::ESRGAN,
         Self::DAT2,
         Self::SPAN,
+        Self::FDAT,
     ];
 
     pub fn from_id(id: u32) -> Result<Self> {
@@ -41,6 +43,7 @@ impl ModelFamily {
             8 => Ok(Self::ESRGAN),
             9 => Ok(Self::DAT2),
             10 => Ok(Self::SPAN),
+            11 => Ok(Self::FDAT),
             _ => Err(CommonError::InvalidFormat(format!(
                 "pemulih-gambar kernel family is unavailable: {id}"
             ))),
@@ -63,6 +66,7 @@ impl ModelFamily {
             Self::ESRGAN => "esrgan",
             Self::DAT2 => "dat2",
             Self::SPAN => "span",
+            Self::FDAT => "fdat",
         }
     }
 

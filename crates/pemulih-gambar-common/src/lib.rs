@@ -9,9 +9,9 @@ pub mod tiling;
 
 pub use error::{CommonError, Result};
 pub use inspect::{
-    Dat2Metadata, EsrganMetadata, FiGSRMetadata, GFISRv2Metadata, GateRV2Metadata, GateRV3Metadata,
-    InspectError, MoESRMetadata, MoSRMetadata, ModelPayload, ModelSectionInfo, PackageModelInfo,
-    SMoSRMetadata, SpanMetadata, inspect_model,
+    Dat2Metadata, EsrganMetadata, FdatMetadata, FiGSRMetadata, GFISRv2Metadata, GateRV2Metadata,
+    GateRV3Metadata, InspectError, MoESRMetadata, MoSRMetadata, ModelPayload, ModelSectionInfo,
+    PackageModelInfo, SMoSRMetadata, SpanMetadata, inspect_model,
 };
 pub use model::{ModelFamily, ModelInfo, Precision, Shape};
 pub use package::{Digest, ModelPackage, write_package};

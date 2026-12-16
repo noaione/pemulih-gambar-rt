@@ -1,9 +1,9 @@
 use std::path::{Path, PathBuf};
 
 use pemulih_gambar_common::{
-    Dat2Metadata, EsrganMetadata, FiGSRMetadata, GFISRv2Metadata, GateRV2Metadata, GateRV3Metadata,
-    InspectError, MoESRMetadata, MoSRMetadata, ModelPayload, ModelSectionInfo, SMoSRMetadata,
-    SpanMetadata, inspect_model,
+    Dat2Metadata, EsrganMetadata, FdatMetadata, FiGSRMetadata, GFISRv2Metadata, GateRV2Metadata,
+    GateRV3Metadata, InspectError, MoESRMetadata, MoSRMetadata, ModelPayload, ModelSectionInfo,
+    SMoSRMetadata, SpanMetadata, inspect_model,
 };
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -331,6 +331,22 @@ model_class! {
     repr(scale, base_channels, blocks, weight_bytes)
 }
 
+model_class! {
+    FdatModel {
+        scale: u32,
+        unshuffle: u32,
+        embed_dim: u32,
+        heads: u32,
+        groups: u32,
+        depth: u32,
+        ffn_dim: u32,
+        aim_dim: u32,
+        weight_bytes: u64,
+        checkpoint: String,
+    }
+    repr(scale, unshuffle, embed_dim, heads, groups, depth, weight_bytes)
+}
+
 #[pyclass(module = "pemulih_gambar._native", frozen)]
 pub struct ModelInfo {
     path: Py<PyAny>,
@@ -588,6 +604,22 @@ fn convert_span(py: Python<'_>, m: SpanMetadata) -> PyResult<Py<PyAny>> {
     Ok(Py::new(py, obj)?.into_any())
 }
 
+fn convert_fdat(py: Python<'_>, m: FdatMetadata) -> PyResult<Py<PyAny>> {
+    let obj = FdatModel {
+        scale: m.layout.scale,
+        unshuffle: m.layout.unshuffle,
+        embed_dim: m.layout.embed_dim,
+        heads: m.layout.heads,
+        groups: m.layout.groups,
+        depth: m.layout.depth,
+        ffn_dim: m.layout.ffn_dim,
+        aim_dim: m.layout.aim_dim,
+        weight_bytes: m.weight_bytes,
+        checkpoint: m.checkpoint,
+    };
+    Ok(Py::new(py, obj)?.into_any())
+}
+
 #[pyfunction]
 pub(crate) fn peek_model(py: Python<'_>, path: PathBuf) -> PyResult<ModelInfo> {
     let info = inspect_model(&path).map_err(|err| match err {
@@ -613,6 +645,7 @@ pub(crate) fn peek_model(py: Python<'_>, path: PathBuf) -> PyResult<ModelInfo> {
         Some(ModelPayload::ESRGAN(m)) => Some(convert_esrgan(py, m)?),
         Some(ModelPayload::Dat2(m)) => Some(convert_dat2(py, m)?),
         Some(ModelPayload::Span(m)) => Some(convert_span(py, m)?),
+        Some(ModelPayload::Fdat(m)) => Some(convert_fdat(py, m)?),
     };
     let problems = PyTuple::new(py, info.problems)?.unbind();
     Ok(ModelInfo {

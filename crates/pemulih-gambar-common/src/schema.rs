@@ -142,6 +142,109 @@ pub const SPAN_FILTERS: [(usize, usize, usize); 22] = {
     filters
 };
 
+/// FDAT window size and channels per attention head, the same in every supported model.
+pub const FDAT_WINDOW: u32 = 8;
+pub const FDAT_HEAD_DIM: u32 = 30;
+
+/// Architecture fields that determine the FDAT parameter layout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FdatLayoutSpec {
+    pub scale: u32,
+    /// Pixel-unshuffle factor in front of the first convolution; `scale * unshuffle` is 4.
+    pub unshuffle: u32,
+    pub embed_dim: u32,
+    pub heads: u32,
+    pub groups: u32,
+    /// Blocks per group, alternating spatial and channel attention.
+    pub depth: u32,
+    pub ffn_dim: u32,
+    /// Bottleneck of the channel map in spatial blocks.
+    pub aim_dim: u32,
+}
+
+impl FdatLayoutSpec {
+    /// The architecture section: RGB in and out, the fields above, and the window size.
+    pub const fn fields(&self) -> [u32; 11] {
+        [
+            3,
+            3,
+            self.scale,
+            self.unshuffle,
+            self.embed_dim,
+            self.heads,
+            self.groups,
+            self.depth,
+            self.ffn_dim,
+            self.aim_dim,
+            FDAT_WINDOW,
+        ]
+    }
+
+    /// Parses and validates an architecture section.
+    pub fn parse(section: &[u8]) -> Option<Self> {
+        let (words, rest) = section.as_chunks::<4>();
+        let fields: [u32; 11] = words
+            .iter()
+            .map(|word| u32::from_le_bytes(*word))
+            .collect::<Vec<_>>()
+            .try_into()
+            .ok()?;
+        let spec = Self {
+            scale: fields[2],
+            unshuffle: fields[3],
+            embed_dim: fields[4],
+            heads: fields[5],
+            groups: fields[6],
+            depth: fields[7],
+            ffn_dim: fields[8],
+            aim_dim: fields[9],
+        };
+        (rest.is_empty() && spec.fields() == fields && spec.is_valid()).then_some(spec)
+    }
+
+    pub fn is_valid(&self) -> bool {
+        matches!((self.scale, self.unshuffle), (4, 1) | (2, 2) | (1, 4))
+            && (1..=8).contains(&self.heads)
+            && self.embed_dim == self.heads * FDAT_HEAD_DIM
+            && (1..=64).contains(&self.groups)
+            && (2..=64).contains(&self.depth)
+            && self.depth.is_multiple_of(2)
+            && (1..=1024).contains(&self.ffn_dim)
+            && (1..=256).contains(&self.aim_dim)
+    }
+
+    /// FP32 elements of every parameter in package order:
+    /// - `conv_first` (OHWI) and its bias;
+    /// - per block: `n1` scale and shift, `qkv`, the bias table or temperature, `proj` and its bias,
+    ///   the depthwise filter, the two `cg` matrices or the `sg` row, `n2` scale and shift, `fc1`,
+    ///   `smix`, `fc2`; after each group, its convolution (OHWI);
+    /// - `conv_after` (OHWI), both transposed convolutions as stored (input, output, 4, 4) with
+    ///   their biases, and the last convolution (OHWI) with its bias.
+    pub fn parameter_counts(&self) -> Vec<usize> {
+        let [d, heads, ffn, aim] =
+            [self.embed_dim, self.heads, self.ffn_dim, self.aim_dim].map(|v| v as usize);
+        let cin = (3 * self.unshuffle * self.unshuffle) as usize;
+        let tokens = (FDAT_WINDOW * FDAT_WINDOW) as usize;
+        let mut counts = vec![d * 9 * cin, d];
+        for _ in 0..self.groups {
+            for block in 0..self.depth {
+                let spatial = block.is_multiple_of(2);
+                let table = if spatial { tokens * tokens } else { 1 };
+                counts.extend([d, d, 3 * d * d, heads * table, d * d, d, d * 9]);
+                if spatial {
+                    counts.extend([aim * d, d * aim]);
+                } else {
+                    counts.push(d);
+                }
+                counts.extend([d, d, ffn * d, ffn * 9, d * ffn]);
+            }
+            counts.push(d * 9 * d);
+        }
+        counts.extend([d * 9 * d, d * d * 16, d, d * 3 * 16, 3, 3 * 9 * 3, 3]);
+        counts
+    }
+}
+
 /// Input lanes, output lanes, kernel height and width, and groups for FiGSR convolutions.
 pub const FIGSR_HEAD: [u64; 5] = [8, 32, 3, 3, 1];
 pub const FIGSR_BLOCK_FILTERS: [[u64; 5]; 7] = [
