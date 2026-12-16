@@ -59,6 +59,7 @@ fn open_hip(package: &ModelPackage, options: &SessionOptions) -> Result<Box<dyn 
         ModelFamily::GateRV3 => gaterv3::hip::open(package, options),
         ModelFamily::SPAN => span::hip::open(package, options),
         ModelFamily::SMoSR => smosr::hip::open(package, options),
+        ModelFamily::ESRGAN => esrgan::hip::open(package, options),
         _ => Err(InferError::Unimplemented(
             "No HIP kernel is implemented for this model family",
         )),

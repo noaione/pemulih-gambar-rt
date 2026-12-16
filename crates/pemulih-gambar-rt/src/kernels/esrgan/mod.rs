@@ -2,6 +2,8 @@
 
 mod forward;
 mod forward_fp32;
+#[cfg(feature = "hip")]
+pub(super) mod hip;
 mod memory;
 mod network;
 mod plan;

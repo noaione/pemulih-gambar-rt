@@ -122,6 +122,10 @@ impl Module {
         Self::load_images(device, SMOSR_IMAGES, "SMoSR")
     }
 
+    pub fn esrgan(device: Device) -> Result<Self> {
+        Self::load_images(device, ESRGAN_IMAGES, "ESRGAN")
+    }
+
     pub fn no_matmul(&self) -> bool {
         self.no_matmul
     }
