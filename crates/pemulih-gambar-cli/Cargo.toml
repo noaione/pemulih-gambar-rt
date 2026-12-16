@@ -20,6 +20,7 @@ pemulih-gambar-rt = { workspace = true, default-features = false }
 [features]
 default = ["vulkan"]
 vulkan = ["pemulih-gambar-rt/vulkan"]
+hip = ["pemulih-gambar-rt/hip"]
 
 [lints]
 workspace = true

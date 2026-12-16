@@ -25,6 +25,15 @@ pub fn open_kernel(
     package: &ModelPackage,
     options: &SessionOptions,
 ) -> Result<Box<dyn KernelSession>> {
+    if options.backend == Backend::Hip {
+        #[cfg(feature = "hip")]
+        if package.family == ModelFamily::GateRV3 {
+            return gaterv3::hip::open(package, options);
+        }
+        return Err(InferError::Unimplemented(
+            "HIP requires GateRV3 and the `hip` feature",
+        ));
+    }
     if options.backend == Backend::Vulkan {
         return open_vulkan(package, options);
     }

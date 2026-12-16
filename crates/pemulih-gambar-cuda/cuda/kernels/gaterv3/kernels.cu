@@ -1,8 +1,10 @@
+#if !defined(__HIPCC__)
 #include <cuda_fp16.h>
 #include <mma.h>
 #include "../../common/tensor_core.cuh"
 
 namespace wmma = nvcuda::wmma;
+#endif
 
 __device__ float read(const half* values, int index) { return __half2float(values[index]); }
 
@@ -455,7 +457,9 @@ extern "C" __global__ void shuffle_concat(half2* out, const half2* in, const hal
 }
 
 #include "fp16.cuh"
+#if !defined(__HIPCC__)
 #include "fp32.cuh"
+#endif
 
 #include "../../common/resize_rgb.cuh"
 
@@ -655,6 +659,7 @@ FUSED_NORM(256)
 RESIDUAL_NORM(global_norm, 512, false, false)
 RESIDUAL_NORM(global_norm16_, 512, false, true)
 
+#if !defined(__HIPCC__)
 // One block owns a head. NHWC Q/K/V are transposed into [head_channel, HW].
 extern "C" __global__ void attention_channels(half* out, const half* in, const float* temperatures) {
     using namespace nvcuda::wmma;
@@ -1076,3 +1081,4 @@ extern "C" __global__ void conv3x3_32_span(half* y, const half* x, const half* s
                                            int h, int w) {
     conv3x3_32_fused_impl<true>(y, x, skip, weight, h, w);
 }
+#endif

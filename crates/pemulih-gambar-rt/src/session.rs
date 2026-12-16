@@ -49,6 +49,7 @@ pub enum Backend {
     #[default]
     Cuda,
     Vulkan,
+    Hip,
     /// Tries CUDA first when the session opens, then Vulkan when CUDA cannot open the
     /// model (no NVIDIA driver, device or CUDA libraries, or an option CUDA lacks such as
     /// GateRV3 FP32) and the build has a Vulkan kernel
@@ -151,7 +152,7 @@ impl InferenceSession {
         let kernel = match options.backend {
             Backend::Auto => open_auto(&package, &mut options, &mut fallback)?,
             Backend::Cuda => open_cuda(&package, &options)?,
-            Backend::Vulkan => open_kernel(&package, &options)?,
+            Backend::Vulkan | Backend::Hip => open_kernel(&package, &options)?,
         };
         let context = match options.backend {
             Backend::Cuda => Some(PrimaryContext::retain(options.device_id)?),
@@ -244,7 +245,7 @@ impl InferenceSession {
         variable: bool,
     ) -> Result<()> {
         let needs_edge = variable || options.layout != TileLayout::Default;
-        if self.options.backend == Backend::Vulkan {
+        if matches!(self.options.backend, Backend::Vulkan | Backend::Hip) {
             let page = PageBuffers {
                 height,
                 width,

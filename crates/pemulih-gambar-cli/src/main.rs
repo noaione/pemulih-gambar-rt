@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand, ValueEnum};
-use pemulih_gambar_rt::{InferenceSession, Precision, SessionOptions, Shape};
+use pemulih_gambar_rt::{Backend, InferenceSession, Precision, SessionOptions, Shape};
 
 #[derive(Parser)]
 #[command(name = "pemulih-gambar-cli", about = "pemulih-gambar inference CLI")]
@@ -39,6 +39,8 @@ enum Command {
         output: PathBuf,
         #[arg(long, default_value = "mixed")]
         precision: PrecisionArg,
+        #[arg(long, default_value = "cuda")]
+        backend: BackendArg,
         #[arg(long, default_value_t = 0)]
         device: i32,
         #[arg(long)]
@@ -55,6 +57,25 @@ enum PrecisionArg {
     Mixed,
     Fp16,
     Fp32,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum BackendArg {
+    Cuda,
+    Vulkan,
+    Hip,
+    Auto,
+}
+
+impl From<BackendArg> for Backend {
+    fn from(value: BackendArg) -> Self {
+        match value {
+            BackendArg::Cuda => Self::Cuda,
+            BackendArg::Vulkan => Self::Vulkan,
+            BackendArg::Hip => Self::Hip,
+            BackendArg::Auto => Self::Auto,
+        }
+    }
 }
 
 impl From<PrecisionArg> for Precision {
@@ -96,6 +117,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             input,
             output,
             precision,
+            backend,
             device,
             cache_dir,
             direct,
@@ -103,6 +125,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         } => {
             let mut opts = SessionOptions {
                 device_id: device,
+                backend: backend.into(),
                 precision: precision.into(),
                 enable_cuda_graph: !direct,
                 cache_dir,

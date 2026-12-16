@@ -25,6 +25,8 @@ use crate::session::{CacheStatus, MemoryInfo, SessionInfo, SessionOptions};
 
 mod forward;
 mod fp32;
+#[cfg(feature = "hip")]
+pub(super) mod hip;
 mod network;
 mod options;
 mod plan;

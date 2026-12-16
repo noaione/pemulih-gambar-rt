@@ -1,0 +1,133 @@
+# GateRV3 HIP prototype
+
+The opt-in `hip` feature adds `Backend::Hip` to the Rust runtime and exposes it
+as `backend="hip"` in Python and `--backend hip` in the Rust CLI. The
+`permulih-gambar-hip` crate supplies the HIP kernels and graph replay. The
+runtime uses the existing GateRV3 package parser and activation arena planner.
+It accepts 1× GateRV3 packages with FP16 weights and activations and FP32 NCHW
+host I/O. Page inference supports Even tiling with overlap 0.
+
+The kernels target wave32 RDNA4 (`gfx1200` by default, or `gfx1201` via
+`PGRT_HIP_ARCH`). Convolution uses FP16 WMMA operands and accumulates in FP32.
+RMSNorm, the channel-scale reduction, spatial-attention softmax, and the final
+RGB residual use FP32 math. Attention stores its intermediate probabilities in
+FP16. The runner caches two shape-specific HIP graphs so the full and tail
+batches of an Even page can share one weight upload.
+
+## Build and run on Linux
+
+The run used a Radeon RX 9060 XT with 16 GiB VRAM, Ubuntu 26.04.1, Linux
+7.0.0-48-generic, the ROCm 10.2.0 SDK from `../rocm-sdk`, and Mesa RADV
+26.0.8-1ubuntu0.3 with cooperative matrices active. PyTorch
+2.15.0+rocm10.2.0 and Resselt 1.4.1 provided the GPU FP32 reference.
+SSIMULACRA2 came from the system `libjxl-devtools` package.
+
+```bash
+export VIRTUAL_ENV="$(realpath ../rocm-sdk)"
+export PATH="$VIRTUAL_ENV/bin:$PATH"
+export ROCM_PATH="$VIRTUAL_ENV/lib/python3.14/site-packages/_rocm_sdk_devel"
+export HIPCXX="$VIRTUAL_ENV/bin/hipcc"
+export LD_LIBRARY_PATH="$ROCM_PATH/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export PGRT_SKIP_NVRTC=1
+
+cargo build --release -p pemulih-gambar-cli --features hip
+mkdir -p output/hip
+target/release/pemulih-gambar-cli export \
+  models/1x_umzi_digital_decompress_gaterv3_1.pth \
+  --kernel gaterv3 --output output/hip/original.ummodel
+
+maturin develop --release --features hip --skip-install
+export PYTHONPATH="$PWD/src${PYTHONPATH:+:$PYTHONPATH}"
+python scripts/benchmark_hip.py torch
+python scripts/benchmark_hip.py vulkan
+python scripts/benchmark_hip.py hip
+```
+
+Use `SessionOptions(backend="hip", precision="fp16")` with the exported
+package. Tensor input and output are contiguous float32 arrays. For a page,
+call `run_tiled(image, tile_size=128, batch_size=16, overlap=0, tiling="even")`.
+
+## Workload
+
+The original checkpoint SHA-256 is
+`3e2c315094669301fdf0860276cd15e43dce91ee5f9851534d83fd340d30fd91`.
+Resselt loaded it as GateRV3 with a 32-channel base, a 512-channel latent stage,
+12 spatial-attention blocks, and 1× output. The exported schema-2 schedule
+contains 400 operations.
+
+The three 1,404×2,000 pages in `samples/input/` each use 176 tiles of 128×128
+with Even tiling and overlap 0. The benchmark replicates pixels at the page
+edges, then crops the stitched float32 page. It times synchronized host tensor
+I/O for 11 batch-16 calls per image. JPEG decoding, tile extraction, graph
+setup, warmup, stitching, and quality metrics are outside that timing. Each
+tile also runs in a separate synchronized batch-1 call. Its image name, index,
+coordinates, and elapsed time are in the JSON report.
+
+The FP32 reference uses the existing GateRV3 reference loader with PyTorch
+on ROCm. CUDA and TensorRT-RTX measurements come from the historical
+[GateRV3 baseline](gaterv3-baseline.md). That run used an RTX 3050 Laptop GPU
+and recorded 3.103 MPx/s and 6.454 ms per batch-1 tile for TensorRT-RTX FP16.
+
+Raw PSNR uses peak 1 and the stitched float output before clipping or PNG
+quantization. SSIMULACRA2 compares the rendered PNGs. Device-wide VRAM comes
+from AMDGPU sysfs, sampled every 5 ms during batch-16 calls. It includes driver
+and backend allocations and may include the batch-1 graph retained from a
+previous page. The reports record the background before opening each backend.
+
+## First measurements and tuning
+
+The initial rocWMMA convolution implementation reached 4.531 MPx/s and
+7.224 ms per batch-1 tile. Direct RDNA4 WMMA with vector loads and stores raised
+throughput to 7.248 MPx/s and brought latency to 5.453 ms. Fusing residual RMSNorm
+and the top-resolution local gate with its spatial mean reduced latency
+further. Splitting Inception by filter branch and fusing eligible 3×3
+convolutions with their SiLU or Span epilogue also reduced launch or memory
+overhead. The first prototype used the shared CUDA channel-attention kernel
+when the package contained legacy temperatures. The FP32 reference and Vulkan
+execute spatial attention, and the final HIP path matches that behavior.
+
+## Final tensor benchmark
+
+HIP and Vulkan each ran three times in fresh processes, in the order HIP,
+Vulkan, Vulkan, HIP, HIP, Vulkan. The timing columns use the median of the
+three runs. Each run contains 528 individually timed batch-1 calls. FP32
+reference timing is from one run.
+
+| Backend | Batch-16 total (ms) | Batch-16 median image (ms) | Batch-16 MPx/s | Batch-1 mean tile (ms) | Raw PSNR (dB) | SSIMULACRA2 mean / min | Peak VRAM (MiB) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Torch ROCm FP32 | 4,481.79 | 1,487.27 | 1.880 | 33.376 | Reference | — | 1,356.8 |
+| Vulkan FP16 | 1,265.74 | 428.23 | 6.655 | 4.921 | 85.786 | 92.329 / 91.064 | 286.9 |
+| HIP FP16 | 1,148.19 | 382.78 | 7.337 | 4.788 | 85.771 | 92.333 / 91.043 | 475.1 |
+
+HIP ran 10.2% faster at batch 16 and used 2.7% less time per tile at batch 1.
+Across the three runs, HIP measured 7.302–7.411 MPx/s and 4.735–4.788 ms per
+tile. Vulkan measured 6.467–6.666 MPx/s and 4.831–4.962 ms per tile. Device
+memory before opening each runner was 57.1 MiB. The median per-image batch-1
+mean was 4.787 ms for HIP, 4.957 ms for Vulkan, and 30.625 ms for Torch.
+
+| Backend | Image | Batch-16 inference (ms) | Batch-16 MPx/s | Batch-1 mean tile (ms) | Raw PSNR (dB) | SSIMULACRA2 | Peak VRAM (MiB) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| HIP | page-001.jpg | 381.48 | 7.361 | 4.776 | 83.965 | 94.395 | 452.2 |
+| HIP | page-005.jpg | 381.82 | 7.354 | 4.787 | 88.957 | 91.043 | 475.1 |
+| HIP | page-009.jpg | 382.78 | 7.336 | 4.785 | 85.752 | 91.560 | 475.1 |
+| Vulkan | page-001.jpg | 433.84 | 6.473 | 4.973 | 83.962 | 94.443 | 286.9 |
+| Vulkan | page-005.jpg | 428.23 | 6.557 | 4.957 | 89.011 | 91.064 | 286.8 |
+| Vulkan | page-009.jpg | 404.22 | 6.947 | 4.832 | 85.777 | 91.480 | 286.8 |
+| Torch FP32 | page-001.jpg | 1,515.48 | 1.853 | 39.865 | — | — | 1,323.9 |
+| Torch FP32 | page-005.jpg | 1,487.27 | 1.888 | 29.636 | — | — | 1,356.7 |
+| Torch FP32 | page-009.jpg | 1,479.05 | 1.899 | 30.625 | — | — | 1,356.8 |
+
+Full reports are `output/hip/{hip,vulkan}-final-{1,2,3}.json` and
+`output/hip/torch/report.json`. Each runner directory contains its three
+rendered PNGs and raw float32 `.npy` pages. The initial measurements and
+kernel traces are in `output/hip/hip-initial.json` and `output/hip/trace/`.
+
+## Page API check
+
+A separate `run_tiled` pass included page upload or host tile extraction,
+batch inference, assembly, and float32 page readback. It used one warmup and
+five timed calls per page at batch 16. HIP averaged 7.265 MPx/s across the
+three page medians, and Vulkan averaged 7.104 MPx/s. Both produced float32
+pages bit-for-bit equal to their host-tensor outputs. The same check also
+exercised HIP tensor padding with a 79×167 input and uint8 Even page output
+with a 273×259 input. The page timing record is `output/hip/page-api.json`.

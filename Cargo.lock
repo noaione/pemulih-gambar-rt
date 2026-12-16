@@ -1139,6 +1139,7 @@ dependencies = [
  "pemulih-gambar-common",
  "pemulih-gambar-cuda",
  "pemulih-gambar-vulkan",
+ "permulih-gambar-hip",
  "sha2",
  "thiserror 2.0.21",
 ]
@@ -1150,6 +1151,10 @@ dependencies = [
  "ash",
  "thiserror 2.0.21",
 ]
+
+[[package]]
+name = "permulih-gambar-hip"
+version = "0.0.10"
 
 [[package]]
 name = "portable-atomic"

@@ -216,6 +216,7 @@ const fn backend_str(backend: Backend) -> &'static str {
     match backend {
         Backend::Cuda => "cuda",
         Backend::Vulkan => "vulkan",
+        Backend::Hip => "hip",
         Backend::Auto => "auto",
     }
 }
@@ -288,10 +289,11 @@ impl InferenceSession {
         let backend = match opts.backend.as_str() {
             "cuda" => Backend::Cuda,
             "vulkan" => Backend::Vulkan,
+            "hip" => Backend::Hip,
             "auto" => Backend::Auto,
             _ => {
                 return Err(PyValueError::new_err(
-                    "backend must be 'cuda', 'vulkan', or 'auto'",
+                    "backend must be 'cuda', 'vulkan', 'hip', or 'auto'",
                 ));
             }
         };
@@ -418,7 +420,7 @@ impl InferenceSession {
         Ok(dict)
     }
 
-    /// The backend that runs the session: "cuda" or "vulkan", also when opened with "auto".
+    /// The backend that runs the session: "cuda", "vulkan", or "hip".
     fn get_backend(&self) -> PyResult<&'static str> {
         let guard = self.lock_session()?;
         Ok(backend_str(open_ref(&guard)?.backend()))
