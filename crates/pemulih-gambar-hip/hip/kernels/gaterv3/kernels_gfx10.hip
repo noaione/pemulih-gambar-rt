@@ -24,8 +24,9 @@ __device__ void inception_bands(half2 *out, const half2 *in, const half2 *weight
     const int identity_blocks = (pixels * identity + threads - 1) / threads;
     const int band_blocks = (pixels * band + threads - 1) / threads;
     const int group = blockIdx.x;
+    const int tid = threadIdx.x;
     if (group < identity_blocks) {
-        const int i = group * threads + threadIdx.x;
+        const int i = group * threads + tid;
         if (i >= pixels * identity)
             return;
         const int pixel = i / identity, c = i % identity;
@@ -35,8 +36,93 @@ __device__ void inception_bands(half2 *out, const half2 *in, const half2 *weight
         return;
     }
 
+    if constexpr (C == 32) {
+        constexpr int tile = 16, halo = 5, extent = tile + 2 * halo;
+        constexpr int channels = 3 * band;
+        constexpr int shared_stride = channels + 1;
+        __shared__ __align__(16) half2 v_tile[extent][extent][shared_stride];
+        __shared__ __align__(16) half2 g_tile[tile][tile][shared_stride];
+        __shared__ __align__(16) half2 w_shared[31][band];
+        __shared__ __align__(16) half2 b_shared[3][band];
+        if (tid < 31 * band)
+            w_shared[tid / band][tid % band] = weight[tid];
+        if (tid < 3 * band)
+            b_shared[tid / band][tid % band] = bias[tid];
+        constexpr int tiles_per_row = W / tile;
+        constexpr int tiles_per_image = tiles_per_row * tiles_per_row;
+        const int block = group - identity_blocks;
+        const int image = block / tiles_per_image;
+        const int within = block - image * tiles_per_image;
+        const int ty = within / tiles_per_row, tx = within % tiles_per_row;
+        const int base_x = tx * tile, base_y = ty * tile;
+        const int image_base = image * W * W;
+
+        constexpr int v_total = extent * extent * channels;
+        for (int i = tid; i < v_total; i += threads) {
+            const int pixel_index = i / channels, ch = i % channels;
+            const int ly = pixel_index / extent, lx = pixel_index % extent;
+            const int gy = base_y + ly - halo, gx = base_x + lx - halo;
+            half2 value = __floats2half2_rn(0.0f, 0.0f);
+            if (gy >= 0 && gy < W && gx >= 0 && gx < W) {
+                const int pixel = image_base + gy * W + gx;
+                value = in[pixel * stride + hidden + identity + ch];
+            }
+            v_tile[ly][lx][ch] = value;
+        }
+        constexpr int g_total = tile * tile * channels;
+        for (int i = tid; i < g_total; i += threads) {
+            const int pixel_index = i / channels, ch = i % channels;
+            const int ly = pixel_index / tile, lx = pixel_index % tile;
+            const int pixel = image_base + (base_y + ly) * W + base_x + lx;
+            g_tile[ly][lx][ch] = in[pixel * stride + identity + ch];
+        }
+        __syncthreads();
+
+        constexpr int total = tile * tile;
+        for (int pixel_index = tid; pixel_index < total; pixel_index += threads) {
+            const int ly = pixel_index / tile, lx = pixel_index % tile;
+            const int pixel = image_base + (base_y + ly) * W + base_x + lx;
+            const int x = base_x + lx, y = base_y + ly;
+            for (int branch = 0; branch < 3; ++branch) {
+                for (int bc = 0; bc < band; ++bc) {
+                    const int ch = branch * band + bc;
+                    float2 value = __half22float2(b_shared[branch][bc]);
+                    const auto dot = [&](int sy, int sx, int tap) {
+                        const half2 av = v_tile[ly + halo + sy][lx + halo + sx][ch];
+                        const half2 bv = w_shared[tap][bc];
+                        const float2 a = __half22float2(av), b = __half22float2(bv);
+                        value.x = fmaf(a.x, b.x, value.x);
+                        value.y = fmaf(a.y, b.y, value.y);
+                    };
+                    if (branch == 0) {
+#pragma unroll
+                        for (int dy = -1; dy <= 1; ++dy)
+#pragma unroll
+                            for (int dx = -1; dx <= 1; ++dx)
+                                if (x + dx >= 0 && x + dx < W && y + dy >= 0 && y + dy < W)
+                                    dot(dy, dx, (dy + 1) * 3 + dx + 1);
+                    } else if (branch == 1) {
+#pragma unroll
+                        for (int j = -5; j <= 5; ++j)
+                            if (x + j >= 0 && x + j < W)
+                                dot(0, j, 14 + j);
+                    } else {
+#pragma unroll
+                        for (int j = -5; j <= 5; ++j)
+                            if (y + j >= 0 && y + j < W)
+                                dot(j, 0, 25 + j);
+                    }
+                    const float2 g = __half22float2(g_tile[ly][lx][ch]);
+                    out[pixel * hidden + identity + ch] =
+                        __floats2half2_rn(mish(g.x) * value.x, mish(g.y) * value.y);
+                }
+            }
+        }
+        return;
+    }
+
     const int branch = (group - identity_blocks) / band_blocks;
-    const int i = (group - identity_blocks) % band_blocks * threads + threadIdx.x;
+    const int i = (group - identity_blocks) % band_blocks * threads + tid;
     if (i >= pixels * band)
         return;
     const int pixel = i / band, bc = i % band;
@@ -141,7 +227,7 @@ extern "C" __global__ void attention(half *out, const half *in) {
 
 extern "C" __global__ void conv1x1_512_2560_lds(half *y, const half *x, const half *weights,
                                                 const half *bias, int sites, int stride) {
-    pgrt_non_matmul::convolute<1, pgrt_non_matmul::Epilogue::None>(
+    pgrt_non_matmul::convolute<1, pgrt_non_matmul::Epilogue::None, 256>(
         y, x, weights, bias, 1, 1, stride, 512, 2560, sites, nullptr);
 }
 
@@ -189,17 +275,18 @@ extern "C" __global__ void mean_partial_dynamic_hip(float *out, const half *in, 
     }
 }
 
-#define GFX10_CONV(NAME, FILTER, POST)                                                                   \
+#define GFX10_CONV_N(NAME, FILTER, POST, TN)                                                             \
     extern "C" __global__ void NAME(half *y, const half *x, const half *weights, const half *bias, int h, \
                                     int w, int stride, int cin, int cout, int batch, const half *skip) { \
-        pgrt_non_matmul::convolute<FILTER, pgrt_non_matmul::Epilogue::POST>(y, x, weights, bias, h, w,    \
-                                                                            stride, cin, cout, batch, skip); \
+        pgrt_non_matmul::convolute<FILTER, pgrt_non_matmul::Epilogue::POST, 256, 4, TN>(                  \
+            y, x, weights, bias, h, w, stride, cin, cout, batch, skip);                                  \
     }
-GFX10_CONV(conv1x1_16, 1, None)
+#define GFX10_CONV(NAME, FILTER, POST) GFX10_CONV_N(NAME, FILTER, POST, 4)
+GFX10_CONV_N(conv1x1_16, 1, None, 1)
 GFX10_CONV(conv1x1_32, 1, None)
 GFX10_CONV(conv1x1_32_lds, 1, None)
 GFX10_CONV(conv1x1_32_96, 1, None)
-GFX10_CONV(conv3x3_16, 3, None)
+GFX10_CONV_N(conv3x3_16, 3, None, 1)
 GFX10_CONV(conv3x3_32, 3, None)
 GFX10_CONV(conv3x3_32_32, 3, None)
 GFX10_CONV(conv3x3_32_32_silu, 3, Silu)
@@ -208,6 +295,7 @@ GFX10_CONV(conv3x3_32_32_halo, 3, None)
 GFX10_CONV(conv3x3_32_32_halo_silu, 3, Silu)
 GFX10_CONV(conv3x3_32_32_halo_span, 3, Span)
 #undef GFX10_CONV
+#undef GFX10_CONV_N
 
 #define GFX10_WINOGRAD(NAME, POST)                                                                       \
     extern "C" __global__ void NAME(half *y, const half *x, const half *weights, const half *bias, int h, \

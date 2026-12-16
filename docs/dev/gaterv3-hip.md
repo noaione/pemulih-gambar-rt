@@ -34,22 +34,26 @@ binds arguments, and captures and replays the graph in Rust.
 `gfx10-*` targets compile `kernels_gfx10.hip`, a no-matrix-core variant that
 uses the shared tiled GEMM fallback and Winograd F(2×2,3×3) path in
 `hip/common/non_matmul.hpp`, plus scalar FP32-accumulating spatial attention,
-instead of WMMA. The fallback tiles 64×32 outputs per block with 64-channel
-shared-memory K tiles and `v_dot2_f32_f16` fused half-pair dot products;
-32→32 3×3 convolutions use pre-transformed weights and half2 input transforms
-with FP32 accumulation. Future model kernels can reuse the common convolute
-and Winograd helpers with their own kernel entry points and epilogues. It
-shares the non-conv kernels from `kernels.cu` (with the WMMA attention
-excluded) and the same non-conv HIP helpers. Set
+instead of WMMA. The fallback tiles 128×32 outputs per block with 256 threads,
+64-channel shared-memory K tiles, conflict-free odd shared strides, and
+`v_dot2_f32_f16` fused half-pair dot products; narrow 8-channel output kernels
+avoid padded work. 32→32 3×3 convolutions use pre-transformed weights,
+half2 input transforms, and vectorized weight loads with FP32 accumulation.
+The 32-channel inception-bands kernel stages haloed input and gate channels in
+shared memory for one 16×16 spatial tile per block. Future model kernels can
+reuse the common convolute and Winograd helpers with their own kernel entry
+points and epilogues. It shares the non-conv kernels from `kernels.cu` (with
+the WMMA attention excluded) and the same non-conv HIP helpers. Set
 `PGRT_HIP_VARIANT=no-matmul` to force this variant on other targets for
 testing.
 
 On the RX 9060 XT with the variant forced, warmed tiled pages measured about
-553 ms (original) and 432 ms (IDC), versus 585/466 ms without Winograd,
-489/389 ms for Vulkan with `cooperative_matrix=0, fp16_accumulation=1`,
-328/262 ms for the WMMA HIP path, and 8,492/5,426 ms for the previous naive
-scalar fallback. Raw output matched the WMMA path at 97–100 dB PSNR
-(original) and 73–75 dB (IDC).
+464 ms (original) and 357 ms (IDC), faster than the 498/394 ms for Vulkan with
+`cooperative_matrix=0, fp16_accumulation=0` (FP32 accumulation) and
+489/389 ms with `fp16_accumulation=1`, versus 553/432 ms for the earlier
+Winograd path and 585/466 ms before Winograd. The WMMA HIP path measured
+328/262 ms and the initial naive scalar fallback 8,492/5,426 ms. Raw output
+matched the WMMA path at 96–99 dB PSNR (original) and 73–75 dB (IDC).
 
 Convolution and fixed-size spatial attention use FP16 WMMA operands and
 accumulate in FP32.

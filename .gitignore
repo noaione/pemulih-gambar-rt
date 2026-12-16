@@ -34,3 +34,4 @@ src/pemulih_gambar/_native.*
 CHANGELOG_GENERATED.md
 
 .DS_Store
+.roc*

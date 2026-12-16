@@ -1122,7 +1122,7 @@ dependencies = [
 
 [[package]]
 name = "pemulih-gambar-hip"
-version = "0.0.10"
+version = "0.1.0"
 dependencies = [
  "libloading 0.9.1",
 ]

@@ -34,21 +34,21 @@ __device__ __forceinline__ float apply_epilogue(float value, int pixel, int oc, 
     }
 }
 
-template <int Filter, Epilogue Post>
+template <int Filter, Epilogue Post, int BlockThreads = 128, int ThreadM = 4, int ThreadN = 4>
 __device__ void convolute(half *output, const half *input, const half *weight, const half *bias,
                           int h, int w, int stride, int cin, int cout, int batch, const half *skip) {
-    constexpr int block_threads = 128;
-    constexpr int tile_m = 64, tile_n = 32;
-    constexpr int thread_m = 4, thread_n = 4;
+    constexpr int block_threads = BlockThreads;
+    constexpr int thread_m = ThreadM, thread_n = ThreadN;
+    constexpr int tile_n = 8 * thread_n;
+    constexpr int tile_m = (block_threads / 8) * thread_m;
     constexpr int k_tile = 64, k_pairs = k_tile / 2;
-    constexpr int k_chunks = k_tile / 8;
     constexpr int taps = Filter * Filter;
 
-    // Store K as pairs of half values for direct dot2 consumption. Four adjacent
-    // pixels/channels are contiguous, so each kk step is one 16-byte LDS load per
-    // operand. The four-half2 padding keeps rows 16-byte aligned.
-    __shared__ __align__(16) half2 a_shared[k_pairs][tile_m + 4];
-    __shared__ __align__(16) half2 b_shared[k_pairs][tile_n + 4];
+    // Store K as pairs of half values for direct dot2 consumption. The odd row
+    // strides keep staging stores conflict-free across the warp; compute reads
+    // scalar half2 pairs, which benchmark as fast as vector LDS loads here.
+    __shared__ __align__(16) half2 a_shared[k_pairs][tile_m + 1];
+    __shared__ __align__(16) half2 b_shared[k_pairs][tile_n + 1];
     __shared__ int2 coords[tile_m];
 
     const int sites = batch * h * w;
@@ -84,12 +84,13 @@ __device__ void convolute(half *output, const half *input, const half *weight, c
             const int dy = Filter == 3 ? tap / 3 - 1 : 0;
             const int dx = Filter == 3 ? tap % 3 - 1 : 0;
             for (int k0 = 0; k0 < cin; k0 += k_tile) {
-                for (int v = t; v < tile_m * k_chunks; v += block_threads) {
-                    const int mi = v / k_chunks, ki = v % k_chunks;
+                const int chunks = min(k_tile, cin - k0) / 8;
+                for (int v = t; v < tile_m * chunks; v += block_threads) {
+                    const int mi = v / chunks, ki = v % chunks;
                     const int global_m = m_base + mi;
                     const int k8 = k0 + ki * 8;
                     uint4 value{};
-                    if (global_m < sites && k8 < cin) {
+                    if (global_m < sites) {
                         bool valid = true;
                         int source = global_m;
                         if constexpr (Filter == 3) {
@@ -107,12 +108,12 @@ __device__ void convolute(half *output, const half *input, const half *weight, c
                     a_shared[ki * 4 + 2][mi] = half2_from_bits(value.z);
                     a_shared[ki * 4 + 3][mi] = half2_from_bits(value.w);
                 }
-                for (int v = t; v < tile_n * k_chunks; v += block_threads) {
-                    const int ni = v / k_chunks, ki = v % k_chunks;
+                for (int v = t; v < tile_n * chunks; v += block_threads) {
+                    const int ni = v / chunks, ki = v % chunks;
                     const int oc = oc_base + ni;
                     const int k8 = k0 + ki * 8;
                     uint4 value{};
-                    if (oc < cout && k8 < cin)
+                    if (oc < cout)
                         value = *reinterpret_cast<const uint4 *>(
                             weight + (static_cast<long long>(oc) * taps + tap) * cin + k8);
                     b_shared[ki * 4][ni] = half2_from_bits(value.x);
@@ -125,12 +126,13 @@ __device__ void convolute(half *output, const half *input, const half *weight, c
                 const int pairs = min(k_tile, cin - k0) / 2;
 #pragma unroll 4
                 for (int kk = 0; kk < pairs; ++kk) {
-                    const uint4 av = *reinterpret_cast<const uint4 *>(&a_shared[kk][tm * thread_m]);
-                    const uint4 bv = *reinterpret_cast<const uint4 *>(&b_shared[kk][tn * thread_n]);
-                    const half2 a[thread_m] = {half2_from_bits(av.x), half2_from_bits(av.y),
-                                               half2_from_bits(av.z), half2_from_bits(av.w)};
-                    const half2 b[thread_n] = {half2_from_bits(bv.x), half2_from_bits(bv.y),
-                                               half2_from_bits(bv.z), half2_from_bits(bv.w)};
+                    half2 a[thread_m], b[thread_n];
+#pragma unroll
+                    for (int i = 0; i < thread_m; ++i)
+                        a[i] = a_shared[kk][tm * thread_m + i];
+#pragma unroll
+                    for (int j = 0; j < thread_n; ++j)
+                        b[j] = b_shared[kk][tn * thread_n + j];
 #pragma unroll
                     for (int i = 0; i < thread_m; ++i)
 #pragma unroll
@@ -166,13 +168,30 @@ __device__ void winograd32(half *output, const half *input, const half *weight, 
                            int h, int w, int stride, int cout, int batch, const half *skip) {
     static_assert(Cin % 8 == 0);
     constexpr int in_pairs = Cin / 2;
+    constexpr int pair_groups = in_pairs / 4;
     __shared__ __align__(16) half image_tile[4][4][4][in_pairs][4][2];
-    __shared__ __align__(16) half2 weight_tile[2][in_pairs * 32];
     const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
     const int tiles_wide = (w + 1) / 2, tiles_high = (h + 1) / 2;
     const int tile_count = tiles_wide * tiles_high;
     const int total_tiles = batch * tile_count;
     const int tile0 = blockIdx.x * 16 + warp * 4;
+    const int image0 = tile0 / tile_count;
+    const int rem0 = tile0 - image0 * tile_count;
+    const int row0 = rem0 / tiles_wide;
+    const int col0 = rem0 - row0 * tiles_wide;
+    auto tile_coords = [&](int offset, int &image, int &px, int &py) {
+        int col = col0 + offset, row = row0;
+        image = image0;
+        if (col >= tiles_wide) {
+            col -= tiles_wide;
+            if (++row >= tiles_high) {
+                row = 0;
+                ++image;
+            }
+        }
+        px = 2 * col;
+        py = 2 * row;
+    };
 
     for (int step = 0; step < 2; ++step) {
         const int t = step * 2 + lane / 16;
@@ -187,94 +206,98 @@ __device__ void winograd32(half *output, const half *input, const half *weight, 
                         __floats2half2_rn(0.0f, 0.0f);
             continue;
         }
-        const int image = tile / tile_count;
-        const int rem = tile - image * tile_count;
-        const int px = 2 * (rem % tiles_wide);
-        const int py = 2 * (rem / tiles_wide);
+        int image, px, py;
+        tile_coords(t, image, px, py);
         const half2 *in2 = reinterpret_cast<const half2 *>(input + pair * 2);
         const int stride2 = stride / 2;
-        auto load = [&](int yy, int xx) -> float2 {
-            const int y = py + yy - 1, x = px + xx - 1;
-            if (y < 0 || y >= h || x < 0 || x >= w)
-                return make_float2(0.0f, 0.0f);
-            return __half22float2(
-                in2[(static_cast<long long>(image) * h * w + static_cast<long long>(y) * w + x) *
-                    stride2]);
-        };
-        float2 rows[4][4];
+        half2 rows[4][4];
+        const bool interior = px >= 1 && px + 2 < w && py >= 1 && py + 2 < h;
+        if (interior) {
+            const half2 *base = in2 +
+                ((static_cast<long long>(image) * h + (py - 1)) * w + (px - 1)) * stride2;
+            const int row_step = w * stride2;
 #pragma unroll
-        for (int r = 0; r < 4; ++r) {
-            const float2 d0 = load(r, 0), d1 = load(r, 1), d2 = load(r, 2), d3 = load(r, 3);
-            rows[r][0] = make_float2(d0.x - d2.x, d0.y - d2.y);
-            rows[r][1] = make_float2(d1.x + d2.x, d1.y + d2.y);
-            rows[r][2] = make_float2(d2.x - d1.x, d2.y - d1.y);
-            rows[r][3] = make_float2(d1.x - d3.x, d1.y - d3.y);
+            for (int r = 0; r < 4; ++r) {
+                const half2 *pixel = base + r * row_step;
+                const half2 d0 = pixel[0], d1 = pixel[stride2], d2 = pixel[2 * stride2],
+                            d3 = pixel[3 * stride2];
+                rows[r][0] = __hsub2(d0, d2);
+                rows[r][1] = __hadd2(d1, d2);
+                rows[r][2] = __hsub2(d2, d1);
+                rows[r][3] = __hsub2(d1, d3);
+            }
+        } else {
+            auto load = [&](int yy, int xx) -> half2 {
+                const int y = py + yy - 1, x = px + xx - 1;
+                if (y < 0 || y >= h || x < 0 || x >= w)
+                    return __floats2half2_rn(0.0f, 0.0f);
+                return in2[(static_cast<long long>(image) * h * w + static_cast<long long>(y) * w +
+                            x) *
+                           stride2];
+            };
+#pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                const half2 d0 = load(r, 0), d1 = load(r, 1), d2 = load(r, 2), d3 = load(r, 3);
+                rows[r][0] = __hsub2(d0, d2);
+                rows[r][1] = __hadd2(d1, d2);
+                rows[r][2] = __hsub2(d2, d1);
+                rows[r][3] = __hsub2(d1, d3);
+            }
         }
 #pragma unroll
         for (int x = 0; x < 4; ++x) {
-            *reinterpret_cast<half2 *>(&image_tile[warp][0][x][pair][t][0]) = __floats2half2_rn(
-                rows[0][x].x - rows[2][x].x, rows[0][x].y - rows[2][x].y);
-            *reinterpret_cast<half2 *>(&image_tile[warp][1][x][pair][t][0]) = __floats2half2_rn(
-                rows[1][x].x + rows[2][x].x, rows[1][x].y + rows[2][x].y);
-            *reinterpret_cast<half2 *>(&image_tile[warp][2][x][pair][t][0]) = __floats2half2_rn(
-                rows[2][x].x - rows[1][x].x, rows[2][x].y - rows[1][x].y);
-            *reinterpret_cast<half2 *>(&image_tile[warp][3][x][pair][t][0]) = __floats2half2_rn(
-                rows[1][x].x - rows[3][x].x, rows[1][x].y - rows[3][x].y);
+            *reinterpret_cast<half2 *>(&image_tile[warp][0][x][pair][t][0]) =
+                __hsub2(rows[0][x], rows[2][x]);
+            *reinterpret_cast<half2 *>(&image_tile[warp][1][x][pair][t][0]) =
+                __hadd2(rows[1][x], rows[2][x]);
+            *reinterpret_cast<half2 *>(&image_tile[warp][2][x][pair][t][0]) =
+                __hsub2(rows[2][x], rows[1][x]);
+            *reinterpret_cast<half2 *>(&image_tile[warp][3][x][pair][t][0]) =
+                __hsub2(rows[1][x], rows[3][x]);
         }
     }
     __syncthreads();
 
-    const half2 *weights = reinterpret_cast<const half2 *>(weight);
+    // Weights are laid out as [out_block][component][pair_group][out_local][4]
+    // half2 pairs, so each lane streams its 8 input channels per group with one
+    // 16-byte coalesced load. All blocks reuse the same small weight tensor from
+    // cache, avoiding shared-memory weight staging and intra-component barriers.
+    const uint4 *weights = reinterpret_cast<const uint4 *>(weight);
     // Fold the inverse Winograd transform into four output accumulators per tile
     // so the 16 transformed components do not need to be kept live simultaneously.
     float result[4][4] = {};
-#pragma unroll 1
-    for (int comp = 0; comp < 16; comp += 2) {
 #pragma unroll
-        for (int q = 0; q < 2; ++q) {
-            const uint4 *weight_base = reinterpret_cast<const uint4 *>(
-                weights + (static_cast<long long>(blockIdx.y) * 16 + comp + q) * in_pairs * 32);
-            const uint4 value = weight_base[threadIdx.x];
-            weight_tile[q][threadIdx.x * 4] = half2_from_bits(value.x);
-            weight_tile[q][threadIdx.x * 4 + 1] = half2_from_bits(value.y);
-            weight_tile[q][threadIdx.x * 4 + 2] = half2_from_bits(value.z);
-            weight_tile[q][threadIdx.x * 4 + 3] = half2_from_bits(value.w);
+    for (int comp = 0; comp < 16; ++comp) {
+        const int y = comp / 4, x = comp % 4;
+        float mv[4] = {};
+        const uint4 *weight_base =
+            weights + (static_cast<long long>(blockIdx.y) * 16 + comp) * pair_groups * 32 + lane;
+#pragma unroll 1
+        for (int group = 0; group < pair_groups; ++group) {
+            const uint4 wv = weight_base[group * 32];
+            const half2 w[4] = {half2_from_bits(wv.x), half2_from_bits(wv.y),
+                                half2_from_bits(wv.z), half2_from_bits(wv.w)};
+#pragma unroll
+            for (int p = 0; p < 4; ++p) {
+                const int pair = group * 4 + p;
+                const uint4 iv = *reinterpret_cast<const uint4 *>(&image_tile[warp][y][x][pair][0][0]);
+                mv[0] = dot2(half2_from_bits(iv.x), w[p], mv[0]);
+                mv[1] = dot2(half2_from_bits(iv.y), w[p], mv[1]);
+                mv[2] = dot2(half2_from_bits(iv.z), w[p], mv[2]);
+                mv[3] = dot2(half2_from_bits(iv.w), w[p], mv[3]);
+            }
         }
-        __syncthreads();
-        const int y0 = comp / 4, x0 = comp % 4;
-        const int y1 = (comp + 1) / 4, x1 = (comp + 1) % 4;
-        float mv0[4] = {}, mv1[4] = {};
-#pragma unroll 4
-        for (int pair = 0; pair < in_pairs; ++pair) {
-            const half2 wv0 = weight_tile[0][pair * 32 + lane];
-            const half2 wv1 = weight_tile[1][pair * 32 + lane];
-            const uint4 iv0 = *reinterpret_cast<const uint4 *>(&image_tile[warp][y0][x0][pair][0][0]);
-            const uint4 iv1 = *reinterpret_cast<const uint4 *>(&image_tile[warp][y1][x1][pair][0][0]);
-            mv0[0] = dot2(half2_from_bits(iv0.x), wv0, mv0[0]);
-            mv0[1] = dot2(half2_from_bits(iv0.y), wv0, mv0[1]);
-            mv0[2] = dot2(half2_from_bits(iv0.z), wv0, mv0[2]);
-            mv0[3] = dot2(half2_from_bits(iv0.w), wv0, mv0[3]);
-            mv1[0] = dot2(half2_from_bits(iv1.x), wv1, mv1[0]);
-            mv1[1] = dot2(half2_from_bits(iv1.y), wv1, mv1[1]);
-            mv1[2] = dot2(half2_from_bits(iv1.z), wv1, mv1[2]);
-            mv1[3] = dot2(half2_from_bits(iv1.w), wv1, mv1[3]);
-        }
-        const float cy00 = y0 < 3 ? 1.0f : 0.0f;
-        const float cy01 = y0 == 0 ? 0.0f : (y0 == 1 ? 1.0f : -1.0f);
-        const float cx00 = x0 < 3 ? 1.0f : 0.0f;
-        const float cx01 = x0 == 0 ? 0.0f : (x0 == 1 ? 1.0f : -1.0f);
-        const float cy10 = y1 < 3 ? 1.0f : 0.0f;
-        const float cy11 = y1 == 0 ? 0.0f : (y1 == 1 ? 1.0f : -1.0f);
-        const float cx10 = x1 < 3 ? 1.0f : 0.0f;
-        const float cx11 = x1 == 0 ? 0.0f : (x1 == 1 ? 1.0f : -1.0f);
+        const float cy0 = y < 3 ? 1.0f : 0.0f;
+        const float cy1 = y == 0 ? 0.0f : (y == 1 ? 1.0f : -1.0f);
+        const float cx0 = x < 3 ? 1.0f : 0.0f;
+        const float cx1 = x == 0 ? 0.0f : (x == 1 ? 1.0f : -1.0f);
 #pragma unroll
         for (int t = 0; t < 4; ++t) {
-            result[t][0] += mv0[t] * (cy00 * cx00) + mv1[t] * (cy10 * cx10);
-            result[t][1] += mv0[t] * (cy00 * cx01) + mv1[t] * (cy10 * cx11);
-            result[t][2] += mv0[t] * (cy01 * cx00) + mv1[t] * (cy11 * cx10);
-            result[t][3] += mv0[t] * (cy01 * cx01) + mv1[t] * (cy11 * cx11);
+            result[t][0] += mv[t] * (cy0 * cx0);
+            result[t][1] += mv[t] * (cy0 * cx1);
+            result[t][2] += mv[t] * (cy1 * cx0);
+            result[t][3] += mv[t] * (cy1 * cx1);
         }
-        __syncthreads();
     }
 
     const int oc = static_cast<int>(blockIdx.y) * 32 + lane;
@@ -283,10 +306,8 @@ __device__ void winograd32(half *output, const half *input, const half *weight, 
         const int tile = tile0 + t;
         if (tile >= total_tiles)
             continue;
-        const int image = tile / tile_count;
-        const int rem = tile - image * tile_count;
-        const int px = 2 * (rem % tiles_wide);
-        const int py = 2 * (rem / tiles_wide);
+        int image, px, py;
+        tile_coords(t, image, px, py);
 #pragma unroll
         for (int dy = 0; dy < 2; ++dy) {
 #pragma unroll

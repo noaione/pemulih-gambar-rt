@@ -118,7 +118,7 @@ fn transform_filter(source: &[u8], input_channels: usize, out: usize, input: usi
 }
 
 /// Appends Winograd F(2x2,3x3) weights for 32->32 3x3 convolutions in the no-matmul
-/// variant, laid out as [out_block][component][input_pair][out_local] half2 pairs.
+/// variant, laid out as [out_block][component][pair_group][out_local][4] half2 pairs.
 fn append_winograd_weights(
     model: &ModelFile,
     weights: &mut Vec<u8>,
@@ -156,13 +156,21 @@ fn append_winograd_weights(
                     let input = in_pair * 2 + pair_part;
                     transform[input] = transform_filter(&source, 32, out_channel, input);
                 }
-                for comp in 0..16 {
-                    let low = f16::from_f32(transform[in_pair * 2][comp]);
-                    let high = f16::from_f32(transform[in_pair * 2 + 1][comp]);
-                    let index = ((comp * 16 + in_pair) * 32 + out_channel) * 4;
-                    weights[start + index..start + index + 2].copy_from_slice(&low.to_le_bytes());
-                    weights[start + index + 2..start + index + 4]
-                        .copy_from_slice(&high.to_le_bytes());
+                for (comp, (&low, &high)) in transform[in_pair * 2]
+                    .iter()
+                    .zip(transform[in_pair * 2 + 1].iter())
+                    .enumerate()
+                {
+                    let pair_group = in_pair / 4;
+                    let pair_in_group = in_pair % 4;
+                    for (part, value) in [low, high].into_iter().enumerate() {
+                        let value = f16::from_f32(value);
+                        let index =
+                            (((comp * 4 + pair_group) * 32 + out_channel) * 4 + pair_in_group) * 4
+                                + part * 2;
+                        weights[start + index..start + index + 2]
+                            .copy_from_slice(&value.to_le_bytes());
+                    }
                 }
             }
         }

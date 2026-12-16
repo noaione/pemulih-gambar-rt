@@ -139,10 +139,15 @@ impl Plan {
                     let stride = source.c;
                     let cin = stride - op.y;
                     if !spatial && cin == 512 && o.c == 2560 {
+                        let (threads, tile_m) = if session.module.no_matmul() {
+                            (256u32, 128u32)
+                        } else {
+                            (CONV_THREADS, 64u32)
+                        };
                         list.push(
                             "conv1x1_512_2560_lds",
-                            [groups(sites, 64), groups(o.c, 32), 1],
-                            CONV_THREADS,
+                            [groups(sites, tile_m), groups(o.c, 32), 1],
+                            threads,
                             vec![
                                 y.into(),
                                 a.wrapping_byte_add(op.y as usize * 2).into(),
@@ -191,13 +196,19 @@ impl Plan {
                             (name, 32)
                         }
                         (true, _, cout) if cout % 32 == 0 => ("conv3x3_32", 32),
-                        (true, _, _) => ("conv3x3_16", 16),
+                        (true, _, _) => (
+                            "conv3x3_16",
+                            if session.module.no_matmul() { 8 } else { 16 },
+                        ),
                         (false, 32, 96) => ("conv1x1_32_96", 96),
                         (false, cin, cout) if cout % 32 == 0 && cin % 16 == 0 && cin >= 64 => {
                             ("conv1x1_32_lds", 32)
                         }
                         (false, _, cout) if cout % 32 == 0 => ("conv1x1_32", 32),
-                        (false, _, _) => ("conv1x1_16", 16),
+                        (false, _, _) => (
+                            "conv1x1_16",
+                            if session.module.no_matmul() { 8 } else { 16 },
+                        ),
                     };
                     if spatial
                         && cin == 32
@@ -214,15 +225,18 @@ impl Plan {
                         };
                     }
                     let a = a.wrapping_byte_add(op.y as usize * 2);
-                    let grid = [
-                        tiles.div_ceil(CONV_THREADS / 32),
-                        groups(o.c, tile_channels),
-                        1,
-                    ];
+                    let (grid_blocks, threads) = if name.starts_with("winograd") {
+                        (tiles.div_ceil(CONV_THREADS / 32), CONV_THREADS)
+                    } else if session.module.no_matmul() {
+                        (groups(sites, 128), 256)
+                    } else {
+                        (tiles.div_ceil(CONV_THREADS / 32), CONV_THREADS)
+                    };
+                    let grid = [grid_blocks, groups(o.c, tile_channels), 1];
                     list.push(
                         name,
                         grid,
-                        CONV_THREADS,
+                        threads,
                         vec![
                             out.into(),
                             a.into(),
@@ -385,8 +399,12 @@ impl Plan {
                     if o.h == 4096 / channels && o.w == o.h {
                         let band = channels / 16;
                         let identity = channels2 - 3 * band;
-                        let blocks =
-                            groups(sites * identity, THREADS) + 3 * groups(sites * band, THREADS);
+                        let band_blocks = if channels == 32 && session.module.no_matmul() {
+                            groups(sites, THREADS)
+                        } else {
+                            3 * groups(sites * band, THREADS)
+                        };
+                        let blocks = groups(sites * identity, THREADS) + band_blocks;
                         launch!(
                             &format!("inception_bands{channels}"),
                             blocks,
