@@ -43,7 +43,7 @@ Native takes about 24% less time and won every round. The stage 1 build, before 
 
 - PSNR compares the 8-bit pages with the FP32 PNG, because AJI only returns 8-bit pages.
 - SSIMULACRA2 is level: native is 0.06–0.13 lower on three images and 0.10 higher on one, and rescoring native moved it by up to 0.09.
-- Peak VRAM above each process's background was 68–183 MiB for native (114 in two of four rounds) and 222–333 MiB for AJI. The backgrounds are taken at different points, so compare them loosely. The native arena is 98 MiB in `fp16` and 130 MiB in `mixed`.
+- For memory, see [VRAM](#vram).
 
 ### Individual batch-1 tiles
 
@@ -81,8 +81,6 @@ Native takes about 33% less time and won every round. The GPU was warmer than wh
 | Native `mixed` | 63.99 / 64.42 / 66.00 | 87.99 / 89.46 / 90.01 |
 | AJI FP16 | 58.42 / 59.27 / 61.20 | 87.75 / 89.33 / 89.75 |
 
-Peak VRAM above background was 42 MiB for native and 92–164 MiB for AJI. The native arena is 26 MiB in `fp16` and 34 MiB in `mixed`.
-
 ### Individual batch-1 tiles
 
 | Backend | ms/tile, page 1 / 2 / 3 | PSNR dB | SSIMULACRA2 |
@@ -93,6 +91,33 @@ Peak VRAM above background was 42 MiB for native and 92–164 MiB for AJI. The n
 | Native `fp32` | 76.84 / 72.00 / 74.67 | 134.43 / 138.18 / 127.90 | 89.60 / 90.87 / 91.19 |
 | Native `mixed` | 27.69 / 25.69 / 25.62 | 74.29 / 75.06 / 74.54 | 87.98 / 89.51 / 89.95 |
 | Native `fp16` | 21.31 / 21.34 / 20.64 | 68.22 / 69.69 / 68.06 | 87.68 / 89.29 / 89.81 |
+
+## VRAM
+
+MiB with one 256×256 tile shape prepared, batch 1.
+
+| Backend | 2× | 4× |
+| --- | ---: | ---: |
+| Native `fp16` | 42 | 114 |
+| Native `mixed` | 50 | 146 |
+| Native `fp32` | 146 | 458 |
+| TensorRT-RTX FP16 | 156 | 290 |
+| TorchInductor FP16 | 130 | 524 |
+| Torch FP32 | 266 | 788 |
+
+These are the drop in free memory over a whole run, without the CUDA context. The Torch rows include memory that PyTorch's allocator keeps reserved; peak allocated was 62 / 222 MiB for Inductor and 133 / 452 MiB for FP32.
+
+AJI only has a device-wide reading that **includes** its CUDA context. Measured the same way, native adds 62 MiB for the context:
+
+| Backend, with CUDA context | 2× | 4× |
+| --- | ---: | ---: |
+| Native `fp16` | 104 | 176 |
+| Native `mixed` | 112 | 207 |
+| AJI FP16, lowest round | 92 | 222 |
+
+Other programs on the desktop move device-wide readings, so the lowest round is the most reliable one. AJI's other rounds read up to 297 at 2× and 483 at 4×.
+
+Native buffers in `fp16` are 9.3 MiB of weights plus an arena of 26.4 (2×) or 98.9 MiB (4×), with no cuDNN workspace. `fp32` also needs a workspace of 48.5 or 168.5 MiB.
 
 ## Parity
 
