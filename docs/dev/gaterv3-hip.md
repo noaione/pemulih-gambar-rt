@@ -298,3 +298,34 @@ the Even page API matched the originals bit for bit. The tuning run's bundle
 compiled for `gfx11-generic`, `gfx1200`, and `gfx1201`; execution and timing
 were verified on `gfx1200`. The build script now defaults to the generic
 `gfx11-generic` and `gfx12-generic` code objects described above.
+
+## HIP-native kernel tuning
+
+Further HIP-specific kernel work kept the float32 outputs bit-identical to the
+previous HIP pages on both the original and IDC checkpoints:
+
+- `conv1x1_32_lds` shares 128-channel weight panels across four waves in LDS.
+  Padding each 32-byte staged weight row to 48 bytes removed LDS bank conflicts;
+  the combined `conv1x1_32` time fell from 44.43 to 35.86 ms in the profile.
+  The same padding applied to `conv1x1_512_2560_lds` reduced it from 8.20 to
+  7.94 ms.
+- Flattening spatial 16-pixel tiles in `convolute_rdna` removed the half-waste
+  on 8×8 latent shapes while masking neighbor reads branchlessly so WMMA stays
+  warp-uniform. `conv3x3_32` fell from 17.71 to 14.53 ms.
+- HIP-native half2 `depthwise_hip` and `mean_partial_dynamic_hip` kernels replaced
+  the shared scalar CUDA versions. `depthwise` fell from 4.39 to about 2.3 ms.
+- Several variants regressed or showed no gain and were reverted: 2-pixel
+  register tiling in pointwise convolutions, 256-thread weight-sharing blocks,
+  small LDS panel variants, per-tap 3×3 LDS weights, static channel-count 3×3
+  instantiations, a four-pixel `gate_pool32` hoist, paired inception outputs,
+  LDS halo padding, and an LDS `conv1x1_32_96` kernel.
+
+The warmed batch-16 tensor benchmark improved from 7.645 to 8.396 MPx/s
+(+9.8%) on the original checkpoint and from 10.165 to 10.578 MPx/s (+4.1%) on
+IDC. Batch-1 mean tile latency dropped from 4.223 to 3.911 ms and from 2.554
+to 2.445 ms, respectively, with unchanged raw PSNR and SSIMULACRA2. Tiled page
+throughput at Even overlap 0, batch 16 improved from 7.793 to 8.553 MPx/s
+(+9.8%) on the original checkpoint and from 10.219 to 10.721 MPx/s (+4.9%) on
+IDC. The GPU profile total fell from 173.31 to 158.30 ms (−8.7%). Reports are
+in `output/hip/opt-final-*`, `output/hip/page-final-*`, and
+`output/hip/profile-final/`.

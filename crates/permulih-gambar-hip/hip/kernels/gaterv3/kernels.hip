@@ -55,38 +55,25 @@ __device__ void convolute_rdna(half *output, const half *input, const half *weig
     const int p = lane % 16;
     const int k_start = pgrt_wmma::operand_start(lane);
     const int k_stride = StaticCin ? StaticCin : channels;
-    int pixel;
-    int x = 0;
-    int row = 0;
-    int tile_x = 0;
-    if constexpr (Filter == 1) {
-        pixel = tile * 16 + p;
-        if (tile * 16 >= batch * h * w)
-            return;
-    } else {
-        const int tiles_per_row = (w + 15) / 16;
-        tile_x = tile % tiles_per_row * 16;
-        row = tile / tiles_per_row;
-        if (row >= batch * h)
-            return;
-        x = tile_x + p;
-        pixel = row * w + x;
-    }
+    const int sites = batch * h * w;
+    const int pixel = tile * 16 + p;
+    if (tile * 16 >= sites)
+        return;
+    const int ix = pixel % w;
+    const int iy = (pixel / w) % h;
 
     const int cout_base = blockIdx.y * (OutTiles * 16);
     Float8 accum[OutTiles]{};
 #pragma unroll
     for (int dy = 0; dy < Filter; ++dy) {
-        if constexpr (Filter == 3) {
-            const int y = row % h + dy - 1;
-            if (y < 0 || y >= h)
-                continue;
-        }
 #pragma unroll
         for (int dx = 0; dx < Filter; ++dx) {
             const int tap = dy * Filter + dx;
             const int source = Filter == 1 ? pixel : pixel + (dy - 1) * w + dx - 1;
-            const bool valid = Filter == 1 ? pixel < batch * h * w : x + dx - 1 >= 0 && x + dx - 1 < w;
+            const int y = iy + dy - 1;
+            const bool valid =
+                Filter == 1 ? pixel < sites
+                            : pixel < sites && y >= 0 && y < h && ix + dx - 1 >= 0 && ix + dx - 1 < w;
 #pragma unroll
             for (int k0 = 0; k0 < k_stride; k0 += 16) {
                 const int k = k0 + k_start;
@@ -106,7 +93,7 @@ __device__ void convolute_rdna(half *output, const half *input, const half *weig
             }
         }
     }
-    if (Filter == 1 ? pixel >= batch * h * w : x >= w)
+    if (pixel >= sites)
         return;
 #pragma unroll
     for (int oi = 0; oi < OutTiles; ++oi) {
@@ -117,6 +104,62 @@ __device__ void convolute_rdna(half *output, const half *input, const half *weig
         if (oc >= cout)
             continue;
         store_conv<Post>(output, bias, skip, pixel, cout, oc, accum[oi]);
+    }
+}
+
+// Four waves share a weight panel while processing consecutive pixel tiles.
+template <int OutTiles>
+__device__ void convolute_pointwise_lds(half *output, const half *input, const half *weight,
+                                        const half *bias, int h, int w, int stride, int channels, int cout,
+                                        int batch) {
+    constexpr int panel = 128, filters = OutTiles * 16, block_threads = 128, row_stride = 3;
+    __shared__ uint4 stage[panel / 16][filters * row_stride];
+    const int t = threadIdx.x, lane = t % 32, k_half = pgrt_wmma::operand_start(lane);
+    const int p = lane % 16;
+    const int tile = (blockIdx.x * blockDim.x + t) / wave;
+    const int sites = batch * h * w;
+    const int pixel = tile * 16 + p;
+    const int cout_base = blockIdx.y * filters;
+    Float8 accum[OutTiles]{};
+    for (int k = 0; k < channels; k += panel) {
+        const int parts = min(panel, channels - k) / 16;
+        for (int i = t; i < filters * parts; i += block_threads) {
+            const int oc_local = i % filters, part = i / filters;
+            const int oc = cout_base + oc_local;
+            const int global_k = k + part * 16;
+            uint4 lo{}, hi{};
+            if (oc < cout && global_k < channels) {
+                const auto *src =
+                    reinterpret_cast<const uint4 *>(weight + oc * channels + global_k);
+                lo = src[0];
+                hi = src[1];
+            }
+            stage[part][oc_local * row_stride] = lo;
+            stage[part][oc_local * row_stride + 1] = hi;
+        }
+        __syncthreads();
+        for (int part = 0; part < parts; ++part) {
+            const int channel = k + part * 16 + k_half;
+            const Operand b = pixel < sites
+                                  ? pgrt_wmma::load(input + pixel * stride + channel, 16 - k_half)
+                                  : Operand{};
+#pragma unroll
+            for (int oi = 0; oi < OutTiles; ++oi) {
+                const auto *src = reinterpret_cast<const half *>(&stage[part][(oi * 16 + p) * row_stride]);
+                accum[oi] = pgrt_wmma::mma(pgrt_wmma::load(src + k_half, 16 - k_half), b, accum[oi]);
+            }
+        }
+        if (k + panel < channels)
+            __syncthreads();
+    }
+    if (pixel >= sites)
+        return;
+#pragma unroll
+    for (int oi = 0; oi < OutTiles; ++oi) {
+        const int oc = cout_base + oi * 16 + lane / 16 * 8;
+        if (oc >= cout)
+            continue;
+        store_conv<Epilogue::None>(output, bias, nullptr, pixel, cout, oc, accum[oi]);
     }
 }
 
@@ -242,8 +285,8 @@ __device__ void inception_bands(half2 *out, const half2 *in, const half2 *weight
 // Four waves share a weight panel while processing consecutive pixel tiles.
 extern "C" __global__ void conv1x1_512_2560_lds(half *out, const half *input, const half *weight,
                                                 const half *bias, int pixels, int stride) {
-    constexpr int cin = 512, cout = 2560, panel = 128, filters = 32, block_threads = 128;
-    __shared__ uint4 stage[panel / 16][filters][2];
+    constexpr int cin = 512, cout = 2560, panel = 128, filters = 32, block_threads = 128, row_stride = 3;
+    __shared__ uint4 stage[panel / 16][filters * row_stride];
     const int t = threadIdx.x, lane = t % 32, k_half = pgrt_wmma::operand_start(lane);
     const int pixel = blockIdx.x * 64 + t / 32 * 16 + lane % 16;
     const int base = blockIdx.y * filters;
@@ -253,8 +296,8 @@ extern "C" __global__ void conv1x1_512_2560_lds(half *out, const half *input, co
         for (int i = t; i < filters * (panel / 16); i += block_threads) {
             const int oc = i % filters, part = i / filters;
             const auto *src = reinterpret_cast<const uint4 *>(weight + (base + oc) * cin + k + part * 16);
-            stage[part][oc][0] = src[0];
-            stage[part][oc][1] = src[1];
+            stage[part][oc * row_stride] = src[0];
+            stage[part][oc * row_stride + 1] = src[1];
         }
         __syncthreads();
 #pragma unroll
@@ -264,7 +307,8 @@ extern "C" __global__ void conv1x1_512_2560_lds(half *out, const half *input, co
                 pixel < pixels ? pgrt_wmma::load(input + pixel * stride + channel, 16 - k_half) : Operand{};
 #pragma unroll
             for (int tile = 0; tile < 2; ++tile) {
-                const auto *src = reinterpret_cast<const half *>(stage[part][tile * 16 + lane % 16]);
+                const auto *src = reinterpret_cast<const half *>(
+                    &stage[part][(tile * 16 + lane % 16) * row_stride]);
                 accum[tile] = pgrt_wmma::mma(pgrt_wmma::load(src + k_half, 16 - k_half), b, accum[tile]);
             }
         }
@@ -301,6 +345,11 @@ extern "C" __global__ void mean_project_batch1(half *out, const float *partial, 
     }
 CONV(conv1x1_16, 1, 1, 0, None)
 CONV(conv1x1_32, 1, 2, 0, None)
+extern "C" __global__ void conv1x1_32_lds(half *y, const half *x, const half *weights, const half *bias,
+                                          int h, int w, int stride, int cin, int cout, int batch,
+                                          const half *) {
+    convolute_pointwise_lds<2>(y, x, weights, bias, h, w, stride, cin, cout, batch);
+}
 // Keep the two input fragments in registers across all six output tiles.
 CONV(conv1x1_32_96, 1, 6, 32, None)
 CONV(conv3x3_16, 3, 1, 0, None)
@@ -330,5 +379,70 @@ INCEPTION(64, 64)
 INCEPTION(128, 32)
 INCEPTION(256, 16)
 #undef INCEPTION
+
+template <int Square>
+__device__ void depthwise_hip_spatial(half *out, const half *in, const half *weight, const half *bias,
+                                      int stride, int total, int h = Square, int w = Square) {
+    constexpr int channels = 1536, pairs = channels / 2;
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= total / 2)
+        return;
+    const int c2 = i % pairs, pixel = i / pairs;
+    const int x = pixel % w, y = pixel / w % h;
+    float2 v = __half22float2(reinterpret_cast<const half2 *>(bias)[c2]);
+#pragma unroll
+    for (int dy = -1; dy <= 1; ++dy) {
+#pragma unroll
+        for (int dx = -1; dx <= 1; ++dx) {
+            if (y + dy < 0 || y + dy >= h || x + dx < 0 || x + dx >= w)
+                continue;
+            const auto input = *reinterpret_cast<const half2 *>(
+                in + (pixel + dy * w + dx) * stride + stride - channels + c2 * 2);
+            const auto kernel = *reinterpret_cast<const half2 *>(
+                weight + ((dy + 1) * 3 + dx + 1) * channels + c2 * 2);
+            const float2 a = __half22float2(input), b = __half22float2(kernel);
+            v.x = fmaf(a.x, b.x, v.x);
+            v.y = fmaf(a.y, b.y, v.y);
+        }
+    }
+    *reinterpret_cast<half2 *>(out + i * 2) = __floats2half2_rn(v.x, v.y);
+}
+
+extern "C" __global__ void depthwise_hip(half *y, const half *x, const half *k, const half *b,
+                                         int stride, int total) {
+    depthwise_hip_spatial<8>(y, x, k, b, stride, total);
+}
+extern "C" __global__ void depthwise_hip_dynamic(half *y, const half *x, const half *k, const half *b,
+                                                 int stride, int h, int w, int total) {
+    depthwise_hip_spatial<0>(y, x, k, b, stride, total, h, w);
+}
+
+extern "C" __global__ void mean_partial_dynamic_hip(float *out, const half *in, int pixels,
+                                                    int channels, int chunks) {
+    __shared__ float2 partial[8][33];
+    const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+    const int blocks = channels / 64;
+    const int row = blockIdx.x / blocks;
+    const int c2 = (blockIdx.x % blocks) * 32 + lane;
+    const int image = row / chunks;
+    const int start = row % chunks * 256;
+    const half2 *pairs = reinterpret_cast<const half2 *>(in);
+    const int row_pairs = channels / 2;
+    float2 acc{0.f, 0.f};
+    for (int p = start + warp; p < pixels && p < start + 256; p += 8) {
+        const auto value = __half22float2(pairs[(image * pixels + p) * row_pairs + c2]);
+        acc.x += value.x;
+        acc.y += value.y;
+    }
+    partial[warp][lane] = acc;
+    __syncthreads();
+    if (!warp) {
+        for (int i = 1; i < 8; ++i) {
+            acc.x += partial[i][lane].x;
+            acc.y += partial[i][lane].y;
+        }
+        reinterpret_cast<float2 *>(out)[row * row_pairs + c2] = acc;
+    }
+}
 
 #include "../../tiling/kernels.hip"

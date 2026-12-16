@@ -154,11 +154,7 @@ impl Plan {
                         )?;
                         continue;
                     }
-                    let tiles = if spatial {
-                        groups(o.w, 16) * (batch * o.h) as u32
-                    } else {
-                        groups(sites, 16)
-                    };
+                    let tiles = groups(sites, 16);
                     let mut out = y;
                     let mut skip = ptr::null_mut();
                     let (name, tile_channels) = match (spatial, cin, o.c) {
@@ -197,6 +193,9 @@ impl Plan {
                         (true, _, cout) if cout % 32 == 0 => ("conv3x3_32", 32),
                         (true, _, _) => ("conv3x3_16", 16),
                         (false, 32, 96) => ("conv1x1_32_96", 96),
+                        (false, cin, cout) if cout % 32 == 0 && cin % 16 == 0 && cin >= 64 => {
+                            ("conv1x1_32_lds", 32)
+                        }
                         (false, _, cout) if cout % 32 == 0 => ("conv1x1_32", 32),
                         (false, _, _) => ("conv1x1_16", 16),
                     };
@@ -290,15 +289,27 @@ impl Plan {
                 }
                 OpKind::MeanProject => {
                     let chunks = groups(source.pixels(), 256) as i32;
-                    launch!(
-                        "mean_partial_dynamic",
-                        (batch * (o.c / 32) * chunks) as u32,
-                        partial,
-                        a,
-                        source.pixels(),
-                        o.c,
-                        chunks
-                    );
+                    if o.c % 64 == 0 {
+                        launch!(
+                            "mean_partial_dynamic_hip",
+                            (batch * (o.c / 64) * chunks) as u32,
+                            partial,
+                            a,
+                            source.pixels(),
+                            o.c,
+                            chunks
+                        );
+                    } else {
+                        launch!(
+                            "mean_partial_dynamic",
+                            (batch * (o.c / 32) * chunks) as u32,
+                            partial,
+                            a,
+                            source.pixels(),
+                            o.c,
+                            chunks
+                        );
+                    }
                     list.push_mean_project(
                         batch,
                         o.c,
@@ -417,8 +428,8 @@ impl Plan {
                 OpKind::Depthwise => {
                     if o.h == 8 && o.w == 8 {
                         launch!(
-                            "depthwise",
-                            groups(total, THREADS),
+                            "depthwise_hip",
+                            groups(total / 2, THREADS),
                             y,
                             a,
                             w0,
@@ -428,8 +439,8 @@ impl Plan {
                         );
                     } else {
                         launch!(
-                            "depthwise_dynamic",
-                            groups(total, THREADS),
+                            "depthwise_hip_dynamic",
+                            groups(total / 2, THREADS),
                             y,
                             a,
                             w0,
