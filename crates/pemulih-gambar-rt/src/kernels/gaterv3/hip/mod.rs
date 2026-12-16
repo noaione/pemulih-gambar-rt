@@ -1,7 +1,6 @@
 //! GateRV3 HIP adapter for the shared schedule and even page layout.
 
 use std::collections::VecDeque;
-use std::sync::Arc;
 
 use pemulih_gambar_common::model::{Dtype, IoDesc, TensorDesc};
 use pemulih_gambar_common::{
@@ -9,7 +8,9 @@ use pemulih_gambar_common::{
     TilingOptions,
 };
 use pemulih_gambar_cuda::sys::cuda::CUstream;
-use permulih_gambar_hip::{Op, Plan, Tensor, Weights};
+use permulih_gambar_hip::{Device, DeviceBuffer, Module};
+
+use self::forward::Plan;
 
 use super::network::{GateShape, ModelFile, OpKind, ResolvedModel};
 use crate::error::{InferError, Result};
@@ -18,16 +19,23 @@ use crate::session::{MemoryInfo, SessionInfo, SessionOptions};
 use crate::tiler::PageBuffers;
 use crate::tiling::plan_page;
 
+mod forward;
+
 struct HipSession {
-    model: ModelFile,
-    weights: Arc<Weights>,
-    device: i32,
-    ops: Vec<Op>,
+    // Graphs retain module and weight addresses, so release them first.
     plans: VecDeque<(Shape, Plan, [u64; 4])>,
+    model: ModelFile,
+    weights: DeviceBuffer,
+    module: Module,
+    device: Device,
 }
 
 fn hip_error(error: permulih_gambar_hip::Error) -> InferError {
-    InferError::InvalidArgument(error.to_string())
+    if error.is_out_of_memory() {
+        InferError::OutOfMemory(error.to_string())
+    } else {
+        InferError::InvalidArgument(error.to_string())
+    }
 }
 
 pub(in crate::kernels) fn open(
@@ -58,26 +66,18 @@ pub(in crate::kernels) fn open(
             )));
         }
     }
-    let ops = model
-        .ops
-        .iter()
-        .map(|op| Op {
-            kind: op.kind as i32,
-            out: op.out,
-            input: op.input,
-            weight: op.weight,
-            kernel: op.x,
-            channel_offset: op.y,
-        })
-        .collect();
-    let weights =
-        Weights::upload(options.device_id, &model.weights_fp16(package)).map_err(hip_error)?;
+    let device = Device::open(options.device_id).map_err(hip_error)?;
+    let module = Module::gaterv3(device).map_err(hip_error)?;
+    let mut weights = DeviceBuffer::new(device, model.weight_bytes).map_err(hip_error)?;
+    weights
+        .upload(&model.weights_fp16(package))
+        .map_err(hip_error)?;
     Ok(Box::new(HipSession {
-        model,
-        weights: Arc::new(weights),
-        device: options.device_id,
-        ops,
         plans: VecDeque::new(),
+        model,
+        weights,
+        module,
+        device,
     }))
 }
 
@@ -146,33 +146,11 @@ impl HipSession {
             let dims = self.dims(shape)?;
             let resolved = self.model.resolve_with(self.model.padded(dims), 2, false)?;
             let buffers = self.buffers(dims, &resolved);
-            let tensors: Vec<Tensor> = resolved
-                .tensors
-                .iter()
-                .map(|t| Tensor {
-                    h: t.h,
-                    w: t.w,
-                    channels: t.c,
-                    offset: t.offset,
-                })
-                .collect();
             if self.plans.len() == 2 {
                 self.plans.pop_back();
             }
-            // SAFETY: ModelFile validated the operation schedule and the model's weights.
-            // resolve_with allocated non-overlapping live ranges and buffers covers the
-            // scratch requirements of the spatial mean.
-            let plan = unsafe {
-                Plan::capture(
-                    Arc::clone(&self.weights),
-                    resolved.arena_bytes,
-                    buffers[2] as usize,
-                    [dims.n, dims.h, dims.w],
-                    &tensors,
-                    &self.ops,
-                )
-            }
-            .map_err(hip_error)?;
+            let plan =
+                Plan::capture(self, dims, &resolved, buffers[2] as usize).map_err(hip_error)?;
             self.plans.push_front((shape, plan, buffers));
         }
         Ok(&mut self.plans.front_mut().expect("prepared HIP graph").1)
@@ -206,7 +184,7 @@ impl KernelSession for HipSession {
     fn estimate_memory(&self, shape: Shape) -> Result<MemoryInfo> {
         let dims = self.dims(shape)?;
         let resolved = self.model.resolve_with(self.model.padded(dims), 2, false)?;
-        let (free, total) = permulih_gambar_hip::memory(self.device).map_err(hip_error)?;
+        let (free, total) = self.device.memory().map_err(hip_error)?;
         Ok(MemoryInfo {
             buffer_bytes: self.buffers(dims, &resolved),
             device_free: free as u64,

@@ -1,5 +1,5 @@
 use std::env;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Command;
 
 fn main() {
@@ -22,36 +22,25 @@ fn main() {
         },
         PathBuf::from,
     );
-    let arch = env::var("PGRT_HIP_ARCH").unwrap_or_else(|_| "gfx1200".into());
-    assert!(
-        matches!(arch.as_str(), "gfx1200" | "gfx1201"),
-        "the prototype targets gfx1200 and gfx1201"
-    );
+    const TARGETS: [&str; 3] = ["gfx11-generic", "gfx1200", "gfx1201"];
+    let selected = env::var("PGRT_HIP_ARCH").ok();
+    let targets = match selected.as_deref() {
+        Some(arch) if TARGETS.contains(&arch) => vec![arch],
+        Some(arch) => panic!("Unsupported PGRT_HIP_ARCH {arch:?}; expected one of {TARGETS:?}"),
+        None => TARGETS.to_vec(),
+    };
     let out = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo OUT_DIR"));
-    let object = out.join("gaterv3.o");
     let status = Command::new(compiler)
-        .args(["-std=c++17", "-O3", "-fPIC", "-c", "hip/gaterv3.hip", "-o"])
-        .arg(&object)
-        .arg(format!("--offload-arch={arch}"))
+        .args([
+            "-std=c++17",
+            "-O3",
+            "--genco",
+            "hip/kernels/gaterv3/kernels.hip",
+            "-o",
+        ])
+        .arg(out.join("gaterv3.hsaco"))
+        .args(targets.iter().map(|arch| format!("--offload-arch={arch}")))
         .status()
         .expect("run HIP compiler (set HIPCXX or ROCM_PATH)");
-    assert!(status.success(), "HIP compiler failed");
-    let status = Command::new("ar")
-        .arg("crs")
-        .arg(out.join("libpgrt_gate_hip.a"))
-        .arg(&object)
-        .status()
-        .expect("archive HIP object");
-    assert!(status.success(), "HIP archive failed");
-
-    let lib = root
-        .as_deref()
-        .unwrap_or(Path::new("/opt/rocm"))
-        .join("lib");
-    println!("cargo:rustc-link-search=native={}", lib.display());
-    println!("cargo:rustc-link-search=native={}", out.display());
-    println!("cargo:rustc-link-lib=static=pgrt_gate_hip");
-    println!("cargo:rustc-link-lib=dylib=amdhip64");
-    println!("cargo:rustc-link-lib=dylib=stdc++");
-    println!("cargo:rustc-env=PGRT_COMPILED_HIP_ARCH={arch}");
+    assert!(status.success(), "HIP device compiler failed");
 }

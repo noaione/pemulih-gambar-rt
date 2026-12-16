@@ -1,0 +1,608 @@
+//! Shape-specific scheduling, kernel binding, and HIP graph replay.
+
+use std::collections::HashMap;
+use std::ffi::{CString, c_void};
+use std::ptr;
+
+use permulih_gambar_hip::{
+    Device, DeviceBuffer, GraphExec, Kernel, Module, PinnedBuffer, Result, Stream,
+};
+
+use super::super::network::{GateShape, OpKind, ResolvedModel, TensorGeom};
+use super::HipSession;
+
+const THREADS: u32 = 256;
+const CONV_THREADS: u32 = 128;
+
+pub(super) struct Plan {
+    // The executable is destroyed before the allocations captured by it.
+    graph: GraphExec,
+    stream: Stream,
+    input: DeviceBuffer,
+    output: DeviceBuffer,
+    host_input: PinnedBuffer,
+    host_output: PinnedBuffer,
+    _arena: DeviceBuffer,
+    _scratch: Option<DeviceBuffer>,
+    _padded_io: Option<(DeviceBuffer, DeviceBuffer)>,
+    device: Device,
+}
+
+impl Plan {
+    pub(super) fn capture(
+        session: &HipSession,
+        dims: GateShape,
+        resolved: &ResolvedModel,
+        scratch_bytes: usize,
+    ) -> Result<Self> {
+        let device = session.device;
+        let padded = session.model.padded(dims);
+        let bytes = dims.rgb_bytes(false) as usize;
+        let mut stream = Stream::new(device)?;
+        let input = DeviceBuffer::new(device, bytes)?;
+        let output = DeviceBuffer::new(device, bytes)?;
+        let host_input = PinnedBuffer::new(device, bytes)?;
+        let host_output = PinnedBuffer::new(device, bytes)?;
+        let arena = DeviceBuffer::new(device, resolved.arena_bytes)?;
+        let scratch = (scratch_bytes != 0)
+            .then(|| DeviceBuffer::new(device, scratch_bytes))
+            .transpose()?;
+        let padded_io = (padded != dims)
+            .then(|| {
+                let bytes = padded.rgb_bytes(false) as usize;
+                Ok((
+                    DeviceBuffer::new(device, bytes)?,
+                    DeviceBuffer::new(device, bytes)?,
+                ))
+            })
+            .transpose()?;
+
+        let tensors = &resolved.tensors;
+        let batch = dims.n;
+        let act = |id: i32| {
+            if id > 0 && tensors[id as usize].offset >= 0 {
+                arena.at(tensors[id as usize].offset as usize * batch as usize)
+            } else {
+                ptr::null_mut()
+            }
+        };
+        let wt = |offset: i32| {
+            if offset >= 0 {
+                session.weights.at(offset as usize)
+            } else {
+                ptr::null_mut()
+            }
+        };
+        let channels = |id: i32| if id >= 0 { tensors[id as usize].c } else { 0 };
+        let partial = scratch
+            .as_ref()
+            .map_or(ptr::null_mut(), DeviceBuffer::as_ptr);
+        let (rgb_in, rgb_out) = padded_io.as_ref().map_or_else(
+            || (input.as_ptr(), output.as_ptr()),
+            |(x, y)| (x.as_ptr(), y.as_ptr()),
+        );
+        let mut list = Launches::new(&session.module);
+
+        macro_rules! launch {
+            ($name:expr, $blocks:expr, $($args:expr),+ $(,)?) => {
+                list.push($name, [$blocks, 1, 1], THREADS, vec![$(Arg::from($args)),+])?
+            };
+        }
+
+        let padded_rgb = batch * 3 * padded.h * padded.w;
+        if padded_io.is_some() {
+            launch!(
+                "pad_rgb",
+                groups(padded_rgb, THREADS),
+                rgb_in,
+                input.as_ptr(),
+                dims.h,
+                dims.w,
+                padded.h,
+                padded.w,
+                padded_rgb
+            );
+        }
+        let ops = &session.model.ops;
+        let mut uses = vec![0usize; tensors.len()];
+        for op in ops {
+            for &id in &op.input {
+                if id >= 0 {
+                    uses[id as usize] += 1;
+                }
+            }
+        }
+
+        let mut i = 0;
+        while let Some(op) = ops.get(i) {
+            let o = tensors[op.out as usize];
+            let source = tensors[op.input[0] as usize];
+            let pixels = o.pixels();
+            let sites = pixels * batch;
+            let total = sites * o.c;
+            let pairs = total / 2;
+            let channels2 = o.c / 2;
+            let [a, b, c, d] = op.input.map(act);
+            let [w0, w1, _] = op.weight.map(wt);
+            let y = act(op.out);
+            let norm_blocks = groups(sites, if o.c == 32 { 16 } else { 8 });
+            i += 1;
+
+            match op.kind {
+                OpKind::Pack => launch!("pack", groups(total, THREADS), y, rgb_in, pixels, total),
+                OpKind::Conv => {
+                    let spatial = op.x == 3;
+                    let stride = source.c;
+                    let cin = stride - op.y;
+                    let tiles = if spatial {
+                        groups(o.w, 16) * (batch * o.h) as u32
+                    } else {
+                        groups(sites, 16)
+                    };
+                    let mut out = y;
+                    let mut skip = ptr::null_mut();
+                    let (name, tile_channels) = match (spatial, cin, o.c) {
+                        (true, 32, 32) => {
+                            let next = &ops[i];
+                            let target = tensors[next.out as usize];
+                            let fused = uses[op.out as usize] == 1
+                                && next.input[0] == op.out
+                                && !overlaps(source, target);
+                            let name = if fused && next.kind == OpKind::Silu {
+                                out = act(next.out);
+                                i += 1;
+                                "conv3x3_32_32_silu"
+                            } else if fused
+                                && next.kind == OpKind::Span
+                                && !overlaps(tensors[next.input[1] as usize], target)
+                            {
+                                out = act(next.out);
+                                skip = act(next.input[1]);
+                                i += 1;
+                                "conv3x3_32_32_span"
+                            } else {
+                                "conv3x3_32_32"
+                            };
+                            (name, 32)
+                        }
+                        (true, _, cout) if cout % 32 == 0 => ("conv3x3_32", 32),
+                        (true, _, _) => ("conv3x3_16", 16),
+                        (false, _, cout) if cout % 32 == 0 => ("conv1x1_32", 32),
+                        (false, _, _) => ("conv1x1_16", 16),
+                    };
+                    let a = a.wrapping_byte_add(op.y as usize * 2);
+                    let grid = [
+                        tiles.div_ceil(CONV_THREADS / 32),
+                        groups(o.c, tile_channels),
+                        1,
+                    ];
+                    list.push(
+                        name,
+                        grid,
+                        CONV_THREADS,
+                        vec![
+                            out.into(),
+                            a.into(),
+                            w0.into(),
+                            w1.into(),
+                            o.h.into(),
+                            o.w.into(),
+                            stride.into(),
+                            cin.into(),
+                            o.c.into(),
+                            batch.into(),
+                            skip.into(),
+                        ],
+                    )?;
+                }
+                OpKind::Rms => launch!(&format!("rms{}", o.c), norm_blocks, y, a, w0, w1, sites),
+                OpKind::Local => {
+                    if o.c == 32
+                        && ops.get(i).is_some_and(|next| {
+                            next.kind == OpKind::MeanProject && next.input[0] == op.out
+                        })
+                    {
+                        let chunks = groups(pixels, 64) as i32;
+                        let blocks = (batch * chunks) as u32;
+                        if o.h == 128 && o.w == 128 {
+                            launch!("gate_pool32", blocks, y, partial, a, w0, w1);
+                        } else {
+                            launch!(
+                                "gate_pool32_dynamic",
+                                blocks,
+                                y,
+                                partial,
+                                a,
+                                w0,
+                                w1,
+                                o.h,
+                                o.w,
+                                chunks
+                            );
+                        }
+                        let next = &ops[i];
+                        i += 1;
+                        launch!(
+                            "mean_project",
+                            batch as u32,
+                            act(next.out),
+                            partial,
+                            wt(next.weight[0]),
+                            wt(next.weight[1]),
+                            pixels,
+                            o.c,
+                            chunks
+                        );
+                    } else if o.h == 4096 / o.c && o.w == o.h {
+                        launch!(
+                            &format!("local_gate{}", o.c),
+                            groups(pairs, THREADS),
+                            y,
+                            a,
+                            w0,
+                            w1,
+                            pairs
+                        );
+                    } else {
+                        launch!(
+                            &format!("local_gate{}_dynamic", o.c),
+                            groups(pairs, THREADS),
+                            y,
+                            a,
+                            w0,
+                            w1,
+                            o.h,
+                            o.w,
+                            pairs
+                        );
+                    }
+                }
+                OpKind::MeanProject => {
+                    let chunks = groups(source.pixels(), 256) as i32;
+                    launch!(
+                        "mean_partial_dynamic",
+                        (batch * (o.c / 32) * chunks) as u32,
+                        partial,
+                        a,
+                        source.pixels(),
+                        o.c,
+                        chunks
+                    );
+                    launch!(
+                        "mean_project",
+                        batch as u32,
+                        y,
+                        partial,
+                        w0,
+                        w1,
+                        source.pixels(),
+                        o.c,
+                        chunks
+                    );
+                }
+                OpKind::LocalSkip | OpKind::GlobalSkip => {
+                    let local = op.kind == OpKind::LocalSkip;
+                    if let Some(next) = ops
+                        .get(i)
+                        .filter(|n| n.kind == OpKind::Rms && n.input[1] >= 0)
+                    {
+                        i += 1;
+                        let prefix = if local { "local_norm" } else { "global_norm" };
+                        launch!(
+                            &format!("{prefix}{}", o.c),
+                            norm_blocks,
+                            y,
+                            act(next.out),
+                            a,
+                            b,
+                            c,
+                            w0,
+                            wt(next.weight[0]),
+                            wt(next.weight[1]),
+                            pixels,
+                            sites
+                        );
+                    } else if local {
+                        launch!(
+                            "local_skip",
+                            groups(pairs, THREADS),
+                            y,
+                            a,
+                            b,
+                            c,
+                            w0,
+                            pixels,
+                            channels2,
+                            pairs
+                        );
+                    } else {
+                        launch!(
+                            "global_skip",
+                            groups(pairs, THREADS),
+                            y,
+                            a,
+                            b,
+                            w0,
+                            channels2,
+                            pairs
+                        );
+                    }
+                }
+                OpKind::Inception => {
+                    let channels = 2 * o.c / 3;
+                    if o.h == 4096 / channels && o.w == o.h {
+                        let band = channels / 16;
+                        let identity = channels2 - 3 * band;
+                        let blocks =
+                            groups(sites * identity, THREADS) + 3 * groups(sites * band, THREADS);
+                        launch!(
+                            &format!("inception_bands{channels}"),
+                            blocks,
+                            y,
+                            a,
+                            w0,
+                            w1,
+                            sites
+                        );
+                    } else {
+                        launch!(
+                            &format!("inception{channels}_dynamic"),
+                            groups(pairs, THREADS),
+                            y,
+                            a,
+                            w0,
+                            w1,
+                            o.h,
+                            o.w,
+                            0,
+                            pairs
+                        );
+                    }
+                }
+                OpKind::Shuffle => launch!(
+                    "shuffle",
+                    groups(total, THREADS),
+                    y,
+                    a,
+                    o.h,
+                    o.w,
+                    o.c,
+                    0,
+                    total
+                ),
+                OpKind::Concat => launch!(
+                    "concat",
+                    groups(total / 8, THREADS),
+                    y,
+                    a,
+                    b,
+                    c,
+                    d,
+                    source.c / 8,
+                    channels(op.input[1]) / 8,
+                    channels(op.input[2]) / 8,
+                    channels(op.input[3]) / 8,
+                    o.c / 8,
+                    total / 8
+                ),
+                OpKind::Silu => launch!("silu", groups(pairs, THREADS), y, a, pairs),
+                OpKind::Span => launch!("span_gate", groups(pairs, THREADS), y, a, b, pairs),
+                OpKind::Depthwise => {
+                    if o.h == 8 && o.w == 8 {
+                        launch!(
+                            "depthwise",
+                            groups(total, THREADS),
+                            y,
+                            a,
+                            w0,
+                            w1,
+                            source.c,
+                            total
+                        );
+                    } else {
+                        launch!(
+                            "depthwise_dynamic",
+                            groups(total, THREADS),
+                            y,
+                            a,
+                            w0,
+                            w1,
+                            source.c,
+                            o.h,
+                            o.w,
+                            total
+                        );
+                    }
+                }
+                OpKind::Attention => {
+                    // The exporter requires spatial attention. Legacy temperatures
+                    // in the package are unused by this execution path.
+                    let heads = (batch * 16) as u32;
+                    if pixels == 64 {
+                        launch!("attention", heads, y, a);
+                    } else {
+                        list.push(
+                            "attention_dynamic",
+                            [heads * groups(pixels, 4), 1, 1],
+                            128,
+                            vec![y.into(), a.into(), pixels.into()],
+                        )?;
+                    }
+                }
+                OpKind::Gate => launch!("gate", groups(total, THREADS), y, a, b, source.c, total),
+                OpKind::Add => launch!("add", groups(total, THREADS), y, a, b, total),
+                OpKind::Rgb => launch!(
+                    "rgb",
+                    groups(total, THREADS),
+                    rgb_out,
+                    a,
+                    rgb_in,
+                    w0,
+                    pixels,
+                    total
+                ),
+                OpKind::ShuffleConcat => launch!(
+                    "shuffle_concat",
+                    groups(pairs, THREADS),
+                    y,
+                    a,
+                    b,
+                    o.h,
+                    o.w,
+                    channels2,
+                    pairs
+                ),
+            }
+        }
+        if padded_io.is_some() {
+            let actual = batch * 3 * dims.h * dims.w;
+            launch!(
+                "crop_rgb",
+                groups(actual, THREADS),
+                output.as_ptr(),
+                rgb_out,
+                dims.h,
+                dims.w,
+                padded.h,
+                padded.w,
+                actual
+            );
+        }
+
+        let graph = stream.capture(|stream| list.enqueue(stream))?;
+        Ok(Self {
+            graph,
+            stream,
+            input,
+            output,
+            host_input,
+            host_output,
+            _arena: arena,
+            _scratch: scratch,
+            _padded_io: padded_io,
+            device,
+        })
+    }
+
+    pub(super) fn run(&mut self, input: &[u8], output: &mut [u8]) -> Result<()> {
+        self.device.select()?;
+        // SAFETY: The graph and copies are on one stream. The preceding run drained
+        // that stream, and the buffers and module outlive the submitted work.
+        unsafe {
+            self.host_input.write(input);
+            let status = self
+                .stream
+                .upload(&mut self.input, &self.host_input)
+                .and_then(|()| self.graph.launch(&self.stream))
+                .and_then(|()| self.stream.download(&mut self.host_output, &self.output));
+            // Drain the stream even if submission failed partway through.
+            let synchronized = self.stream.synchronize();
+            status?;
+            synchronized?;
+            self.host_output.read(output);
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Plan {
+    fn drop(&mut self) {
+        let _ = self.stream.synchronize();
+    }
+}
+
+fn groups(count: i32, size: u32) -> u32 {
+    (count as u32).div_ceil(size)
+}
+
+fn overlaps(a: TensorGeom, b: TensorGeom) -> bool {
+    let a_base = a.offset as usize;
+    let b_base = b.offset as usize;
+    a_base < b_base + b.elements() as usize * 2 && b_base < a_base + a.elements() as usize * 2
+}
+
+enum Arg {
+    Address(*mut c_void),
+    Int(i32),
+}
+
+impl From<*mut c_void> for Arg {
+    fn from(value: *mut c_void) -> Self {
+        Self::Address(value)
+    }
+}
+
+impl From<i32> for Arg {
+    fn from(value: i32) -> Self {
+        Self::Int(value)
+    }
+}
+
+impl Arg {
+    fn as_param(&mut self) -> *mut c_void {
+        match self {
+            Self::Address(value) => ptr::from_mut(value).cast(),
+            Self::Int(value) => ptr::from_mut(value).cast(),
+        }
+    }
+}
+
+struct Launch<'module> {
+    kernel: Kernel<'module>,
+    grid: [u32; 3],
+    threads: u32,
+    args: Vec<Arg>,
+}
+
+struct Launches<'module> {
+    module: &'module Module,
+    kernels: HashMap<String, Kernel<'module>>,
+    dispatches: Vec<Launch<'module>>,
+}
+
+impl<'module> Launches<'module> {
+    fn new(module: &'module Module) -> Self {
+        Self {
+            module,
+            kernels: HashMap::new(),
+            dispatches: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, name: &str, grid: [u32; 3], threads: u32, args: Vec<Arg>) -> Result<()> {
+        let kernel = if let Some(&kernel) = self.kernels.get(name) {
+            kernel
+        } else {
+            let symbol = CString::new(name).expect("GateRV3 kernel symbol");
+            let kernel = self.module.kernel(&symbol)?;
+            self.kernels.insert(name.into(), kernel);
+            kernel
+        };
+        self.dispatches.push(Launch {
+            kernel,
+            grid,
+            threads,
+            args,
+        });
+        Ok(())
+    }
+
+    fn enqueue(&mut self, stream: &Stream) -> Result<()> {
+        let mut params = Vec::new();
+        for launch in &mut self.dispatches {
+            params.clear();
+            params.extend(launch.args.iter_mut().map(Arg::as_param));
+            // SAFETY: Every launch matches its declared kernel signature. ModelFile
+            // validated tensor and weight ranges, and the plan owns all allocations.
+            unsafe {
+                stream.launch(
+                    launch.kernel,
+                    launch.grid,
+                    [launch.threads, 1, 1],
+                    &mut params,
+                )
+            }?;
+        }
+        Ok(())
+    }
+}

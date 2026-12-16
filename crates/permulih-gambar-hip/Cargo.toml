@@ -8,7 +8,10 @@ repository.workspace = true
 description = "Experimental HIP execution backend for GateRV3"
 
 [features]
-rocm = []
+rocm = ["dep:libloading"]
+
+[dependencies]
+libloading = { workspace = true, optional = true }
 
 [lints]
 workspace = true

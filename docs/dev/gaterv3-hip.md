@@ -7,8 +7,27 @@ runtime uses the existing GateRV3 package parser and activation arena planner.
 It accepts 1× GateRV3 packages with FP16 weights and activations and FP32 NCHW
 host I/O. Page inference supports Even tiling with overlap 0.
 
-The kernels target wave32 RDNA4 (`gfx1200` by default, or `gfx1201` via
-`PGRT_HIP_ARCH`). Convolution uses FP16 WMMA operands and accumulates in FP32.
+The default build bundles wave32 code for `gfx11-generic`, `gfx1200`, and
+`gfx1201`. HIP selects the matching code object when opening a session. Set
+`PGRT_HIP_ARCH=gfx11-generic`, `gfx1200`, or `gfx1201` to build a single
+target. The generic image requires a ROCm toolchain and runtime that support
+generic code objects. [LLVM's AMDGPU target documentation](https://llvm.org/docs/AMDGPUUsage.html#generic-processors)
+lists the processors covered by each target.
+
+The source tree mirrors the CUDA layout. `hip/kernels/gaterv3/` holds the model
+kernels and `hip/common/` holds shared device code. The HIP crate dynamically
+loads the runtime and exposes Rust types for modules, buffers, streams, and
+graphs. The GateRV3 runner in `pemulih-gambar-rt` resolves kernel symbols,
+binds arguments, and captures and replays the graph in Rust.
+
+Convolution and fixed-size spatial attention use FP16 WMMA operands and
+accumulate in FP32.
+The RDNA3 implementation replicates its operands between the two half-waves
+and handles its interleaved accumulator rows before storing the result. The
+RDNA4 implementation uses half-wave operand slices and contiguous accumulator
+rows. [AMD's WMMA guide for RDNA3](https://gpuopen.com/learn/wmma_on_rdna3/)
+describes the lane layout.
+
 RMSNorm, the channel-scale reduction, spatial-attention softmax, and the final
 RGB residual use FP32 math. Attention stores its intermediate probabilities in
 FP16. The runner caches two shape-specific HIP graphs so the full and tail
@@ -46,6 +65,9 @@ python scripts/benchmark_hip.py hip
 Use `SessionOptions(backend="hip", precision="fp16")` with the exported
 package. Tensor input and output are contiguous float32 arrays. For a page,
 call `run_tiled(image, tile_size=128, batch_size=16, overlap=0, tiling="even")`.
+HIP loads `libamdhip64.so.7` when the HIP session opens. Set
+`PGRT_HIP_LIBRARY` to a full library path if the runtime is outside the
+dynamic loader's search path.
 
 ## Workload
 
@@ -131,3 +153,17 @@ three page medians, and Vulkan averaged 7.104 MPx/s. Both produced float32
 pages bit-for-bit equal to their host-tensor outputs. The same check also
 exercised HIP tensor padding with a 79×167 input and uint8 Even page output
 with a 273×259 input. The page timing record is `output/hip/page-api.json`.
+
+## Rust runner and RDNA3 verification
+
+The ROCm 10.2.0 build produced both the default bundle and a single-target
+`PGRT_HIP_ARCH=gfx11-generic` bundle. The generic code object reports
+`gfx11-generic`, wavefront size 32, and FP32-accumulating WMMA instructions.
+The local RX 9060 XT exercised the RDNA4 image. An RDNA3 GPU is still needed
+to verify execution, fidelity, and performance on the generic image.
+
+With the Rust runner, the RX 9060 XT produced float32 outputs bit-for-bit equal
+to the original HIP prototype on all three pages. A repeat of the tensor
+benchmark measured 7.335 MPx/s at batch 16 and 4.794 ms mean batch-1 tile
+latency. The full report is `output/hip/rust-runner/hip/report.json`. Vulkan
+also opened successfully with the HIP runtime path set to a missing file.

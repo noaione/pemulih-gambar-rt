@@ -1155,6 +1155,9 @@ dependencies = [
 [[package]]
 name = "permulih-gambar-hip"
 version = "0.0.10"
+dependencies = [
+ "libloading 0.9.1",
+]
 
 [[package]]
 name = "portable-atomic"

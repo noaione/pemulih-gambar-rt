@@ -420,7 +420,9 @@ __device__ void attend(half* out, const half* in) {
 }
 
 extern "C" __global__ void attention(half* y, const half* x) { attend<float>(y, x); }
+#if !defined(__HIPCC__)
 extern "C" __global__ void attention16(half* y, const half* x) { attend<half>(y, x); }
+#endif
 
 extern "C" __global__ void gate(half* out, const half* in, const half* attn,
                                  int stride, int total) {
