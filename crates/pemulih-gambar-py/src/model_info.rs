@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use pemulih_gambar_common::{
     Dat2Metadata, EsrganMetadata, FiGSRMetadata, GFISRv2Metadata, GateRV2Metadata, GateRV3Metadata,
     InspectError, MoESRMetadata, MoSRMetadata, ModelPayload, ModelSectionInfo, SMoSRMetadata,
-    inspect_model,
+    SpanMetadata, inspect_model,
 };
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -318,6 +318,19 @@ model_class! {
     repr(scale, embed_dim, residual_groups, depth, heads, split_h, split_w, weight_bytes)
 }
 
+model_class! {
+    SpanModel {
+        input_channels: u32,
+        output_channels: u32,
+        scale: u32,
+        base_channels: u32,
+        blocks: u32,
+        weight_bytes: u64,
+        checkpoint: String,
+    }
+    repr(scale, base_channels, blocks, weight_bytes)
+}
+
 #[pyclass(module = "pemulih_gambar._native", frozen)]
 pub struct ModelInfo {
     path: Py<PyAny>,
@@ -562,6 +575,19 @@ fn convert_dat2(py: Python<'_>, m: Dat2Metadata) -> PyResult<Py<PyAny>> {
     Ok(Py::new(py, obj)?.into_any())
 }
 
+fn convert_span(py: Python<'_>, m: SpanMetadata) -> PyResult<Py<PyAny>> {
+    let obj = SpanModel {
+        input_channels: m.input_channels,
+        output_channels: m.output_channels,
+        scale: m.scale,
+        base_channels: m.base_channels,
+        blocks: m.blocks,
+        weight_bytes: m.weight_bytes,
+        checkpoint: m.checkpoint,
+    };
+    Ok(Py::new(py, obj)?.into_any())
+}
+
 #[pyfunction]
 pub(crate) fn peek_model(py: Python<'_>, path: PathBuf) -> PyResult<ModelInfo> {
     let info = inspect_model(&path).map_err(|err| match err {
@@ -586,6 +612,7 @@ pub(crate) fn peek_model(py: Python<'_>, path: PathBuf) -> PyResult<ModelInfo> {
         Some(ModelPayload::MoSR(m)) => Some(convert_mosr(py, m)?),
         Some(ModelPayload::ESRGAN(m)) => Some(convert_esrgan(py, m)?),
         Some(ModelPayload::Dat2(m)) => Some(convert_dat2(py, m)?),
+        Some(ModelPayload::Span(m)) => Some(convert_span(py, m)?),
     };
     let problems = PyTuple::new(py, info.problems)?.unbind();
     Ok(ModelInfo {

@@ -9,3 +9,4 @@ pub mod gfisrv2;
 pub mod moesr;
 pub mod mosr;
 pub mod smosr;
+pub mod span;

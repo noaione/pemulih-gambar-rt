@@ -9,8 +9,9 @@ use crate::model::ModelFamily;
 use crate::schema::{
     DAT2_ARCHITECTURE_SIZE, DAT2_CONFIG, EsrganLayoutSpec, FIGSR_CONFIG, GATERV2_MAX_LEVELS,
     GFISRV2_CONFIG, GateRV3Op, MOESR_CONFIG, MosrLayoutSpec, MosrUpsampler, SMOSR_CONFIG,
-    SMOSR_FILTERS, dat2_parameter_sizes, esrgan_parameter_sizes, figsr_parameter_sizes,
-    gaterv2_parameter_counts, gfisrv2_parameter_sizes, moesr_parameter_sizes, mosr_parameter_sizes,
+    SMOSR_FILTERS, SPAN_CONFIG, SPAN_FILTERS, dat2_parameter_sizes, esrgan_parameter_sizes,
+    figsr_parameter_sizes, gaterv2_parameter_counts, gfisrv2_parameter_sizes,
+    moesr_parameter_sizes, mosr_parameter_sizes,
 };
 
 const MAGIC: &[u8; 8] = b"UMZINPKG";
@@ -204,6 +205,17 @@ pub struct Dat2Metadata {
     pub checkpoint: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpanMetadata {
+    pub input_channels: u32,
+    pub output_channels: u32,
+    pub scale: u32,
+    pub base_channels: u32,
+    pub blocks: u32,
+    pub weight_bytes: u64,
+    pub checkpoint: String,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum ModelPayload {
     GateRV3(GateRV3Metadata),
@@ -215,6 +227,7 @@ pub enum ModelPayload {
     MoSR(MoSRMetadata),
     ESRGAN(EsrganMetadata),
     Dat2(Dat2Metadata),
+    Span(SpanMetadata),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -569,6 +582,15 @@ pub fn inspect_model(path: impl AsRef<Path>) -> Result<PackageModelInfo, Inspect
             &mut problems,
         )
         .map(ModelPayload::Dat2),
+        Some(ModelFamily::SPAN) => read_span(
+            schema,
+            architecture.as_deref(),
+            schedule.as_deref(),
+            weight_bytes,
+            checkpoint.as_deref(),
+            &mut problems,
+        )
+        .map(ModelPayload::Span),
     };
 
     Ok(PackageModelInfo {
@@ -1231,6 +1253,45 @@ fn read_dat2(
         });
     }
     problems.push("Invalid DAT2 weight layout".to_string());
+    None
+}
+
+fn read_span(
+    schema: u32,
+    architecture: Option<&[u8]>,
+    table: Option<&[u8]>,
+    weight_bytes: u64,
+    checkpoint: Option<&[u8]>,
+    problems: &mut Vec<String>,
+) -> Option<SpanMetadata> {
+    if schema != ModelFamily::SPAN.expected_schema() {
+        problems.push("Unsupported SPAN model payload version".to_string());
+        return None;
+    }
+    let expected_arch: Vec<u8> = SPAN_CONFIG.iter().flat_map(|v| v.to_le_bytes()).collect();
+    if architecture != Some(expected_arch.as_slice())
+        || checkpoint.is_none_or(|c| c.len() != DIGEST_SIZE)
+    {
+        problems.push("Unsupported SPAN model architecture or checkpoint metadata".to_string());
+        return None;
+    }
+    let checkpoint = checkpoint?;
+    let sizes: Vec<u64> = SPAN_FILTERS
+        .iter()
+        .flat_map(|&(cin, cout, k)| [(cin * cout * k * k * 4) as u64, (cout * 4) as u64])
+        .collect();
+    if table.is_none() && sum_aligned_256(&sizes) == Some(weight_bytes) {
+        return Some(SpanMetadata {
+            input_channels: SPAN_CONFIG[0],
+            output_channels: SPAN_CONFIG[1],
+            scale: SPAN_CONFIG[2],
+            base_channels: SPAN_CONFIG[3],
+            blocks: SPAN_CONFIG[4],
+            weight_bytes,
+            checkpoint: hex_lower(checkpoint),
+        });
+    }
+    problems.push("Invalid SPAN weight layout".to_string());
     None
 }
 

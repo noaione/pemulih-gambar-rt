@@ -81,6 +81,9 @@ FAMILIES = {
     "mosr": Family("4x_umzi_digital_art_mosr_v2.pth", "mosr", "4x-test", 4, 512, 1),
     "mosr-l": Family("4x_umzi_digital_art_mosr_l.pth", "mosr", "4x-test", 4, 512, 1),
     "mosr-t": Family("2x_umzi_digital_art_mosr_t.pth", "mosr", "4x-test", 2, 512, 1),
+    "span": Family(
+        "illustjanai/2x_IllustrationJaNai_V3detail_SPAN_S_40k_fp16.safetensors", "SPAN", "2x-test", 2, 256, 1, 32
+    ),
 }
 
 
@@ -890,7 +893,7 @@ def main() -> None:
         native
         and not vulkan
         and (
-            args.family not in ("gaterv2", "moesr", "smosr", "figsr", "gfisrv2", "mosr", "mosr-l", "mosr-t")
+            args.family not in ("gaterv2", "moesr", "smosr", "figsr", "gfisrv2", "mosr", "mosr-l", "mosr-t", "span")
             or not args.native_model
         )
     ):
@@ -904,7 +907,7 @@ def main() -> None:
             parser.error("--tag requires a native, TensorRT-RTX, or WebGPU backend")
         if not re.fullmatch(r"[a-zA-Z0-9_-]+", args.tag):
             parser.error("--tag requires a name using letters, digits, underscores, or hyphens")
-    if args.tune_convolutions and (not native or args.family == "smosr"):
+    if args.tune_convolutions and (not native or args.family in ("smosr", "span")):
         parser.error("--tune-convolutions requires a native backend with cuDNN tuning")
     if args.figsr_fp32_nchw and (args.family != "figsr" or args.backend != "native-fp32"):
         parser.error("--figsr-fp32-nchw requires native FiGSR FP32")

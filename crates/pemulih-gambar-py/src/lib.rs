@@ -6,7 +6,7 @@ use std::sync::{Mutex, MutexGuard};
 
 use model_info::{
     Dat2Model, EsrganModel, FiGSRModel, GFISRv2Model, GateRV2Model, GateRV3Model, MoESRModel,
-    MoSRModel, ModelInfo, ModelSection, SMoSRModel, peek_model, to_py_path,
+    MoSRModel, ModelInfo, ModelSection, SMoSRModel, SpanModel, peek_model, to_py_path,
 };
 use numpy::npyffi::PY_ARRAY_API;
 use numpy::{
@@ -1060,6 +1060,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<MoSRModel>()?;
     m.add_class::<EsrganModel>()?;
     m.add_class::<Dat2Model>()?;
+    m.add_class::<SpanModel>()?;
     m.add_function(wrap_pyfunction!(load_cuda_libraries, m)?)?;
     m.add_function(wrap_pyfunction!(peek_model, m)?)?;
     m.add_function(wrap_pyfunction!(whole_page_tile, m)?)?;

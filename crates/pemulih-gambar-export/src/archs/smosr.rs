@@ -263,7 +263,6 @@ pub struct ConvNXC {
     pub sk: DOConv2d,
     pub conv: [DOConv2d; 3],
     pub eval_conv: Conv2d,
-    kernel_size: [usize; 2],
 }
 
 impl ConvNXC {
@@ -294,7 +293,6 @@ impl ConvNXC {
                 true,
                 vb.pp("eval_conv"),
             )?,
-            kernel_size: [kh, kw],
         })
     }
 
@@ -305,46 +303,51 @@ impl ConvNXC {
             conv.update_eval()?;
         }
         self.sk.update_eval()?;
-        let [c0, c1, c2] = &self.conv;
-        let (w1, w2, w3) = (
-            c0.eval_conv.weight(),
-            c1.eval_conv.weight(),
-            c2.eval_conv.weight(),
-        );
-        let [kh, kw] = self.kernel_size;
-
-        // `F.conv2d(x, w, padding=(ph, pw))`.
-        let conv = |x: &Tensor, w: &Tensor, ph, pw| -> Result<Tensor> {
-            let x = x.pad_with_zeros(2, ph, ph)?.pad_with_zeros(3, pw, pw)?;
-            Ok(x.contiguous()?.conv2d(&w.contiguous()?, 0, 1, 1, 1)?)
-        };
-        let swap = |x: &Tensor| -> Result<Tensor> {
-            Ok(x.flip(&[2, 3])?.permute((1, 0, 2, 3))?.contiguous()?)
-        };
-        let w = swap(&conv(&swap(w1)?, w2, kh - 1, kw - 1)?)?;
-        let weight = conv(&swap(&w)?, w3, 0, 0)?;
-        let weight = swap(&weight)?;
-
-        let column = |bias: &Tensor| bias.reshape((1, (), 1, 1));
-        let b = (w2.broadcast_mul(&column(c0.eval_conv.bias().ok_or_else(missing_bias)?)?)?)
-            .sum([1, 2, 3])?
-            .add(c1.eval_conv.bias().ok_or_else(missing_bias)?)?;
-        let bias = (w3.broadcast_mul(&column(&b)?)?)
-            .sum([1, 2, 3])?
-            .add(c2.eval_conv.bias().ok_or_else(missing_bias)?)?;
-
-        let sk_w = self.sk.eval_conv.weight();
-        let sk_w = sk_w
-            .pad_with_zeros(3, (kw - 1) / 2, (kw - 1) / 2)?
-            .pad_with_zeros(2, (kh - 1) / 2, (kh - 1) / 2)?;
-        let sk_b = self.sk.eval_conv.bias().ok_or_else(missing_bias)?;
-        self.eval_conv = refit(&self.eval_conv, (weight + sk_w)?, (bias + sk_b)?);
+        let (weight, bias) = fuse(
+            self.conv.each_ref().map(|conv| &conv.eval_conv),
+            &self.sk.eval_conv,
+        )?;
+        self.eval_conv = refit(&self.eval_conv, weight, bias);
         Ok(())
     }
 }
 
+/// Merge a 1x1, a KxK and a 1x1 convolution, plus the 1x1 shortcut `sk`, into the weight and bias
+/// of one "same"-padded KxK convolution. Pass float64 weights.
+pub(super) fn fuse([c0, c1, c2]: [&Conv2d; 3], sk: &Conv2d) -> Result<(Tensor, Tensor)> {
+    let (w1, w2, w3) = (c0.weight(), c1.weight(), c2.weight());
+    let [kh, kw] = c1.kernel_size;
+
+    // `F.conv2d(x, w, padding=(ph, pw))`.
+    let conv = |x: &Tensor, w: &Tensor, ph, pw| -> Result<Tensor> {
+        let x = x.pad_with_zeros(2, ph, ph)?.pad_with_zeros(3, pw, pw)?;
+        Ok(x.contiguous()?.conv2d(&w.contiguous()?, 0, 1, 1, 1)?)
+    };
+    let swap = |x: &Tensor| -> Result<Tensor> {
+        Ok(x.flip(&[2, 3])?.permute((1, 0, 2, 3))?.contiguous()?)
+    };
+    let w = swap(&conv(&swap(w1)?, w2, kh - 1, kw - 1)?)?;
+    let weight = conv(&swap(&w)?, w3, 0, 0)?;
+    let weight = swap(&weight)?;
+
+    let column = |bias: &Tensor| bias.reshape((1, (), 1, 1));
+    let b = (w2.broadcast_mul(&column(c0.bias().ok_or_else(missing_bias)?)?)?)
+        .sum([1, 2, 3])?
+        .add(c1.bias().ok_or_else(missing_bias)?)?;
+    let bias = (w3.broadcast_mul(&column(&b)?)?)
+        .sum([1, 2, 3])?
+        .add(c2.bias().ok_or_else(missing_bias)?)?;
+
+    let sk_w = sk.weight();
+    let sk_w = sk_w
+        .pad_with_zeros(3, (kw - 1) / 2, (kw - 1) / 2)?
+        .pad_with_zeros(2, (kh - 1) / 2, (kh - 1) / 2)?;
+    let sk_b = sk.bias().ok_or_else(missing_bias)?;
+    Ok(((weight + sk_w)?, (bias + sk_b)?))
+}
+
 fn missing_bias() -> crate::ExportError {
-    unsupported("Missing SMoSR bias")
+    unsupported("Missing convolution bias")
 }
 
 /// `ConvNXC(...) if rep else DOConv2d(...)`.

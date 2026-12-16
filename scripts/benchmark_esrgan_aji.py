@@ -1,4 +1,4 @@
-"""Benchmark output/aji (libaji image API) on the MJN ESRGAN presets."""
+"""Benchmark output/aji (libaji image API) with its own page tiling on the benchmark_esrgan.py presets."""
 
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ from typing import Any
 
 import numpy as np
 import torch
-from benchmark import ROOT
+from benchmark import IMAGE_EXTS, ROOT
 from benchmark_architectures import ssimulacra2
 from benchmark_esrgan import PRESETS, digest, plan_even_grid, png_psnr_metrics
 from PIL import Image
@@ -112,7 +112,7 @@ def main() -> None:
         preset = replace(preset, overlap=args.overlap)
     checkpoint = ROOT / "models" / preset.checkpoint
     inputs_dir = ROOT / "samples" / preset.samples
-    paths = sorted(p for p in inputs_dir.iterdir() if p.is_file() and p.suffix.lower() == ".png")
+    paths = sorted(p for p in inputs_dir.iterdir() if p.is_file() and p.suffix.lower() in IMAGE_EXTS)
 
     base = args.output.resolve() / args.preset / "batch-1"
     dir_name = f"aji-{args.backend}-{args.dtype}-{args.tag}" if args.tag else f"aji-{args.backend}-{args.dtype}"
@@ -121,6 +121,13 @@ def main() -> None:
     fp32_dir = args.fp32_dir.resolve() if args.fp32_dir else (base / "fp32")
 
     onnx_path = directory / f"{args.preset}-{args.dtype}-dyn.onnx"
+    if args.preset == "dat2-4x" and not onnx_path.is_file():
+        # DAT2 builds its attention masks in FP32, so it needs its own FP16 export.
+        from benchmark_dat2 import export_dat2_onnx
+
+        if args.dtype != "fp16":
+            parser.error("DAT2 runs on libaji in FP16 only")
+        export_dat2_onnx(checkpoint, onnx_path)
     export_dynamic_onnx(checkpoint, onnx_path, torch.float16 if args.dtype == "fp16" else torch.float32)
 
     os.add_dll_directory(str(AJI_DIR.resolve()))

@@ -4,12 +4,26 @@ Status: not started (written 2026-12-15). Target: **SPAN-S**, to support Illustr
 
 SPAN is the smaller of the two planned IllustrationJaNai families ([FDAT](handoff-fdat.md) is the other). It is all convolutions and an elementwise gate, and most kernels exist in some form already.
 
-## Confirm before starting
+## Workload
 
-[Adding new model kernels](adding-new-kernels.md) requires the user to confirm the workload first. Suggested, not yet confirmed:
+Confirmed by the user on 2026-12-16:
 
-- Images: `samples/2x-test/` (three JPEGs; the first is 1733×2600).
-- Batch 1, 256×256 tiles, overlap 0, to match the DAT2 and ESRGAN runs.
+- Images: `samples/2x-test/` (two 1733×2600 JPEGs and one 1812×2600).
+- **Batch 1, tile 256, overlap 32.** Even tiling with centered overlap, which is what `run_tiled(tiling="even")` and libaji both do. Every page splits into 96 full 256×256 tiles, 288 in total.
+- Backends: Torch FP32 (reference), TorchInductor FP16, TensorRT-RTX FP16 and libaji FP16 with its own page tiling.
+
+### Why overlap 32
+
+Each Torch FP32 page was compared with a seam-free page, rendered with 32 px of real context around every crop. Overlapping tiles were joined by cutting the overlap in the middle (`overlap_method="centered"`). This check used fixed tiles with white padding on incomplete ones, so it leaves out the right and bottom 32 input pixels. PSNR is on values clipped to 0–1; the differences are in 8-bit steps.
+
+| Overlap | PSNR dB (per image) | Largest difference | Tiles |
+| ---: | ---: | ---: | ---: |
+| 0 | 56.25 / 60.54 / 53.89 | 85.6 | 242 |
+| 16 | 80.94 / 83.43 / 78.23 | 7.4 | 264 |
+| **32** | 113.36 / 116.75 / 113.81 | 0.1 | 288 |
+| 48 | identical | 0 | 351 |
+
+Without overlap the error sits within about 24 output pixels of a tile edge. It is hard to see by eye even at the worst spot, but 0.4–0.8% of pixels are off by more than 2. Overlap 32 removes it for 19% more tiles.
 
 ## Checkpoint
 

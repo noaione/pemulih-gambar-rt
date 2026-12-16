@@ -17,6 +17,7 @@ pub mod gfisrv2;
 pub mod moesr;
 pub mod mosr;
 pub mod smosr;
+pub mod span;
 
 /// `KeyCondition.has_all`.
 pub fn has_all(state: &State, keys: &[&str]) -> bool {

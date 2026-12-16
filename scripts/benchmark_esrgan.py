@@ -1,4 +1,4 @@
-"""Benchmark MJN ESRGAN checkpoints with even tiling and centered overlap."""
+"""Benchmark ESRGAN, DAT2 and SPAN checkpoints with even tiling and centered overlap."""
 
 from __future__ import annotations
 
@@ -73,6 +73,24 @@ PRESETS: dict[str, Preset] = {
         checkpoint="mjn/2x_MangaJaNai_2048p_V1_ESRGAN_95k.pth",
         model_class="RRDBNet",
         samples="mscale-big",
+        scale=2,
+        tile=256,
+        batch=1,
+        overlap=32,
+    ),
+    "dat2-4x": Preset(
+        checkpoint="illustjanai/4x_IllustrationJaNai_V3detail_DAT2_28k_bf16.safetensors",
+        model_class="DAT",
+        samples="4x-test",
+        scale=4,
+        tile=256,
+        batch=1,
+        overlap=32,
+    ),
+    "span-2x": Preset(
+        checkpoint="illustjanai/2x_IllustrationJaNai_V3detail_SPAN_S_40k_fp16.safetensors",
+        model_class="SPAN",
+        samples="2x-test",
         scale=2,
         tile=256,
         batch=1,

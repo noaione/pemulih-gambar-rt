@@ -8,7 +8,7 @@ use std::ptr;
 use libloading::Library;
 
 // Kernel name -> Fast math
-const KERNEL_FAMILIES: [(&str, bool); 9] = [
+const KERNEL_FAMILIES: [(&str, bool); 10] = [
     ("gaterv3", true),
     ("gaterv2", false),
     ("moesr", false),
@@ -18,6 +18,7 @@ const KERNEL_FAMILIES: [(&str, bool); 9] = [
     ("mosr", false),
     ("esrgan", false),
     ("dat2", false),
+    ("span", false),
 ];
 
 const DEFAULT_CUBIN_TARGETS: [&str; 4] = ["sm_75", "sm_86", "sm_89", "sm_120"];
@@ -436,6 +437,10 @@ fn main() {
     println!(
         "cargo:rerun-if-changed={}",
         native_dir.join("common/resize_rgb.cuh").display()
+    );
+    println!(
+        "cargo:rerun-if-changed={}",
+        native_dir.join("common/conv48.cuh").display()
     );
 
     let ptx_targets = parse_ptx_targets();

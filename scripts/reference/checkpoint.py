@@ -56,6 +56,17 @@ def attention_flags(state: Mapping[str, Tensor]) -> dict[str, Tensor]:
     return {key: value for key, value in state.items() if _ATTENTION_FLAG.fullmatch(key)}
 
 
+def _freeze_span(model: nn.Module) -> None:
+    """Merge SPAN's `Conv3XC` layers once. Resselt repeats the merge on every forward."""
+    from resselt.archs.span.arch import Conv3XC
+
+    for parent in list(model.modules()):
+        for name, child in list(parent.named_children()):
+            if isinstance(child, Conv3XC):
+                child.update_params()
+                setattr(parent, name, child.eval_conv)
+
+
 def load_checkpoint(path: Path) -> tuple[nn.Module, dict[str, Tensor]]:
     """Load a checkpoint state dict into a Resselt Torch model."""
     if path.suffix.lower() not in _FORMATS:
@@ -77,4 +88,6 @@ def load_checkpoint(path: Path) -> tuple[nn.Module, dict[str, Tensor]]:
         model = resselt.load_from_state_dict(weights)
     except ArchitectureNotFound as error:
         raise ValueError(f"Resselt did not recognize the checkpoint architecture in {path}") from error
+    if type(model).__name__ == "SPAN":
+        _freeze_span(model)
     return model, state

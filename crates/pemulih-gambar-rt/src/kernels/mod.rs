@@ -7,6 +7,7 @@ pub mod gfisrv2;
 pub mod moesr;
 pub mod mosr;
 pub mod smosr;
+pub mod span;
 #[cfg(feature = "vulkan")]
 mod vulkan;
 
@@ -36,6 +37,7 @@ pub fn open_kernel(
         ModelFamily::GateRV2 => Ok(Box::new(gaterv2::Gaterv2Session::open(package, options)?)),
         ModelFamily::GateRV3 => Ok(Box::new(gaterv3::Gaterv3Session::open(package, options)?)),
         ModelFamily::DAT2 => Ok(Box::new(dat2::Dat2Session::open(package, options)?)),
+        ModelFamily::SPAN => Ok(Box::new(span::SpanSession::open(package, options)?)),
     }
 }
 
@@ -55,6 +57,9 @@ fn open_vulkan(package: &ModelPackage, options: &SessionOptions) -> Result<Box<d
         ModelFamily::DAT2 => Err(InferError::InvalidArgument(
             "Vulkan kernel is not implemented for DAT2".into(),
         )),
+        ModelFamily::SPAN => Err(InferError::InvalidArgument(
+            "Vulkan kernel is not implemented for SPAN".into(),
+        )),
     }
 }
 
@@ -68,7 +73,11 @@ fn open_vulkan(_: &ModelPackage, _: &SessionOptions) -> Result<Box<dyn KernelSes
 
 /// Whether [`open_kernel`] has a Vulkan kernel for `family` in this build.
 pub fn vulkan_supports(family: ModelFamily) -> bool {
-    cfg!(feature = "vulkan") && !matches!(family, ModelFamily::ESRGAN | ModelFamily::DAT2)
+    cfg!(feature = "vulkan")
+        && !matches!(
+            family,
+            ModelFamily::ESRGAN | ModelFamily::DAT2 | ModelFamily::SPAN
+        )
 }
 
 /// Spatial size and channel counts of one convolution in a kernel's forward pass.

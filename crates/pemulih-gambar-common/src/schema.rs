@@ -129,6 +129,19 @@ pub const SMOSR_FILTERS: [(u64, u64, u64); 22] = [
     (64, 16, 3),
 ];
 
+/// SPAN architecture: input channels, output channels, scale, feature channels, and blocks.
+pub const SPAN_CONFIG: [u32; 5] = [3, 3, 2, 48, 6];
+
+/// Input channels, output channels, and kernel size of SPAN's merged convolutions:
+/// `conv_1`, three per block, `conv_2`, `conv_cat`, and the upsampler.
+pub const SPAN_FILTERS: [(usize, usize, usize); 22] = {
+    let mut filters = [(48, 48, 3); 22];
+    filters[0] = (3, 48, 3);
+    filters[20] = (192, 48, 1);
+    filters[21] = (48, 12, 3);
+    filters
+};
+
 /// Input lanes, output lanes, kernel height and width, and groups for FiGSR convolutions.
 pub const FIGSR_HEAD: [u64; 5] = [8, 32, 3, 3, 1];
 pub const FIGSR_BLOCK_FILTERS: [[u64; 5]; 7] = [
