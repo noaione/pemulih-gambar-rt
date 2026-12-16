@@ -1,7 +1,7 @@
 # Vulkan backend
 
 GateRV3, GateRV2, MoESR, MoSR, GFISRv2, SMoSR and FiGSR also run on Vulkan, in `"fp32"`,
-`"mixed"` and `"fp16"`. ESRGAN and DAT2 have no Vulkan kernels yet:
+`"mixed"` and `"fp16"`. ESRGAN, DAT2 and SPAN have no Vulkan kernels yet:
 `backend="vulkan"` raises an error for them, and `"auto"` reports the CUDA error instead of falling
 back. Vulkan needs no CUDA libraries, so it
 covers GPUs and systems that CUDA does not: AMD, Intel, NVIDIA without the CUDA libraries, and

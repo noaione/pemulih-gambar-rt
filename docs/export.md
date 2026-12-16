@@ -21,7 +21,7 @@ The exporter detects the architecture automatically on CPU (no PyTorch or CUDA r
 
 ## Supported checkpoints and topologies
 
-`gaterv3`, `gaterv2`, `mosr`, and `esrgan` accept compatible architecture configurations (within their supported channel and depth limits). `moesr`, `gfisrv2`, `smosr`, `figsr`, and `dat2` currently target the specific checkpoint topologies below and reject checkpoints with different layer counts or channel sizes.
+`gaterv3`, `gaterv2`, `mosr`, and `esrgan` accept compatible architecture configurations (within their supported channel and depth limits). `moesr`, `gfisrv2`, `smosr`, `figsr`, `dat2`, and `span` currently target the specific checkpoint topologies below and reject checkpoints with different layer counts or channel sizes.
 
 | Family (`--kernel`) | Reference checkpoint | Scale | Topology / constraints |
 | --- | --- | ---: | --- |
@@ -35,6 +35,7 @@ The exporter detects the architecture automatically on CPU (no PyTorch or CUDA r
 | `figsr` | `2x_enhancr_da_figsr.safetensors` | 2× | 32 channels, 24 blocks (2×12), direct 2× shuffle |
 | `esrgan` | `4x_MangaJaNai_1300p_V1_ESRGAN_75k.pth`, `2x_MangaJaNai_1300p_V1_ESRGAN_75k.pth` | 4×, 2× | RRDBNet with old or new key names. RGB in and out, 1–64 blocks, 16–256 filters, 8–128 growth channels (both divisible by 8), up to 3 upsampling stages, optional 2× or 4× pixel unshuffle. ESRGAN+ (`conv1x1`) is rejected. 64 filters with 32 growth channels get the fused kernels |
 | `dat2` | `4x_IllustrationJaNai_V3detail_DAT2_28k_bf16.safetensors` | 4× | Fixed DAT2 topology: 180 embed dim, 6 groups × 6 blocks, 6 heads, split 8×32, SGFN 360, feature 64 |
+| `span` | `2x_IllustrationJaNai_V3detail_SPAN_S_40k_fp16.safetensors` | 2× | SPAN-S: 48 channels, 6 blocks, 2× pixel shuffle. The checkpoint must contain `no_norm` |
 
 Examples:
 
@@ -48,6 +49,7 @@ pemulih-gambar-cli export models/2x_enhancr_da_smosr_v1.safetensors -o output/na
 pemulih-gambar-cli export models/2x_enhancr_da_figsr.safetensors -o output/native/figsr.ummodel --kernel figsr
 pemulih-gambar-cli export models/mjn/4x_MangaJaNai_1300p_V1_ESRGAN_75k.pth -o output/native/mjn_4x_1300.ummodel --kernel esrgan
 pemulih-gambar-cli export models/illustjanai/4x_IllustrationJaNai_V3detail_DAT2_28k_bf16.safetensors -o output/native/illustjanai_dat2_4x.ummodel --kernel dat2
+pemulih-gambar-cli export models/illustjanai/2x_IllustrationJaNai_V3detail_SPAN_S_40k_fp16.safetensors -o output/native/span_s_2x.ummodel --kernel span
 ```
 
 > [!NOTE]

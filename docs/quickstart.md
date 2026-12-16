@@ -1,6 +1,6 @@
 # Python inference quickstart
 
-`pemulih-gambar-rt` runs packed `.ummodel` models through one Python API (`InferenceSession`), on NVIDIA GPUs with CUDA or on other GPUs with the [Vulkan backend](vulkan.md). Supported families: **GateRV3**, **GateRV2**, **MoESR**, **GFISRv2**, **SMoSR**, **FiGSR**, **MoSR**, **ESRGAN**, and **DAT2** (ESRGAN and DAT2 are CUDA only).
+`pemulih-gambar-rt` runs packed `.ummodel` models through one Python API (`InferenceSession`), on NVIDIA GPUs with CUDA or on other GPUs with the [Vulkan backend](vulkan.md). Supported families: **GateRV3**, **GateRV2**, **MoESR**, **GFISRv2**, **SMoSR**, **FiGSR**, **MoSR**, **ESRGAN**, **DAT2**, and **SPAN** (ESRGAN, DAT2 and SPAN are CUDA only).
 
 **Prerequisites:**
 
@@ -143,7 +143,7 @@ standalone = pg.SessionOptions(
 
 ## 4. Model-specific `kernel_options`
 
-The `.ummodel` header selects the kernel family automatically (`gaterv3`, `gaterv2`, `moesr`, `gfisrv2`, `smosr`, `figsr`, `mosr`, `esrgan`, or `dat2`). All `kernel_options` values are integers (`0` or `1` unless a range is noted).
+The `.ummodel` header selects the kernel family automatically (`gaterv3`, `gaterv2`, `moesr`, `gfisrv2`, `smosr`, `figsr`, `mosr`, `esrgan`, `dat2`, or `span`). All `kernel_options` values are integers (`0` or `1` unless a range is noted).
 
 ### GateRV3
 
@@ -373,6 +373,16 @@ More detail: [ESRGAN measurements](dev/handoff-esrgan.md).
 
 More detail: [DAT2 measurements](dev/handoff-dat2.md).
 
+### SPAN
+
+- **Scale & precisions:** 2× · `"fp32"`, `"mixed"`, `"fp16"`
+- **Input constraints:** Any positive spatial dimensions (`H >= 1`, `W >= 1`)
+- **Backend:** CUDA only
+
+SPAN has no kernel options and does not use `cache_dir`. Each output pixel depends on at most 21 input pixels in every direction, so `overlap=32` is enough to hide tile edges at any tile size.
+
+More detail: [SPAN measurements](dev/handoff-span.md).
+
 ## 5. Inspecting models and sessions
 
 ### Before opening a session (`peek_model`)
@@ -387,7 +397,7 @@ print(info.family_name, info.supported, info.problems)
 ### On an open session
 
 - **`repr(session)`:** model path, kernel, backend (with `requested_backend='auto'` when it was chosen automatically), precision and device, e.g. `InferenceSession(model='…/gaterv3.ummodel', kernel='gaterv3', backend='vulkan', requested_backend='auto', precision='mixed', device_id=0)`.
-- **Properties:** `session.kernel` (`"gaterv3"`, `"gaterv2"`, `"moesr"`, `"gfisrv2"`, `"smosr"`, `"figsr"`, `"mosr"`, `"esrgan"`, or `"dat2"`), `session.scale_factor`, `session.context`, `session.library_path`, `session.closed`.
+- **Properties:** `session.kernel` (`"gaterv3"`, `"gaterv2"`, `"moesr"`, `"gfisrv2"`, `"smosr"`, `"figsr"`, `"mosr"`, `"esrgan"`, `"dat2"`, or `"span"`), `session.scale_factor`, `session.context`, `session.library_path`, `session.closed`.
 - **Runtime diagnostics (`session.get_session_info()`):** Call after `prepare()` or `run()` to inspect:
   - `backend`: `"cuda"` or `"vulkan"`, the backend that opened. `requested_backend` is the one asked for (`"cuda"`, `"vulkan"` or `"auto"`), and `backend_fallback` is the CUDA error that made `"auto"` fall back to Vulkan (`None` otherwise).
   - `padded_shape`: actual padded `(N, 3, H, W)` shape running on the GPU (`None` before first prepare).
