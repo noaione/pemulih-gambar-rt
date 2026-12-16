@@ -192,6 +192,8 @@ extern "C" __global__ void mean_project_batch1(half *out, const float *partial, 
     }
 CONV(conv1x1_16, 1, 1, 0, None)
 CONV(conv1x1_32, 1, 2, 0, None)
+// Keep the two input fragments in registers across all six output tiles.
+CONV(conv1x1_32_96, 1, 6, 32, None)
 CONV(conv3x3_16, 3, 1, 0, None)
 CONV(conv3x3_32, 3, 2, 0, None)
 CONV(conv3x3_32_32, 3, 2, 32, None)

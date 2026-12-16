@@ -182,3 +182,10 @@ projection kept its original workgroup layout and its measured GPU time was
 0.572 ms versus 0.575 ms before the change. The three batch-16 float32 pages
 and a separate batch-1 tile matched the original HIP outputs bit for bit.
 Reports and traces are in `output/hip/tune-baseline/` and `output/hip/tune-mean/`.
+
+The 32-to-96 pointwise projection now computes all six 16-channel WMMA
+output tiles in one wave, reusing its two input fragments. Across the four
+full-resolution sites, summed GPU time was 0.854 ms at batch 16 versus
+1.806 ms after the channel-projection change. Page throughput rose from
+7.331 to 7.481 MPx/s and the three float32 outputs remained bit-identical.
+The report and trace are in `output/hip/tune-conv96/`.

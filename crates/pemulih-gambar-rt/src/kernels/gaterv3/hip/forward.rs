@@ -167,6 +167,7 @@ impl Plan {
                         }
                         (true, _, cout) if cout % 32 == 0 => ("conv3x3_32", 32),
                         (true, _, _) => ("conv3x3_16", 16),
+                        (false, 32, 96) => ("conv1x1_32_96", 96),
                         (false, _, cout) if cout % 32 == 0 => ("conv1x1_32", 32),
                         (false, _, _) => ("conv1x1_16", 16),
                     };
