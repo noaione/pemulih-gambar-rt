@@ -1,7 +1,15 @@
+#ifdef __HIPCC__
+#include <hip/hip_fp16.h>
+#else
 #include <cuda_fp16.h>
+#endif
 #include "grid.h"
 
 using Index = unsigned long long;
+
+#ifdef __HIPCC__
+#pragma clang fp contract(off)
+#endif
 
 __device__ Index thread_index() { return Index(blockIdx.x) * blockDim.x + threadIdx.x; }
 __device__ Index thread_stride() { return Index(gridDim.x) * blockDim.x; }
@@ -90,7 +98,11 @@ __device__ float even_feather(int position, int origin, int tile, int count, int
 
 __device__ void store_pixel(void* output, Index index, float value, bool raw) {
     if (raw) static_cast<float*>(output)[index] = value;
+#ifdef __HIPCC__
+    else static_cast<unsigned char*>(output)[index] = roundf(fminf(fmaxf(value, 0.0f), 1.0f) * 255.0f);
+#else
     else static_cast<unsigned char*>(output)[index] = __float2uint_rn(__saturatef(value) * 255.0f);
+#endif
 }
 
 __device__ float load_tile(const void* tiles, Index index, bool half) {

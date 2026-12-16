@@ -13,6 +13,7 @@ fn main() {
     println!("cargo:rerun-if-changed=hip");
     println!("cargo:rerun-if-changed=../pemulih-gambar-cuda/cuda/kernels/gaterv3");
     println!("cargo:rerun-if-changed=../pemulih-gambar-cuda/cuda/common/resize_rgb.cuh");
+    println!("cargo:rerun-if-changed=../pemulih-gambar-cuda/cuda/tiling");
 
     let root = env::var_os("ROCM_PATH").map(PathBuf::from);
     let compiler = env::var_os("HIPCXX").map_or_else(

@@ -330,3 +330,5 @@ INCEPTION(64, 64)
 INCEPTION(128, 32)
 INCEPTION(256, 16)
 #undef INCEPTION
+
+#include "../../tiling/kernels.hip"

@@ -46,6 +46,10 @@ impl DeviceBuffer {
         })
     }
 
+    pub fn capacity(&self) -> usize {
+        self.bytes
+    }
+
     pub fn as_ptr(&self) -> Handle {
         self.ptr.as_ptr()
     }
@@ -90,20 +94,24 @@ impl PinnedBuffer {
         })
     }
 
+    pub fn capacity(&self) -> usize {
+        self.bytes
+    }
+
     /// # Safety
     /// No GPU work may access this buffer during the write.
     pub unsafe fn write(&mut self, bytes: &[u8]) {
-        assert_eq!(bytes.len(), self.bytes);
-        // SAFETY: The allocation matches the source size and the caller excludes DMA.
-        unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), self.as_ptr().cast(), self.bytes) };
+        assert!(bytes.len() <= self.bytes);
+        // SAFETY: The destination capacity covers the source slice and the caller excludes DMA.
+        unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), self.as_ptr().cast(), bytes.len()) };
     }
 
     /// # Safety
     /// All bytes in the buffer must be initialized and any writes must have completed.
     pub unsafe fn read(&self, bytes: &mut [u8]) {
-        assert_eq!(bytes.len(), self.bytes);
-        // SAFETY: The caller guarantees initialization and excludes active writes.
-        unsafe { ptr::copy_nonoverlapping(self.as_ptr().cast(), bytes.as_mut_ptr(), self.bytes) };
+        assert!(bytes.len() <= self.bytes);
+        // SAFETY: The destination capacity covers the source slice and DMA is idle.
+        unsafe { ptr::copy_nonoverlapping(self.as_ptr().cast(), bytes.as_mut_ptr(), bytes.len()) };
     }
 
     fn as_ptr(&self) -> Handle {
@@ -129,15 +137,33 @@ impl Stream {
         destination: &mut DeviceBuffer,
         source: &PinnedBuffer,
     ) -> Result<()> {
-        assert_eq!(destination.bytes, source.bytes);
+        // SAFETY: The caller guarantees lifetime and ordering.
+        unsafe { self.upload_at(destination, 0, source, source.bytes) }
+    }
+
+    /// Enqueue a copy from the start of a pinned buffer to an offset in device memory.
+    ///
+    /// # Safety
+    /// The source prefix must be initialized. No conflicting access may occur
+    /// until the copy completes. Both buffers must stay live and the stream's
+    /// device must be selected.
+    pub unsafe fn upload_at(
+        &self,
+        destination: &mut DeviceBuffer,
+        offset: usize,
+        source: &PinnedBuffer,
+        bytes: usize,
+    ) -> Result<()> {
+        assert!(offset <= destination.bytes && bytes <= destination.bytes - offset);
+        assert!(bytes <= source.bytes);
         assert_eq!(destination.device.ordinal, self.device.ordinal);
         // SAFETY: The caller guarantees lifetime and ordering, and sizes match.
         self.device
             .check("hipMemcpyAsync (host to device)", unsafe {
                 (self.device.api.memcpy_async)(
-                    destination.as_ptr(),
+                    destination.at(offset),
                     source.as_ptr(),
-                    source.bytes,
+                    bytes,
                     HOST_TO_DEVICE,
                     self.raw,
                 )
@@ -152,18 +178,53 @@ impl Stream {
         destination: &mut PinnedBuffer,
         source: &DeviceBuffer,
     ) -> Result<()> {
-        assert_eq!(destination.bytes, source.bytes);
+        // SAFETY: The caller guarantees lifetime and ordering.
+        unsafe { self.download_at(destination, source, 0, source.bytes) }
+    }
+
+    /// Enqueue a copy from a device buffer offset to the start of a pinned buffer.
+    ///
+    /// # Safety
+    /// The source range must be initialized. No conflicting access may occur
+    /// until the copy completes. Both buffers must stay live and the stream's
+    /// device must be selected.
+    pub unsafe fn download_at(
+        &self,
+        destination: &mut PinnedBuffer,
+        source: &DeviceBuffer,
+        offset: usize,
+        bytes: usize,
+    ) -> Result<()> {
+        assert!(offset <= source.bytes && bytes <= source.bytes - offset);
+        assert!(bytes <= destination.bytes);
         assert_eq!(source.device.ordinal, self.device.ordinal);
         // SAFETY: The caller guarantees lifetime and ordering, and sizes match.
         self.device
             .check("hipMemcpyAsync (device to host)", unsafe {
                 (self.device.api.memcpy_async)(
                     destination.as_ptr(),
-                    source.as_ptr(),
-                    source.bytes,
+                    source.at(offset),
+                    bytes,
                     DEVICE_TO_HOST,
                     self.raw,
                 )
             })
+    }
+
+    /// # Safety
+    /// No conflicting access may occur until the operation completes. The
+    /// buffer must stay live and the stream's device must be selected.
+    pub unsafe fn zero_at(
+        &self,
+        buffer: &mut DeviceBuffer,
+        offset: usize,
+        bytes: usize,
+    ) -> Result<()> {
+        assert!(offset <= buffer.bytes && bytes <= buffer.bytes - offset);
+        assert_eq!(buffer.device.ordinal, self.device.ordinal);
+        // SAFETY: The caller guarantees lifetime and ordering, and the range fits.
+        self.device.check("hipMemsetAsync", unsafe {
+            (self.device.api.memset_async)(buffer.at(offset), 0, bytes, self.raw)
+        })
     }
 }

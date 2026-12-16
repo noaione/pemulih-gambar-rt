@@ -43,6 +43,7 @@ bind! {
     host_free: hipHostFree(Handle) -> i32;
     memcpy: hipMemcpy(Handle, *const c_void, usize, i32) -> i32;
     memcpy_async: hipMemcpyAsync(Handle, *const c_void, usize, i32, Handle) -> i32;
+    memset_async: hipMemsetAsync(Handle, i32, usize, Handle) -> i32;
     stream_create: hipStreamCreateWithFlags(*mut Handle, u32) -> i32;
     stream_destroy: hipStreamDestroy(Handle) -> i32;
     stream_sync: hipStreamSynchronize(Handle) -> i32;

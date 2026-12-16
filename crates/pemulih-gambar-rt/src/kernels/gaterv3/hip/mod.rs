@@ -4,13 +4,13 @@ use std::collections::VecDeque;
 
 use pemulih_gambar_common::model::{Dtype, IoDesc, TensorDesc};
 use pemulih_gambar_common::{
-    ModelInfo, ModelPackage, PageFormat, Precision, Shape, TileLayout, TilingConstraints,
-    TilingOptions,
+    ModelInfo, ModelPackage, Precision, Shape, TilingConstraints, TilingOptions,
 };
 use pemulih_gambar_cuda::sys::cuda::CUstream;
-use permulih_gambar_hip::{Device, DeviceBuffer, Module};
+use permulih_gambar_hip::{Device, DeviceBuffer, Module, PinnedBuffer, Stream};
 
 use self::forward::Plan;
+use self::page::PageMemory;
 
 use super::network::{GateShape, ModelFile, OpKind, ResolvedModel};
 use crate::error::{InferError, Result};
@@ -20,10 +20,14 @@ use crate::tiler::PageBuffers;
 use crate::tiling::plan_page;
 
 mod forward;
+mod page;
 
 struct HipSession {
-    // Graphs retain module and weight addresses, so release them first.
+    // Graphs retain arena, module, and weight addresses, so release them first.
     plans: VecDeque<(Shape, Plan, [u64; 4])>,
+    arena: Option<DeviceBuffer>,
+    page_memory: PageMemory,
+    stream: Stream,
     model: ModelFile,
     weights: DeviceBuffer,
     module: Module,
@@ -72,8 +76,15 @@ pub(in crate::kernels) fn open(
     weights
         .upload(&model.weights_fp16(package))
         .map_err(hip_error)?;
+    let stream = Stream::new(device).map_err(hip_error)?;
     Ok(Box::new(HipSession {
         plans: VecDeque::new(),
+        arena: None,
+        page_memory: PageMemory {
+            arena: None,
+            host: None,
+        },
+        stream,
         model,
         weights,
         module,
@@ -138,7 +149,7 @@ impl HipSession {
         ]
     }
 
-    fn prepare(&mut self, shape: Shape) -> Result<&mut Plan> {
+    fn prepare(&mut self, shape: Shape) -> Result<()> {
         if let Some(index) = self.plans.iter().position(|entry| entry.0 == shape) {
             let entry = self.plans.remove(index).expect("cached plan index");
             self.plans.push_front(entry);
@@ -146,14 +157,53 @@ impl HipSession {
             let dims = self.dims(shape)?;
             let resolved = self.model.resolve_with(self.model.padded(dims), 2, false)?;
             let buffers = self.buffers(dims, &resolved);
+            let bytes = resolved.arena_bytes.next_multiple_of(256) + buffers[2] as usize;
+            if self
+                .arena
+                .as_ref()
+                .is_none_or(|arena| arena.capacity() < bytes)
+            {
+                // A captured graph binds the allocation address. Drop graphs before
+                // replacing the arena, and avoid overlapping old and new allocations.
+                self.plans.clear();
+                self.arena = None;
+                self.arena = Some(DeviceBuffer::new(self.device, bytes).map_err(hip_error)?);
+            }
             if self.plans.len() == 2 {
                 self.plans.pop_back();
             }
-            let plan =
-                Plan::capture(self, dims, &resolved, buffers[2] as usize).map_err(hip_error)?;
+            let plan = Plan::capture(self, dims, &resolved).map_err(hip_error)?;
             self.plans.push_front((shape, plan, buffers));
         }
-        Ok(&mut self.plans.front_mut().expect("prepared HIP graph").1)
+        Ok(())
+    }
+
+    fn take_page_arena(&mut self, bytes: usize) -> Result<DeviceBuffer> {
+        if let Some(arena) = self.page_memory.arena.take()
+            && arena.capacity() >= bytes
+        {
+            return Ok(arena);
+        }
+        DeviceBuffer::new(self.device, bytes).map_err(hip_error)
+    }
+
+    fn take_page_host(&mut self, bytes: usize) -> Result<PinnedBuffer> {
+        if let Some(host) = self.page_memory.host.take()
+            && host.capacity() >= bytes
+        {
+            return Ok(host);
+        }
+        PinnedBuffer::new(self.device, bytes).map_err(hip_error)
+    }
+
+    fn restore_page_memory(&mut self, memory: PageMemory) {
+        self.page_memory = memory;
+    }
+}
+
+impl Drop for HipSession {
+    fn drop(&mut self) {
+        let _ = self.stream.synchronize();
     }
 }
 
@@ -193,13 +243,17 @@ impl KernelSession for HipSession {
     }
 
     fn prepare_shape(&mut self, shape: Shape) -> Result<()> {
-        self.prepare(shape).map(|_| ())
+        self.prepare(shape)
     }
 
     fn run_host(&mut self, shape: Shape, input: &[u8], output: &mut [u8]) -> Result<()> {
         let bytes = self.describe(shape)?.input.bytes as usize;
-        self.prepare(shape)?
-            .run(&input[..bytes], &mut output[..bytes])
+        self.prepare(shape)?;
+        self.plans
+            .front_mut()
+            .expect("prepared HIP graph")
+            .1
+            .run(&self.stream, &input[..bytes], &mut output[..bytes])
             .map_err(hip_error)
     }
 
@@ -223,13 +277,8 @@ impl KernelSession for HipSession {
         &mut self,
         page: PageBuffers<'_>,
         opts: TilingOptions,
-        _: bool,
+        variable: bool,
     ) -> Result<()> {
-        if opts.layout != TileLayout::Even || opts.overlap != 0 {
-            return Err(InferError::Unimplemented(
-                "HIP page tiling requires Even with overlap 0",
-            ));
-        }
         let plan = plan_page(
             self,
             page.height,
@@ -237,87 +286,8 @@ impl KernelSession for HipSession {
             page.input.len(),
             page.output.len(),
             opts,
-            true,
+            variable,
         )?;
-        let [_, _, th, tw] = plan.plan.groups[0].shape.dimensions.map(|dim| dim as usize);
-        let (height, width) = (page.height as usize, page.width as usize);
-        let plane = th * tw;
-        let columns = plan.plan.columns as usize;
-        let count = plan.plan.rows as usize * columns;
-        let raw = opts.output_format == PageFormat::Float32;
-        let mut input = vec![[0u8; 4]; plan.max_input / 4];
-        let mut output = vec![[0u8; 4]; plan.max_output / 4];
-
-        for first in (0..count).step_by(opts.batch_size as usize) {
-            let batch = (count - first).min(opts.batch_size as usize);
-            let elements = batch * 3 * plane;
-            for (i, tile) in input[..elements].chunks_exact_mut(3 * plane).enumerate() {
-                let (x, y) = ((first + i) % columns * tw, (first + i) / columns * th);
-                let (red, gb) = tile.split_at_mut(plane);
-                let (green, blue) = gb.split_at_mut(plane);
-                let ncols = width.saturating_sub(x).clamp(1, tw);
-                for (dy, ((r, g), b)) in red
-                    .chunks_exact_mut(tw)
-                    .zip(green.chunks_exact_mut(tw))
-                    .zip(blue.chunks_exact_mut(tw))
-                    .enumerate()
-                {
-                    let src = ((y + dy).min(height - 1) * width + x.min(width - 1)) * 3;
-                    let pixels = page.input[src..src + ncols * 3].as_chunks::<3>().0;
-                    for ((r, g), (b, [pr, pg, pb])) in
-                        r.iter_mut().zip(g.iter_mut()).zip(b.iter_mut().zip(pixels))
-                    {
-                        *r = (f32::from(*pr) / 255.0).to_ne_bytes();
-                        *g = (f32::from(*pg) / 255.0).to_ne_bytes();
-                        *b = (f32::from(*pb) / 255.0).to_ne_bytes();
-                    }
-                    for row in [r, g, b] {
-                        let edge = row[ncols - 1];
-                        row[ncols..].fill(edge);
-                    }
-                }
-            }
-            self.run_host(
-                Shape::nchw(batch as u32, 3, th as u32, tw as u32),
-                input[..elements].as_flattened(),
-                output[..elements].as_flattened_mut(),
-            )?;
-            for (i, tile) in output[..elements].chunks_exact(3 * plane).enumerate() {
-                let (x, y) = ((first + i) % columns * tw, (first + i) / columns * th);
-                let ncols = tw.min(width.saturating_sub(x));
-                let rows = th.min(height.saturating_sub(y));
-                if ncols == 0 || rows == 0 {
-                    continue;
-                }
-                let (red, gb) = tile.split_at(plane);
-                let (green, blue) = gb.split_at(plane);
-                for (dy, ((r, g), b)) in red
-                    .chunks_exact(tw)
-                    .zip(green.chunks_exact(tw))
-                    .zip(blue.chunks_exact(tw))
-                    .take(rows)
-                    .enumerate()
-                {
-                    let dst = ((y + dy) * width + x) * 3;
-                    let source = r.iter().zip(g).zip(b);
-                    if raw {
-                        let pixels = page.output[dst * 4..(dst + ncols * 3) * 4]
-                            .as_chunks_mut::<12>()
-                            .0;
-                        for (pixel, ((r, g), b)) in pixels.iter_mut().zip(source) {
-                            pixel.as_chunks_mut::<4>().0.copy_from_slice(&[*r, *g, *b]);
-                        }
-                    } else {
-                        let pixels = page.output[dst..dst + ncols * 3].as_chunks_mut::<3>().0;
-                        let quantize =
-                            |v| (f32::from_ne_bytes(v).clamp(0.0, 1.0) * 255.0).round() as u8;
-                        for (pixel, ((r, g), b)) in pixels.iter_mut().zip(source) {
-                            *pixel = [quantize(*r), quantize(*g), quantize(*b)];
-                        }
-                    }
-                }
-            }
-        }
-        Ok(())
+        page::run(self, page, &plan)
     }
 }

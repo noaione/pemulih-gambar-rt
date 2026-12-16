@@ -5,7 +5,9 @@ as `backend="hip"` in Python and `--backend hip` in the Rust CLI. The
 `permulih-gambar-hip` crate supplies the HIP kernels and graph replay. The
 runtime uses the existing GateRV3 package parser and activation arena planner.
 It accepts 1× GateRV3 packages with FP16 weights and activations and FP32 NCHW
-host I/O. Page inference supports Even tiling with overlap 0.
+host I/O. Page inference supports fixed, variable, even, and fewest-even
+layouts with centered or linear overlap feathering, white or black background,
+and uint8 or float32 output.
 
 The default build bundles wave32 code for `gfx11-generic`, `gfx1200`, and
 `gfx1201`. HIP selects the matching code object when opening a session. Set
@@ -15,8 +17,8 @@ generic code objects. [LLVM's AMDGPU target documentation](https://llvm.org/docs
 lists the processors covered by each target.
 
 The source tree mirrors the CUDA layout. `hip/kernels/gaterv3/` holds the model
-kernels and `hip/common/` holds shared device code. The HIP crate dynamically
-loads the runtime and exposes Rust types for modules, buffers, streams, and
+kernels, `hip/common/` holds shared device code, and `hip/tiling/` includes the
+shared CUDA tiling kernels. The HIP crate dynamically loads the runtime and exposes Rust types for modules, buffers, streams, and
 graphs. The GateRV3 runner in `pemulih-gambar-rt` resolves kernel symbols,
 binds arguments, and captures and replays the graph in Rust.
 
@@ -146,13 +148,49 @@ kernel traces are in `output/hip/hip-initial.json` and `output/hip/trace/`.
 
 ## Page API check
 
-A separate `run_tiled` pass included page upload or host tile extraction,
-batch inference, assembly, and float32 page readback. It used one warmup and
-five timed calls per page at batch 16. HIP averaged 7.265 MPx/s across the
-three page medians, and Vulkan averaged 7.104 MPx/s. Both produced float32
-pages bit-for-bit equal to their host-tensor outputs. The same check also
-exercised HIP tensor padding with a 79×167 input and uint8 Even page output
-with a 273×259 input. The page timing record is `output/hip/page-api.json`.
+The initial `run_tiled` pass used host tile extraction and assembly with page
+upload and float32 page readback. It used one warmup and five timed calls per
+page at batch 16. HIP averaged 7.265 MPx/s across the three page medians, and
+Vulkan averaged 7.104 MPx/s. Both produced float32 pages bit-for-bit equal to
+their host-tensor outputs. The same check also exercised HIP tensor padding
+with a 79×167 input and uint8 Even page output with a 273×259 input. The page
+timing record is `output/hip/page-api.json`.
+
+## GPU page tiling
+
+Page inference now runs the shared `PageWalk` with the CUDA tiling kernels
+compiled into the HIP code object. A decoded page is uploaded once into a
+reusable session page arena, extraction, model inference, direct copy or
+feathered blending, and ring-strip finalization run on the session stream, and
+the finished page is downloaded once through reusable pinned staging. Raw
+float32 overlap normalizes in place over the sums. Model tile graphs share the
+session stream and activation arena; a shape change captures a new graph,
+evicts the least-recently-used one, and drains the stream before replacing an
+arena or evicting a graph. The cached page arena and pinned staging add
+42.1 MiB of device memory for a float32 1,404×2,000 page (8.4 MiB for uint8).
+Reusing them matters: allocating and freeing the 32 MiB pinned result staging
+with `hipHostMalloc`/`hipHostFree` alone cost 16.7 ms per page call.
+
+The RX 9060 XT verification compared the GPU page output with the previous host
+page output on all three `samples/input/` pages at Even tiling, overlap 0:
+float32 output was bit-identical. A 273×259 random page at batch 4, tile 128,
+black background, and all fixed, variable, even, and fewest-even layouts with
+overlap 0 and 19 and centered and linear feathering matched Vulkan within
+81.1–81.7 dB raw PSNR; uint8 output was within one level of rounding the
+float32 result. The full log is `output/hip/verify-page-port.log`.
+
+The warmed page benchmark used the same three pages with five timed calls per
+page after one warmup, at Even tiling, overlap 0, batch 16, and float32 readback:
+
+| Page timing run | Page-001 median (ms) | Page-005 median (ms) | Page-009 median (ms) | MPx/s | Peak VRAM (MiB) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Previous host tiling | 367.45 | 367.22 | 368.10 | 7.639 | 452.2 |
+| GPU page tiling | 361.04 | 361.36 | 360.82 | 7.777 | 494.2 |
+
+The GPU path was 1.8% faster than the host page path while retaining the
+42.1 MiB page arena and pinned staging for reuse. Device-wide background
+before opening the session was 57.1 MiB. The reports are
+`output/hip/page-host-shared.json` and `output/hip/page-gpu-shared.json`.
 
 ## Rust runner and RDNA3 verification
 

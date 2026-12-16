@@ -7,7 +7,7 @@ struct TileGrid {
     int row, column, page_rows, page_columns, replicate, strip_height, centered, flush_edges, even;
 };
 
-#ifdef __CUDACC__
+#if defined(__CUDACC__) || defined(__HIPCC__)
 __host__ __device__
 #endif
 inline int tile_origin(int index, int count, int length, int core, int step, bool flush_edges, int even_scale = 0) {

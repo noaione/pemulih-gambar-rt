@@ -17,36 +17,42 @@ const CONV_THREADS: u32 = 128;
 pub(super) struct Plan {
     // The executable is destroyed before the allocations captured by it.
     graph: GraphExec,
-    stream: Stream,
     input: DeviceBuffer,
     output: DeviceBuffer,
     host_input: PinnedBuffer,
     host_output: PinnedBuffer,
-    _arena: DeviceBuffer,
-    _scratch: Option<DeviceBuffer>,
     _padded_io: Option<(DeviceBuffer, DeviceBuffer)>,
     device: Device,
 }
 
 impl Plan {
+    pub(super) fn input_ptr(&self) -> *mut c_void {
+        self.input.as_ptr()
+    }
+
+    pub(super) fn output_ptr(&self) -> *mut c_void {
+        self.output.as_ptr()
+    }
+
+    /// The caller must drain the session stream before replacing this plan or its arena.
+    pub(super) unsafe fn enqueue(&mut self, stream: &Stream) -> Result<()> {
+        // SAFETY: The caller guarantees the GPU allocations captured by the graph stay live.
+        unsafe { self.graph.launch(stream) }
+    }
+
     pub(super) fn capture(
-        session: &HipSession,
+        session: &mut HipSession,
         dims: GateShape,
         resolved: &ResolvedModel,
-        scratch_bytes: usize,
     ) -> Result<Self> {
         let device = session.device;
         let padded = session.model.padded(dims);
         let bytes = dims.rgb_bytes(false) as usize;
-        let mut stream = Stream::new(device)?;
         let input = DeviceBuffer::new(device, bytes)?;
         let output = DeviceBuffer::new(device, bytes)?;
         let host_input = PinnedBuffer::new(device, bytes)?;
         let host_output = PinnedBuffer::new(device, bytes)?;
-        let arena = DeviceBuffer::new(device, resolved.arena_bytes)?;
-        let scratch = (scratch_bytes != 0)
-            .then(|| DeviceBuffer::new(device, scratch_bytes))
-            .transpose()?;
+        let arena = session.arena.as_ref().expect("prepared HIP arena");
         let padded_io = (padded != dims)
             .then(|| {
                 let bytes = padded.rgb_bytes(false) as usize;
@@ -74,9 +80,7 @@ impl Plan {
             }
         };
         let channels = |id: i32| if id >= 0 { tensors[id as usize].c } else { 0 };
-        let partial = scratch
-            .as_ref()
-            .map_or(ptr::null_mut(), DeviceBuffer::as_ptr);
+        let partial = arena.at(resolved.arena_bytes.next_multiple_of(256));
         let (rgb_in, rgb_out) = padded_io.as_ref().map_or_else(
             || (input.as_ptr(), output.as_ptr()),
             |(x, y)| (x.as_ptr(), y.as_ptr()),
@@ -492,45 +496,35 @@ impl Plan {
             );
         }
 
-        let graph = stream.capture(|stream| list.enqueue(stream))?;
+        let graph = session.stream.capture(|stream| list.enqueue(stream))?;
         Ok(Self {
             graph,
-            stream,
             input,
             output,
             host_input,
             host_output,
-            _arena: arena,
-            _scratch: scratch,
             _padded_io: padded_io,
             device,
         })
     }
 
-    pub(super) fn run(&mut self, input: &[u8], output: &mut [u8]) -> Result<()> {
+    pub(super) fn run(&mut self, stream: &Stream, input: &[u8], output: &mut [u8]) -> Result<()> {
         self.device.select()?;
         // SAFETY: The graph and copies are on one stream. The preceding run drained
         // that stream, and the buffers and module outlive the submitted work.
         unsafe {
             self.host_input.write(input);
-            let status = self
-                .stream
+            let status = stream
                 .upload(&mut self.input, &self.host_input)
-                .and_then(|()| self.graph.launch(&self.stream))
-                .and_then(|()| self.stream.download(&mut self.host_output, &self.output));
+                .and_then(|()| self.graph.launch(stream))
+                .and_then(|()| stream.download(&mut self.host_output, &self.output));
             // Drain the stream even if submission failed partway through.
-            let synchronized = self.stream.synchronize();
+            let synchronized = stream.synchronize();
             status?;
             synchronized?;
             self.host_output.read(output);
         }
         Ok(())
-    }
-}
-
-impl Drop for Plan {
-    fn drop(&mut self) {
-        let _ = self.stream.synchronize();
     }
 }
 

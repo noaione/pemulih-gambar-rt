@@ -1,5 +1,6 @@
 //! Backend-neutral page tiling: validation, the tile plan, and the order of GPU
-//! steps. `tiler.rs` runs the steps on CUDA; the Vulkan GateRV3 session records them.
+//! steps. CUDA launches them in `tiler.rs`; the HIP GateRV3 session launches them
+//! directly, and the Vulkan GateRV3 session records them.
 
 use std::ops::Range;
 
@@ -120,8 +121,8 @@ pub(crate) struct BlendRegion {
     pub height: i32,
 }
 
-/// The GPU work of one tiled page, step by step. CUDA launches each step on a
-/// stream; Vulkan records it into a command buffer. [`PageWalk`] decides the order.
+/// The GPU work of one tiled page, step by step. CUDA and HIP launch each step
+/// on a stream; Vulkan records it into a command buffer. [`PageWalk`] decides the order.
 pub(crate) trait TileOps {
     /// Packs tiles `first_column..` of row `first_row` in the selected group into the
     /// model input, repeating the last of the `real` tiles to fill `grid.batch`.
