@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+Nothing yet!
+
+## [0.1.0] - 2026-12-16
+
 ### Added
 
 - **ESRGAN** (RRDBNet) on CUDA in `fp32`, `mixed` and `fp16`, including pixel-unshuffle 2× models, with `pemulih-gambar-cli export --kernel esrgan` and `EsrganModel` inspection. `fp16` is faster than TensorRT-RTX FP16 on the tested 2× and 4× MangaJaNai checkpoints.
@@ -34,6 +38,7 @@
 ### Fixed
 
 - Closing a CUDA session no longer crashes the process when nothing else, such as PyTorch, is using CUDA.
+- Wheels now include the type stubs (`_native.pyi`), so editors and type checkers see the API.
 
 ## [0.0.10] - 2026-12-10
 

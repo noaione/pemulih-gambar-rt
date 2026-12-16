@@ -50,7 +50,7 @@ Install a release from the private package index (Windows x64, Linux `manylinux_
 python -m pip install --extra-index-url https://pypi.serik.at/simple/ pemulih-gambar-rt
 ```
 
-The macOS wheel needs a separately installed Vulkan loader and MoltenVK; see [Vulkan requirements](docs/vulkan.md#requirements). To export `.safetensors` / `.pth` checkpoints into `.ummodel` files or run quick CLI tests, download the standalone Windows or Linux `pemulih-gambar-cli` binary from [GitHub Releases](https://github.com/noaione/pemulih-gambar-rt/releases) or build it from source.
+The macOS wheel needs a separately installed Vulkan loader and MoltenVK; see [Vulkan requirements](docs/vulkan.md#requirements). To export `.safetensors` / `.pth` checkpoints into `.ummodel` files or run quick CLI tests, download the standalone `pemulih-gambar-cli` binary (Windows, Linux or macOS) from [GitHub Releases](https://github.com/noaione/pemulih-gambar-rt/releases) or build it from source.
 
 ### Building from source
 

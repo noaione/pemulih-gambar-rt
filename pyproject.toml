@@ -6,7 +6,7 @@ build-backend = "maturin"
 
 [project]
 name = "pemulih-gambar-rt"
-version = "0.0.10"
+version = "0.1.0"
 description = "Native CUDA and Vulkan inference runtime for image restoration and upscaling models"
 readme = "README.md"
 license = "MPL-2.0"
@@ -70,7 +70,7 @@ module-name = "pemulih_gambar._native"
 python-source = "src"
 bindings = "pyo3"
 features = ["pyo3/extension-module"]
-include = ["LICENSE", "README.md", "CHANGELOG.md"]
+include = ["LICENSE", "README.md", "CHANGELOG.md", "src/pemulih_gambar/_native.pyi"]
 exclude = ["*.dll", "*.so", "*.pyd", "**/__pycache__/**"]
 
 [tool.ruff]
