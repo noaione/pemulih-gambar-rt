@@ -30,6 +30,60 @@ __device__ inline Half8 load_vector(const half *ptr) {
     return __builtin_bit_cast(Half8, *reinterpret_cast<const uint4 *>(ptr));
 }
 
+__device__ inline Float8 load8(const half *ptr) {
+    return __builtin_convertvector(load_vector(ptr), Float8);
+}
+
+__device__ inline void store8(half *ptr, Float8 values) {
+    *reinterpret_cast<uint4 *>(ptr) =
+        __builtin_bit_cast(uint4, __builtin_convertvector(values, Half8));
+}
+
+__device__ inline Operand load_full(const half *ptr) {
+#if defined(__GFX11__)
+    const Half8 lo = load_vector(ptr);
+    const Half8 hi = load_vector(ptr + 8);
+    Operand values;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        values[i] = lo[i];
+        values[8 + i] = hi[i];
+    }
+    return values;
+#else
+    return load_vector(ptr);
+#endif
+}
+
+// XOR-swizzled 32-byte (16-half) weight panel rows. Each row has two
+// 16-byte chunks; swapping the chunk order for every group of four rows
+// keeps lane reads conflict-free with both RDNA3 32-byte operands and
+// RDNA4 16-byte operands.
+__device__ inline int panel_offset(int row, int chunk) {
+    return row * 2 + (chunk ^ ((row >> 2) & 1));
+}
+
+__device__ inline void panel_store(uint4 *panel, int row, int chunk, uint4 value) {
+    panel[panel_offset(row, chunk)] = value;
+}
+
+__device__ inline Operand panel_load(const uint4 *panel, int row, int chunk) {
+#if defined(__GFX11__)
+    const int bit = (row >> 2) & 1;
+    const Half8 lo = __builtin_bit_cast(Half8, panel[row * 2 + bit]);
+    const Half8 hi = __builtin_bit_cast(Half8, panel[row * 2 + (bit ^ 1)]);
+    Operand values;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        values[i] = lo[i];
+        values[8 + i] = hi[i];
+    }
+    return values;
+#else
+    return __builtin_bit_cast(Operand, panel[panel_offset(row, chunk)]);
+#endif
+}
+
 __device__ inline Operand load(const half *ptr, int remaining) {
     Operand values{};
     if (remaining > 0) {

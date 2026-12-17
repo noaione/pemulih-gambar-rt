@@ -350,44 +350,44 @@ __device__ void stem_impl(half *input, half *rgb_skip, half *skip, const T *imag
 
 } // namespace
 
-extern "C" __global__ void stem_f16(half *input, half *rgb_skip, half *skip, const half *image,
+extern "C" __global__ void __launch_bounds__(256) stem_f16(half *input, half *rgb_skip, half *skip, const half *image,
                                     const half *rgb_weight, const float *rgb_bias, const half *skip_weight,
                                     const float *skip_bias, int h, int w, int count) {
     stem_impl(input, rgb_skip, skip, image, rgb_weight, rgb_bias, skip_weight, skip_bias, h, w, count);
 }
 
-extern "C" __global__ void stem_f32(half *input, half *rgb_skip, half *skip, const float *image,
+extern "C" __global__ void __launch_bounds__(256) stem_f32(half *input, half *rgb_skip, half *skip, const float *image,
                                     const half *rgb_weight, const float *rgb_bias, const half *skip_weight,
                                     const float *skip_bias, int h, int w, int count) {
     stem_impl(input, rgb_skip, skip, image, rgb_weight, rgb_bias, skip_weight, skip_bias, h, w, count);
 }
 
-extern "C" __global__ void conv_rgb_silu(half *output, const half *input, const half *weight, const float *bias,
+extern "C" __global__ void __launch_bounds__(512) conv_rgb_silu(half *output, const half *input, const half *weight, const float *bias,
                                          int h, int w, int batch) {
     convolve_wmma<3, 16, Epilogue::Silu>(output, input, weight, bias, h, w, 16, features, batch);
 }
 
-extern "C" __global__ void conv_silu(half *output, const half *input, const half *weight, const float *bias, int h,
+extern "C" __global__ void __launch_bounds__(512) conv_silu(half *output, const half *input, const half *weight, const float *bias, int h,
                                      int w, int batch) {
     convolve_wmma<3, 48, Epilogue::Silu>(output, input, weight, bias, h, w, features, features, batch);
 }
 
-extern "C" __global__ void conv(half *output, const half *input, const half *weight, const float *bias, int h,
+extern "C" __global__ void __launch_bounds__(512) conv(half *output, const half *input, const half *weight, const float *bias, int h,
                                 int w, int batch) {
     convolve_wmma<3, 48, Epilogue::None>(output, input, weight, bias, h, w, features, features, batch);
 }
 
-extern "C" __global__ void conv_gate(half *output, const half *input, const half *weight, const float *bias,
+extern "C" __global__ void __launch_bounds__(512) conv_gate(half *output, const half *input, const half *weight, const float *bias,
                                      const half *shortcut, const half *middle, int h, int w, int batch) {
     conv_gate_wmma(output, input, weight, bias, shortcut, middle, h, w, batch);
 }
 
-extern "C" __global__ void conv_tail_f16(half *output, const half *body, const half *rgb, const half *weight,
+extern "C" __global__ void __launch_bounds__(512) conv_tail_f16(half *output, const half *body, const half *rgb, const half *weight,
                                          const float *bias, int h, int w, int batch) {
     conv_tail_wmma(output, body, rgb, weight, bias, h, w, batch);
 }
 
-extern "C" __global__ void conv_tail_f32(float *output, const half *body, const half *rgb, const half *weight,
+extern "C" __global__ void __launch_bounds__(512) conv_tail_f32(float *output, const half *body, const half *rgb, const half *weight,
                                          const float *bias, int h, int w, int batch) {
     conv_tail_wmma(output, body, rgb, weight, bias, h, w, batch);
 }

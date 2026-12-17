@@ -133,7 +133,7 @@ __device__ void conv_wmma(half *output, const half *input, const half *weight, i
 } // namespace
 
 #define MOSR_CONV(N)                                                                                    \
-    extern "C" __global__ void mosr_conv_##N(half *output, const half *input, const half *weight,       \
+    extern "C" __global__ void __launch_bounds__(512) mosr_conv_##N(half *output, const half *input, const half *weight,       \
                                              int h, int w, int batch, int in_stride, int cin, int cout, \
                                              int out_stride, int out_offset, int ksize) {               \
         conv_wmma<N>(output, input, weight, h, w, batch, in_stride, cin, cout, out_stride, out_offset,  \

@@ -118,8 +118,8 @@ __device__ void conv3_rows_impl(half *output, const half *input, const half *wei
 template <int OutTiles, class OutT>
 __device__ void project_lds_impl(OutT *output, const half *input, const half *weight, const float *bias, int rows,
                                  int stride, int cin, int cout) {
-    constexpr int panel = 64, filters = OutTiles * 16, block_threads = 128, row_stride = 3;
-    __shared__ uint4 stage[panel / 16][filters * row_stride];
+    constexpr int panel = 64, filters = OutTiles * 16, block_threads = 128;
+    __shared__ uint4 stage[panel / 16][filters * 2];
     const int t = threadIdx.x, lane = t % 32, k_half = pgrt_wmma::operand_start(lane);
     const int p = lane % 16;
     const int tile = (blockIdx.x * blockDim.x + t) / 32;
@@ -140,8 +140,8 @@ __device__ void project_lds_impl(OutT *output, const half *input, const half *we
                 lo = src[0];
                 hi = src[1];
             }
-            stage[part][oc_local * row_stride] = lo;
-            stage[part][oc_local * row_stride + 1] = hi;
+            pgrt_wmma::panel_store(stage[part], oc_local, 0, lo);
+            pgrt_wmma::panel_store(stage[part], oc_local, 1, hi);
         }
         __syncthreads();
         for (int part = 0; part < parts; ++part) {
@@ -151,9 +151,7 @@ __device__ void project_lds_impl(OutT *output, const half *input, const half *we
                                   : Operand{};
 #pragma unroll
             for (int oi = 0; oi < OutTiles; ++oi) {
-                const auto *src =
-                    reinterpret_cast<const half *>(&stage[part][(oi * 16 + p) * row_stride]);
-                accum[oi] = pgrt_wmma::mma(pgrt_wmma::load(src + k_half, 16 - k_half), b, accum[oi]);
+                accum[oi] = pgrt_wmma::mma(pgrt_wmma::panel_load(stage[part], oi * 16 + p, k_half / 8), b, accum[oi]);
             }
         }
         if (k + panel < cin)
@@ -187,8 +185,8 @@ __device__ void project_lds_impl(OutT *output, const half *input, const half *we
 template <int OutTiles>
 __device__ void conv3_lds_impl(half *output, const half *input, const half *weight, int h, int w, int stride,
                                int cin, int cout, int batch) {
-    constexpr int panel = 64, filters = OutTiles * 16, block_threads = 128, row_stride = 3;
-    __shared__ uint4 stage[panel / 16][filters * row_stride];
+    constexpr int panel = 64, filters = OutTiles * 16, block_threads = 128;
+    __shared__ uint4 stage[panel / 16][filters * 2];
     const int t = threadIdx.x, lane = t % 32, k_half = pgrt_wmma::operand_start(lane);
     const int p = lane % 16;
     const int tile = (blockIdx.x * blockDim.x + t) / 32;
@@ -218,8 +216,8 @@ __device__ void conv3_lds_impl(half *output, const half *input, const half *weig
                         lo = src[0];
                         hi = src[1];
                     }
-                    stage[part][oc_local * row_stride] = lo;
-                    stage[part][oc_local * row_stride + 1] = hi;
+                    pgrt_wmma::panel_store(stage[part], oc_local, 0, lo);
+                    pgrt_wmma::panel_store(stage[part], oc_local, 1, hi);
                 }
                 __syncthreads();
                 for (int part = 0; part < parts; ++part) {
@@ -229,9 +227,7 @@ __device__ void conv3_lds_impl(half *output, const half *input, const half *weig
                         valid ? pgrt_wmma::load(input + size_t(source) * stride + channel, remaining) : Operand{};
 #pragma unroll
                     for (int oi = 0; oi < OutTiles; ++oi) {
-                        const auto *src =
-                            reinterpret_cast<const half *>(&stage[part][(oi * 16 + p) * row_stride]);
-                        accum[oi] = pgrt_wmma::mma(pgrt_wmma::load(src + k_half, remaining), b, accum[oi]);
+                        accum[oi] = pgrt_wmma::mma(pgrt_wmma::panel_load(stage[part], oi * 16 + p, k_half / 8), b, accum[oi]);
                     }
                 }
                 if (!(tap == 8 && k + panel >= cin))
@@ -255,19 +251,19 @@ __device__ void conv3_lds_impl(half *output, const half *input, const half *weig
 } // namespace
 
 #define GV2_PROJ_H(N)                                                                                     \
-    extern "C" __global__ void gaterv2_proj_h_##N(half *out, const half *input, const half *weight,       \
+    extern "C" __global__ void __launch_bounds__(128) gaterv2_proj_h_##N(half *out, const half *input, const half *weight,       \
                                                   const float *bias, int rows, int stride, int cin,       \
                                                   int cout) {                                             \
         project_rows_impl<N, half>(out, input, weight, bias, rows, stride, cin, cout);                    \
     }
 #define GV2_PROJ_F32(N)                                                                                   \
-    extern "C" __global__ void gaterv2_proj_f32_##N(float *out, const half *input, const half *weight,    \
+    extern "C" __global__ void __launch_bounds__(128) gaterv2_proj_f32_##N(float *out, const half *input, const half *weight,    \
                                                     const float *bias, int rows, int stride, int cin,     \
                                                     int cout) {                                           \
         project_rows_impl<N, float>(out, input, weight, bias, rows, stride, cin, cout);                   \
     }
 #define GV2_CONV3_H(N)                                                                                    \
-    extern "C" __global__ void gaterv2_conv3_h_##N(half *out, const half *input, const half *weight,      \
+    extern "C" __global__ void __launch_bounds__(128) gaterv2_conv3_h_##N(half *out, const half *input, const half *weight,      \
                                                    int h, int w, int stride, int cin, int cout,           \
                                                    int batch) {                                           \
         conv3_rows_impl<N>(out, input, weight, h, w, stride, cin, cout, batch);                           \
@@ -297,13 +293,13 @@ GV2_CONV3_H(6)
 GV2_CONV3_H(7)
 GV2_CONV3_H(8)
 #define GV2_PROJLDS_H(N)                                                                                  \
-    extern "C" __global__ void gaterv2_proj_lds_h_##N(                                                    \
+    extern "C" __global__ void __launch_bounds__(128) gaterv2_proj_lds_h_##N(                                                    \
         half *out, const half *input, const half *weight, const float *bias, int rows, int stride,        \
         int cin, int cout) {                                                                              \
         project_lds_impl<N, half>(out, input, weight, bias, rows, stride, cin, cout);                     \
     }
 #define GV2_PROJLDS_F32(N)                                                                                \
-    extern "C" __global__ void gaterv2_proj_lds_f32_##N(                                                  \
+    extern "C" __global__ void __launch_bounds__(128) gaterv2_proj_lds_f32_##N(                                                  \
         float *out, const half *input, const half *weight, const float *bias, int rows, int stride,       \
         int cin, int cout) {                                                                              \
         project_lds_impl<N, float>(out, input, weight, bias, rows, stride, cin, cout);                    \
@@ -327,7 +323,7 @@ GV2_PROJLDS_F32(8)
 #undef GV2_PROJLDS_H
 #undef GV2_PROJLDS_F32
 #define GV2_CONV3LDS_H(N)                                                                                 \
-    extern "C" __global__ void gaterv2_conv3_lds_h_##N(half *out, const half *input, const half *weight,  \
+    extern "C" __global__ void __launch_bounds__(128) gaterv2_conv3_lds_h_##N(half *out, const half *input, const half *weight,  \
                                                        int h, int w, int stride, int cin, int cout,       \
                                                        int batch) {                                       \
         conv3_lds_impl<N>(out, input, weight, h, w, stride, cin, cout, batch);                            \

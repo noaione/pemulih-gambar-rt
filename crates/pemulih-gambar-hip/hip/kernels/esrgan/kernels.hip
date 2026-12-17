@@ -169,20 +169,20 @@ __device__ void conv3x3_wmma(half *output, const half *input, const half *weight
 } // namespace
 
 #define ESRGAN_CONV(N)                                                                                         \
-    extern "C" __global__ void conv3x3_##N(                                                                    \
+    extern "C" __global__ void __launch_bounds__(512) conv3x3_##N(                                             \
         half *output, const half *input, const half *weight, const float *bias, int h, int w, int batch,       \
         int in_stride, int cin, int cout, int out_stride, int out_offset, int post) {                          \
         conv3x3_wmma<N, 0>(output, input, weight, bias, h, w, batch, in_stride, cin, cout, out_stride,         \
                            out_offset, post, nullptr, 0, 0.0f, nullptr, 0);                                    \
     }                                                                                                          \
-    extern "C" __global__ void conv3x3_res_##N(                                                                \
+    extern "C" __global__ void __launch_bounds__(512) conv3x3_res_##N(                                         \
         half *output, const half *input, const half *weight, const float *bias, int h, int w, int batch,       \
         int in_stride, int cin, int cout, int out_stride, int out_offset, const half *residual,                \
         int residual_stride, float scale) {                                                                    \
         conv3x3_wmma<N, 1>(output, input, weight, bias, h, w, batch, in_stride, cin, cout, out_stride,         \
                            out_offset, 0, residual, residual_stride, scale, nullptr, 0);                       \
     }                                                                                                          \
-    extern "C" __global__ void conv3x3_rrdb_##N(                                                               \
+    extern "C" __global__ void __launch_bounds__(512) conv3x3_rrdb_##N(                                        \
         const half *input, const half *weight, const float *bias, int h, int w, int batch, int in_stride,      \
         int cin, int cout, const half *residual, int residual_stride, float scale, half *rrdb,                 \
         int rrdb_stride) {                                                                                     \

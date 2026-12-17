@@ -66,7 +66,7 @@ __device__ void conv3_impl(half *output, const half *input, const half *weight, 
 } // namespace
 
 #define GFISRV2_CONV3(N)                                                                                   \
-    extern "C" __global__ void gfisrv2_conv3_h_##N(half *output, const half *input, const half *weight, int h, \
+    extern "C" __global__ void __launch_bounds__(128) gfisrv2_conv3_h_##N(half *output, const half *input, const half *weight, int h, \
                                                     int w, int cin, int cout, int batch) {                    \
         conv3_impl<N>(output, input, weight, h, w, cin, cout, batch);                                      \
     }
@@ -76,7 +76,7 @@ GFISRV2_CONV3(6)
 GFISRV2_CONV3(8)
 #undef GFISRV2_CONV3
 
-extern "C" __global__ void gfisrv2_expand3_h(half *gated, float *fft_buf, half *branch_val, const half *input,
+extern "C" __global__ void __launch_bounds__(128) gfisrv2_expand3_h(half *gated, float *fft_buf, half *branch_val, const half *input,
                                               const half *weight, const float *bias, int h, int w,
                                               int pixels_per_image, int total_pixels) {
     constexpr int row_stride = 56;
@@ -166,7 +166,7 @@ extern "C" __global__ void gfisrv2_expand3_h(half *gated, float *fft_buf, half *
     }
 }
 
-extern "C" __global__ void gfisrv2_project3_h(void *state, half *norm, const half *input, const half *weight,
+extern "C" __global__ void __launch_bounds__(128) gfisrv2_project3_h(void *state, half *norm, const half *input, const half *weight,
                                                const float *bias, const float *gamma, const float *scale,
                                                const float *offset, int h, int w, int batch, int fp16, int do_norm,
                                                int write_half) {
@@ -323,7 +323,7 @@ extern "C" __global__ void gfisrv2_project3_h(void *state, half *norm, const hal
     }
 }
 
-extern "C" __global__ void gfisrv2_spectral_proj_unpack_f16(float2 *spectrum, const half *in, const half *weight,
+extern "C" __global__ void __launch_bounds__(128) gfisrv2_spectral_proj_unpack_f16(float2 *spectrum, const half *in, const half *weight,
                                                              const float *bias, int bins, int tiles_per_image,
                                                              int batch) {
     using namespace gfisrv2;

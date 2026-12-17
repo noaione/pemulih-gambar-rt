@@ -13,8 +13,8 @@ using pgrt_wmma::Operand;
 template <int OutTiles>
 __device__ void project_lds_impl(half *output, const half *input, const half *weight, int rows, int stride, int cin,
                                  int cout) {
-    constexpr int panel = 64, filters = OutTiles * 16, block_threads = 128, row_stride = 3;
-    __shared__ uint4 stage[panel / 16][filters * row_stride];
+    constexpr int panel = 64, filters = OutTiles * 16, block_threads = 128;
+    __shared__ uint4 stage[panel / 16][filters * 2];
     const int t = threadIdx.x, lane = t % 32, k_half = pgrt_wmma::operand_start(lane);
     const int p = lane % 16;
     const int tile = (blockIdx.x * blockDim.x + t) / 32;
@@ -34,8 +34,8 @@ __device__ void project_lds_impl(half *output, const half *input, const half *we
                 lo = src[0];
                 hi = src[1];
             }
-            stage[part][oc_local * row_stride] = lo;
-            stage[part][oc_local * row_stride + 1] = hi;
+            pgrt_wmma::panel_store(stage[part], oc_local, 0, lo);
+            pgrt_wmma::panel_store(stage[part], oc_local, 1, hi);
         }
         __syncthreads();
         for (int part = 0; part < parts; ++part) {
@@ -45,8 +45,7 @@ __device__ void project_lds_impl(half *output, const half *input, const half *we
                                   : Operand{};
 #pragma unroll
             for (int oi = 0; oi < OutTiles; ++oi) {
-                const auto *src = reinterpret_cast<const half *>(&stage[part][(oi * 16 + p) * row_stride]);
-                accum[oi] = pgrt_wmma::mma(pgrt_wmma::load(src + k_half, 16 - k_half), b, accum[oi]);
+                accum[oi] = pgrt_wmma::mma(pgrt_wmma::panel_load(stage[part], oi * 16 + p, k_half / 8), b, accum[oi]);
             }
         }
         if (k + panel < cin)
@@ -68,8 +67,8 @@ __device__ void project_lds_impl(half *output, const half *input, const half *we
 template <int OutTiles>
 __device__ void conv3_lds_impl(half *output, const half *input, const half *weight, int h, int w, int stride,
                                int cin, int cout, int batch) {
-    constexpr int panel = 64, filters = OutTiles * 16, block_threads = 512, row_stride = 3;
-    __shared__ uint4 stage[panel / 16][filters * row_stride];
+    constexpr int panel = 64, filters = OutTiles * 16, block_threads = 512;
+    __shared__ uint4 stage[panel / 16][filters * 2];
     const int t = threadIdx.x, lane = t % 32, k_half = pgrt_wmma::operand_start(lane);
     const int p = lane % 16, wy = t / 32;
     const int out_blocks = (cout + filters - 1) / filters;
@@ -101,8 +100,8 @@ __device__ void conv3_lds_impl(half *output, const half *input, const half *weig
                         lo = src[0];
                         hi = src[1];
                     }
-                    stage[part][oc_local * row_stride] = lo;
-                    stage[part][oc_local * row_stride + 1] = hi;
+                    pgrt_wmma::panel_store(stage[part], oc_local, 0, lo);
+                    pgrt_wmma::panel_store(stage[part], oc_local, 1, hi);
                 }
                 __syncthreads();
                 for (int part = 0; part < parts; ++part) {
@@ -112,9 +111,7 @@ __device__ void conv3_lds_impl(half *output, const half *input, const half *weig
                         valid ? pgrt_wmma::load(input + size_t(source) * stride + channel, remaining) : Operand{};
 #pragma unroll
                     for (int oi = 0; oi < OutTiles; ++oi) {
-                        const auto *src =
-                            reinterpret_cast<const half *>(&stage[part][(oi * 16 + p) * row_stride]);
-                        accum[oi] = pgrt_wmma::mma(pgrt_wmma::load(src + k_half, remaining), b, accum[oi]);
+                        accum[oi] = pgrt_wmma::mma(pgrt_wmma::panel_load(stage[part], oi * 16 + p, k_half / 8), b, accum[oi]);
                     }
                 }
                 if (!(tap == 8 && k + panel >= cin))
@@ -245,18 +242,18 @@ __device__ void conv8_halo_impl(half *output, const half *input, const half *wei
 } // namespace
 
 #define FIGSR_PROJ(N)                                                                                     \
-    extern "C" __global__ void figsr_proj_lds_h_##N(half *out, const half *input, const half *weight,     \
+    extern "C" __global__ void __launch_bounds__(128) figsr_proj_lds_h_##N(half *out, const half *input, const half *weight,     \
                                                     int rows, int stride, int cin, int cout) {            \
         project_lds_impl<N>(out, input, weight, rows, stride, cin, cout);                                 \
     }
 #define FIGSR_CONV3(N)                                                                                    \
-    extern "C" __global__ void figsr_conv3_lds_h_##N(half *out, const half *input, const half *weight,    \
+    extern "C" __global__ void __launch_bounds__(512) figsr_conv3_lds_h_##N(half *out, const half *input, const half *weight,    \
                                                      int h, int w, int stride, int cin, int cout,         \
                                                      int batch) {                                         \
         conv3_lds_impl<N>(out, input, weight, h, w, stride, cin, cout, batch);                            \
     }
 #define FIGSR_DIRECT(N)                                                                                   \
-    extern "C" __global__ void figsr_conv_direct_h_##N(half *out, const half *input, const half *weight,  \
+    extern "C" __global__ void __launch_bounds__(128) figsr_conv_direct_h_##N(half *out, const half *input, const half *weight,  \
                                                        int h, int w, int kh, int kw, int stride, int cin, \
                                                        int cout, int batch) {                             \
         conv_direct_impl<N>(out, input, weight, h, w, kh, kw, stride, cin, cout, batch);                  \
@@ -285,7 +282,7 @@ FIGSR_DIRECT(5)
 FIGSR_DIRECT(6)
 FIGSR_DIRECT(7)
 FIGSR_DIRECT(8)
-extern "C" __global__ void figsr_conv8_halo_h(half *out, const half *input, const half *weight, int h, int w, int kh,
+extern "C" __global__ void __launch_bounds__(512) figsr_conv8_halo_h(half *out, const half *input, const half *weight, int h, int w, int kh,
                                               int kw, int batch) {
     conv8_halo_impl(out, input, weight, h, w, kh, kw, batch);
 }

@@ -286,41 +286,41 @@ __device__ void pack_impl(half *output, const T *image, int area, int count) {
 
 } // namespace
 
-extern "C" __global__ void pack_f16(half *output, const half *image, int area, int count) {
+extern "C" __global__ void __launch_bounds__(256) pack_f16(half *output, const half *image, int area, int count) {
     pack_impl(output, image, area, count);
 }
 
-extern "C" __global__ void pack_f32(half *output, const float *image, int area, int count) {
+extern "C" __global__ void __launch_bounds__(256) pack_f32(half *output, const float *image, int area, int count) {
     pack_impl(output, image, area, count);
 }
 
-extern "C" __global__ void conv_rgb(half *output, const half *input, const half *weight, const float *bias, int h,
+extern "C" __global__ void __launch_bounds__(512) conv_rgb(half *output, const half *input, const half *weight, const float *bias, int h,
                                     int w, int batch) {
     convolve_wmma<3, 16, Epilogue::None>(output, input, weight, bias, h, w, 16, 48, batch, nullptr);
 }
 
-extern "C" __global__ void conv_silu(half *output, const half *input, const half *weight, const float *bias, int h,
+extern "C" __global__ void __launch_bounds__(512) conv_silu(half *output, const half *input, const half *weight, const float *bias, int h,
                                      int w, int batch) {
     convolve_wmma<3, 48, Epilogue::Silu>(output, input, weight, bias, h, w, 48, 48, batch, nullptr);
 }
 
-extern "C" __global__ void conv_gate(half *output, const half *input, const half *weight, const float *bias,
+extern "C" __global__ void __launch_bounds__(512) conv_gate(half *output, const half *input, const half *weight, const float *bias,
                                      const half *shortcut, int h, int w, int batch) {
     convolve_wmma<3, 48, Epilogue::SpanGate>(output, input, weight, bias, h, w, 48, 48, batch, shortcut);
 }
 
-extern "C" __global__ void conv_mix(half *output, const half *input, const half *weight, const float *bias,
+extern "C" __global__ void __launch_bounds__(512) conv_mix(half *output, const half *input, const half *weight, const float *bias,
                                     const half *second, const half *third, const half *fourth, int h, int w,
                                     int batch) {
     convolve_mix_wmma<3>(output, input, weight, bias, second, third, fourth, h, w, 48, batch);
 }
 
-extern "C" __global__ void conv_tail_f16(half *output, const half *input, const half *weight, const float *bias,
+extern "C" __global__ void __launch_bounds__(256) conv_tail_f16(half *output, const half *input, const half *weight, const float *bias,
                                          int h, int w, int batch) {
     convolve_tail_wmma(output, input, weight, bias, h, w, batch);
 }
 
-extern "C" __global__ void conv_tail_f32(float *output, const half *input, const half *weight, const float *bias,
+extern "C" __global__ void __launch_bounds__(256) conv_tail_f32(float *output, const half *input, const half *weight, const float *bias,
                                          int h, int w, int batch) {
     convolve_tail_wmma(output, input, weight, bias, h, w, batch);
 }

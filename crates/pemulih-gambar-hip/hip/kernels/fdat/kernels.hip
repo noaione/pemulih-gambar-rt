@@ -14,8 +14,8 @@ using pgrt_wmma::Operand;
 template <int OutTiles, class OutT, bool Gelu>
 __device__ void gemm_wmma(OutT *out, const half *in, const half *weight, int rows, int in_stride, int cin,
                           int cout, int out_stride, int accumulate) {
-    constexpr int panel = 64, filters = OutTiles * 16, block_threads = 128, row_stride = 3;
-    __shared__ uint4 stage[panel / 16][filters * row_stride];
+    constexpr int panel = 64, filters = OutTiles * 16, block_threads = 128;
+    __shared__ uint4 stage[panel / 16][filters * 2];
     const int t = threadIdx.x;
     const int lane = t % 32;
     const int p = lane % 16;
@@ -39,8 +39,8 @@ __device__ void gemm_wmma(OutT *out, const half *in, const half *weight, int row
                 if (global_k + 8 < cin)
                     hi = *reinterpret_cast<const uint4 *>(row + 8);
             }
-            stage[part][oc_local * row_stride] = lo;
-            stage[part][oc_local * row_stride + 1] = hi;
+            pgrt_wmma::panel_store(stage[part], oc_local, 0, lo);
+            pgrt_wmma::panel_store(stage[part], oc_local, 1, hi);
         }
         __syncthreads();
         for (int part = 0; part < parts; ++part) {
@@ -51,8 +51,7 @@ __device__ void gemm_wmma(OutT *out, const half *in, const half *weight, int row
                                   : Operand{};
 #pragma unroll
             for (int oi = 0; oi < OutTiles; ++oi) {
-                const auto *src = reinterpret_cast<const half *>(&stage[part][(oi * 16 + p) * row_stride]);
-                accum[oi] = pgrt_wmma::mma(pgrt_wmma::load(src + k_half, 16 - k_half), b, accum[oi]);
+                accum[oi] = pgrt_wmma::mma(pgrt_wmma::panel_load(stage[part], oi * 16 + p, k_half / 8), b, accum[oi]);
             }
         }
         if (k + panel < cin)
@@ -93,8 +92,8 @@ __device__ void gemm_wmma(OutT *out, const half *in, const half *weight, int row
 template <int OutTiles>
 __device__ void gemm_pair_wmma(float *out, const half *in, const half *w0, const half *w1, int rows, int in_stride,
                                int cin, int cout, int out_stride) {
-    constexpr int panel = 64, filters = OutTiles * 16, block_threads = 128, row_stride = 3;
-    __shared__ uint4 stage[panel / 16][filters * row_stride];
+    constexpr int panel = 64, filters = OutTiles * 16, block_threads = 128;
+    __shared__ uint4 stage[panel / 16][filters * 2];
     const int t = threadIdx.x;
     const int lane = t % 32;
     const int p = lane % 16;
@@ -122,8 +121,8 @@ __device__ void gemm_pair_wmma(float *out, const half *in, const half *w0, const
                     if (global_k + 8 < cin)
                         hi = *reinterpret_cast<const uint4 *>(row + 8);
                 }
-                stage[sub][oc_local * row_stride] = lo;
-                stage[sub][oc_local * row_stride + 1] = hi;
+                pgrt_wmma::panel_store(stage[sub], oc_local, 0, lo);
+                pgrt_wmma::panel_store(stage[sub], oc_local, 1, hi);
             }
             __syncthreads();
             for (int sub = 0; sub < parts; ++sub) {
@@ -135,8 +134,7 @@ __device__ void gemm_pair_wmma(float *out, const half *in, const half *w0, const
                         : Operand{};
 #pragma unroll
                 for (int oi = 0; oi < OutTiles; ++oi) {
-                    const auto *src = reinterpret_cast<const half *>(&stage[sub][(oi * 16 + p) * row_stride]);
-                    accum[oi] = pgrt_wmma::mma(pgrt_wmma::load(src + k_half, 16 - k_half), b, accum[oi]);
+                    accum[oi] = pgrt_wmma::mma(pgrt_wmma::panel_load(stage[sub], oi * 16 + p, k_half / 8), b, accum[oi]);
                 }
             }
             __syncthreads();
@@ -161,75 +159,75 @@ __device__ void gemm_pair_wmma(float *out, const half *in, const half *w0, const
 
 } // namespace
 
-extern "C" __global__ void fdat_gemm_h_4(half *out, const half *in, const half *weight, int rows,
+extern "C" __global__ void __launch_bounds__(128) fdat_gemm_h_4(half *out, const half *in, const half *weight, int rows,
                                       int in_stride, int cin, int cout, int out_stride) {
     gemm_wmma<4, half, false>(out, in, weight, rows, in_stride, cin, cout, out_stride, 0);
 }
 
-extern "C" __global__ void fdat_gemm_gelu_4(half *out, const half *in, const half *weight, int rows,
+extern "C" __global__ void __launch_bounds__(128) fdat_gemm_gelu_4(half *out, const half *in, const half *weight, int rows,
                                          int in_stride, int cin, int cout, int out_stride) {
     gemm_wmma<4, half, true>(out, in, weight, rows, in_stride, cin, cout, out_stride, 0);
 }
 
-extern "C" __global__ void fdat_gemm_f32_4(float *out, const half *in, const half *weight, int rows,
+extern "C" __global__ void __launch_bounds__(128) fdat_gemm_f32_4(float *out, const half *in, const half *weight, int rows,
                                         int in_stride, int cin, int cout, int out_stride, int accumulate) {
     gemm_wmma<4, float, false>(out, in, weight, rows, in_stride, cin, cout, out_stride, accumulate);
 }
 
-extern "C" __global__ void fdat_gemm_f32_pair_4(float *out, const half *in, const half *w0,
+extern "C" __global__ void __launch_bounds__(128) fdat_gemm_f32_pair_4(float *out, const half *in, const half *w0,
                                              const half *w1, int rows, int in_stride, int cin, int cout,
                                              int out_stride) {
     gemm_pair_wmma<4>(out, in, w0, w1, rows, in_stride, cin, cout, out_stride);
 }
 
-extern "C" __global__ void fdat_gemm_h_6(half *out, const half *in, const half *weight, int rows,
+extern "C" __global__ void __launch_bounds__(128) fdat_gemm_h_6(half *out, const half *in, const half *weight, int rows,
                                       int in_stride, int cin, int cout, int out_stride) {
     gemm_wmma<6, half, false>(out, in, weight, rows, in_stride, cin, cout, out_stride, 0);
 }
 
-extern "C" __global__ void fdat_gemm_gelu_6(half *out, const half *in, const half *weight, int rows,
+extern "C" __global__ void __launch_bounds__(128) fdat_gemm_gelu_6(half *out, const half *in, const half *weight, int rows,
                                          int in_stride, int cin, int cout, int out_stride) {
     gemm_wmma<6, half, true>(out, in, weight, rows, in_stride, cin, cout, out_stride, 0);
 }
 
-extern "C" __global__ void fdat_gemm_f32_6(float *out, const half *in, const half *weight, int rows,
+extern "C" __global__ void __launch_bounds__(128) fdat_gemm_f32_6(float *out, const half *in, const half *weight, int rows,
                                         int in_stride, int cin, int cout, int out_stride, int accumulate) {
     gemm_wmma<6, float, false>(out, in, weight, rows, in_stride, cin, cout, out_stride, accumulate);
 }
 
-extern "C" __global__ void fdat_gemm_f32_pair_6(float *out, const half *in, const half *w0,
+extern "C" __global__ void __launch_bounds__(128) fdat_gemm_f32_pair_6(float *out, const half *in, const half *w0,
                                              const half *w1, int rows, int in_stride, int cin, int cout,
                                              int out_stride) {
     gemm_pair_wmma<6>(out, in, w0, w1, rows, in_stride, cin, cout, out_stride);
 }
 
-extern "C" __global__ void fdat_gemm_h_8(half *out, const half *in, const half *weight, int rows,
+extern "C" __global__ void __launch_bounds__(128) fdat_gemm_h_8(half *out, const half *in, const half *weight, int rows,
                                       int in_stride, int cin, int cout, int out_stride) {
     gemm_wmma<8, half, false>(out, in, weight, rows, in_stride, cin, cout, out_stride, 0);
 }
 
-extern "C" __global__ void fdat_gemm_gelu_8(half *out, const half *in, const half *weight, int rows,
+extern "C" __global__ void __launch_bounds__(128) fdat_gemm_gelu_8(half *out, const half *in, const half *weight, int rows,
                                          int in_stride, int cin, int cout, int out_stride) {
     gemm_wmma<8, half, true>(out, in, weight, rows, in_stride, cin, cout, out_stride, 0);
 }
 
-extern "C" __global__ void fdat_gemm_f32_8(float *out, const half *in, const half *weight, int rows,
+extern "C" __global__ void __launch_bounds__(128) fdat_gemm_f32_8(float *out, const half *in, const half *weight, int rows,
                                         int in_stride, int cin, int cout, int out_stride, int accumulate) {
     gemm_wmma<8, float, false>(out, in, weight, rows, in_stride, cin, cout, out_stride, accumulate);
 }
 
-extern "C" __global__ void fdat_gemm_f32_pair_8(float *out, const half *in, const half *w0,
+extern "C" __global__ void __launch_bounds__(128) fdat_gemm_f32_pair_8(float *out, const half *in, const half *w0,
                                              const half *w1, int rows, int in_stride, int cin, int cout,
                                              int out_stride) {
     gemm_pair_wmma<8>(out, in, w0, w1, rows, in_stride, cin, cout, out_stride);
 }
 
 
-extern "C" __global__ void fdat_conv3(half *out, const half *in, const half *weight, int h, int w, int batch,
+extern "C" __global__ void __launch_bounds__(128) fdat_conv3(half *out, const half *in, const half *weight, int h, int w, int batch,
                                       int in_stride, int cin, int cout, int out_stride) {
     constexpr int OutTiles = 4;
-    constexpr int panel = 64, filters = OutTiles * 16, block_threads = 128, row_stride = 3;
-    __shared__ uint4 stage[panel / 16][filters * row_stride];
+    constexpr int panel = 64, filters = OutTiles * 16, block_threads = 128;
+    __shared__ uint4 stage[panel / 16][filters * 2];
     const int t = threadIdx.x;
     const int lane = t % 32;
     const int p = lane % 16;
@@ -263,8 +261,8 @@ extern "C" __global__ void fdat_conv3(half *out, const half *in, const half *wei
                     if (global_k + 8 < cin)
                         hi = *reinterpret_cast<const uint4 *>(row + 8);
                 }
-                stage[part][oc_local * row_stride] = lo;
-                stage[part][oc_local * row_stride + 1] = hi;
+                pgrt_wmma::panel_store(stage[part], oc_local, 0, lo);
+                pgrt_wmma::panel_store(stage[part], oc_local, 1, hi);
             }
             __syncthreads();
             for (int part = 0; part < parts; ++part) {
@@ -275,9 +273,7 @@ extern "C" __global__ void fdat_conv3(half *out, const half *in, const half *wei
                                       : Operand{};
 #pragma unroll
                 for (int oi = 0; oi < OutTiles; ++oi) {
-                    const auto *src =
-                        reinterpret_cast<const half *>(&stage[part][(oi * 16 + p) * row_stride]);
-                    accum[oi] = pgrt_wmma::mma(pgrt_wmma::load(src + k_half, 16 - k_half), b, accum[oi]);
+                    accum[oi] = pgrt_wmma::mma(pgrt_wmma::panel_load(stage[part], oi * 16 + p, k_half / 8), b, accum[oi]);
                 }
             }
             __syncthreads();
@@ -299,7 +295,7 @@ extern "C" __global__ void fdat_conv3(half *out, const half *in, const half *wei
 }
 
 
-extern "C" __global__ void fdat_spatial_attn(half *q, const half *k, const half *v, const float *table, int batch,
+extern "C" __global__ void __launch_bounds__(128) fdat_spatial_attn(half *q, const half *k, const half *v, const float *table, int batch,
                                              int h, int w, int S, int heads) {
     __shared__ float scores[64][64];
     __shared__ half prob[64][64];
@@ -414,7 +410,7 @@ extern "C" __global__ void fdat_spatial_attn(half *q, const half *k, const half 
 }
 
 
-extern "C" __global__ void fdat_channel_apply(half *out, const half *v, const float *attn, int batch, int heads,
+extern "C" __global__ void __launch_bounds__(128) fdat_channel_apply(half *out, const half *v, const float *attn, int batch, int heads,
                                               int area) {
     __shared__ half am[32][32];
     const int t = threadIdx.x;
@@ -460,7 +456,7 @@ extern "C" __global__ void fdat_channel_apply(half *out, const half *v, const fl
     }
 }
 
-extern "C" __global__ void fdat_upsample_gelu(half *out, const half *in, const half *weight, const float *bias,
+extern "C" __global__ void __launch_bounds__(128) fdat_upsample_gelu(half *out, const half *in, const half *weight, const float *bias,
                                               int n, int h, int w, int slots) {
     const int lane = threadIdx.x % 32;
     const int warp = threadIdx.x / 32;
@@ -523,7 +519,7 @@ extern "C" __global__ void fdat_upsample_gelu(half *out, const half *in, const h
     *reinterpret_cast<uint4 *>(out + out_pixel * slots + oc) = __builtin_bit_cast(uint4, values);
 }
 
-extern "C" __global__ void fdat_upsample_rgb(half *out, const half *in, const half *weight, const float *bias,
+extern "C" __global__ void __launch_bounds__(128) fdat_upsample_rgb(half *out, const half *in, const half *weight, const float *bias,
                                              int n, int h, int w, int slots) {
     const int lane = threadIdx.x % 32;
     const int warp = threadIdx.x / 32;

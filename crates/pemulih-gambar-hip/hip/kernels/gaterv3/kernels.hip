@@ -112,8 +112,8 @@ template <int OutTiles>
 __device__ void convolute_pointwise_lds(half *output, const half *input, const half *weight,
                                         const half *bias, int h, int w, int stride, int channels, int cout,
                                         int batch) {
-    constexpr int panel = 128, filters = OutTiles * 16, block_threads = 128, row_stride = 3;
-    __shared__ uint4 stage[panel / 16][filters * row_stride];
+    constexpr int panel = 128, filters = OutTiles * 16, block_threads = 128;
+    __shared__ uint4 stage[panel / 16][filters * 2];
     const int t = threadIdx.x, lane = t % 32, k_half = pgrt_wmma::operand_start(lane);
     const int p = lane % 16;
     const int tile = (blockIdx.x * blockDim.x + t) / wave;
@@ -134,8 +134,8 @@ __device__ void convolute_pointwise_lds(half *output, const half *input, const h
                 lo = src[0];
                 hi = src[1];
             }
-            stage[part][oc_local * row_stride] = lo;
-            stage[part][oc_local * row_stride + 1] = hi;
+            pgrt_wmma::panel_store(stage[part], oc_local, 0, lo);
+            pgrt_wmma::panel_store(stage[part], oc_local, 1, hi);
         }
         __syncthreads();
         for (int part = 0; part < parts; ++part) {
@@ -145,8 +145,7 @@ __device__ void convolute_pointwise_lds(half *output, const half *input, const h
                                   : Operand{};
 #pragma unroll
             for (int oi = 0; oi < OutTiles; ++oi) {
-                const auto *src = reinterpret_cast<const half *>(&stage[part][(oi * 16 + p) * row_stride]);
-                accum[oi] = pgrt_wmma::mma(pgrt_wmma::load(src + k_half, 16 - k_half), b, accum[oi]);
+                accum[oi] = pgrt_wmma::mma(pgrt_wmma::panel_load(stage[part], oi * 16 + p, k_half / 8), b, accum[oi]);
             }
         }
         if (k + panel < channels)
@@ -284,10 +283,10 @@ __device__ void inception_bands(half2 *out, const half2 *in, const half2 *weight
 } // namespace
 
 // Four waves share a weight panel while processing consecutive pixel tiles.
-extern "C" __global__ void conv1x1_512_2560_lds(half *out, const half *input, const half *weight,
+extern "C" __global__ void __launch_bounds__(128) conv1x1_512_2560_lds(half *out, const half *input, const half *weight,
                                                 const half *bias, int pixels, int stride) {
-    constexpr int cin = 512, cout = 2560, panel = 128, filters = 32, block_threads = 128, row_stride = 3;
-    __shared__ uint4 stage[panel / 16][filters * row_stride];
+    constexpr int cin = 512, cout = 2560, panel = 128, filters = 32, block_threads = 128;
+    __shared__ uint4 stage[panel / 16][filters * 2];
     const int t = threadIdx.x, lane = t % 32, k_half = pgrt_wmma::operand_start(lane);
     const int pixel = blockIdx.x * 64 + t / 32 * 16 + lane % 16;
     const int base = blockIdx.y * filters;
@@ -297,8 +296,8 @@ extern "C" __global__ void conv1x1_512_2560_lds(half *out, const half *input, co
         for (int i = t; i < filters * (panel / 16); i += block_threads) {
             const int oc = i % filters, part = i / filters;
             const auto *src = reinterpret_cast<const uint4 *>(weight + (base + oc) * cin + k + part * 16);
-            stage[part][oc * row_stride] = src[0];
-            stage[part][oc * row_stride + 1] = src[1];
+            pgrt_wmma::panel_store(stage[part], oc, 0, src[0]);
+            pgrt_wmma::panel_store(stage[part], oc, 1, src[1]);
         }
         __syncthreads();
 #pragma unroll
@@ -308,9 +307,9 @@ extern "C" __global__ void conv1x1_512_2560_lds(half *out, const half *input, co
                 pixel < pixels ? pgrt_wmma::load(input + pixel * stride + channel, 16 - k_half) : Operand{};
 #pragma unroll
             for (int tile = 0; tile < 2; ++tile) {
-                const auto *src = reinterpret_cast<const half *>(
-                    &stage[part][(tile * 16 + lane % 16) * row_stride]);
-                accum[tile] = pgrt_wmma::mma(pgrt_wmma::load(src + k_half, 16 - k_half), b, accum[tile]);
+                const Operand a =
+                    pgrt_wmma::panel_load(stage[part], tile * 16 + lane % 16, k_half / 8);
+                accum[tile] = pgrt_wmma::mma(a, b, accum[tile]);
             }
         }
         if (k + panel < cin)
@@ -329,7 +328,7 @@ extern "C" __global__ void conv1x1_512_2560_lds(half *out, const half *input, co
     }
 }
 
-extern "C" __global__ void mean_project_batch1(half *out, const float *partial, const half *weight,
+extern "C" __global__ void __launch_bounds__(128) mean_project_batch1(half *out, const float *partial, const half *weight,
                                                const half *bias, int pixels, int channels, int chunks) {
     // Replicate the small vector of half-rounded means to let multiple
     // workgroups project four output channels each.
@@ -339,14 +338,14 @@ extern "C" __global__ void mean_project_batch1(half *out, const float *partial, 
 
 // Stable names for lookup through hipModuleGetFunction.
 #define CONV(NAME, FILTER, TILES, CIN, POST)                                                                 \
-    extern "C" __global__ void NAME(half *y, const half *x, const half *weights, const half *bias, int h,    \
+    extern "C" __global__ void __launch_bounds__(128) NAME(half *y, const half *x, const half *weights, const half *bias, int h,    \
                                     int w, int stride, int cin, int cout, int batch, const half *skip) {     \
         convolute_rdna<FILTER, TILES, CIN, Epilogue::POST>(y, x, weights, bias, h, w, stride, cin, cout,     \
                                                            batch, skip);                                     \
     }
 CONV(conv1x1_16, 1, 1, 0, None)
 CONV(conv1x1_32, 1, 2, 0, None)
-extern "C" __global__ void conv1x1_32_lds(half *y, const half *x, const half *weights, const half *bias,
+extern "C" __global__ void __launch_bounds__(128) conv1x1_32_lds(half *y, const half *x, const half *weights, const half *bias,
                                           int h, int w, int stride, int cin, int cout, int batch,
                                           const half *) {
     convolute_pointwise_lds<2>(y, x, weights, bias, h, w, stride, cin, cout, batch);
@@ -361,7 +360,7 @@ CONV(conv3x3_32_32_span, 3, 2, 32, Span)
 #undef CONV
 
 #define HALO(NAME, POST)                                                                                     \
-    extern "C" __global__ void NAME(half *y, const half *x, const half *weights, const half *bias, int, int, \
+    extern "C" __global__ void __launch_bounds__(128) NAME(half *y, const half *x, const half *weights, const half *bias, int, int, \
                                     int, int, int, int, const half *skip) {                                  \
         convolve_halo_128<Epilogue::POST>(y, x, weights, bias, skip);                                        \
     }
@@ -371,7 +370,7 @@ HALO(conv3x3_32_32_halo_span, Span)
 #undef HALO
 
 #define INCEPTION(C, W)                                                                                      \
-    extern "C" __global__ void inception_bands##C(half2 *y, const half2 *x, const half2 *weights,            \
+    extern "C" __global__ void __launch_bounds__(256) inception_bands##C(half2 *y, const half2 *x, const half2 *weights,            \
                                                   const half2 *bias, int pixels) {                           \
         inception_bands<C, W>(y, x, weights, bias, pixels);                                                  \
     }
@@ -409,16 +408,16 @@ __device__ void depthwise_hip_spatial(half *out, const half *in, const half *wei
     *reinterpret_cast<half2 *>(out + i * 2) = __floats2half2_rn(v.x, v.y);
 }
 
-extern "C" __global__ void depthwise_hip(half *y, const half *x, const half *k, const half *b,
+extern "C" __global__ void __launch_bounds__(256) depthwise_hip(half *y, const half *x, const half *k, const half *b,
                                          int stride, int total) {
     depthwise_hip_spatial<8>(y, x, k, b, stride, total);
 }
-extern "C" __global__ void depthwise_hip_dynamic(half *y, const half *x, const half *k, const half *b,
+extern "C" __global__ void __launch_bounds__(256) depthwise_hip_dynamic(half *y, const half *x, const half *k, const half *b,
                                                  int stride, int h, int w, int total) {
     depthwise_hip_spatial<0>(y, x, k, b, stride, total, h, w);
 }
 
-extern "C" __global__ void mean_partial_dynamic_hip(float *out, const half *in, int pixels,
+extern "C" __global__ void __launch_bounds__(256) mean_partial_dynamic_hip(float *out, const half *in, int pixels,
                                                     int channels, int chunks) {
     __shared__ float2 partial[8][33];
     const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
