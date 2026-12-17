@@ -1433,11 +1433,6 @@ pub(in crate::kernels) fn open(
             "GFISRv2 HIP requires FP16, mixed, or FP32 precision".into(),
         ));
     }
-    if let Some(name) = options.kernel_options.keys().next() {
-        return Err(InferError::InvalidArgument(format!(
-            "Invalid GFISRv2 HIP kernel option: {name}"
-        )));
-    }
     let mut arch = BinaryReader::new(package.section(1));
     for expected in CONFIGURATION {
         if arch.read_u32()? != expected {
@@ -1462,6 +1457,7 @@ pub(in crate::kernels) fn open(
     let weight_bytes = blob.len();
     let device = Device::open(options.device_id).map_err(InferError::from)?;
     let module = Module::gfisrv2(device).map_err(InferError::from)?;
+    pemulih_gambar_hip::HipRuntime::hipfft()?;
     let mut weights = DeviceBuffer::new(device, weight_bytes.max(1)).map_err(InferError::from)?;
     weights.upload(&blob).map_err(InferError::from)?;
     let stream = Stream::new(device).map_err(InferError::from)?;

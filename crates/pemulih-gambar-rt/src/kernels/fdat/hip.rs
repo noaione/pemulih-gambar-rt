@@ -1796,11 +1796,6 @@ pub(in crate::kernels) fn open(
             "FDAT HIP requires FP16, mixed, or FP32 precision".into(),
         ));
     }
-    if let Some(name) = options.kernel_options.keys().next() {
-        return Err(InferError::InvalidArgument(format!(
-            "Invalid FDAT kernel option: {name}"
-        )));
-    }
     let fp16 = options.precision == Precision::Fp16;
     let fp32 = options.precision == Precision::Fp32;
     let (network, packed) = Network::pack(spec, package.section(3), !fp32)?;

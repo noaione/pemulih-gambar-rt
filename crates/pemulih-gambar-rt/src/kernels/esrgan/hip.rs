@@ -1083,11 +1083,6 @@ pub(in crate::kernels) fn open(
             "Invalid ESRGAN metadata".into(),
         ));
     }
-    if let Some(name) = options.kernel_options.keys().next() {
-        return Err(InferError::InvalidArgument(format!(
-            "Invalid ESRGAN kernel option: {name}"
-        )));
-    }
     let source = Network::build(arch, false, false, false, false, false);
     let data = package.section(3);
     if !package.section(2).is_empty() || data.len() != source.bytes {

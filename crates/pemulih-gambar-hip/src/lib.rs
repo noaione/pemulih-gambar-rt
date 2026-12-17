@@ -16,7 +16,7 @@ pub use context::{
 };
 pub use error::{Error, Result};
 pub use fft::FftPlan;
-pub use loader::HipRuntime;
+pub use loader::{HipRuntime, load_hip_libraries};
 pub use memory::{
     DeviceBuffer, PinnedBuffer, VramInfo, device_used_bytes, device_vram_info, float_to_half,
     require_device_memory,

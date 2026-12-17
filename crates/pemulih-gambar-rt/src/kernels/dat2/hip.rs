@@ -1898,11 +1898,6 @@ pub(in crate::kernels) fn open(
             "DAT2 HIP requires FP16, mixed, or FP32 precision".into(),
         ));
     }
-    if let Some(name) = options.kernel_options.keys().next() {
-        return Err(InferError::InvalidArgument(format!(
-            "Invalid DAT2 kernel option: {name}"
-        )));
-    }
     let packed = NetworkLayout::build(false)?;
     if package.section(3).len() != packed.bytes {
         return Err(InferError::InvalidArgument(

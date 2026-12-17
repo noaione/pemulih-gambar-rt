@@ -1001,6 +1001,24 @@ fn load_cuda_libraries<'py>(
     let refs: Vec<&Path> = directories.iter().map(PathBuf::as_path).collect();
     let paths = pemulih_gambar_rt::load_cuda_libraries(&refs, include_cufft)
         .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+    library_paths_dict(py, paths)
+}
+
+/// Preloads the HIP runtime and optionally hipFFT, returning library names and paths.
+#[pyfunction]
+#[pyo3(signature = (*directories, include_hipfft = false))]
+fn load_hip_libraries<'py>(
+    py: Python<'py>,
+    directories: Vec<PathBuf>,
+    include_hipfft: bool,
+) -> PyResult<Bound<'py, PyDict>> {
+    let refs: Vec<&Path> = directories.iter().map(PathBuf::as_path).collect();
+    let paths = pemulih_gambar_rt::load_hip_libraries(&refs, include_hipfft)
+        .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+    library_paths_dict(py, paths)
+}
+
+fn library_paths_dict(py: Python<'_>, paths: Vec<PathBuf>) -> PyResult<Bound<'_, PyDict>> {
     let loaded = PyDict::new(py);
     for path in paths {
         if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
@@ -1149,6 +1167,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<SpanModel>()?;
     m.add_class::<FdatModel>()?;
     m.add_function(wrap_pyfunction!(load_cuda_libraries, m)?)?;
+    m.add_function(wrap_pyfunction!(load_hip_libraries, m)?)?;
     m.add_function(wrap_pyfunction!(peek_model, m)?)?;
     m.add_function(wrap_pyfunction!(whole_page_tile, m)?)?;
     m.add_function(wrap_pyfunction!(vulkan_devices, m)?)?;

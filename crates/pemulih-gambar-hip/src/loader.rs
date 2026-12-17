@@ -1,7 +1,7 @@
 //! Dynamically loads the HIP runtime and hipFFT libraries.
 
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 use libloading::Library;
 
@@ -9,8 +9,30 @@ use crate::error::{Error, Result};
 use crate::sys::hip::HipApi;
 use crate::sys::hipfft::HipfftApi;
 
-static RUNTIME_API: OnceLock<(Library, HipApi)> = OnceLock::new();
-static HIPFFT_API: OnceLock<(Library, HipfftApi)> = OnceLock::new();
+struct Loaded<T> {
+    path: PathBuf,
+    _library: Library,
+    api: T,
+}
+
+static RUNTIME_API: OnceLock<Loaded<HipApi>> = OnceLock::new();
+static HIPFFT_API: OnceLock<Loaded<HipfftApi>> = OnceLock::new();
+static LOAD_LOCK: Mutex<()> = Mutex::new(());
+
+#[cfg(windows)]
+const LIB_DIR: &str = "bin";
+#[cfg(not(windows))]
+const LIB_DIR: &str = "lib";
+
+#[cfg(windows)]
+const RUNTIME_NAMES: &[&str] = &["amdhip64_7.dll"];
+#[cfg(not(windows))]
+const RUNTIME_NAMES: &[&str] = &["libamdhip64.so.7", "libamdhip64.so"];
+
+#[cfg(windows)]
+const HIPFFT_NAMES: &[&str] = &["hipfft.dll"];
+#[cfg(not(windows))]
+const HIPFFT_NAMES: &[&str] = &["libhipfft.so.0", "libhipfft.so"];
 
 unsafe fn sym<T: Copy>(library: &Library, name: &[u8]) -> Result<T> {
     // SAFETY: The caller supplies the exact C symbol name and matching type.
@@ -23,15 +45,20 @@ unsafe fn sym<T: Copy>(library: &Library, name: &[u8]) -> Result<T> {
     Ok(*symbol)
 }
 
-fn open_library(path: &Path) -> Result<Library> {
-    // SAFETY: Loading a shared runtime dependency is inherently unsafe; the
-    // caller provided path is used deliberately.
-    unsafe { Library::new(path) }.map_err(|error| {
-        Error::Load(format!(
-            "Could not load HIP runtime {}: {error}",
-            path.display()
-        ))
-    })
+fn open_library(path: &Path) -> std::result::Result<Library, String> {
+    #[cfg(windows)]
+    if path.components().count() > 1 || path.is_absolute() {
+        use libloading::os::windows::{LOAD_WITH_ALTERED_SEARCH_PATH, Library as WindowsLibrary};
+
+        // Resolve dependencies such as rocm_kpack.dll and rocfft.dll beside the SDK DLL.
+        let path = std::path::absolute(path).map_err(|error| error.to_string())?;
+        // SAFETY: The runtime path was chosen by the caller or the SDK search.
+        return unsafe { WindowsLibrary::load_with_flags(path, LOAD_WITH_ALTERED_SEARCH_PATH) }
+            .map(Library::from)
+            .map_err(|error| error.to_string());
+    }
+    // SAFETY: Load only the named runtime dependency from the configured search path.
+    unsafe { Library::new(path) }.map_err(|error| error.to_string())
 }
 
 fn load_runtime(library: &Library) -> Result<HipApi> {
@@ -100,38 +127,112 @@ fn load_hipfft(library: &Library) -> Result<HipfftApi> {
     }
 }
 
-fn runtime_candidates() -> Vec<PathBuf> {
-    if let Some(path) = std::env::var_os("PGRT_HIP_LIBRARY") {
+fn library_candidates(override_var: &str, names: &[&str]) -> Vec<PathBuf> {
+    if let Some(path) = std::env::var_os(override_var) {
         return vec![PathBuf::from(path)];
     }
     let mut candidates = Vec::new();
     for var in ["ROCM_PATH", "HIP_PATH", "ROCM_HOME"] {
         if let Some(root) = std::env::var_os(var) {
-            let lib = PathBuf::from(root).join("lib");
-            candidates.push(lib.join("libamdhip64.so.7"));
-            candidates.push(lib.join("libamdhip64.so"));
+            let lib = PathBuf::from(root).join(LIB_DIR);
+            candidates.extend(names.iter().map(|name| lib.join(name)));
         }
     }
-    candidates.push(PathBuf::from("libamdhip64.so.7"));
-    candidates.push(PathBuf::from("libamdhip64.so"));
+    candidates.extend(names.iter().map(PathBuf::from));
     candidates
 }
 
-fn hipfft_candidates() -> Vec<PathBuf> {
-    if let Some(path) = std::env::var_os("PGRT_HIPFFT_LIBRARY") {
-        return vec![PathBuf::from(path)];
-    }
-    let mut candidates = Vec::new();
-    for var in ["ROCM_PATH", "HIP_PATH", "ROCM_HOME"] {
-        if let Some(root) = std::env::var_os(var) {
-            let lib = PathBuf::from(root).join("lib");
-            candidates.push(lib.join("libhipfft.so.0"));
-            candidates.push(lib.join("libhipfft.so"));
+fn find_library<T>(
+    candidates: impl IntoIterator<Item = PathBuf>,
+    name: &str,
+    load: fn(&Library) -> Result<T>,
+) -> Result<Loaded<T>> {
+    let mut failures = Vec::new();
+    for path in candidates {
+        match open_library(&path).and_then(|library| {
+            let api = load(&library).map_err(|error| error.to_string())?;
+            Ok((library, api))
+        }) {
+            Ok((library, api)) => {
+                return Ok(Loaded {
+                    path,
+                    _library: library,
+                    api,
+                });
+            }
+            Err(error) => failures.push(format!("{}: {error}", path.display())),
         }
     }
-    candidates.push(PathBuf::from("libhipfft.so.0"));
-    candidates.push(PathBuf::from("libhipfft.so"));
-    candidates
+    Err(Error::Load(format!(
+        "Could not load {name} ({})",
+        failures.join("; ")
+    )))
+}
+
+fn load_cached<T>(
+    cache: &'static OnceLock<Loaded<T>>,
+    load: impl FnOnce() -> Result<Loaded<T>>,
+) -> Result<&'static T> {
+    if let Some(loaded) = cache.get() {
+        return Ok(&loaded.api);
+    }
+    let _guard = LOAD_LOCK
+        .lock()
+        .map_err(|_| Error::Load("HIP loader lock poisoned".into()))?;
+    if let Some(loaded) = cache.get() {
+        return Ok(&loaded.api);
+    }
+    let loaded = load()?;
+    Ok(&cache.get_or_init(|| loaded).api)
+}
+
+/// Preload the HIP runtime and optionally hipFFT from directories in search order.
+/// Returns the paths used by this process, including libraries already loaded.
+pub fn load_hip_libraries(directories: &[&Path], include_hipfft: bool) -> Result<Vec<PathBuf>> {
+    if directories.is_empty() {
+        return Err(Error::Load(
+            "Supply at least one HIP library directory".into(),
+        ));
+    }
+    for dir in directories {
+        if !dir.is_dir() {
+            return Err(Error::Load(format!(
+                "HIP library directory does not exist: {}",
+                dir.display()
+            )));
+        }
+    }
+
+    let _guard = LOAD_LOCK
+        .lock()
+        .map_err(|_| Error::Load("HIP loader lock poisoned".into()))?;
+    let candidates = |names: &[&str]| {
+        directories
+            .iter()
+            .flat_map(|dir| names.iter().map(|name| dir.join(name)))
+            .collect::<Vec<_>>()
+    };
+    let runtime = RUNTIME_API
+        .get()
+        .is_none()
+        .then(|| find_library(candidates(RUNTIME_NAMES), "HIP runtime", load_runtime))
+        .transpose()?;
+    let hipfft = (include_hipfft && HIPFFT_API.get().is_none())
+        .then(|| find_library(candidates(HIPFFT_NAMES), "hipFFT", load_hipfft))
+        .transpose()?;
+
+    // Publish the tables after every requested library has loaded successfully.
+    if let Some(runtime) = runtime {
+        let _ = RUNTIME_API.set(runtime);
+    }
+    if let Some(hipfft) = hipfft {
+        let _ = HIPFFT_API.set(hipfft);
+    }
+    let mut paths = vec![RUNTIME_API.get().expect("loaded HIP runtime").path.clone()];
+    if include_hipfft {
+        paths.push(HIPFFT_API.get().expect("loaded hipFFT").path.clone());
+    }
+    Ok(paths)
 }
 
 /// Loader for the HIP runtime and hipFFT, matching the CUDA runtime facade.
@@ -139,56 +240,17 @@ pub struct HipRuntime;
 
 impl HipRuntime {
     pub fn runtime() -> Result<&'static HipApi> {
-        if let Some((_, api)) = RUNTIME_API.get() {
-            return Ok(api);
-        }
-        let candidates = runtime_candidates();
-        let mut failures = Vec::new();
-        for path in candidates {
-            match open_library(&path) {
-                Ok(library) => match load_runtime(&library) {
-                    Ok(api) => {
-                        let _ = RUNTIME_API.set((library, api));
-                        return RUNTIME_API
-                            .get()
-                            .map(|(_, api)| api)
-                            .ok_or_else(|| Error::Load("HIP runtime table missing".into()));
-                    }
-                    Err(error) => failures.push(format!("{}: {error}", path.display())),
-                },
-                Err(error) => failures.push(error.to_string()),
-            }
-        }
-        Err(Error::Load(format!(
-            "Could not load HIP runtime ({})",
-            failures.join("; ")
-        )))
+        load_cached(&RUNTIME_API, || {
+            let candidates = library_candidates("PGRT_HIP_LIBRARY", RUNTIME_NAMES);
+            find_library(candidates, "HIP runtime", load_runtime)
+        })
     }
 
     pub fn hipfft() -> Result<&'static HipfftApi> {
-        if let Some((_, api)) = HIPFFT_API.get() {
-            return Ok(api);
-        }
-        let candidates = hipfft_candidates();
-        let mut failures = Vec::new();
-        for path in candidates {
-            match open_library(&path) {
-                Ok(library) => match load_hipfft(&library) {
-                    Ok(api) => {
-                        let _ = HIPFFT_API.set((library, api));
-                        return HIPFFT_API
-                            .get()
-                            .map(|(_, api)| api)
-                            .ok_or_else(|| Error::Load("hipFFT table missing".into()));
-                    }
-                    Err(error) => failures.push(format!("{}: {error}", path.display())),
-                },
-                Err(error) => failures.push(format!("{}: {error}", path.display())),
-            }
-        }
-        Err(Error::Load(format!(
-            "Could not load hipFFT ({})",
-            failures.join("; ")
-        )))
+        Self::runtime()?;
+        load_cached(&HIPFFT_API, || {
+            let candidates = library_candidates("PGRT_HIPFFT_LIBRARY", HIPFFT_NAMES);
+            find_library(candidates, "hipFFT", load_hipfft)
+        })
     }
 }

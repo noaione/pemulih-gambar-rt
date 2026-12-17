@@ -7,11 +7,11 @@ use pemulih_gambar_common::model::IoDesc;
 use pemulih_gambar_common::{
     Digest, ModelInfo, ModelPackage, Precision, Shape, TileLayout, TilingConstraints, TilingOptions,
 };
-use pemulih_gambar_cuda::{PrimaryContext, load_cuda_libraries};
+use pemulih_gambar_cuda::PrimaryContext;
 
 use crate::error::{InferError, Result};
 use crate::kernel::KernelSession;
-use crate::kernels::open_kernel;
+use crate::kernels::{open_auto, open_kernel};
 use crate::tiler::{PageBuffers, PageTiler, run_tiled as tiler_run};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -50,10 +50,9 @@ pub enum Backend {
     Cuda,
     Vulkan,
     Hip,
-    /// Tries CUDA first when the session opens, then Vulkan when CUDA cannot open the
-    /// model (no NVIDIA driver, device or CUDA libraries, or an option CUDA lacks such as
-    /// GateRV3 FP32) and the build has a Vulkan kernel
-    /// for it; `device_id` then indexes the Vulkan adapters. macOS goes straight to Vulkan.
+    /// Tries CUDA, AMD HIP, and Vulkan in that order when the session opens.
+    /// Skips backends disabled at build time. macOS opens Vulkan directly.
+    /// Each backend interprets `device_id` as an index into its own devices.
     /// [`InferenceSession::backend`] tells which one opened.
     Auto,
 }
@@ -66,6 +65,7 @@ pub struct SessionOptions {
     pub enable_cuda_graph: bool,
     pub cache_dir: Option<PathBuf>,
     pub dll_dirs: Vec<PathBuf>,
+    /// Backend-specific kernel switches. HIP ignores this map.
     pub kernel_options: BTreeMap<String, i64>,
 }
 
@@ -98,43 +98,6 @@ pub struct InferenceSession {
     _context: Option<PrimaryContext>,
 }
 
-fn open_cuda(package: &ModelPackage, options: &SessionOptions) -> Result<Box<dyn KernelSession>> {
-    if !options.dll_dirs.is_empty() {
-        let dirs: Vec<&Path> = options.dll_dirs.iter().map(PathBuf::as_path).collect();
-        load_cuda_libraries(&dirs, package.family.requires_cufft())?;
-    }
-    crate::kernels::open_cuda(package, options)
-}
-
-/// Opens CUDA, else Vulkan, and sets `options.backend` to the one that opened. On a
-/// fallback to Vulkan it also returns why CUDA did not open.
-/// macOS has no CUDA, so it opens Vulkan directly.
-fn open_auto(
-    package: &ModelPackage,
-    options: &mut SessionOptions,
-    fallback: &mut Option<String>,
-) -> Result<Box<dyn KernelSession>> {
-    if cfg!(target_os = "macos") {
-        options.backend = Backend::Vulkan;
-        return open_kernel(package, options);
-    }
-    options.backend = Backend::Cuda;
-    let cuda_err = match open_cuda(package, options) {
-        Ok(kernel) => return Ok(kernel),
-        Err(err) => err,
-    };
-    *fallback = Some(cuda_err.to_string());
-    if !cfg!(feature = "vulkan") {
-        return Err(cuda_err);
-    }
-    options.backend = Backend::Vulkan;
-    open_kernel(package, options).map_err(|vulkan_err| {
-        InferError::InvalidArgument(format!(
-            "No backend could open the model. CUDA: {cuda_err}. Vulkan: {vulkan_err}"
-        ))
-    })
-}
-
 impl InferenceSession {
     pub fn open(model_path: impl AsRef<Path>, options: SessionOptions) -> Result<Self> {
         if options.device_id < 0 {
@@ -148,15 +111,17 @@ impl InferenceSession {
         let digest = package.digest;
         let mut options = options;
         let requested_backend = options.backend;
-        let mut fallback = None;
-        let kernel = match options.backend {
-            Backend::Auto => open_auto(&package, &mut options, &mut fallback)?,
-            Backend::Cuda => open_cuda(&package, &options)?,
-            Backend::Vulkan | Backend::Hip => open_kernel(&package, &options)?,
+        let mut open = |backend| {
+            options.backend = backend;
+            let kernel = open_kernel(&package, &options)?;
+            let context = (backend == Backend::Cuda)
+                .then(|| PrimaryContext::retain(options.device_id))
+                .transpose()?;
+            Ok((kernel, context))
         };
-        let context = match options.backend {
-            Backend::Cuda => Some(PrimaryContext::retain(options.device_id)?),
-            _ => None,
+        let ((kernel, context), fallback) = match requested_backend {
+            Backend::Auto => open_auto(open)?,
+            backend => (open(backend)?, None),
         };
         let model_load_ms = start.elapsed().as_secs_f64() * 1000.0;
         Ok(Self {
@@ -183,7 +148,7 @@ impl InferenceSession {
         self.requested_backend
     }
 
-    /// Why CUDA did not open when [`Backend::Auto`] fell back to Vulkan.
+    /// Errors from the backends that failed before [`Backend::Auto`] opened the session.
     pub fn backend_fallback(&self) -> Option<&str> {
         self.fallback.as_deref()
     }

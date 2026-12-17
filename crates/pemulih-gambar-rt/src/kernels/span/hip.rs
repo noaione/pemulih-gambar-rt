@@ -475,11 +475,6 @@ pub(in crate::kernels) fn open(
             "Invalid SPAN metadata or weights".into(),
         ));
     }
-    if let Some(name) = options.kernel_options.keys().next() {
-        return Err(InferError::InvalidArgument(format!(
-            "Invalid SPAN kernel option: {name}"
-        )));
-    }
     let fp32 = options.precision == Precision::Fp32;
     let (net, packed) = if fp32 {
         (source.clone(), data.to_vec())

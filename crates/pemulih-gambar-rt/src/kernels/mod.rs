@@ -18,10 +18,13 @@ pub mod span;
 #[cfg(feature = "vulkan")]
 mod vulkan;
 
-use pemulih_gambar_common::{ModelFamily, ModelPackage};
+use std::path::{Path, PathBuf};
 
+use pemulih_gambar_common::{ModelFamily, ModelPackage};
 use pemulih_gambar_cuda::sys::cuda::CUstream;
-use pemulih_gambar_cuda::{DeviceBuffer, PrimaryContext, drain_failure, require_device_memory};
+use pemulih_gambar_cuda::{
+    DeviceBuffer, PrimaryContext, drain_failure, load_cuda_libraries, require_device_memory,
+};
 
 use crate::error::{InferError, Result};
 use crate::kernel::KernelSession;
@@ -34,14 +37,54 @@ pub fn open_kernel(
     match options.backend {
         Backend::Hip => open_hip(package, options),
         Backend::Vulkan => open_vulkan(package, options),
-        Backend::Cuda | Backend::Auto => open_cuda(package, options),
+        Backend::Cuda => open_cuda(package, options),
+        Backend::Auto => {
+            let mut options = options.clone();
+            let (kernel, _) = open_auto(|backend| {
+                options.backend = backend;
+                open_kernel(package, &options)
+            })?;
+            Ok(kernel)
+        }
     }
 }
 
-pub(crate) fn open_cuda(
-    package: &ModelPackage,
-    options: &SessionOptions,
-) -> Result<Box<dyn KernelSession>> {
+pub(crate) fn open_auto<T>(
+    mut open: impl FnMut(Backend) -> Result<T>,
+) -> Result<(T, Option<String>)> {
+    const BACKENDS: &[(Backend, &str)] = &[
+        #[cfg(not(target_os = "macos"))]
+        (Backend::Cuda, "CUDA"),
+        #[cfg(all(feature = "hip", not(target_os = "macos")))]
+        (Backend::Hip, "HIP"),
+        #[cfg(feature = "vulkan")]
+        (Backend::Vulkan, "Vulkan"),
+    ];
+    if let [(backend, _)] = BACKENDS {
+        return open(*backend).map(|kernel| (kernel, None));
+    }
+
+    let mut failures = Vec::new();
+    for &(backend, name) in BACKENDS {
+        match open(backend) {
+            Ok(kernel) => {
+                let fallback = (!failures.is_empty()).then(|| failures.join("; "));
+                return Ok((kernel, fallback));
+            }
+            Err(error) => failures.push(format!("{name}: {error}")),
+        }
+    }
+    Err(InferError::InvalidArgument(format!(
+        "No backend could open the model. {}",
+        failures.join("; ")
+    )))
+}
+
+fn open_cuda(package: &ModelPackage, options: &SessionOptions) -> Result<Box<dyn KernelSession>> {
+    if !options.dll_dirs.is_empty() {
+        let dirs: Vec<&Path> = options.dll_dirs.iter().map(PathBuf::as_path).collect();
+        load_cuda_libraries(&dirs, package.family.requires_cufft())?;
+    }
     match package.family {
         ModelFamily::SMoSR => Ok(Box::new(smosr::SmosrSession::open(package, options)?)),
         ModelFamily::FiGSR => Ok(Box::new(figsr::FigsrSession::open(package, options)?)),
@@ -178,6 +221,34 @@ pub(crate) fn drain_on_failure(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(feature = "vulkan", not(target_os = "macos")))]
+    #[test]
+    fn auto_tries_available_backends_in_order() {
+        let mut attempted = Vec::new();
+        let (selected, fallback) = open_auto(|backend| {
+            attempted.push(backend);
+            match backend {
+                Backend::Vulkan => Ok(backend),
+                _ => Err(InferError::InvalidArgument("unavailable".into())),
+            }
+        })
+        .unwrap();
+        assert_eq!(selected, Backend::Vulkan);
+        #[cfg(feature = "hip")]
+        {
+            assert_eq!(attempted, [Backend::Cuda, Backend::Hip, Backend::Vulkan]);
+            assert_eq!(
+                fallback.as_deref(),
+                Some("CUDA: unavailable; HIP: unavailable")
+            );
+        }
+        #[cfg(not(feature = "hip"))]
+        {
+            assert_eq!(attempted, [Backend::Cuda, Backend::Vulkan]);
+            assert_eq!(fallback.as_deref(), Some("CUDA: unavailable"));
+        }
+    }
 
     #[test]
     fn option_helpers_validate_ranges() {

@@ -49,7 +49,7 @@ jobs:
           python3 scripts/release_version.py resolve --github-output "$GITHUB_OUTPUT"
 
   windows-x64:
-    name: Windows x64 wheel and CLI
+    name: Windows x64 wheel and CLI (CUDA/Vulkan/HIP)
     needs: prepare
     runs-on: windows-2025
     timeout-minutes: 30
@@ -100,7 +100,23 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           python scripts/release_version.py set-pyproject "$env:WHEEL_VERSION"
 
+      - name: Install ROCm HIP compiler
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          python -m pip install --no-cache-dir --index-url https://stable.repo.amd.com/rocm/whl-next/ --extra-index-url https://pypi.org/simple "rocm[devel]==10.2.0"
+          python -m rocm_sdk init --quiet
+          $root = python -m rocm_sdk path --root
+          $compiler = Join-Path $root 'bin/hipcc.exe'
+          if (-not (Test-Path -LiteralPath $compiler -PathType Leaf)) {
+            throw "HIP compiler not found at $compiler"
+          }
+          "PGRT_HIP_ROOT=$root" >> $env:GITHUB_ENV
+          "HIP_PATH=$root" >> $env:GITHUB_ENV
+          "ROCM_PATH=$root" >> $env:GITHUB_ENV
+
       - name: Build platform wheel and standalone CLI
+        env:
+          MATURIN_PEP517_ARGS: --features hip
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           $cuda = Join-Path $env:RUNNER_TEMP 'cuda'
@@ -108,7 +124,7 @@ jobs:
           $env:PGRT_CUDA_ROOT = Join-Path $cuda 'nvidia/cu13'
           $env:PGRT_KERNEL_CACHE = Join-Path $env:GITHUB_WORKSPACE '.kernel-cache'
           python -m pip wheel --no-deps --wheel-dir dist .
-          cargo build --release -p pemulih-gambar-cli
+          cargo build --release -p pemulih-gambar-cli --features hip
 
           $cli = New-Item -ItemType Directory -Force dist/cli
           Copy-Item -LiteralPath target/release/pemulih-gambar-cli.exe -Destination (Join-Path $cli.FullName 'pemulih-gambar-cli-windows-x64.exe')
@@ -141,12 +157,22 @@ jobs:
 
           assert callable(pemulih_gambar.InferenceSession)
           assert callable(pemulih_gambar.peek_model)
+          assert callable(pemulih_gambar.hip_devices)
+          assert callable(pemulih_gambar.hip_device_memory)
+          sdk_bin = Path(os.environ["HIP_PATH"]) / "bin"
+          loaded = pemulih_gambar.load_hip_libraries(sdk_bin)
+          assert loaded == {"amdhip64_7.dll": sdk_bin / "amdhip64_7.dll"}, loaded
           assert not hasattr(pemulih_gambar, "exporter")
-          assert pemulih_gambar._native.__file__ is not None and Path(pemulih_gambar._native.__file__).is_file()
+          native_lib = Path(pemulih_gambar._native.__file__)
+          cli = Path(sys.argv[2])
+          for artifact in (native_lib, cli):
+              binary = artifact.read_bytes()
+              for marker in (b"amdhip64_7.dll", b"hipfft.dll", b"gfx11-generic", b"gfx12-generic", b"gfx10-1-generic", b"gfx10-3-generic"):
+                  assert marker in binary, f"{artifact.name} is missing HIP support for {marker!r}"
           assert "torch" not in sys.modules
           print("Wheel imports:", pemulih_gambar._native.__file__)
           '@
-          python -I -c $smoke $installDir
+          python -I -c $smoke $installDir dist/cli/pemulih-gambar-cli-windows-x64.exe
 
           foreach ($cmd in @('--help', 'read', 'export', 'run')) {
             if ($cmd -eq '--help') {

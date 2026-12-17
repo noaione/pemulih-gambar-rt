@@ -42,11 +42,9 @@ pub(in crate::kernels) fn open(
     package: &ModelPackage,
     options: &SessionOptions,
 ) -> Result<Box<dyn KernelSession>> {
-    if !matches!(options.precision, Precision::Fp16 | Precision::Fp32)
-        || !options.kernel_options.is_empty()
-    {
+    if !matches!(options.precision, Precision::Fp16 | Precision::Fp32) {
         return Err(InferError::InvalidArgument(
-            "GateRV3 HIP requires FP16 or FP32 precision and accepts no kernel options".into(),
+            "GateRV3 HIP requires FP16 or FP32 precision".into(),
         ));
     }
     let fp32 = options.precision == Precision::Fp32;

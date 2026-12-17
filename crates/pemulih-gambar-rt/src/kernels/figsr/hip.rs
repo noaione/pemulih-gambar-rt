@@ -1182,11 +1182,6 @@ pub(in crate::kernels) fn open(
             "FiGSR HIP requires FP16, mixed, or FP32 precision".into(),
         ));
     }
-    if let Some(name) = options.kernel_options.keys().next() {
-        return Err(InferError::InvalidArgument(format!(
-            "Invalid FiGSR kernel option: {name}"
-        )));
-    }
     let source_net = Network::new(4);
     let mut arch = BinaryReader::new(package.section(1));
     for expected in CONFIGURATION {
@@ -1218,6 +1213,7 @@ pub(in crate::kernels) fn open(
     };
     let device = Device::open(options.device_id).map_err(InferError::from)?;
     let module = Module::figsr(device).map_err(InferError::from)?;
+    pemulih_gambar_hip::HipRuntime::hipfft()?;
     let mut weights = DeviceBuffer::new(device, packed.len()).map_err(InferError::from)?;
     weights.upload(&packed).map_err(InferError::from)?;
     let stream = Stream::new(device).map_err(InferError::from)?;

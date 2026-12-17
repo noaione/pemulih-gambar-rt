@@ -1082,11 +1082,6 @@ pub(in crate::kernels) fn open(
     if package.section(4).len() != 32 {
         return Err(InferError::InvalidArgument("Invalid MoSR metadata".into()));
     }
-    if let Some(name) = options.kernel_options.keys().next() {
-        return Err(InferError::InvalidArgument(format!(
-            "Invalid MoSR kernel option: {name}"
-        )));
-    }
     let source = Network::build(arch, false, false, false);
     let data = package.section(3);
     if !package.section(2).is_empty() || data.len() != source.bytes {

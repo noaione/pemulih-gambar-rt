@@ -2033,11 +2033,6 @@ pub(in crate::kernels) fn open(
             "Unsupported GateRV2 model payload version".into(),
         ));
     }
-    if let Some(name) = options.kernel_options.keys().next() {
-        return Err(InferError::InvalidArgument(format!(
-            "Invalid GateRV2 kernel option: {name}"
-        )));
-    }
     let arch = parse_architecture(package.section(1))?;
     let network = Network::build(arch);
     let package_offsets = super::parameter_offsets(package, &network)?;

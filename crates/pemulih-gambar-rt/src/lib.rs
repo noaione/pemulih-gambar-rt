@@ -24,6 +24,28 @@ pub use pemulih_gambar_vulkan::{
     AdapterInfo as VulkanAdapter, enumerate_adapters as vulkan_adapters,
 };
 
+/// Preloads the HIP runtime and optionally hipFFT from the supplied directories.
+pub fn load_hip_libraries(
+    directories: &[&std::path::Path],
+    include_hipfft: bool,
+) -> Result<Vec<std::path::PathBuf>> {
+    #[cfg(feature = "hip")]
+    {
+        Ok(pemulih_gambar_hip::load_hip_libraries(
+            directories,
+            include_hipfft,
+        )?)
+    }
+    #[cfg(not(feature = "hip"))]
+    {
+        let _ = (directories, include_hipfft);
+        Err(InferError::InvalidArgument(
+            "This build of pemulih-gambar has no HIP backend; rebuild with the `hip` feature"
+                .into(),
+        ))
+    }
+}
+
 #[cfg(feature = "hip")]
 pub fn hip_adapters() -> Result<Vec<HipAdapter>> {
     pemulih_gambar_hip::enumerate_devices()

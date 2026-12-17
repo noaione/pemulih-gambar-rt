@@ -1195,11 +1195,6 @@ pub(in crate::kernels) fn open(
     if reader.remaining_len() != 0 || package.section(4).len() != 32 {
         return Err(InferError::InvalidArgument("Invalid MoESR metadata".into()));
     }
-    if let Some(name) = options.kernel_options.keys().next() {
-        return Err(InferError::InvalidArgument(format!(
-            "Invalid MoESR kernel option: {name}"
-        )));
-    }
     let source = Network::new(false, false);
     let data = package.section(3);
     if !package.section(2).is_empty() || data.len() != source.bytes {

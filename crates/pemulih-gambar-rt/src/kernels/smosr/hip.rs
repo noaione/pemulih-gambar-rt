@@ -475,11 +475,6 @@ pub(in crate::kernels) fn open(
             "Invalid SMoSR metadata or weights".into(),
         ));
     }
-    if let Some(name) = options.kernel_options.keys().next() {
-        return Err(InferError::InvalidArgument(format!(
-            "Invalid SMoSR kernel option: {name}"
-        )));
-    }
     let packed = if fp32 {
         data.to_vec()
     } else {

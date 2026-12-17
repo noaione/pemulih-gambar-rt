@@ -47,11 +47,10 @@ with pg.InferenceSession("model.ummodel", sess_options=options) as session:
     print(session)  # InferenceSession(..., backend='vulkan', precision='fp16', device_id=0)
 ```
 
-`backend="auto"` tries CUDA first and opens Vulkan when CUDA cannot open the model (no NVIDIA
-driver, device or CUDA libraries, or a `kernel_options` entry only Vulkan knows). On macOS it
-opens Vulkan directly. `session.get_backend()` and `get_session_info()["backend"]` give the
-backend that opened, and `get_session_info()["backend_fallback"]` the CUDA error when `auto`
-fell back.
+`backend="auto"` tries CUDA, AMD HIP, then Vulkan when opening the session. It skips AMD HIP
+in builds without the `hip` feature and opens Vulkan directly on macOS.
+`session.get_backend()` and `get_session_info()["backend"]` give the backend that opened.
+`get_session_info()["backend_fallback"]` reports the errors from earlier attempts.
 
 `run()` and `run_tiled()` work as on CUDA, with every tiling layout. Vulkan sessions take FP32
 NumPy input for all precisions, including `"fp16"`.
