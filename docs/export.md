@@ -101,7 +101,13 @@ print(info.family_name, info.supported, info.problems)
 pemulih-gambar-cli run --model output/native/moesr.ummodel --input input.png --output output.png --precision mixed --warmup 2 --runs 5 --cache-dir output/cache
 ```
 
-Use `--warmup 0` to skip warm-up or `--runs N` to choose the number of measured passes. The report includes cache status, setup time, per-run latency, median, range, and input megapixels per second. This command runs the PNG dimensions as one inference shape; use the Python page tiler for larger images that exceed a model's supported shape.
+Repeat `--backend` and `--precision` to benchmark their cross product. Each pair gets its own session, cache status, warm-up, and timed runs; every timed line names its backend and precision. The summary reports timings for every successful pair and calls out the fastest and slowest using median latency. For example:
+
+```powershell
+pemulih-gambar-cli run --model output/native/moesr.ummodel --input input.png --output output.png --backend cuda --backend vulkan --precision mixed --precision fp16 --warmup 2 --runs 5
+```
+
+Use `--warmup 0` to skip warm-up or `--runs N` to choose the number of measured passes. The report includes cache status, setup time, each warm-up and timed run, median, range, and input megapixels per second. Fastest and slowest are based on median latency. Every successful pair writes the result to `--output`, so the final PNG is from the last successful pair. This command runs the PNG dimensions as one inference shape; use the Python page tiler for larger images that exceed a model's supported shape.
 
 The same `CUDA_HOME` and `CUDNN_HOME`/`CUDNN_ROOT` variables are used by `run`. Alternatively, repeat `--dll-dir` with exact folders containing DLLs.
 

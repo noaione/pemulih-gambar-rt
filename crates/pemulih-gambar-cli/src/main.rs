@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{BufReader, BufWriter, IsTerminal};
 use std::path::{Path, PathBuf};
@@ -52,10 +53,12 @@ enum Command {
         /// Number of timed inference passes
         #[arg(long, default_value_t = 5)]
         runs: u32,
-        #[arg(long, default_value = "mixed")]
-        precision: PrecisionArg,
-        #[arg(long, default_value = "cuda")]
-        backend: BackendArg,
+        /// Precision to test; repeat to test several precisions
+        #[arg(long, value_enum, default_value = "mixed", action = clap::ArgAction::Append)]
+        precision: Vec<PrecisionArg>,
+        /// Backend to test; repeat to test several backends
+        #[arg(long, value_enum, default_value = "cuda", action = clap::ArgAction::Append)]
+        backend: Vec<BackendArg>,
         #[arg(long, default_value_t = 0)]
         device: i32,
         /// Directory containing CUDA DLLs; repeat when libraries live in separate locations
@@ -262,6 +265,187 @@ fn paint(text: impl std::fmt::Display, color: &str, enabled: bool) -> String {
     }
 }
 
+#[derive(Clone, Copy)]
+struct BenchSummary {
+    requested_backend: Backend,
+    backend: Backend,
+    precision: Precision,
+    mean_ms: f64,
+    median_ms: f64,
+    min_ms: f64,
+    max_ms: f64,
+    output_width: u32,
+    output_height: u32,
+}
+
+fn backend_name(backend: Backend) -> &'static str {
+    match backend {
+        Backend::Cuda => "CUDA",
+        Backend::Vulkan => "Vulkan",
+        Backend::Hip => "HIP",
+        Backend::Auto => "Auto",
+    }
+}
+
+fn precision_name(precision: Precision) -> &'static str {
+    match precision {
+        Precision::Mixed => "Mixed",
+        Precision::Fp16 => "FP16",
+        Precision::Fp32 => "FP32",
+    }
+}
+
+fn benchmark_name(summary: &BenchSummary) -> String {
+    if summary.requested_backend == summary.backend {
+        format!(
+            "{} / {}",
+            backend_name(summary.backend),
+            precision_name(summary.precision)
+        )
+    } else {
+        format!(
+            "{} → {} / {}",
+            backend_name(summary.requested_backend),
+            backend_name(summary.backend),
+            precision_name(summary.precision)
+        )
+    }
+}
+
+fn benchmark_configuration(
+    model: &Path,
+    output: &Path,
+    pixels: &[u8],
+    shape: Shape,
+    width: u32,
+    height: u32,
+    warmup: u32,
+    runs: u32,
+    requested_backend: Backend,
+    precision: Precision,
+    device: i32,
+    dll_dirs: &[PathBuf],
+    cache_dir: Option<&Path>,
+    direct: bool,
+    kernel_options: &BTreeMap<String, i64>,
+    color: bool,
+) -> Result<BenchSummary, Box<dyn std::error::Error>> {
+    let mut session = InferenceSession::open(
+        model,
+        SessionOptions {
+            device_id: device,
+            backend: requested_backend,
+            precision,
+            enable_cuda_graph: !direct,
+            dll_dirs: dll_dirs.to_vec(),
+            cache_dir: cache_dir.map(Path::to_path_buf),
+            kernel_options: kernel_options.clone(),
+        },
+    )?;
+    let backend = session.backend();
+    let io = session.describe(shape)?;
+    let input_tensor = rgb_to_tensor(pixels, io.input.dtype)?;
+    if input_tensor.len() as u64 != io.input.bytes {
+        return Err(format!(
+            "Input tensor has {} bytes; expected {}",
+            input_tensor.len(),
+            io.input.bytes
+        )
+        .into());
+    }
+    let mut out_bytes = vec![0u8; usize::try_from(io.output.bytes)?];
+    session.prepare(shape)?;
+    let setup = session.session_info();
+    let model_info = session.model_info();
+    let label = if requested_backend == backend {
+        format!("{} / {}", backend_name(backend), precision_name(precision))
+    } else {
+        format!(
+            "{} → {} / {}",
+            backend_name(requested_backend),
+            backend_name(backend),
+            precision_name(precision)
+        )
+    };
+    let cache_color = match setup.cache_status {
+        CacheStatus::Hit => "32;1",
+        CacheStatus::Miss | CacheStatus::Rebuilt => "33;1",
+        CacheStatus::Unavailable => "31;1",
+        CacheStatus::Disabled => "2",
+    };
+
+    println!("\n  {}", paint(&label, "1;36", color));
+    println!(
+        "  Engine      {}  ·  device {}",
+        model_info.kernel,
+        session.device_id()
+    );
+    println!(
+        "  Cache       {}{}",
+        paint(format!("{:?}", setup.cache_status), cache_color, color),
+        cache_dir.map_or(String::new(), |path| format!("  ·  {}", path.display()))
+    );
+    println!(
+        "  Setup       load {:.2} ms  ·  shape {:.2} ms",
+        setup.model_load_ms,
+        setup.shape_setup_ms.iter().sum::<f64>()
+    );
+
+    for index in 0..warmup {
+        let started = Instant::now();
+        session.run(shape, &input_tensor, &mut out_bytes)?;
+        println!(
+            "  Warm-up {:02} · {:>9.3} ms",
+            index + 1,
+            started.elapsed().as_secs_f64() * 1000.0
+        );
+    }
+
+    let mut run_times = Vec::with_capacity(usize::try_from(runs)?);
+    for index in 0..runs {
+        let started = Instant::now();
+        session.run(shape, &input_tensor, &mut out_bytes)?;
+        let elapsed = started.elapsed().as_secs_f64() * 1000.0;
+        run_times.push(elapsed);
+        let megapixels_per_second = f64::from(width) * f64::from(height) / (elapsed * 1000.0);
+        println!(
+            "  {} · Run {:02} · {:>9.3} ms · {:>8.2} MPx/s",
+            paint(&label, "36", color),
+            index + 1,
+            elapsed,
+            megapixels_per_second
+        );
+    }
+
+    let (output_width, output_height, output_rgb) =
+        tensor_to_rgb(&out_bytes, io.output.shape, io.output.dtype)?;
+    write_png(output, output_width, output_height, &output_rgb)?;
+    if !session.cache_message().is_empty() {
+        println!("  Cache note  {}", session.cache_message());
+    }
+
+    let mean_ms = run_times.iter().sum::<f64>() / f64::from(runs);
+    let mut sorted_times = run_times;
+    sorted_times.sort_by(f64::total_cmp);
+    let middle = sorted_times.len() / 2;
+    let median_ms = if sorted_times.len() % 2 == 0 {
+        (sorted_times[middle - 1] + sorted_times[middle]) / 2.0
+    } else {
+        sorted_times[middle]
+    };
+    Ok(BenchSummary {
+        requested_backend,
+        backend,
+        precision,
+        mean_ms,
+        median_ms,
+        min_ms: sorted_times[0],
+        max_ms: sorted_times[sorted_times.len() - 1],
+        output_width,
+        output_height,
+    })
+}
+
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
     match cli.command {
@@ -359,183 +543,136 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             direct,
             options,
         } => {
-            let mut opts = SessionOptions {
-                device_id: device,
-                backend: backend.into(),
-                precision: precision.into(),
-                enable_cuda_graph: !direct,
-                dll_dirs,
-                cache_dir: cache_dir.clone(),
-                ..Default::default()
-            };
+            let mut kernel_options = BTreeMap::new();
             for entry in options {
                 let (name, val) = entry
                     .split_once('=')
                     .filter(|(k, v)| !k.is_empty() && !v.is_empty())
                     .ok_or_else(|| format!("Kernel options must use name=value format: {entry}"))?;
-                opts.kernel_options.insert(name.to_string(), val.parse()?);
+                kernel_options.insert(name.to_string(), val.parse()?);
             }
 
             if runs == 0 {
                 return Err("--runs must be at least 1".into());
             }
-            let mut session = InferenceSession::open(&model, opts)?;
             let (width, height, pixels) = read_png(&input)?;
             let shape = Shape::nchw(1, 3, height, width);
-            let io = session.describe(shape)?;
-            let input_tensor = rgb_to_tensor(&pixels, io.input.dtype)?;
-            if input_tensor.len() as u64 != io.input.bytes {
-                return Err(format!(
-                    "Input tensor has {} bytes; expected {}",
-                    input_tensor.len(),
-                    io.input.bytes
-                )
-                .into());
-            }
-            let mut out_bytes = vec![0u8; usize::try_from(io.output.bytes)?];
-            session.prepare(shape)?;
-            let setup = session.session_info();
-            let mut warmup_times = Vec::with_capacity(usize::try_from(warmup)?);
-            for _ in 0..warmup {
-                let started = Instant::now();
-                session.run(shape, &input_tensor, &mut out_bytes)?;
-                warmup_times.push(started.elapsed().as_secs_f64() * 1000.0);
-            }
-
-            let mut run_times = Vec::with_capacity(usize::try_from(runs)?);
-            for _ in 0..runs {
-                let started = Instant::now();
-                session.run(shape, &input_tensor, &mut out_bytes)?;
-                run_times.push(started.elapsed().as_secs_f64() * 1000.0);
-            }
-            let (output_width, output_height, output_rgb) =
-                tensor_to_rgb(&out_bytes, io.output.shape, io.output.dtype)?;
-            write_png(&output, output_width, output_height, &output_rgb)?;
-
-            let model_info = session.model_info();
-            let final_info = session.session_info();
-            let shape_setup_ms: f64 = setup.shape_setup_ms.iter().sum();
-            let mean_ms = run_times.iter().sum::<f64>() / f64::from(runs);
-            let mut sorted_times = run_times.clone();
-            sorted_times.sort_by(f64::total_cmp);
-            let middle = sorted_times.len() / 2;
-            let median_ms = if sorted_times.len() % 2 == 0 {
-                (sorted_times[middle - 1] + sorted_times[middle]) / 2.0
-            } else {
-                sorted_times[middle]
-            };
-
             let color = std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none();
-            let cache_color = match final_info.cache_status {
-                CacheStatus::Hit => "32;1",
-                CacheStatus::Miss | CacheStatus::Rebuilt => "33;1",
-                CacheStatus::Unavailable => "31;1",
-                CacheStatus::Disabled => "2",
-            };
-            let label = |text: &str| paint(format!("{text:<11}"), "1;37", color);
+            let backends = backend.into_iter().map(Backend::from).collect::<Vec<_>>();
+            let precisions = precision
+                .into_iter()
+                .map(Precision::from)
+                .collect::<Vec<_>>();
+            let configuration_count = backends.len() * precisions.len();
 
             println!(
                 "\n  {}",
                 paint("pemulih-gambar · inference bench", "1;36", color)
             );
+            println!("  Model       {}", model.display());
             println!(
-                "  {}",
-                paint(
-                    "─────────────────────────────────────────────────────",
-                    "2",
-                    color
-                )
-            );
-            println!("  {} {}", label("Model"), model.display());
-            println!(
-                "  {} {} × {}  ·  {}",
-                label("Image"),
+                "  Image       {} × {}  ·  {}",
                 width,
                 height,
                 input.display()
             );
             println!(
-                "  {} {} × {}  ·  {}",
-                label("Output"),
-                output_width,
-                output_height,
-                paint(output.display(), "32", color)
+                "  Matrix      {} backend(s) × {} precision(s) = {} configurations",
+                backends.len(),
+                precisions.len(),
+                configuration_count
             );
-            println!(
-                "  {} {}  ·  {:?}  ·  {:?}  ·  device {}",
-                label("Engine"),
-                model_info.kernel,
-                session.backend(),
-                session.precision(),
-                session.device_id()
-            );
-            println!(
-                "  {} {}{}",
-                label("Cache"),
-                paint(format!("{:?}", final_info.cache_status), cache_color, color),
-                cache_dir
-                    .as_ref()
-                    .map_or(String::new(), |path| format!("  ·  {}", path.display()))
-            );
-            println!(
-                "  {} load {:.2} ms  ·  shape {:.2} ms",
-                label("Setup"),
-                setup.model_load_ms,
-                shape_setup_ms
-            );
-            if warmup_times.is_empty() {
-                println!("  {} skipped", label("Warm-up"));
-            } else {
-                println!(
-                    "  {} {} runs  ·  {:.2} ms total",
-                    label("Warm-up"),
-                    warmup_times.len(),
-                    warmup_times.iter().sum::<f64>()
-                );
-                for (index, elapsed) in warmup_times.iter().enumerate() {
-                    println!(
-                        "              {}  {:>9.3} ms",
-                        paint(format!("{:>2}", index + 1), "33", color),
-                        elapsed
-                    );
+            println!("  Sampling    {warmup} warm-up + {runs} timed run(s) per configuration");
+            let mut summaries = Vec::with_capacity(configuration_count);
+            let mut failures = 0;
+            for requested_backend in backends {
+                for &requested_precision in &precisions {
+                    match benchmark_configuration(
+                        &model,
+                        &output,
+                        &pixels,
+                        shape,
+                        width,
+                        height,
+                        warmup,
+                        runs,
+                        requested_backend,
+                        requested_precision,
+                        device,
+                        &dll_dirs,
+                        cache_dir.as_deref(),
+                        direct,
+                        &kernel_options,
+                        color,
+                    ) {
+                        Ok(summary) => summaries.push(summary),
+                        Err(error) => {
+                            failures += 1;
+                            println!(
+                                "\n  {} {} / {}: {error}",
+                                paint("FAILED", "1;31", color),
+                                backend_name(requested_backend),
+                                precision_name(requested_precision)
+                            );
+                        }
+                    }
                 }
             }
-            println!("\n  {}", paint("Per-run inference timings", "1;37", color));
-            for (index, elapsed) in run_times.iter().enumerate() {
+
+            if summaries.is_empty() {
+                return Err("All requested backend/precision configurations failed".into());
+            }
+
+            println!("\n  {}", paint("Benchmark summary", "1;37", color));
+            for summary in &summaries {
                 let megapixels_per_second =
-                    f64::from(width) * f64::from(height) / (elapsed * 1000.0);
+                    f64::from(width) * f64::from(height) / (summary.mean_ms * 1000.0);
                 println!(
-                    "  {}  {:>9.3} ms  ·  {:>8.2} MPx/s",
-                    paint(format!("Run {:02}", index + 1), "36", color),
-                    elapsed,
-                    megapixels_per_second
+                    "  {:<25} mean {:>8.3} ms · median {:>8.3} ms · {:>8.2} MPx/s · range {:.3}–{:.3} ms",
+                    benchmark_name(summary),
+                    summary.mean_ms,
+                    summary.median_ms,
+                    megapixels_per_second,
+                    summary.min_ms,
+                    summary.max_ms
                 );
             }
-            let min_ms = sorted_times[0];
-            let max_ms = sorted_times[sorted_times.len() - 1];
-            let megapixels_per_second = f64::from(width) * f64::from(height) / (mean_ms * 1000.0);
+            let fastest = summaries
+                .iter()
+                .min_by(|left, right| left.median_ms.total_cmp(&right.median_ms))
+                .expect("at least one configuration succeeded");
+            let slowest = summaries
+                .iter()
+                .max_by(|left, right| left.median_ms.total_cmp(&right.median_ms))
+                .expect("at least one configuration succeeded");
             println!(
-                "  {}",
-                paint(
-                    "─────────────────────────────────────────────────────",
-                    "2",
-                    color
-                )
+                "\n  {} {} · {:.3} ms median",
+                paint("Fastest", "1;32", color),
+                benchmark_name(fastest),
+                fastest.median_ms
             );
             println!(
-                "  {} {mean_ms:>9.3} ms  {megapixels_per_second:>10.2} MPx/s",
-                paint(format!("{:<11}", "Mean"), "1;32", color)
+                "  {} {} · {:.3} ms median",
+                paint("Slowest", "1;31", color),
+                benchmark_name(slowest),
+                slowest.median_ms
             );
+            let last = summaries
+                .last()
+                .expect("at least one configuration succeeded");
             println!(
-                "  {} {median_ms:>9.3} ms",
-                paint(format!("{:<11}", "Median"), "36", color)
+                "  Output      {} × {}  ·  {}  ·  from {}",
+                last.output_width,
+                last.output_height,
+                paint(output.display(), "32", color),
+                benchmark_name(last)
             );
-            println!(
-                "  {} {min_ms:.3}–{max_ms:.3} ms",
-                paint(format!("{:<11}", "Range"), "36", color)
-            );
-            if !session.cache_message().is_empty() {
-                println!("  {} {}", label("Cache note"), session.cache_message());
+            if failures > 0 {
+                println!(
+                    "  {} {} configuration(s) failed",
+                    paint("Note", "33", color),
+                    failures
+                );
             }
         }
     }
