@@ -4,7 +4,7 @@ Status (2026-12-17): all four families run on Vulkan in `fp32`, `mixed` and `fp1
 20-30% slower than native CUDA. Whole pages are -2% to +22%. One number misses it: the mean latency of
 isolated SPAN tiles in `fp16` is +35% (median +29%), see [limits](#limits).
 
-Measured on an RTX 3050 Laptop (4 GB) only. No AMD, Intel or MoltenVK device has run these kernels.
+Measured on an RTX 3050 Laptop (4 GB) in the original pass; see the AMD RADV validation section at the bottom for the first RX 9060 XT results. No Intel or MoltenVK device has run these kernels.
 
 ## Workload
 
@@ -173,3 +173,26 @@ C:\Python314\python.exe scripts/benchmark_esrgan.py dat2-4x fp32 --output output
 C:\Python314\python.exe scripts/benchmark_esrgan.py dat2-4x vulkan-fp16 --gpu-tiled --native-model output/native/illustjanai_dat2_4x.ummodel --native-cache-dir output/cache --output output/vulkan-baselines --kernel-option fp16_accumulation=1 --tag vk1
 # Individual tiles and raw PSNR: the same command without --gpu-tiled
 ```
+
+## AMD RADV validation (2026-12-17, RX 9060 XT gfx1200)
+
+The four new families were benchmarked on RADV Mesa 26.0.8-1ubuntu0.3 in FP16
+and compared with HIP FP16; full tables are in [hip-vs-vulkan.md](hip-vs-vulkan.md)
+and reports under `output/hip/{span,esrgan,dat2,fdat}-baseline/`.
+
+- `cooperative_matrix=1, fp16_accumulation=0` (`vk-coop-acc32`) is numerically
+  valid for all four on RADV and is faster than HIP on DAT2 4x and FDAT
+  (FDAT-M 4x/XL by 28%/25%; FDAT-M 2x essentially tied). SPAN and ESRGAN are
+  still slower than HIP. HIP uses FP32 accumulation, so this is the fair
+  precision-matched comparison. `coop-acc32` quality matched or exceeded HIP
+  except FDAT-M 4x's `image_004.jpg` page (58.62 dB vs 64.17 dB `vk-nocm-acc32`).
+- `cooperative_matrix=1, fp16_accumulation=1` (`vk-coop-acc16`) has RADV
+  numerical issues (lower PSNR / large errors on ESRGAN and FDAT-M 4x/XL), so
+  it is not a quality reference.
+- `cooperative_matrix=0` portable path is **corrupt for SPAN and ESRGAN** on
+  RADV (SPAN PSNR 9.45 dB / SSIM2 -77.9; ESRGAN negative PSNR/SSIM2 and a
+  non-finite page in some presets). The same portable path is valid on DAT2
+  and FDAT but 3.6-4.2x slower than `vk-coop-acc32`. This appears to be a fallback
+  bug rather than an expected precision tradeoff.
+- Only FP16 was benchmarked in this AMD pass; the RTX 3050 FP32/mixed numbers
+  above remain from the original NVIDIA run.
