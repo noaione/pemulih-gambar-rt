@@ -49,17 +49,16 @@ GateRV2 batch-16).
 | GateRV3 IDC | **2.43** (10.60) | 3.05 (7.59) | 3.68 (6.65) | 3.69 (6.70) |
 | GateRV2 | **3.38** (11.29) | 5.54 (6.56) | 5.61 (6.60) | 5.67 (6.50) |
 | MoESR | **49.37** (0.997) | 82.89 (0.606) | 155.34 (0.327) | 162.94 (0.311) |
-| MoSR | 171.52 (1.18) | 158.41 (1.28) | 237.53 (0.853) | 248.65 (0.814) |
-| MoSR-L | 220.22 (0.920) | 180.15 (1.12) | 260.25 (0.778) | 272.95 (0.742) |
-| MoSR-T | **28.60** (7.08) | 39.41 (5.14) | 57.51 (3.52) | 58.62 (3.45) |
+| MoSR | **120.44** (1.68) | 158.41 (1.28) | 237.53 (0.853) | 248.65 (0.814) |
+| MoSR-L | **158.73** (1.28) | 180.15 (1.12) | 260.25 (0.778) | 272.95 (0.742) |
+| MoSR-T | **25.52** (7.93) | 39.41 (5.14) | 57.51 (3.52) | 58.62 (3.45) |
 | SMoSR | **2.89** (19.63) | 7.52 (7.54) | 12.00 (4.73) | 11.33 (5.01) |
 | FiGSR | **23.92** (2.37) | 25.98 (2.18) | 37.63 (1.51) | 35.94 (1.58) |
 | GFISRv2 | **25.47** (1.79) | 36.54 (1.28) | 65.57 (0.747) | 68.19 (0.727) |
 
-HIP FP16 is fastest on every model except MoSR/MoSR-L, where Vulkan
-`vk-coop-acc16` is about 8-18% faster (and its outputs are numerically invalid
-on this RADV driver; see below). Against both `vk-nocm` modes HIP is faster on
-all ten rows.
+After the MoSR depthwise/conv pass (`--tag opt`), HIP FP16 is fastest on all ten
+rows, including the `vk-coop-acc16` modes (MoSR 120.4 vs 158.4 ms, MoSR-L
+158.7 vs 180.2 ms, MoSR-T 25.5 vs 39.4 ms).
 
 ## Quality and VRAM
 
@@ -75,7 +74,7 @@ different scopes; compare within a column).
 | GateRV2 | **75.03 / 90.44** (483.8) | 22.03 / -37.12 (313.5) | 71.57 / 90.47 (312.5) | 75.41 / 90.55 (312.5) |
 | MoESR | **67.29 / 87.22** (515.2) | 1.33 / -208.31 (488.7) | 54.66 / 85.67 (487.8) | 70.29 / 87.30 (487.8) |
 | MoSR | 67.73 / 87.33 (505.9) | 17.20 / -64.36 (378.0) | 56.03 / 85.75 (377.5) | 71.78 / 87.43 (377.5) |
-| MoSR-L | 66.34 / 86.97 (507.9) | 17.43 / -64.30 (378.7) | 57.14 / 86.12 (378.2) | 68.27 / 87.04 (378.2) |
+| MoSR-L | 66.84 / 86.94 (507.9) | 17.43 / -64.30 (378.7) | 57.14 / 86.12 (378.2) | 68.27 / 87.04 (378.2) |
 | MoSR-T | 68.73 / 89.72 (411.8) | 72.20 / 89.89 (246.6) | 67.74 / 89.57 (246.1) | 77.29 / 90.01 (246.1) |
 | SMoSR | **72.96 / 89.03** (273.8) | 68.31 / 88.94 (107.4) | 51.27 / 88.00 (106.9) | 69.45 / 88.98 (106.9) |
 | FiGSR | 65.70 / 88.39 (360.1) | 27.24 / 14.29 (128.6) | 59.17 / 88.16 (128.1) | 67.01 / 88.63 (128.1) |
@@ -100,9 +99,11 @@ different scopes; compare within a column).
   remaining gap (e.g. GateRV2 483.8 vs 313.5 MiB, FiGSR 360.1 vs 128.6 MiB,
   GFISRv2 492.3 vs 308.9 MiB) and comes from the unfused HIP activation arenas
   and retained tile/example buffers.
-- The only latency losses to a Vulkan mode are MoSR (171.5 vs 158.4 ms
-  `vk-coop-acc16`, whose output is invalid) and MoSR-L (220.2 vs 180.2 ms,
-  likewise invalid). Against the valid `vk-nocm` modes HIP is faster by at
-  least 28% (MoSR) and 15% (MoSR-L).
-- All other families are already faster than every Vulkan mode, including the
-  cooperative-matrix configurations.
+- After the MoSR depthwise/conv pass (`mosr-hip-opt`), there are no latency
+  losses to any Vulkan mode: MoSR 120.4 vs 158.4 ms (`vk-coop-acc16`), MoSR-L
+  158.7 vs 180.2 ms, MoSR-T 25.5 vs 39.4 ms. HIP is faster than the valid
+  `vk-nocm` modes by 38-51% on MoSR/MoSR-L.
+- All families are now faster than every Vulkan mode, including the
+  cooperative-matrix configurations. HIP SSIMULACRA2 matches Vulkan (within
+  0.3 points) and PSNR remains lower on MoESR/MoSR/MoSR-L/FiGSR/MoSR-T versus
+  `vk-nocm-acc32` as noted above; VRAM remains the largest non-latency gap.

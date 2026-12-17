@@ -184,7 +184,7 @@ impl HipPlan {
                 } else {
                     (
                         [
-                            (conv_w as u32).div_ceil(16),
+                            (conv_w as u32).div_ceil(32),
                             (conv_h as u32).div_ceil(16),
                             n as u32,
                         ],
@@ -321,19 +321,32 @@ impl HipPlan {
                 && gated_ch % 8 == 0
                 && (k == 7 || k == 17);
             if use_dw_8ch {
-                let name = if k == 7 {
-                    "dw_gate_nhwc_8ch_k7"
+                let (name, grid, threads) = if k == 7 {
+                    let ty = (h + 7) / 8;
+                    (
+                        "dw_gate_nhwc_8ch_k7",
+                        [
+                            (tiles_x as u32) * (ty as u32),
+                            (arch.d() as u32).div_ceil(32),
+                            n as u32,
+                        ],
+                        256,
+                    )
                 } else {
-                    "dw_gate_nhwc_8ch_k17"
+                    (
+                        "dw_gate_nhwc_8ch_k17",
+                        [
+                            (tiles_x as u32) * (tiles_y as u32),
+                            (arch.d() as u32).div_ceil(16),
+                            n as u32,
+                        ],
+                        512,
+                    )
                 };
                 list.push(
                     name,
-                    [
-                        (tiles_x as u32) * (tiles_y as u32),
-                        (arch.d() / 8) as u32,
-                        n as u32,
-                    ],
-                    256,
+                    grid,
+                    threads,
                     vec![
                         gated.into(),
                         projected.into(),
