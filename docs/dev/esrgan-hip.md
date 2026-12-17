@@ -133,3 +133,23 @@ python scripts/benchmark_esrgan.py 2x-1300 hip-fp16 --native-model output/hip/mj
   current run 20.2906 was a cold outlier); 4x old 55.4987/55.7877 vs current
   55.4006/56.0717 ms/tile. Fast tail is latency-neutral within noise, with
   ~48/182 MiB smaller feature buffers at 2x/4x.
+
+## Pass 5 update (WMMA Winograd prototype rejected)
+
+- Prototyped a HIP WMMA Winograd F(2x2, 3x3) path using the existing
+  `Network::build(..., with_winograd=true)` packed weights, 4x8 output-tile
+  blocks, fused leaky/RDB/RRDB/body epilogues, and both f32-accum and selective
+  f16-accum (`HalfAcc`) variants.
+- Result on `2x-1300` with `--kernel-option winograd=1`:
+  **26.51 ms/tile** vs 17.58 direct (+50.8% slower), throughput 1.909 vs
+  2.879 MPx/s, PSNR **65.21 dB** vs 67.16 (-1.95 dB), SSIM2 mean 89.99 vs
+  90.08, peak background VRAM 310.8 vs 255.0 MiB (+55.8 MiB from expanded
+  Winograd weights). Profile (`output/hip/esrgan-wino-profile-{0,1}/`):
+  winograd kernel sum 27.36 ms vs direct 17.78 ms; `winograd_f2x2_leaky_32`
+  alone was 18.43 ms vs direct `conv3x3_2` 9.77 ms. Report:
+  `output/hip/esrgan-baseline/2x-1300/batch-1/hip-fp16-p5-wino/report.json`.
+- Rejected and fully reverted: no Winograd kernels/options remain in HIP.
+  Selective `HalfAcc` WMMA was also measured slower in a standalone gfx1200
+  microbenchmark (66.85/72.57 TFLOP/s vs 76.25/77.58 f32 accum) and lower
+  precision in the prototype (tile PSNR 58.0 vs 63.3 dB vs direct), so it was
+  not enabled.

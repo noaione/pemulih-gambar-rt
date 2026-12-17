@@ -228,3 +228,28 @@ Reports are under `output/hip/fdat-baseline/<preset>/batch-1/`; profiles under
   (separate tiling HSACO module load).
 - Tiled output old-vs-new raw float PSNR 67.85 dB / uint8 max 1 LSB (atomic
   depthwise noise floor); direct output bit-identical.
+
+## Pass 5 update (fused linear mega-kernels + depthwise retune)
+
+- Added `kernels/fdat/mega.hpp` with `fdat_ln_qkv_h{4,6}`,
+  `fdat_proj_fc1_h{4,6}_{spatial,channel}`, `fdat_fc2_qkv_h{4,6}` and
+  `fdat_fc2_h{4,6}` (64 tokens x `32*heads` columns, 8 or 12 warps, FP32
+  accumulators, shared panel staging in 48-60 KiB; WMMA path only, scalar
+  `no_matmul` launches unchanged). Rewrote the half depthwise row-pixel loop
+  with pointer increments and used `__frcp_rn` in the GELU reciprocal.
+- Full official FP16 batch-1 results (baseline -> pass 4 -> pass 5):
+  `fdat-m-2x`: 16.24 -> 12.68 ms/tile, throughput 2.935 -> 3.757 MPx/s,
+  PSNR 71.28 dB, SSIM2 mean 89.05;
+  `fdat-m-4x`: 75.19 -> 66.97 -> **61.42 ms/tile** (-18.3% baseline / -8.3%
+  p4), throughput 0.673 -> 0.824 MPx/s, PSNR 68.34 dB, SSIM2 87.37;
+  `fdat-xl-4x`: 354.51 -> 325.36 -> **279.81 ms/tile** (-21.1% baseline /
+  -14.0% p4), throughput 0.143 -> 0.181 MPx/s, PSNR 68.61 dB (baseline 68.63),
+  SSIM2 86.29 (baseline 86.37), peak background VRAM 547.1 MiB.
+  Reports: `output/hip/fdat-baseline/fdat-{m-2x,m-4x,xl-4x}/batch-1/hip-fp16-p5-final/report.json`.
+- XL one-tile profile (`output/hip/fdat-profile-p5-mega/`) dropped from the
+  pre-mega 326.09 ms kernel sum to 291.79 ms after fusing ln/qkv/proj/fc1/fc2
+  (`fdat_spatial_attn` 39.8 ms, depthwise ~51 ms, `fdat_fc2_qkv_h6` 74.7 ms,
+  `fdat_proj_fc1_h6_{spatial,channel}` 34.1/34.7 ms, gram+apply 28 ms remain
+  the dominant costs). Full 8x8 window mega-kernels/strip rings are deferred:
+  they require window-aligned attention/depthwise LDS rewrites; current VRAM
+  remains 547 MiB vs CUDA 186 MiB.

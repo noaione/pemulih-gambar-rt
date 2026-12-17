@@ -223,3 +223,23 @@ python scripts/benchmark_esrgan.py dat2-4x hip-fp16 \
   HSACO total 4.12 -> 0.699 MB.
 - Output verification vs pre-Pass4 binary: direct 71.11 dB / tiled raw 67.85 dB
   (uint8 max 1 LSB), matching existing atomic depthwise-sum ordering noise.
+
+## Pass 5 update (192-column mega-linears)
+
+- Added `kernels/dat2/mega.hpp` and rewired the WMMA half path to six fused
+  kernels (`dat2_ln_qkv_{fp16,mixed}`, `dat2_proj_fc1_{fp16,mixed}_{spatial,
+  channel}`, `dat2_fc2_ln_qkv_{fp16,mixed}`); no_matmul keeps the previous
+  scalar launches. Interaction is fused inside `proj_fc1`; the standalone
+  `dat2_interaction` launch is skipped in WMMA mode. Blocks are 384 threads
+  (12 waves), 64 tokens x 192 cols, FP32 WMMA accumulators, 48 KiB shared.
+- Full official `dat2-4x` batch-1 results: FP16 **164.24 -> 139.70 ms/tile**
+  (-14.9% vs p4), throughput **0.308 -> 0.362 MPx/s**, PSNR 68.87 dB,
+  SSIM2 mean 87.38 (baseline 68.84 / 87.30), VRAM 364.8 MiB above bg;
+  mixed **189.29 -> 149.12 ms/tile** (-21.2%), throughput
+  **0.267 -> 0.339 MPx/s**, PSNR 73.37 dB, SSIM2 87.51. Reports:
+  `output/hip/dat2-baseline/dat2-4x/batch-1/{hip-fp16,hip-mixed}-p5-final/report.json`.
+- Post-mega profile (`output/hip/dat2-profile-p5-mega/`, 150.6 ms kernel sum):
+  proj_fc1 spatial/channel 24.46/24.26 ms, depthwise 23.87 ms, fc2_ln_qkv
+  20.45 ms, conv3 15.3 ms, spatial_attn(+shifted) 21.13 ms, channel gram+apply
+  11.95 ms. Half depthwise/gelu was retuned (row-major pointer loop, fast GELU
+  reciprocal), giving the final 139.70 ms over the earlier 142.10 ms.

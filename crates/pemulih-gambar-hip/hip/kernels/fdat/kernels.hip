@@ -4,6 +4,7 @@
 #include <hip/hip_fp16.h>
 #include "../../common/wmma.hpp"
 #include "common.hpp"
+#include "mega.hpp"
 
 namespace {
 

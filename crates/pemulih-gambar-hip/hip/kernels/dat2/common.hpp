@@ -31,7 +31,7 @@ __device__ __forceinline__ float gelu_half(float x) {
     const float x2 = fminf(x * x, 100.0f);
     const float arg = x * (0.797704294f + x2 * (0.0368194288f - 0.000320606758f * x2));
     const float e = __expf(-2.0f * fabsf(arg));
-    const float t = copysignf(1.0f - 2.0f * e / (1.0f + e), arg);
+    const float t = copysignf((1.0f - e) * __frcp_rn(1.0f + e), arg);
     return 0.5f * x * (1.0f + t);
 }
 
@@ -311,6 +311,8 @@ extern "C" __global__ void dat2_depthwise(half *out, const half *in, const float
     const int tiles_h = (h + TH - 1) / TH;
     const int b = blockIdx.z / tiles_h;
     const int by = (blockIdx.z - b * tiles_h) * TH;
+    const int row_valid = min(TH, h - by);
+    const int col_valid = min(TW, w - bx);
     for (int idx = tid; idx < HALO * 8; idx += 256) {
         const int chunk = idx & 7;
         const int pix = idx >> 3;
@@ -339,40 +341,41 @@ extern "C" __global__ void dat2_depthwise(half *out, const half *in, const float
     const float b0 = bias[slot0];
     const float b1 = bias[slot0 + 1];
     float total0 = 0.0f, total1 = 0.0f;
-    for (int p = warp; p < TH * TW; p += 8) {
-        const int py = p / TW;
-        const int px = p % TW;
-        const int y = by + py;
-        const int x = bx + px;
-        if (y >= h || x >= w)
+    const half2 *sh2 = reinterpret_cast<const half2 *>(sh) + lane;
+    for (int r = 0; r < 2; ++r) {
+        const int py = warp * 2 + r;
+        if (py >= row_valid)
             continue;
-        float a0 = b0, a1 = b1;
+        const int y = by + py;
+        const half2 *row_sh = sh2 + py * SH_W * 32;
+        const long long token_row = ((long long)b * h + y) * w + bx;
+        half2 *dst_row = reinterpret_cast<half2 *>(out + token_row * 192 + slot0);
+        const half2 *gate_row = gate ? reinterpret_cast<const half2 *>(gate_in + token_row * 192 + slot0) : nullptr;
+#pragma unroll 2
+        for (int px = 0; px < col_valid; ++px) {
+            const half2 *p0 = row_sh + px * 32;
+            float a0 = b0, a1 = b1;
 #pragma unroll
-        for (int tap = 0; tap < 9; ++tap) {
-            const int ky = tap / 3;
-            const int kx = tap % 3;
-            const int hpix = (py + ky) * SH_W + (px + kx);
-            const half2 hv = *reinterpret_cast<const half2 *>(sh + hpix * 64 + lane * 2);
-            const float2 fv = __half22float2(hv);
-            a0 += fv.x * w0[tap];
-            a1 += fv.y * w1[tap];
-        }
-        const long long token = ((long long)b * h + y) * w + x;
-        if (gate) {
-            const half2 gv = *reinterpret_cast<const half2 *>(gate_in + token * 192 + slot0);
-            const float2 gf = __half22float2(gv);
-            a0 *= gf.x;
-            a1 *= gf.y;
-        } else {
-            a0 = gelu_half(a0);
-            a1 = gelu_half(a1);
-            if (do_sums) {
-                total0 += a0;
-                total1 += a1;
+            for (int tap = 0; tap < 9; ++tap) {
+                const int off = ((tap / 3) * SH_W + (tap % 3)) * 32;
+                const float2 fv = __half22float2(p0[off]);
+                a0 += fv.x * w0[tap];
+                a1 += fv.y * w1[tap];
             }
+            if (gate) {
+                const float2 gf = __half22float2(gate_row[px * 96]);
+                a0 *= gf.x;
+                a1 *= gf.y;
+            } else {
+                a0 = gelu_half(a0);
+                a1 = gelu_half(a1);
+                if (do_sums) {
+                    total0 += a0;
+                    total1 += a1;
+                }
+            }
+            dst_row[px * 96] = __floats2half2_rn(a0, a1);
         }
-        const long long dst = token * 192 + slot0;
-        *reinterpret_cast<half2 *>(out + dst) = __floats2half2_rn(a0, a1);
     }
     if (do_sums && !gate) {
         red[warp][lane * 2] = total0;

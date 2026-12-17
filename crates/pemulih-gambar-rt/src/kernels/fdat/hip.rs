@@ -968,6 +968,8 @@ fn build_launches<'m>(
     let square_bytes = slots_us * slots_us * 2;
     let unshuffle = net.spec.unshuffle as i32;
     let aim = net.spec.aim_dim as i32;
+    let use_mega = !list.no_matmul;
+    let mega_threads = (heads as u32) * 64;
 
     let wptr = |offset: usize| -> *mut c_void { weights.wrapping_byte_add(offset) };
     let ap = |offset: usize| -> *mut c_void { arena.at(offset) };
@@ -1063,45 +1065,69 @@ fn build_launches<'m>(
     for (group_index, group) in net.groups.iter().enumerate() {
         let first_block = &group.blocks[0];
         let conv_prev = if group_index == 0 { null } else { conv_out };
-        push(
-            &mut list,
-            "fdat_add_conv_norm",
-            grid_x(tokens, 8),
-            256,
-            vec![
-                Arg::Address(res),
-                Arg::Address(conv_prev),
-                Arg::Address(norm),
-                Arg::Address(wptr(first_block.norm1[0])),
-                Arg::Address(wptr(first_block.norm1[1])),
-                Arg::Int(tokens_i),
-                Arg::Int(heads),
-                Arg::Int(fp16i),
-            ],
-        )?;
+        if use_mega {
+            push(
+                &mut list,
+                &format!("fdat_ln_qkv_h{heads}"),
+                [cdiv(tokens, 64), 1, 1],
+                mega_threads,
+                vec![
+                    Arg::Address(res),
+                    Arg::Address(conv_prev),
+                    Arg::Address(norm),
+                    Arg::Address(qkv),
+                    Arg::Address(kbuf),
+                    Arg::Address(vbuf),
+                    Arg::Address(wptr(first_block.qkv)),
+                    Arg::Address(wptr(first_block.norm1[0])),
+                    Arg::Address(wptr(first_block.norm1[1])),
+                    Arg::Int(tokens_i),
+                    Arg::Int(fp16i),
+                ],
+            )?;
+        } else {
+            push(
+                &mut list,
+                "fdat_add_conv_norm",
+                grid_x(tokens, 8),
+                256,
+                vec![
+                    Arg::Address(res),
+                    Arg::Address(conv_prev),
+                    Arg::Address(norm),
+                    Arg::Address(wptr(first_block.norm1[0])),
+                    Arg::Address(wptr(first_block.norm1[1])),
+                    Arg::Int(tokens_i),
+                    Arg::Int(heads),
+                    Arg::Int(fp16i),
+                ],
+            )?;
+        }
 
         for (block_index, block) in group.blocks.iter().enumerate() {
             let slots_tiles = out_tiles(slots);
             let gemm_h_name = format!("fdat_gemm_h_{slots_tiles}");
             let gemm_f32_name = format!("fdat_gemm_f32_{slots_tiles}");
             let gemm_pair_name = format!("fdat_gemm_f32_pair_{slots_tiles}");
-            for (part, plane) in [qkv, kbuf, vbuf].into_iter().enumerate() {
-                push(
-                    &mut list,
-                    &gemm_h_name,
-                    gemm_grid(slots),
-                    gemm_threads,
-                    vec![
-                        Arg::Address(plane),
-                        Arg::Address(norm),
-                        Arg::Address(wptr(block.qkv + part * square_bytes)),
-                        Arg::Int(tokens_i),
-                        Arg::Int(slots),
-                        Arg::Int(slots),
-                        Arg::Int(slots),
-                        Arg::Int(slots),
-                    ],
-                )?;
+            if !use_mega {
+                for (part, plane) in [qkv, kbuf, vbuf].into_iter().enumerate() {
+                    push(
+                        &mut list,
+                        &gemm_h_name,
+                        gemm_grid(slots),
+                        gemm_threads,
+                        vec![
+                            Arg::Address(plane),
+                            Arg::Address(norm),
+                            Arg::Address(wptr(block.qkv + part * square_bytes)),
+                            Arg::Int(tokens_i),
+                            Arg::Int(slots),
+                            Arg::Int(slots),
+                            Arg::Int(slots),
+                            Arg::Int(slots),
+                        ],
+                    )?;
+                }
             }
             let do_sums = i32::from(block.spatial);
             if block.spatial {
@@ -1213,88 +1239,122 @@ fn build_launches<'m>(
                     ],
                 )?;
             }
-            push(
-                &mut list,
-                &gemm_f32_name,
-                gemm_grid(slots),
-                gemm_threads,
-                vec![
-                    Arg::Address(proj),
-                    Arg::Address(qkv),
-                    Arg::Address(wptr(block.proj_w)),
-                    Arg::Int(tokens_i),
-                    Arg::Int(slots),
-                    Arg::Int(slots),
-                    Arg::Int(slots),
-                    Arg::Int(slots),
-                    Arg::Int(0),
-                ],
-            )?;
             let x_in = if block_index == 0 { res } else { x };
-            if block.spatial {
+            let hidden_channels = 2 * slots;
+            if use_mega {
+                let name = format!(
+                    "fdat_proj_fc1_h{heads}_{}",
+                    if block.spatial { "spatial" } else { "channel" }
+                );
                 push(
                     &mut list,
-                    "fdat_interact_spatial",
-                    grid_x(tokens, 8),
-                    256,
+                    &name,
+                    [cdiv(tokens, 64), 1, 1],
+                    mega_threads,
                     vec![
                         Arg::Address(x),
                         Arg::Address(x_in),
-                        Arg::Address(proj),
+                        Arg::Address(qkv),
                         Arg::Address(branch),
-                        Arg::Address(wptr(block.proj_b)),
                         Arg::Address(cmap),
+                        Arg::Address(if block.spatial {
+                            null
+                        } else {
+                            wptr(block.gate[0])
+                        }),
+                        Arg::Address(wptr(block.proj_w)),
+                        Arg::Address(wptr(block.proj_b)),
                         Arg::Address(wptr(block.norm2[0])),
                         Arg::Address(wptr(block.norm2[1])),
-                        Arg::Address(norm),
+                        Arg::Address(hidden),
+                        Arg::Address(wptr(block.fc1)),
                         Arg::Int(tokens_i),
-                        Arg::Int(heads),
-                        Arg::Int(fh),
-                        Arg::Int(fw),
+                        Arg::Int(area_i),
                         Arg::Int(fp16i),
                     ],
                 )?;
             } else {
                 push(
                     &mut list,
-                    "fdat_interact_channel",
-                    grid_x(tokens, 8),
-                    256,
+                    &gemm_f32_name,
+                    gemm_grid(slots),
+                    gemm_threads,
                     vec![
-                        Arg::Address(x),
-                        Arg::Address(x_in),
                         Arg::Address(proj),
-                        Arg::Address(branch),
-                        Arg::Address(wptr(block.proj_b)),
-                        Arg::Address(wptr(block.gate[0])),
-                        Arg::Address(wptr(block.norm2[0])),
-                        Arg::Address(wptr(block.norm2[1])),
-                        Arg::Address(norm),
+                        Arg::Address(qkv),
+                        Arg::Address(wptr(block.proj_w)),
                         Arg::Int(tokens_i),
-                        Arg::Int(heads),
-                        Arg::Int(fp16i),
+                        Arg::Int(slots),
+                        Arg::Int(slots),
+                        Arg::Int(slots),
+                        Arg::Int(slots),
+                        Arg::Int(0),
+                    ],
+                )?;
+                if block.spatial {
+                    push(
+                        &mut list,
+                        "fdat_interact_spatial",
+                        grid_x(tokens, 8),
+                        256,
+                        vec![
+                            Arg::Address(x),
+                            Arg::Address(x_in),
+                            Arg::Address(proj),
+                            Arg::Address(branch),
+                            Arg::Address(wptr(block.proj_b)),
+                            Arg::Address(cmap),
+                            Arg::Address(wptr(block.norm2[0])),
+                            Arg::Address(wptr(block.norm2[1])),
+                            Arg::Address(norm),
+                            Arg::Int(tokens_i),
+                            Arg::Int(heads),
+                            Arg::Int(fh),
+                            Arg::Int(fw),
+                            Arg::Int(fp16i),
+                        ],
+                    )?;
+                } else {
+                    push(
+                        &mut list,
+                        "fdat_interact_channel",
+                        grid_x(tokens, 8),
+                        256,
+                        vec![
+                            Arg::Address(x),
+                            Arg::Address(x_in),
+                            Arg::Address(proj),
+                            Arg::Address(branch),
+                            Arg::Address(wptr(block.proj_b)),
+                            Arg::Address(wptr(block.gate[0])),
+                            Arg::Address(wptr(block.norm2[0])),
+                            Arg::Address(wptr(block.norm2[1])),
+                            Arg::Address(norm),
+                            Arg::Int(tokens_i),
+                            Arg::Int(heads),
+                            Arg::Int(fp16i),
+                        ],
+                    )?;
+                }
+                let hidden_tiles = out_tiles(hidden_channels);
+                let gemm_gelu_name = format!("fdat_gemm_gelu_{hidden_tiles}");
+                push(
+                    &mut list,
+                    &gemm_gelu_name,
+                    gemm_grid(hidden_channels),
+                    gemm_threads,
+                    vec![
+                        Arg::Address(hidden),
+                        Arg::Address(norm),
+                        Arg::Address(wptr(block.fc1)),
+                        Arg::Int(tokens_i),
+                        Arg::Int(slots),
+                        Arg::Int(slots),
+                        Arg::Int(hidden_channels),
+                        Arg::Int(hidden_channels),
                     ],
                 )?;
             }
-            let hidden_channels = 2 * slots;
-            let hidden_tiles = out_tiles(hidden_channels);
-            let gemm_gelu_name = format!("fdat_gemm_gelu_{hidden_tiles}");
-            push(
-                &mut list,
-                &gemm_gelu_name,
-                gemm_grid(hidden_channels),
-                gemm_threads,
-                vec![
-                    Arg::Address(hidden),
-                    Arg::Address(norm),
-                    Arg::Address(wptr(block.fc1)),
-                    Arg::Int(tokens_i),
-                    Arg::Int(slots),
-                    Arg::Int(slots),
-                    Arg::Int(hidden_channels),
-                    Arg::Int(hidden_channels),
-                ],
-            )?;
             push(
                 &mut list,
                 "fdat_depthwise",
@@ -1365,6 +1425,46 @@ fn build_launches<'m>(
                             Arg::Address(null),
                             Arg::Int(tokens_i),
                             Arg::Int(heads),
+                            Arg::Int(fp16i),
+                        ],
+                    )?;
+                }
+            } else if use_mega {
+                if let Some(next) = group.blocks.get(block_index + 1) {
+                    push(
+                        &mut list,
+                        &format!("fdat_fc2_qkv_h{heads}"),
+                        [cdiv(tokens, 64), 1, 1],
+                        mega_threads,
+                        vec![
+                            Arg::Address(x),
+                            Arg::Address(mix),
+                            Arg::Address(wptr(block.fc2)),
+                            Arg::Address(wptr(block.fc2 + square_bytes)),
+                            Arg::Address(wptr(next.norm1[0])),
+                            Arg::Address(wptr(next.norm1[1])),
+                            Arg::Address(norm),
+                            Arg::Address(wptr(next.qkv)),
+                            Arg::Address(qkv),
+                            Arg::Address(kbuf),
+                            Arg::Address(vbuf),
+                            Arg::Int(tokens_i),
+                            Arg::Int(fp16i),
+                        ],
+                    )?;
+                } else {
+                    push(
+                        &mut list,
+                        &format!("fdat_fc2_h{heads}"),
+                        [cdiv(tokens, 64), 1, 1],
+                        mega_threads,
+                        vec![
+                            Arg::Address(x),
+                            Arg::Address(qkv),
+                            Arg::Address(mix),
+                            Arg::Address(wptr(block.fc2)),
+                            Arg::Address(wptr(block.fc2 + square_bytes)),
+                            Arg::Int(tokens_i),
                             Arg::Int(fp16i),
                         ],
                     )?;

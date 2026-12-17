@@ -1012,6 +1012,7 @@ fn build_launches<'m>(
     let up_big = ap(layout.up_big);
     let up_out = ap(layout.up_out);
     let up_last = ap(layout.up_last);
+    let precision_suffix = if fp16 { "fp16" } else { "mixed" };
     let q = qkv;
     let k = qkv.wrapping_byte_add(plane);
     let gated = qkv.wrapping_byte_add(2 * plane);
@@ -1074,52 +1075,74 @@ fn build_launches<'m>(
     let groups = net.groups.len();
     for group_idx in 0..groups {
         let group = &net.groups[group_idx];
-        if group_idx == 0 {
+        let first_block = &group.blocks[0];
+        if list.no_matmul {
+            if group_idx == 0 {
+                list.push(
+                    "dat2_group_start",
+                    grid_x(tokens, 8),
+                    256,
+                    vec![
+                        Arg::Address(res),
+                        Arg::Address(null),
+                        Arg::Address(null),
+                        Arg::Address(norm),
+                        Arg::Int(tokens_i),
+                        Arg::Int(res_half),
+                        Arg::Int(0),
+                    ],
+                )?;
+            } else {
+                let previous_bias = net.groups[group_idx - 1].conv_b;
+                list.push(
+                    "dat2_group_start",
+                    grid_x(tokens, 8),
+                    256,
+                    vec![
+                        Arg::Address(res),
+                        Arg::Address(conv_out),
+                        Arg::Address(wptr(previous_bias)),
+                        Arg::Address(norm),
+                        Arg::Int(tokens_i),
+                        Arg::Int(res_half),
+                        Arg::Int(1),
+                    ],
+                )?;
+            }
             list.push(
-                "dat2_group_start",
-                grid_x(tokens, 8),
-                256,
+                "dat2_qkv",
+                [cdiv(tokens, 64), 6, 1],
+                128,
                 vec![
-                    Arg::Address(res),
-                    Arg::Address(null),
-                    Arg::Address(null),
+                    Arg::Address(qkv),
                     Arg::Address(norm),
+                    Arg::Address(wptr(first_block.qkv_w)),
+                    Arg::Address(wptr(first_block.qkv_b)),
                     Arg::Int(tokens_i),
-                    Arg::Int(res_half),
-                    Arg::Int(0),
+                    Arg::Int(PAD as i32),
                 ],
             )?;
         } else {
-            let previous_bias = net.groups[group_idx - 1].conv_b;
+            let (conv, conv_bias) = if group_idx == 0 {
+                (null, null)
+            } else {
+                (conv_out, wptr(net.groups[group_idx - 1].conv_b))
+            };
             list.push(
-                "dat2_group_start",
-                grid_x(tokens, 8),
-                256,
+                &format!("dat2_ln_qkv_{precision_suffix}"),
+                [cdiv(tokens, 64), 1, 1],
+                384,
                 vec![
+                    Arg::Address(qkv),
                     Arg::Address(res),
-                    Arg::Address(conv_out),
-                    Arg::Address(wptr(previous_bias)),
-                    Arg::Address(norm),
+                    Arg::Address(wptr(first_block.qkv_w)),
+                    Arg::Address(wptr(first_block.qkv_b)),
+                    Arg::Address(conv),
+                    Arg::Address(conv_bias),
                     Arg::Int(tokens_i),
-                    Arg::Int(res_half),
-                    Arg::Int(1),
                 ],
             )?;
         }
-        let first_block = &group.blocks[0];
-        list.push(
-            "dat2_qkv",
-            [cdiv(tokens, 64), 6, 1],
-            128,
-            vec![
-                Arg::Address(qkv),
-                Arg::Address(norm),
-                Arg::Address(wptr(first_block.qkv_w)),
-                Arg::Address(wptr(first_block.qkv_b)),
-                Arg::Int(tokens_i),
-                Arg::Int(PAD as i32),
-            ],
-        )?;
 
         for (block_index, block) in group.blocks.iter().enumerate() {
             if block.spatial {
@@ -1227,24 +1250,26 @@ fn build_launches<'m>(
                         Arg::Int(area_i),
                     ],
                 )?;
-                list.push(
-                    "dat2_interaction",
-                    grid_x(tokens, 8),
-                    256,
-                    vec![
-                        Arg::Address(mix),
-                        Arg::Address(q),
-                        Arg::Address(k),
-                        Arg::Address(cmap),
-                        Arg::Address(wptr(block.si_w1)),
-                        Arg::Address(wptr(block.si_b1)),
-                        Arg::Address(wptr(block.si_w2)),
-                        Arg::Address(wptr(block.si_b2)),
-                        Arg::Int(tokens_i),
-                        Arg::Int(area_i),
-                        Arg::Int(1),
-                    ],
-                )?;
+                if list.no_matmul {
+                    list.push(
+                        "dat2_interaction",
+                        grid_x(tokens, 8),
+                        256,
+                        vec![
+                            Arg::Address(mix),
+                            Arg::Address(q),
+                            Arg::Address(k),
+                            Arg::Address(cmap),
+                            Arg::Address(wptr(block.si_w1)),
+                            Arg::Address(wptr(block.si_b1)),
+                            Arg::Address(wptr(block.si_w2)),
+                            Arg::Address(wptr(block.si_b2)),
+                            Arg::Int(tokens_i),
+                            Arg::Int(area_i),
+                            Arg::Int(1),
+                        ],
+                    )?;
+                }
             } else {
                 let gram_threads = if list.no_matmul { 256 } else { 128 };
                 list.push(
@@ -1326,60 +1351,58 @@ fn build_launches<'m>(
                         Arg::Int(area_i),
                     ],
                 )?;
-                list.push(
-                    "dat2_interaction",
-                    grid_x(tokens, 8),
-                    256,
-                    vec![
-                        Arg::Address(mix),
-                        Arg::Address(q),
-                        Arg::Address(k),
-                        Arg::Address(cmap),
-                        Arg::Address(wptr(block.si_w1)),
-                        Arg::Address(wptr(block.si_b1)),
-                        Arg::Address(wptr(block.si_w2)),
-                        Arg::Address(wptr(block.si_b2)),
-                        Arg::Int(tokens_i),
-                        Arg::Int(area_i),
-                        Arg::Int(0),
-                    ],
-                )?;
+                if list.no_matmul {
+                    list.push(
+                        "dat2_interaction",
+                        grid_x(tokens, 8),
+                        256,
+                        vec![
+                            Arg::Address(mix),
+                            Arg::Address(q),
+                            Arg::Address(k),
+                            Arg::Address(cmap),
+                            Arg::Address(wptr(block.si_w1)),
+                            Arg::Address(wptr(block.si_b1)),
+                            Arg::Address(wptr(block.si_w2)),
+                            Arg::Address(wptr(block.si_b2)),
+                            Arg::Int(tokens_i),
+                            Arg::Int(area_i),
+                            Arg::Int(0),
+                        ],
+                    )?;
+                }
             }
 
             let x_in = if block_index == 0 { res } else { x };
-            let (res_grid, res_threads) = if list.no_matmul {
-                ([cdiv(tokens, 16), 1, 1], 256u32)
-            } else {
-                ([cdiv(tokens, 64), 2, 1], 128u32)
-            };
-            list.push(
-                "dat2_gemm_res",
-                res_grid,
-                res_threads,
-                vec![
-                    Arg::Address(norm),
-                    Arg::Address(x),
-                    Arg::Address(x_in),
-                    Arg::Address(mix),
-                    Arg::Address(wptr(block.proj_w)),
-                    Arg::Address(wptr(block.proj_b)),
-                    Arg::Int(tokens_i),
-                    Arg::Int(res_half),
-                    Arg::Int(0),
-                ],
-            )?;
-            list.push(
-                "dat2_norm_bare",
-                grid_x(tokens, 8),
-                256,
-                vec![
-                    Arg::Address(norm),
-                    Arg::Address(x),
-                    Arg::Int(tokens_i),
-                    Arg::Int(res_half),
-                ],
-            )?;
             if list.no_matmul {
+                let (res_grid, res_threads) = ([cdiv(tokens, 16), 1, 1], 256u32);
+                list.push(
+                    "dat2_gemm_res",
+                    res_grid,
+                    res_threads,
+                    vec![
+                        Arg::Address(norm),
+                        Arg::Address(x),
+                        Arg::Address(x_in),
+                        Arg::Address(mix),
+                        Arg::Address(wptr(block.proj_w)),
+                        Arg::Address(wptr(block.proj_b)),
+                        Arg::Int(tokens_i),
+                        Arg::Int(res_half),
+                        Arg::Int(0),
+                    ],
+                )?;
+                list.push(
+                    "dat2_norm_bare",
+                    grid_x(tokens, 8),
+                    256,
+                    vec![
+                        Arg::Address(norm),
+                        Arg::Address(x),
+                        Arg::Int(tokens_i),
+                        Arg::Int(res_half),
+                    ],
+                )?;
                 for part in 0..2usize {
                     let out_plane = hidden.wrapping_byte_add(part * plane);
                     let weight_off = block.fc1_w + part * PAD * PAD * 2;
@@ -1413,18 +1436,33 @@ fn build_launches<'m>(
                     ],
                 )?;
             } else {
+                let name = format!(
+                    "dat2_proj_fc1_{precision_suffix}_{}",
+                    if block.spatial { "spatial" } else { "channel" }
+                );
                 list.push(
-                    "dat2_fc1",
+                    &name,
                     [cdiv(tokens, 64), 1, 1],
-                    128,
+                    384,
                     vec![
+                        Arg::Address(x),
+                        Arg::Address(x_in),
+                        Arg::Address(q),
+                        Arg::Address(k),
+                        Arg::Address(cmap),
+                        Arg::Address(wptr(block.si_w1)),
+                        Arg::Address(wptr(block.si_b1)),
+                        Arg::Address(wptr(block.si_w2)),
+                        Arg::Address(wptr(block.si_b2)),
+                        Arg::Address(wptr(block.proj_w)),
+                        Arg::Address(wptr(block.proj_b)),
                         Arg::Address(hidden),
-                        Arg::Address(norm),
                         Arg::Address(wptr(block.fc1_w)),
                         Arg::Address(wptr(block.fc1_b)),
                         Arg::Address(wptr(block.sg_norm_g)),
                         Arg::Address(wptr(block.sg_norm_b)),
                         Arg::Int(tokens_i),
+                        Arg::Int(area_i),
                     ],
                 )?;
             }
@@ -1447,51 +1485,74 @@ fn build_launches<'m>(
                 ],
             )?;
             if let Some(next) = group.blocks.get(block_index + 1) {
-                list.push(
-                    "dat2_gemm_res",
-                    res_grid,
-                    res_threads,
-                    vec![
-                        Arg::Address(norm),
-                        Arg::Address(x),
-                        Arg::Address(x),
-                        Arg::Address(gated),
-                        Arg::Address(wptr(block.fc2_w)),
-                        Arg::Address(wptr(block.fc2_b)),
-                        Arg::Int(tokens_i),
-                        Arg::Int(res_half),
-                        Arg::Int(0),
-                    ],
-                )?;
-                list.push(
-                    "dat2_norm_bare",
-                    grid_x(tokens, 8),
-                    256,
-                    vec![
-                        Arg::Address(norm),
-                        Arg::Address(x),
-                        Arg::Int(tokens_i),
-                        Arg::Int(res_half),
-                    ],
-                )?;
-                list.push(
-                    "dat2_qkv",
-                    [cdiv(tokens, 64), 6, 1],
-                    128,
-                    vec![
-                        Arg::Address(qkv),
-                        Arg::Address(norm),
-                        Arg::Address(wptr(next.qkv_w)),
-                        Arg::Address(wptr(next.qkv_b)),
-                        Arg::Int(tokens_i),
-                        Arg::Int(PAD as i32),
-                    ],
-                )?;
+                if list.no_matmul {
+                    list.push(
+                        "dat2_gemm_res",
+                        [cdiv(tokens, 16), 1, 1],
+                        256,
+                        vec![
+                            Arg::Address(norm),
+                            Arg::Address(x),
+                            Arg::Address(x),
+                            Arg::Address(gated),
+                            Arg::Address(wptr(block.fc2_w)),
+                            Arg::Address(wptr(block.fc2_b)),
+                            Arg::Int(tokens_i),
+                            Arg::Int(res_half),
+                            Arg::Int(0),
+                        ],
+                    )?;
+                    list.push(
+                        "dat2_norm_bare",
+                        grid_x(tokens, 8),
+                        256,
+                        vec![
+                            Arg::Address(norm),
+                            Arg::Address(x),
+                            Arg::Int(tokens_i),
+                            Arg::Int(res_half),
+                        ],
+                    )?;
+                    list.push(
+                        "dat2_qkv",
+                        [cdiv(tokens, 64), 6, 1],
+                        128,
+                        vec![
+                            Arg::Address(qkv),
+                            Arg::Address(norm),
+                            Arg::Address(wptr(next.qkv_w)),
+                            Arg::Address(wptr(next.qkv_b)),
+                            Arg::Int(tokens_i),
+                            Arg::Int(PAD as i32),
+                        ],
+                    )?;
+                } else {
+                    list.push(
+                        &format!("dat2_fc2_ln_qkv_{precision_suffix}"),
+                        [cdiv(tokens, 64), 1, 1],
+                        384,
+                        vec![
+                            Arg::Address(x),
+                            Arg::Address(gated),
+                            Arg::Address(wptr(block.fc2_w)),
+                            Arg::Address(wptr(block.fc2_b)),
+                            Arg::Address(qkv),
+                            Arg::Address(wptr(next.qkv_w)),
+                            Arg::Address(wptr(next.qkv_b)),
+                            Arg::Int(tokens_i),
+                        ],
+                    )?;
+                }
             } else {
+                let (final_grid, final_threads) = if list.no_matmul {
+                    ([cdiv(tokens, 16), 1, 1], 256u32)
+                } else {
+                    ([cdiv(tokens, 64), 2, 1], 128u32)
+                };
                 list.push(
                     "dat2_gemm_res",
-                    res_grid,
-                    res_threads,
+                    final_grid,
+                    final_threads,
                     vec![
                         Arg::Address(conv_in),
                         Arg::Address(null),

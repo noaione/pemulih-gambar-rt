@@ -165,3 +165,82 @@ Rejected/deferred with reasons:
 - Family-specific forward-builder merging and `common.hpp` device-header
   factoring beyond the shared WMMA/FP32/non-matmul headers is left as optional
   cleanup; no performance or VRAM impact.
+
+## Pass 5 - Deep architectural fusions
+
+Kept:
+- DAT2 192-col mega-linears (`dat2/mega.hpp`, `dat2/hip.rs`): 384-thread /
+  12-wave blocks covering 64 tokens x 192 columns with FP32 WMMA accumulators,
+  XOR-swizzled 16-half panels, and 48 KiB shared staging. `dat2_ln_qkv_{fp16,
+  mixed}` fuses group start + QKV, `dat2_proj_fc1_{fp16,mixed}_{spatial,
+  channel}` fuses interaction + proj + norm + FC1 + GELU, and
+  `dat2_fc2_ln_qkv_{fp16,mixed}` fuses residual FC2 + norm + next QKV; the
+  `no_matmul` scalar path is unchanged.
+  Full official benchmark (`dat2-4x`, batch 1, RX 9060 XT):
+  FP16 **164.24 -> 139.70 ms/tile** (p4 -> p5, -14.9%), throughput
+  **0.308 -> 0.362 MPx/s** (+17.5%), PSNR **68.87 dB**,
+  SSIMULACRA2 mean **87.38** (vs 68.84 / 87.30 baseline), peak background VRAM
+  unchanged at 364.8 MiB; mixed **189.29 -> 149.12 ms/tile** (-21.2%),
+  throughput **0.267 -> 0.339 MPx/s** (+27.0%), PSNR **73.37 dB**,
+  SSIM2 **87.51** (vs 87.42). Reports:
+  `output/hip/dat2-baseline/dat2-4x/batch-1/{hip-fp16,hip-mixed}-p5-final/report.json`,
+  profile `output/hip/dat2-profile-p5-mega/`.
+- FDAT fused linear mega-kernels (`fdat/mega.hpp`, `fdat/hip.rs`):
+  `fdat_ln_qkv_h{4,6}`, `fdat_proj_fc1_h{4,6}_{spatial,channel}`,
+  `fdat_fc2_qkv_h{4,6}`, `fdat_fc2_h{4,6}` (64 tokens x `32*heads` columns,
+  8/12 warps for 4/6 heads, FP32 accumulators, 48-60 KiB shared, shared panel
+  layouts). Also rewrote the half depthwise pixel loop row-major with pointer
+  increments and replaced the GELU reciprocal division with `__frcp_rn`.
+  Full official benchmarks, batch 1, FP16:
+  `fdat-m-2x` **16.24 -> 12.68 ms/tile** (-21.9%), throughput
+  **2.935 -> 3.757 MPx/s**, PSNR 71.28 dB, SSIM2 89.05;
+  `fdat-m-4x` **75.19 -> 66.97 (pass 4) -> 61.42 ms/tile** (-18.3% from
+  baseline, -8.3% from pass 4), throughput **0.673 -> 0.824 MPx/s**,
+  PSNR 68.34 dB, SSIM2 87.37;
+  `fdat-xl-4x` **354.51 -> 325.36 (pass 4) -> 279.81 ms/tile** (-21.1% from
+  baseline, -14.0% from pass 4), throughput **0.143 -> 0.181 MPx/s**,
+  PSNR 68.61 dB (baseline 68.63), SSIM2 86.29 (baseline 86.37), peak
+  background VRAM 547.1 MiB (unchanged from alias pass 4). Reports:
+  `output/hip/fdat-baseline/*/batch-1/hip-fp16-p5-final/report.json`;
+  profiles `output/hip/fdat-profile-p5/` (326.09 ms pre-mega sum) and
+  `output/hip/fdat-profile-p5-mega/` (291.79 ms post-mega-linears sum, before
+  the depthwise/GELU retune that took XL to 279.81 ms/tile).
+  Small-shape parity vs Torch FP32 stayed finite/high (FDAT M 16x16 fp16
+  65.2 dB / mixed 68.0 dB, XL fp16 64.6 dB / mixed 69.2 dB; DAT2 16x16
+  fp16 71.5 dB / mixed 76.0 dB).
+
+Rejected / not taken (honest evidence):
+- Selective `HalfAcc` WMMA (`__builtin_amdgcn_wmma_f16_16x16x16_f16_w32` /
+  `..._gfx12`): the builtin works and matches FP32 result layout/an
+  implementation was prototyped, but on gfx1200 f16-accum WMMA is slower than
+  f32-accum: synthetic 8-WMMA chain microbenchmark 256/384-thread blocks gave
+  **66.85 / 72.57 TFLOP/s** (f16 accum) vs **76.25 / 77.58 TFLOP/s** (f32
+  accum); in the Winograd prototype f16 accum also dropped one-tile PSNR from
+  63.3 dB to 58.0 dB vs direct. Not enabled; remains a rejected tuning knob.
+- FDAT full 8x8 window mega-kernels and strip ring buffers: the fused linears
+  captured the major linear/interaction traffic, but remaining time is still
+  dominated by spatial attention (39.8 ms), depthwise (~50 ms), fc2+qkv/qkv
+  linears (74.7+4.6+3.6 ms) and semantic attention gram/apply (~28 ms) in the
+  XL profile. Completing window-aligned LDS attention + depthwise mega-kernels
+  and strip rings is a much larger rewrite; not implemented in this pass after
+  the measured linears win, and peak VRAM remains 547 MiB (CUDA 186 MiB).
+- ESRGAN WMMA Winograd F(2x2, 3x3) prototype: ported a 4x8-tile, 256-thread
+  WMMA prototype using packed `winograd_offset` weights and fused leaky/RDB/
+  RRDB/body epilogues. On `2x-1300` it was slower and lower quality:
+  **26.51 ms/tile** vs 17.58 direct (+50.8%), throughput 1.909 vs 2.879 MPx/s,
+  PSNR **65.21 dB** vs 67.16 (-1.95 dB), SSIM2 mean 89.99 vs 90.08, peak
+  background VRAM 310.8 vs 255.0 MiB (+55.8 MiB from Winograd weights).
+  One-tile profile: winograd kernels 27.36 ms vs direct 17.78 ms
+  (`output/hip/esrgan-wino-profile-{0,1}/`); report
+  `output/hip/esrgan-baseline/2x-1300/batch-1/hip-fp16-p5-wino/report.json`.
+  The prototype was reverted (no shipped kernel option or dead kernels).
+
+Verification (Pass 5):
+- Sequential GPU full benchmarks for kept changes: DAT2 fp16/mixed and FDAT
+  M2x/M4x/XL4x reports under `output/hip/{dat2,fdat}-baseline/.../hip-*-p5-final/`;
+  small-shape parity vs Torch FP32 finite (DAT2 16x16 fp16/mixed 71.5/76.0 dB;
+  FDAT M 16x16 65.2/68.0 dB, XL 16x16 64.6/69.2 dB).
+- `PGRT_HIP_ARCHES=gfx11-generic,gfx12-generic,gfx10-1-generic,gfx10-3-generic
+  cargo check -p pemulih-gambar-rt --features hip --no-default-features`,
+  `cargo fmt --all -- --check`, `ruff format scripts src`, `ruff check scripts src`,
+  and `pyrefly check` all passed.

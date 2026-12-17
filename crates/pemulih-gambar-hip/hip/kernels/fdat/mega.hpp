@@ -1,0 +1,590 @@
+// Fused WMMA linears for the FDAT half-precision path.
+#pragma once
+#include "../../common/wmma.hpp"
+
+namespace fdat_mega {
+
+using pgrt_wmma::Float8;
+using pgrt_wmma::Half8;
+using pgrt_wmma::Operand;
+
+constexpr int M = 64;
+
+template <int H>
+struct Shape {
+    static constexpr int S = 32 * H;
+    static constexpr int COL_GROUPS = S / 64;
+    static constexpr int WARPS = 4 * COL_GROUPS;
+    static constexpr int THREADS = WARPS * 32;
+    static constexpr int IN_HALFS = M * S;
+    static constexpr int W_HALFS = 4 * S * 16;
+    static constexpr int TOTAL_HALFS = IN_HALFS + W_HALFS;
+    static constexpr int FC2_TOTAL_HALFS = 2 * IN_HALFS + 2 * S * 16;
+    static constexpr int ROWS_PER_WARP = (M + WARPS - 1) / WARPS;
+    static constexpr int CHUNKS8 = S / 8;
+};
+
+struct Acc4 {
+    Float8 v0{}, v1{}, v2{}, v3{};
+};
+
+__device__ __forceinline__ int panel_index(int row, int chunk) {
+    return row * 2 + (chunk ^ ((row >> 2) & 1));
+}
+
+template <int H>
+__device__ __forceinline__ half &input_half(uint4 *stage, int row, int channel) {
+    constexpr int S = Shape<H>::S;
+    (void)S;
+    const int block = channel >> 4;
+    const int local = channel & 15;
+    const int chunk = local >> 3;
+    const int elem = local & 7;
+    return reinterpret_cast<half *>(stage + block * M * 2 + panel_index(row, chunk))[elem];
+}
+
+template <int H>
+__device__ __forceinline__ void input_panel_store(uint4 *stage, int row, int chunk8, uint4 value) {
+    const int block = chunk8 >> 1;
+    const int chunk = chunk8 & 1;
+    stage[block * M * 2 + panel_index(row, chunk)] = value;
+}
+
+template <int H>
+__device__ __forceinline__ Operand input_operand(const uint4 *stage, int chunk16, int row, int lane) {
+    (void)H;
+    return pgrt_wmma::panel_load(stage + chunk16 * M * 2, row, lane >> 4);
+}
+
+template <int H>
+__device__ __forceinline__ void load_weight_panel(uint4 *stage, const half *weight, int panel, int tid) {
+    constexpr int S = Shape<H>::S;
+    const int row = tid >> 1;
+    const int chunk = tid & 1;
+#pragma unroll
+    for (int part = 0; part < 4; ++part) {
+        const int col = panel * 64 + part * 16 + chunk * 8;
+        const uint4 value = *reinterpret_cast<const uint4 *>(weight + (long long)row * S + col);
+        pgrt_wmma::panel_store(stage + part * S * 2, row, chunk, value);
+    }
+}
+
+template <int H>
+__device__ __forceinline__ void multiply_s(Acc4 &acc, const uint4 *input, uint4 *weights,
+                                           const half *weight, int warp, int lane, int tid) {
+    constexpr int S = Shape<H>::S;
+    constexpr int PANELS = S / 64;
+    const int warp_row = warp & 3;
+    const int warp_col = warp >> 2;
+    const int p = lane & 15;
+    const int h = lane >> 4;
+    const int in_row = warp_row * 16 + p;
+#pragma unroll 1
+    for (int panel = 0; panel < PANELS; ++panel) {
+        load_weight_panel<H>(weights, weight, panel, tid);
+        __syncthreads();
+#pragma unroll
+        for (int part = 0; part < 4; ++part) {
+            const Operand b = input_operand<H>(input, panel * 4 + part, in_row, lane);
+            const uint4 *wpanel = weights + part * S * 2;
+            const int base = warp_col * 64 + p;
+            acc.v0 = pgrt_wmma::mma(pgrt_wmma::panel_load(wpanel, base, h), b, acc.v0);
+            acc.v1 = pgrt_wmma::mma(pgrt_wmma::panel_load(wpanel, base + 16, h), b, acc.v1);
+            acc.v2 = pgrt_wmma::mma(pgrt_wmma::panel_load(wpanel, base + 32, h), b, acc.v2);
+            acc.v3 = pgrt_wmma::mma(pgrt_wmma::panel_load(wpanel, base + 48, h), b, acc.v3);
+        }
+        __syncthreads();
+    }
+}
+
+template <int H>
+__device__ __forceinline__ void store_plain_tile(half *dst, const Float8 &tile, int col, int lane) {
+    const Float8 values = pgrt_wmma::contiguous_rows(tile, lane);
+    const Half8 packed = __builtin_convertvector(values, Half8);
+    *reinterpret_cast<uint4 *>(dst + col) = __builtin_bit_cast(uint4, packed);
+}
+
+template <int H>
+__device__ __forceinline__ void store_plain(half *out, const Acc4 &acc, int m0, int tokens,
+                                            int warp, int lane) {
+    constexpr int S = Shape<H>::S;
+    const int token = m0 + (warp & 3) * 16 + (lane & 15);
+    if (token >= tokens)
+        return;
+    const int c = (warp >> 2) * 64 + (lane >> 4) * 8;
+    half *dst = out + (long long)token * S;
+    store_plain_tile<H>(dst, acc.v0, c, lane);
+    store_plain_tile<H>(dst, acc.v1, c + 16, lane);
+    store_plain_tile<H>(dst, acc.v2, c + 32, lane);
+    store_plain_tile<H>(dst, acc.v3, c + 48, lane);
+}
+
+template <int H>
+__device__ __forceinline__ void store_gelu_tile(half *dst, const Float8 &tile, int col, int lane) {
+    Float8 values = pgrt_wmma::contiguous_rows(tile, lane);
+#pragma unroll
+    for (int j = 0; j < 8; ++j)
+        values[j] = gelu_half(values[j]);
+    const Half8 packed = __builtin_convertvector(values, Half8);
+    *reinterpret_cast<uint4 *>(dst + col) = __builtin_bit_cast(uint4, packed);
+}
+
+template <int H>
+__device__ __forceinline__ void store_gelu(half *out, const Acc4 &acc, int m0, int tokens,
+                                           int col_base, int warp, int lane) {
+    constexpr int S = Shape<H>::S;
+    const int token = m0 + (warp & 3) * 16 + (lane & 15);
+    if (token >= tokens)
+        return;
+    const int c = col_base + (warp >> 2) * 64 + (lane >> 4) * 8;
+    half *dst = out + (long long)token * (2 * S);
+    store_gelu_tile<H>(dst, acc.v0, c, lane);
+    store_gelu_tile<H>(dst, acc.v1, c + 16, lane);
+    store_gelu_tile<H>(dst, acc.v2, c + 32, lane);
+    store_gelu_tile<H>(dst, acc.v3, c + 48, lane);
+}
+
+template <int H>
+__device__ __forceinline__ int stage_offset(int row, int col) {
+    constexpr int S = Shape<H>::S;
+    return row * S + (col ^ ((row & 7) << 3));
+}
+
+template <int H>
+__device__ __forceinline__ void stage_float_tile(float *stage, const Float8 &tile, const float *bias,
+                                                 int row, int col, int lane) {
+    const Float8 values = pgrt_wmma::contiguous_rows(tile, lane);
+#pragma unroll
+    for (int j = 0; j < 8; ++j)
+        stage[stage_offset<H>(row, col + j)] = values[j] + (bias ? bias[col + j] : 0.0f);
+}
+
+template <int H>
+__device__ __forceinline__ void stage_float(float *stage, const Acc4 &acc, const float *bias,
+                                            int warp, int lane) {
+    const int row = (warp & 3) * 16 + (lane & 15);
+    const int c = (warp >> 2) * 64 + (lane >> 4) * 8;
+    stage_float_tile<H>(stage, acc.v0, bias, row, c, lane);
+    stage_float_tile<H>(stage, acc.v1, bias, row, c + 16, lane);
+    stage_float_tile<H>(stage, acc.v2, bias, row, c + 32, lane);
+    stage_float_tile<H>(stage, acc.v3, bias, row, c + 48, lane);
+}
+
+template <int H>
+__device__ __forceinline__ void stage_global_input(uint4 *input, const half *src, int m0,
+                                                   int tokens, int channels, int tid) {
+    constexpr int THREADS = Shape<H>::THREADS;
+    const int chunks8 = channels / 8;
+    for (int idx = tid; idx < M * chunks8; idx += THREADS) {
+        const int row = idx / chunks8;
+        const int chunk8 = idx - row * chunks8;
+        const int token = m0 + row;
+        uint4 value = make_uint4(0u, 0u, 0u, 0u);
+        if (token < tokens)
+            value = *reinterpret_cast<const uint4 *>(src + (long long)token * channels + chunk8 * 8);
+        input_panel_store<H>(input, row, chunk8, value);
+    }
+}
+
+template <int H>
+__device__ __forceinline__ void layernorm_values(float (&v)[H], int lane, const float *gamma,
+                                                 const float *beta, half2 (&hold)[H / 2]) {
+    constexpr float scale = 1.0f / (30.0f * H);
+    const bool real = lane < 30;
+    float sum = 0.0f;
+#pragma unroll
+    for (int k = 0; k < H; ++k)
+        sum += real ? v[k] : 0.0f;
+    const float mean = warp_sum(sum) * scale;
+    float sq = 0.0f;
+#pragma unroll
+    for (int k = 0; k < H; ++k) {
+        v[k] = real ? v[k] - mean : 0.0f;
+        sq += v[k] * v[k];
+    }
+    const float inv = rsqrtf(warp_sum(sq) * scale + 1e-5f);
+#pragma unroll
+    for (int c = 0; c < H / 2; ++c) {
+        const int k0 = 2 * c;
+        const int k1 = k0 + 1;
+        const int s0 = k0 * 32 + lane;
+        const int s1 = k1 * 32 + lane;
+        const float n0 = real ? v[k0] * inv * gamma[s0] + beta[s0] : 0.0f;
+        const float n1 = real ? v[k1] * inv * gamma[s1] + beta[s1] : 0.0f;
+        hold[c] = __floats2half2_rn(n0, n1);
+    }
+}
+
+template <int H>
+__device__ __forceinline__ void write_hold(uint4 *input, int row, int lane,
+                                           const half2 (&hold)[H / 2]) {
+#pragma unroll
+    for (int k = 0; k < H; ++k) {
+        const half value = (k & 1) ? __high2half(hold[k >> 1]) : __low2half(hold[k >> 1]);
+        input_half<H>(input, row, k * 32 + lane) = value;
+    }
+}
+
+template <int H>
+__device__ __forceinline__ void write_norm_hold(half *norm, int token, int lane,
+                                                const half2 (&hold)[H / 2]) {
+    constexpr int S = Shape<H>::S;
+    half *dst = norm + (long long)token * S;
+#pragma unroll
+    for (int k = 0; k < H; ++k) {
+        const half value = (k & 1) ? __high2half(hold[k >> 1]) : __low2half(hold[k >> 1]);
+        dst[k * 32 + lane] = value;
+    }
+}
+
+template <int H>
+__device__ __forceinline__ void ln_qkv_impl(void *x, const half *conv, half *norm, half *q,
+                                            half *k, half *v, const half *weight, const float *gamma,
+                                            const float *beta, int tokens, int fp16) {
+    constexpr int S = Shape<H>::S;
+    constexpr int WARPS = Shape<H>::WARPS;
+    constexpr int ROWS = Shape<H>::ROWS_PER_WARP;
+    __shared__ __align__(16) half smem[Shape<H>::TOTAL_HALFS];
+    uint4 *input = reinterpret_cast<uint4 *>(smem);
+    uint4 *weights = reinterpret_cast<uint4 *>(smem + Shape<H>::IN_HALFS);
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int m0 = blockIdx.x * M;
+    half2 hold[ROWS][H / 2];
+#pragma unroll
+    for (int i = 0; i < ROWS; ++i) {
+        const int row = warp + i * WARPS;
+        const int token = m0 + row;
+        float vals[H] = {};
+        if (row < M && token < tokens) {
+#pragma unroll
+            for (int c = 0; c < H; ++c) {
+                const int slot = c * 32 + lane;
+                const long long at = (long long)token * S + slot;
+                float value = load_r(x, at, fp16);
+                if (conv) {
+                    value += __half2float(conv[at]);
+                    store_r(x, at, value, fp16);
+                }
+                vals[c] = lane < 30 ? value : 0.0f;
+            }
+            layernorm_values<H>(vals, lane, gamma, beta, hold[i]);
+        } else {
+#pragma unroll
+            for (int c = 0; c < H / 2; ++c)
+                hold[i][c] = __halves2half2(__float2half_rn(0.0f), __float2half_rn(0.0f));
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < ROWS; ++i) {
+        const int row = warp + i * WARPS;
+        const int token = m0 + row;
+        if (row < M && token < tokens)
+            write_norm_hold<H>(norm, token, lane, hold[i]);
+    }
+    __syncthreads();
+#pragma unroll
+    for (int i = 0; i < ROWS; ++i) {
+        const int row = warp + i * WARPS;
+        if (row < M)
+            write_hold<H>(input, row, lane, hold[i]);
+    }
+    __syncthreads();
+    half *outputs[3] = {q, k, v};
+#pragma unroll
+    for (int part = 0; part < 3; ++part) {
+        Acc4 acc;
+        multiply_s<H>(acc, input, weights, weight + part * S * S, warp, lane, tid);
+        store_plain<H>(outputs[part], acc, m0, tokens, warp, lane);
+    }
+}
+
+template <int H, bool Spatial>
+__device__ __forceinline__ void proj_fc1_impl(void *x, const void *x_in, const half *values,
+                                              const half *side, const float *cmap, const float *gate,
+                                              const half *proj_w, const float *proj_b, const float *gamma,
+                                              const float *beta, half *hidden, const half *fc1_w,
+                                              int tokens, int area, int fp16) {
+    constexpr int S = Shape<H>::S;
+    constexpr int WARPS = Shape<H>::WARPS;
+    constexpr int THREADS = Shape<H>::THREADS;
+    constexpr int ROWS = Shape<H>::ROWS_PER_WARP;
+    __shared__ __align__(16) half smem[Shape<H>::TOTAL_HALFS];
+    uint4 *input = reinterpret_cast<uint4 *>(smem);
+    uint4 *weights = reinterpret_cast<uint4 *>(smem + Shape<H>::IN_HALFS);
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int m0 = blockIdx.x * M;
+    stage_global_input<H>(input, values, m0, tokens, S, tid);
+    __syncthreads();
+
+    Acc4 acc;
+    multiply_s<H>(acc, input, weights, proj_w, warp, lane, tid);
+    float *stage = reinterpret_cast<float *>(smem);
+    stage_float<H>(stage, acc, nullptr, warp, lane);
+    __syncthreads();
+
+    half2 hold[ROWS][H / 2];
+#pragma unroll
+    for (int i = 0; i < ROWS; ++i) {
+        const int row = warp + i * WARPS;
+        const int token = m0 + row;
+        if (row < M && token < tokens) {
+            const bool real = lane < 30;
+            float v[H] = {}, p[H] = {}, c[H] = {};
+#pragma unroll
+            for (int k = 0; k < H; ++k) {
+                const int slot = k * 32 + lane;
+                const long long at = (long long)token * S + slot;
+                v[k] = load_r(x_in, at, fp16);
+                p[k] = stage[stage_offset<H>(row, slot)] + proj_b[slot];
+                c[k] = __half2float(side[at]);
+            }
+            if constexpr (Spatial) {
+                const int batch = token / area;
+                const float *cm = cmap + (long long)batch * S;
+#pragma unroll
+                for (int k = 0; k < H; ++k) {
+                    const int slot = k * 32 + lane;
+                    const float value = v[k] + p[k] * cm[slot] + c[k];
+                    const long long at = (long long)token * S + slot;
+                    store_r(x, at, value, fp16);
+                    v[k] = real ? value : 0.0f;
+                }
+            } else {
+                float dot = 0.0f;
+#pragma unroll
+                for (int k = 0; k < H; ++k) {
+                    const int slot = k * 32 + lane;
+                    dot += p[k] * gate[slot];
+                }
+                const float map = sigmoid(warp_sum(dot));
+#pragma unroll
+                for (int k = 0; k < H; ++k) {
+                    const int slot = k * 32 + lane;
+                    const float value = v[k] + p[k] + c[k] * map;
+                    const long long at = (long long)token * S + slot;
+                    store_r(x, at, value, fp16);
+                    v[k] = real ? value : 0.0f;
+                }
+            }
+            layernorm_values<H>(v, lane, gamma, beta, hold[i]);
+        } else {
+#pragma unroll
+            for (int c = 0; c < H / 2; ++c)
+                hold[i][c] = __halves2half2(__float2half_rn(0.0f), __float2half_rn(0.0f));
+        }
+    }
+    __syncthreads();
+#pragma unroll
+    for (int i = 0; i < ROWS; ++i) {
+        const int row = warp + i * WARPS;
+        if (row < M)
+            write_hold<H>(input, row, lane, hold[i]);
+    }
+    __syncthreads();
+
+#pragma unroll
+    for (int part = 0; part < 2; ++part) {
+        Acc4 fc1;
+        multiply_s<H>(fc1, input, weights, fc1_w + part * S * S, warp, lane, tid);
+        store_gelu<H>(hidden, fc1, m0, tokens, part * S, warp, lane);
+    }
+}
+
+template <int H>
+__device__ __forceinline__ void fc2_multiply(Acc4 &acc, const uint4 *input, uint4 *weights,
+                                             const half *w0, const half *w1, int warp, int lane, int tid) {
+    constexpr int S = Shape<H>::S;
+    constexpr int PANELS = 2 * S / 32;
+    const int warp_row = warp & 3;
+    const int warp_col = warp >> 2;
+    const int p = lane & 15;
+    const int h = lane >> 4;
+    const int row = tid >> 1;
+    const int chunk = tid & 1;
+    const int in_row = warp_row * 16 + p;
+#pragma unroll 1
+    for (int panel = 0; panel < PANELS; ++panel) {
+        const int k0 = panel * 32;
+#pragma unroll
+        for (int part = 0; part < 2; ++part) {
+            const int col = k0 + part * 16 + chunk * 8;
+            const half *base = col < S ? w0 : w1;
+            const int local = col < S ? col : col - S;
+            const uint4 value = *reinterpret_cast<const uint4 *>(base + (long long)row * S + local);
+            pgrt_wmma::panel_store(weights + part * S * 2, row, chunk, value);
+        }
+        __syncthreads();
+#pragma unroll
+        for (int part = 0; part < 2; ++part) {
+            const Operand b = input_operand<H>(input, panel * 2 + part, in_row, lane);
+            const uint4 *wpanel = weights + part * S * 2;
+            const int base = warp_col * 64 + p;
+            acc.v0 = pgrt_wmma::mma(pgrt_wmma::panel_load(wpanel, base, h), b, acc.v0);
+            acc.v1 = pgrt_wmma::mma(pgrt_wmma::panel_load(wpanel, base + 16, h), b, acc.v1);
+            acc.v2 = pgrt_wmma::mma(pgrt_wmma::panel_load(wpanel, base + 32, h), b, acc.v2);
+            acc.v3 = pgrt_wmma::mma(pgrt_wmma::panel_load(wpanel, base + 48, h), b, acc.v3);
+        }
+        __syncthreads();
+    }
+}
+
+template <int H>
+__device__ __forceinline__ void fc2_qkv_impl(void *x, const half *mix, const half *w0,
+                                             const half *w1, const float *gamma, const float *beta,
+                                             half *norm, const half *qkv_w, half *q, half *k,
+                                             half *v, int tokens, int fp16) {
+    constexpr int S = Shape<H>::S;
+    constexpr int WARPS = Shape<H>::WARPS;
+    constexpr int THREADS = Shape<H>::THREADS;
+    constexpr int ROWS = Shape<H>::ROWS_PER_WARP;
+    __shared__ __align__(16) half smem[Shape<H>::FC2_TOTAL_HALFS];
+    uint4 *input = reinterpret_cast<uint4 *>(smem);
+    uint4 *weights32 = reinterpret_cast<uint4 *>(smem + 2 * Shape<H>::IN_HALFS);
+    uint4 *weights64 = reinterpret_cast<uint4 *>(smem + Shape<H>::IN_HALFS);
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int m0 = blockIdx.x * M;
+    stage_global_input<H>(input, mix, m0, tokens, 2 * S, tid);
+    __syncthreads();
+
+    Acc4 acc;
+    fc2_multiply<H>(acc, input, weights32, w0, w1, warp, lane, tid);
+    float *stage = reinterpret_cast<float *>(smem);
+    stage_float<H>(stage, acc, nullptr, warp, lane);
+    __syncthreads();
+
+    half2 hold[ROWS][H / 2];
+#pragma unroll
+    for (int i = 0; i < ROWS; ++i) {
+        const int row = warp + i * WARPS;
+        const int token = m0 + row;
+        if (row < M && token < tokens) {
+            float vals[H] = {};
+            const bool real = lane < 30;
+#pragma unroll
+            for (int c = 0; c < H; ++c) {
+                const int slot = c * 32 + lane;
+                const long long at = (long long)token * S + slot;
+                const float value = load_r(x, at, fp16) + stage[stage_offset<H>(row, slot)];
+                store_r(x, at, value, fp16);
+                vals[c] = real ? value : 0.0f;
+            }
+            layernorm_values<H>(vals, lane, gamma, beta, hold[i]);
+        } else {
+#pragma unroll
+            for (int c = 0; c < H / 2; ++c)
+                hold[i][c] = __halves2half2(__float2half_rn(0.0f), __float2half_rn(0.0f));
+        }
+    }
+    __syncthreads();
+#pragma unroll
+    for (int i = 0; i < ROWS; ++i) {
+        const int row = warp + i * WARPS;
+        const int token = m0 + row;
+        if (row < M && token < tokens) {
+            write_norm_hold<H>(norm, token, lane, hold[i]);
+            write_hold<H>(input, row, lane, hold[i]);
+        }
+    }
+    __syncthreads();
+    half *outputs[3] = {q, k, v};
+#pragma unroll
+    for (int part = 0; part < 3; ++part) {
+        Acc4 qacc;
+        multiply_s<H>(qacc, input, weights64, qkv_w + part * S * S, warp, lane, tid);
+        store_plain<H>(outputs[part], qacc, m0, tokens, warp, lane);
+    }
+}
+
+template <int H>
+__device__ __forceinline__ void fc2_last_impl(void *x, half *out_half, const half *mix,
+                                              const half *w0, const half *w1, int tokens, int fp16) {
+    constexpr int S = Shape<H>::S;
+    constexpr int WARPS = Shape<H>::WARPS;
+    constexpr int ROWS = Shape<H>::ROWS_PER_WARP;
+    __shared__ __align__(16) half smem[Shape<H>::FC2_TOTAL_HALFS];
+    uint4 *input = reinterpret_cast<uint4 *>(smem);
+    uint4 *weights = reinterpret_cast<uint4 *>(smem + 2 * Shape<H>::IN_HALFS);
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int m0 = blockIdx.x * M;
+    stage_global_input<H>(input, mix, m0, tokens, 2 * S, tid);
+    __syncthreads();
+    Acc4 acc;
+    fc2_multiply<H>(acc, input, weights, w0, w1, warp, lane, tid);
+    float *stage = reinterpret_cast<float *>(smem);
+    stage_float<H>(stage, acc, nullptr, warp, lane);
+    __syncthreads();
+#pragma unroll
+    for (int i = 0; i < ROWS; ++i) {
+        const int row = warp + i * WARPS;
+        const int token = m0 + row;
+        if (row >= M || token >= tokens)
+            continue;
+        half *dst = out_half + (long long)token * S;
+#pragma unroll
+        for (int c = 0; c < H; ++c) {
+            const int slot = c * 32 + lane;
+            const long long at = (long long)token * S + slot;
+            const float value = load_r(x, at, fp16) + stage[stage_offset<H>(row, slot)];
+            store_r(x, at, value, fp16);
+            dst[slot] = __float2half_rn(value);
+        }
+    }
+}
+
+} // namespace fdat_mega
+
+template <int H>
+__device__ __forceinline__ void fdat_ln_qkv_launch(void *x, const half *conv, half *norm, half *q,
+                                                   half *k, half *v, const half *weight,
+                                                   const float *gamma, const float *beta, int tokens,
+                                                   int fp16) {
+    fdat_mega::ln_qkv_impl<H>(x, conv, norm, q, k, v, weight, gamma, beta, tokens, fp16);
+}
+
+#define FDAT_MEGA_LN(H)                                                                                 \
+    extern "C" __global__ void __launch_bounds__(64 * H) fdat_ln_qkv_h##H(                              \
+        void *x, const half *conv, half *norm, half *q, half *k, half *v, const half *weight,           \
+        const float *gamma, const float *beta, int tokens, int fp16) {                                  \
+        fdat_mega::ln_qkv_impl<H>(x, conv, norm, q, k, v, weight, gamma, beta, tokens, fp16);           \
+    }
+FDAT_MEGA_LN(4)
+FDAT_MEGA_LN(6)
+#undef FDAT_MEGA_LN
+
+#define FDAT_MEGA_PROJ(H)                                                                               \
+    extern "C" __global__ void __launch_bounds__(64 * H) fdat_proj_fc1_h##H##_spatial(                 \
+        void *x, const void *x_in, const half *values, const half *side, const float *cmap,             \
+        const float *gate, const half *proj_w, const float *proj_b, const float *gamma,                 \
+        const float *beta, half *hidden, const half *fc1_w, int tokens, int area, int fp16) {           \
+        fdat_mega::proj_fc1_impl<H, true>(x, x_in, values, side, cmap, gate, proj_w, proj_b, gamma,      \
+                                          beta, hidden, fc1_w, tokens, area, fp16);                     \
+    }                                                                                                   \
+    extern "C" __global__ void __launch_bounds__(64 * H) fdat_proj_fc1_h##H##_channel(                 \
+        void *x, const void *x_in, const half *values, const half *side, const float *cmap,             \
+        const float *gate, const half *proj_w, const float *proj_b, const float *gamma,                 \
+        const float *beta, half *hidden, const half *fc1_w, int tokens, int area, int fp16) {           \
+        fdat_mega::proj_fc1_impl<H, false>(x, x_in, values, side, cmap, gate, proj_w, proj_b, gamma,     \
+                                           beta, hidden, fc1_w, tokens, area, fp16);                    \
+    }                                                                                                   \
+    extern "C" __global__ void __launch_bounds__(64 * H) fdat_fc2_qkv_h##H(                            \
+        void *x, const half *mix, const half *w0, const half *w1, const float *gamma,                   \
+        const float *beta, half *norm, const half *qkv_w, half *q, half *k, half *v, int tokens,         \
+        int fp16) {                                                                                     \
+        fdat_mega::fc2_qkv_impl<H>(x, mix, w0, w1, gamma, beta, norm, qkv_w, q, k, v, tokens, fp16);     \
+    }                                                                                                   \
+    extern "C" __global__ void __launch_bounds__(64 * H) fdat_fc2_h##H(                                \
+        void *x, half *out_half, const half *mix, const half *w0, const half *w1, int tokens,           \
+        int fp16) {                                                                                     \
+        fdat_mega::fc2_last_impl<H>(x, out_half, mix, w0, w1, tokens, fp16);                            \
+    }
+FDAT_MEGA_PROJ(4)
+FDAT_MEGA_PROJ(6)
+#undef FDAT_MEGA_PROJ
