@@ -110,7 +110,7 @@ impl Source<'_> {
 /// Filter positions along one axis that read input pixel `tap` (0 is the earlier one) of an output
 /// pixel with parity `phase`, after nearest 2x upsampling.
 fn upconv_taps(phase: usize, tap: usize) -> impl Iterator<Item = usize> + Clone {
-    (0..3).filter(move |k| (phase + k + 1) / 2 == phase + tap)
+    (0..3).filter(move |k| (phase + k).div_ceil(2) == phase + tap)
 }
 
 fn pack_weights(
@@ -172,7 +172,7 @@ fn fused(
 fn build_matrix_graph(g: &mut Graph, weights: &Weights, x: Tensor) -> Tensor {
     let first = plain(g, x, 64, weights.first, STAGE_GROWTH);
     let mut x = first;
-    for block in weights.dense.chunks_exact(3) {
+    for block in weights.dense.as_chunks::<3>().0 {
         let outer = x;
         for (index, convs) in block.iter().enumerate() {
             // Four planar groups of 32 channels, one written by each convolution.
@@ -226,7 +226,7 @@ fn build_plain_graph(g: &mut Graph, arch: Architecture, weights: &Weights, x: Te
         |g: &mut Graph, x: Tensor, stage| upscale::pointwise(g, upscale::LEAKY, &[x], x.c, stage);
     let first = plain(g, x, nf, weights.first, STAGE_GROWTH);
     let mut x = first;
-    for block in weights.dense.chunks_exact(3) {
+    for block in weights.dense.as_chunks::<3>().0 {
         let outer = x;
         for convs in block {
             let mut dense = x;
