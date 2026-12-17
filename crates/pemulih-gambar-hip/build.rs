@@ -132,7 +132,7 @@ fn watch_tree(path: &Path) {
     }
 }
 
-fn compile(compiler: &Path, source: &Path, dest: &Path, arch: &str) {
+fn compile(compiler: &Path, source: &Path, dest: &Path, arch: &str) -> Result<Vec<String>, String> {
     let output = Command::new(compiler)
         .args(["-std=c++17", "-O3", "--genco"])
         .arg(source)
@@ -140,27 +140,29 @@ fn compile(compiler: &Path, source: &Path, dest: &Path, arch: &str) {
         .arg(dest)
         .arg(format!("--offload-arch={arch}"))
         .output()
-        .unwrap_or_else(|error| {
-            panic!(
+        .map_err(|error| {
+            format!(
                 "Failed to run HIP compiler {} (set HIPCXX, PGRT_HIP_ROOT, or ROCM_PATH): {error}",
                 compiler.display()
             )
-        });
+        })?;
     if !output.status.success() {
-        panic!(
+        return Err(format!(
             "HIP compiler failed for {arch} with {}:\n{}\n{}",
             output.status,
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
-        );
+        ));
     }
+    let mut warnings = Vec::new();
     for stream in [&output.stdout, &output.stderr] {
         for line in String::from_utf8_lossy(stream).lines() {
             if !line.trim().is_empty() {
-                println!("cargo:warning=hipcc({arch}): {line}");
+                warnings.push(format!("cargo:warning=hipcc({arch}): {line}"));
             }
         }
     }
+    Ok(warnings)
 }
 
 fn main() {
@@ -201,13 +203,20 @@ fn main() {
     let kernel_out = out_dir.join("hip");
     fs::create_dir_all(&kernel_out).expect("create OUT_DIR/hip");
 
-    let mut generated = String::new();
+    struct Job {
+        family: &'static str,
+        static_name: &'static str,
+        index: usize,
+        arch: String,
+        no_matmul: bool,
+        source: PathBuf,
+        dest: PathBuf,
+        file_name: String,
+    }
+    let mut jobs = Vec::new();
     for (family, static_name) in FAMILIES {
         let source_dir = manifest_dir.join("hip/kernels").join(family);
         let fallback = source_dir.join("kernels_gfx10.hip");
-        generated.push_str(&format!(
-            "pub(crate) static {static_name}: &[KernelImage] = &[\n"
-        ));
         for (index, arch) in arches.iter().enumerate() {
             let no_matmul = use_no_matmul_variant(arch);
             let source = if no_matmul && fallback.is_file() {
@@ -217,10 +226,71 @@ fn main() {
             };
             let file_name = format!("{family}-{index}-{}.hsaco", safe_file_name(arch));
             let dest = kernel_out.join(&file_name);
-            compile(&compiler, &source, &dest, arch);
+            jobs.push(Job {
+                family,
+                static_name,
+                index,
+                arch: arch.clone(),
+                no_matmul,
+                source,
+                dest,
+                file_name,
+            });
+        }
+    }
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(jobs.len())
+        .max(1);
+    let chunk_size = jobs.len().div_ceil(workers);
+    let results: Vec<Result<Vec<String>, String>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = jobs
+            .chunks(chunk_size)
+            .map(|chunk| {
+                let compiler = &compiler;
+                scope.spawn(move || -> Vec<Result<Vec<String>, String>> {
+                    chunk
+                        .iter()
+                        .map(|job| compile(compiler, &job.source, &job.dest, &job.arch))
+                        .collect()
+                })
+            })
+            .collect();
+        let mut results = Vec::with_capacity(jobs.len());
+        for handle in handles {
+            let part = handle
+                .join()
+                .unwrap_or_else(|_| vec![Err("HIP compile worker panicked".into())]);
+            results.extend(part);
+        }
+        results
+    });
+    for result in results {
+        match result {
+            Ok(warnings) => {
+                for line in warnings {
+                    println!("{line}");
+                }
+            }
+            Err(error) => panic!("{error}"),
+        }
+    }
+
+    let mut generated = String::new();
+    let mut cursor = 0usize;
+    for (_, static_name) in FAMILIES {
+        generated.push_str(&format!(
+            "pub(crate) static {static_name}: &[KernelImage] = &[\n"
+        ));
+        for _ in 0..arches.len() {
+            let job = &jobs[cursor];
+            cursor += 1;
             generated.push_str(&format!(
-                "    KernelImage {{ arch: {arch:?}, no_matmul: {no_matmul}, data: include_bytes!(concat!(env!(\"OUT_DIR\"), \"/hip/{file_name}\")) }},\n"
+                "    KernelImage {{ arch: {:?}, no_matmul: {}, data: include_bytes!(concat!(env!(\"OUT_DIR\"), \"/hip/{}\")) }},\n",
+                job.arch, job.no_matmul, job.file_name
             ));
+            let _ = (job.family, job.static_name, job.index);
         }
         generated.push_str("];\n");
     }

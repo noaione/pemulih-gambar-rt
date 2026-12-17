@@ -86,6 +86,7 @@ pub struct HipApi {
         unsafe extern "C" fn(*mut Handle, Handle, *mut Handle, *mut c_char, usize) -> HipError,
     pub hip_graph_exec_destroy: unsafe extern "C" fn(Handle) -> HipError,
     pub hip_graph_launch: unsafe extern "C" fn(Handle, Handle) -> HipError,
+    pub hip_graph_upload: unsafe extern "C" fn(Handle, Handle) -> HipError,
     pub hip_module_load_data: unsafe extern "C" fn(*mut Handle, *const c_void) -> HipError,
     pub hip_module_unload: unsafe extern "C" fn(Handle) -> HipError,
     pub hip_module_get_function:

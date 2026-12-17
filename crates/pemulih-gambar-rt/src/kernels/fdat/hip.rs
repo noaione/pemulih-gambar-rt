@@ -134,26 +134,36 @@ fn arena_layout(net: &Network, shape: FdatShape, fp16: bool, fp32: bool) -> Layo
         offset
     };
     let in_packed = take(tokens * net.in_lanes * 2);
-    let res = take(tokens * slots * wide);
-    let x = take(tokens * slots * wide);
+    let sums = take(n * slots * 4);
+    let cmap = take(n * slots * 4);
+    let gram = take(n * heads * GRAM_SPLITS * 960 * 4);
+    let attn = take(n * heads * 900 * 4);
     let plane = tokens * slots * 2;
     let qkv = take(plane);
     let norm = take(plane);
+    let plane_aligned = plane.next_multiple_of(256);
+    // kbuf and vbuf overlap each other's dead lifetimes and the two FFN planes:
+    // hidden spans the same 2-plane region as kbuf+vbuf; conv_out aliases kbuf;
+    // mix aliases the FP32 projection buffer after interact consumes it.
+    let kbuf = take(2 * plane_aligned);
+    let vbuf = kbuf + plane_aligned;
     let branch = take(plane);
-    let kbuf = take(plane);
-    let vbuf = take(plane);
-    let conv_out = take(plane);
     let proj = take(tokens * slots * 4);
-    let hidden = take(tokens * 2 * slots * 2);
-    let mix = take(tokens * 2 * slots * 2);
-    let gram = take(n * heads * GRAM_SPLITS * 960 * 4);
-    let attn = take(n * heads * 900 * 4);
-    let sums = take(n * slots * 4);
-    let cmap = take(n * slots * 4);
-    let up0 = take(4 * tokens * slots * 2);
+    let hidden = kbuf;
+    let mix = proj;
+    let conv_out = kbuf;
+    let x = take(tokens * slots * wide);
+    let res = take(tokens * slots * wide);
     let rgb_plane = 16 * tokens * RGB_LANES * 2;
-    let up1 = take(rgb_plane);
-    let last = take(rgb_plane);
+    let mut tail = x;
+    let mut take_tail = |size: usize| -> usize {
+        let offset = tail.next_multiple_of(256);
+        tail = offset + size;
+        offset
+    };
+    let up0 = take_tail(4 * tokens * slots * 2);
+    let up1 = take_tail(rgb_plane);
+    let last = take_tail(rgb_plane);
     Layout {
         in_packed,
         res,
@@ -176,7 +186,7 @@ fn arena_layout(net: &Network, shape: FdatShape, fp16: bool, fp32: bool) -> Layo
         up1,
         up1_raw: up1,
         last,
-        bytes: end.max(256),
+        bytes: end.max(tail).next_multiple_of(256).max(256),
     }
 }
 
@@ -1742,7 +1752,7 @@ impl FdatHipSession {
             return Ok(requested);
         }
         self.stream.synchronize().map_err(hip_error)?;
-        if self.plans.len() == 2 {
+        if self.plans.len() == 4 {
             self.plans.pop_back();
         }
         let plan = HipPlan::capture(self, requested)?;

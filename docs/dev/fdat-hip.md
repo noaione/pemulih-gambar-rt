@@ -167,10 +167,29 @@ the fused CUDA path is mostly unfused intermediate planes and kernel traffic.
 - Spatial sums are fused into branch depthwise via block atomicAdd after a
   tiny `fdat_zero` launch; summation order is not deterministic (same as the
   CUDA branch atomic) but affects only tiny channel-map rounding.
-- The arena is unfused (no CUDA strip/ring aliasing), which is why VRAM is
-  ~338 / ~584 / ~772 MiB vs CUDA's 42 / 98 / 186 MiB. Porting the fused
-  window kernels / strips, fusing projection+interaction and fc2+add/norm, and
-  scalar gfx10 tuning are the next optimization opportunities.
+- The fp16/mixed arena aliases `conv_out -> kbuf`, `hidden -> kbuf+vbuf`,
+  `mix -> proj`, and reuses the dead `x`/`res` tail for `up0`/`up1`/`last`,
+  lowering page peak VRAM by 21-24% while preserving outputs within the
+  inherited atomic channel-sum noise (~1e-3). Full fused window mega-kernels
+  and strip ring buffers remain the Phase 5 opportunity (CUDA stays smaller at
+  42 / 98 / 186 MiB).
+
+## Pass 1 (Phase 1.2) and Pass 4 (aliasing) update
+
+- Phase 1.2 landed WMMA `fdat_gram`, register-softmax `fdat_spatial_attn`,
+  fused `fdat_fc2` + LayerNorm/residual, `OutTiles`-tuned conv3 and tiled
+  upsampler wrappers, 16x16 depthwise, and fast GELU/sigmoid. Small 16x16
+  mixed/fp16 parity measured ~68.4/64.7 dB, all finite.
+- Pass 4 arena aliasing measured sequentially (`--timing-only`):
+  - `fdat-m-4x`: **66.97 ms/tile** (was 75.19, -10.9%), throughput
+    **0.756 MPx/s** (was 0.673), peak VRAM **414.8 MiB above background**
+    (was 526.6, -21.2%).
+  - `fdat-xl-4x`: **325.36 ms/tile** (was 354.51, -8.2%), throughput
+    **0.156 MPx/s** (was 0.143), peak VRAM **547.0 MiB above background**
+    (was 714.8, -23.5%).
+  - Reports: `output/hip/fdat-baseline/{fdat-m-4x,fdat-xl-4x}/batch-1/hip-fp16-p4-alias/report.json`.
+    Small 64x64 fp16/mixed checks stayed finite with differences at the atomic
+    channel-sum noise floor.
 
 ## Reproduce
 

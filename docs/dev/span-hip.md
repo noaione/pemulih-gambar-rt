@@ -75,7 +75,11 @@ Optimized page output matches the scalar HIP path and Torch FP32 at 73.35 /
 
 Tried and dropped: FP16 accumulation (slower on gfx12 here and loses 11 dB),
 smaller tiles (4/12 rows; 4 was slower, 12 was a tie), and the shared scalar
-fallback on gfx12 (still kept for gfx10). The optimized path is compute-bound at
+fallback on gfx12 (still kept for gfx10). Phase 1.8 shared-conv48 trial:
+256-thread/2-row-per-wave variant measured 2.74 ms/tile vs 2.38 baseline (less
+latency hiding, more VGPRs); 512-thread weight double-buffering measured
+2.424 ms/tile vs 2.375 (barrier savings did not offset extra LDS); reverted.
+The scalar gfx10 wrappers received matching `__launch_bounds__` in Pass 2. The optimized path is compute-bound at
 about 34 TFLOPS over the whole tile; remaining time is dominated by the 12
 `conv_silu` plus 6 `conv_gate` launches per tile.
 

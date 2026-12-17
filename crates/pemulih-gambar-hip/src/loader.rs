@@ -73,6 +73,7 @@ fn load_runtime(library: &Library) -> Result<HipApi> {
             hip_graph_instantiate: sym(library, b"hipGraphInstantiate\0")?,
             hip_graph_exec_destroy: sym(library, b"hipGraphExecDestroy\0")?,
             hip_graph_launch: sym(library, b"hipGraphLaunch\0")?,
+            hip_graph_upload: sym(library, b"hipGraphUpload\0")?,
             hip_module_load_data: sym(library, b"hipModuleLoadData\0")?,
             hip_module_unload: sym(library, b"hipModuleUnload\0")?,
             hip_module_get_function: sym(library, b"hipModuleGetFunction\0")?,

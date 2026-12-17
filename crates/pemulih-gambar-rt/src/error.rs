@@ -48,6 +48,17 @@ where
         .map_err(|_| InferError::InvalidArgument(format!("{what} {value} is out of range")))
 }
 
+#[cfg(feature = "hip")]
+impl From<pemulih_gambar_hip::Error> for InferError {
+    fn from(err: pemulih_gambar_hip::Error) -> Self {
+        if err.is_out_of_memory() {
+            Self::OutOfMemory(err.to_string())
+        } else {
+            Self::InvalidArgument(err.to_string())
+        }
+    }
+}
+
 impl From<CudaError> for InferError {
     fn from(err: CudaError) -> Self {
         match err {

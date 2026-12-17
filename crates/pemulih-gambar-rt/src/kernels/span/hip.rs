@@ -533,7 +533,7 @@ impl SpanHipSession {
             self.arena = None;
             self.arena = Some(DeviceBuffer::new(self.device, bytes).map_err(hip_error)?);
         }
-        if self.plans.len() == 2 {
+        if self.plans.len() == 4 {
             self.plans.pop_back();
         }
         let plan = HipPlan::capture(self, requested)?;

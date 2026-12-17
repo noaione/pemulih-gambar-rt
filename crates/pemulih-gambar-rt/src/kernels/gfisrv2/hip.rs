@@ -1506,7 +1506,7 @@ impl Gfisrv2HipSession {
             return Ok(requested);
         }
         self.stream.synchronize().map_err(hip_error)?;
-        if self.plans.len() == 2 {
+        if self.plans.len() == 4 {
             self.plans.pop_back();
         }
         let plan = HipPlan::capture(self, requested)?;

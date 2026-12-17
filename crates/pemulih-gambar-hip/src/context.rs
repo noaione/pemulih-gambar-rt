@@ -1,8 +1,10 @@
 //! Device selection, module lookup, and stream and graph lifetimes.
 
+use std::collections::HashMap;
 use std::ffi::CStr;
 use std::marker::PhantomData;
 use std::ptr;
+use std::sync::Mutex;
 
 use crate::loader::HipRuntime;
 use crate::sys::hip::{
@@ -278,6 +280,7 @@ pub struct Module {
     device: Device,
     raw: Handle,
     no_matmul: bool,
+    functions: Mutex<HashMap<String, usize>>,
 }
 
 // SAFETY: The module has exclusive ownership and is scoped to the selected device.
@@ -305,6 +308,7 @@ impl Module {
                     device,
                     raw,
                     no_matmul: image.no_matmul,
+                    functions: Mutex::new(HashMap::new()),
                 });
             }
             // SAFETY: HIP returns an immutable, NUL-terminated error string.
@@ -370,6 +374,13 @@ impl Module {
     }
 
     pub fn kernel(&self, name: &CStr) -> Result<Kernel<'_>> {
+        let key = name.to_string_lossy().into_owned();
+        if let Some(&cached) = self.functions.lock().expect("kernel cache").get(&key) {
+            return Ok(Kernel {
+                raw: cached as Handle,
+                _module: PhantomData,
+            });
+        }
         self.device.select()?;
         let mut raw = ptr::null_mut();
         // SAFETY: The module and NUL-terminated name are live for the call.
@@ -378,6 +389,10 @@ impl Module {
                 (self.device.api.hip_module_get_function)(&mut raw, self.raw, name.as_ptr())
             })
             .map_err(|error| Error::Load(format!("Could not bind HIP kernel {name:?}: {error}")))?;
+        self.functions
+            .lock()
+            .expect("kernel cache")
+            .insert(key, raw as usize);
         Ok(Kernel {
             raw,
             _module: PhantomData,
@@ -501,6 +516,26 @@ impl Stream {
                 0,
             )
         })?;
+        let upload = self.device.check("hipGraphUpload", unsafe {
+            (self.device.api.hip_graph_upload)(raw, self.raw)
+        });
+        if let Err(error) = upload {
+            if self.device.select().is_ok() {
+                // SAFETY: raw is a valid graph executable created above.
+                unsafe { (self.device.api.hip_graph_exec_destroy)(raw) };
+            }
+            return Err(error);
+        }
+        let sync = self.device.check("hipStreamSynchronize", unsafe {
+            (self.device.api.hip_stream_synchronize)(self.raw)
+        });
+        if let Err(error) = sync {
+            if self.device.select().is_ok() {
+                // SAFETY: raw is a valid graph executable created above.
+                unsafe { (self.device.api.hip_graph_exec_destroy)(raw) };
+            }
+            return Err(error);
+        }
         Ok(GraphExec {
             device: self.device,
             raw,

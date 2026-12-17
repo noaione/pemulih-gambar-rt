@@ -81,6 +81,7 @@ The earlier synthetic-checkpoint reports are preserved under
 | Shared-memory 64-channel weight panels for projections (`gaterv2_proj_lds_*`) reused by 4 waves/block | Batch-16 22.84 -> 20.42 ms/call (-10.6%), batch-1 5.34 -> 4.15 ms/tile (-22%) | kept |
 | Shared-memory 64-channel weight panels for 3x3 convs (`gaterv2_conv3_lds_*`), looping taps with barriers | Batch-16 20.42 -> 19.71 ms/call (-3.5%), batch-1 4.15 -> 3.75 ms/tile (-9.6%) | kept |
 | Accurate CUDA-pointwise port vs faster Mish | kept `expf`/FP32 attention for parity; no faster-Mish experiment | deferred |
+| Pass 1.10 candidates: branch-homogeneous `inception_gate32_128` blocks and warp-reduced `attention_gate` | `attention_gate_warp` reduced Q*key_sum once per warp: batch 0.809 → 0.825 s, tile 3.38 → 3.43 ms (shuffle latency outweighed saved FMAs). Splitting inception gate into vector-homogeneous blocks removed warp divergence but broke coalesced loads: batch16 regressed 0.818 → 0.97 s; both reverted, official 3.38/3.37 ms behavior preserved | rejected (reverted) |
 
 No kernel optimization pass was reverted during GateRV2; the initial direct
 projection/conv kernels remain in `kernels.hip` only as the template baseline

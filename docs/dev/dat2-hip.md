@@ -163,12 +163,28 @@ channel apply 6.0, sg_norm 5.2, rest ~4 ms; total ~170.8 ms kernel sum.
   slices directly. The scalar fallback has different spatial-attention,
   channel-apply, Gram thread counts, and `dat2_gemm_res` grid/thread sizes;
   keep host selections in sync with `module.no_matmul()`.
-- The arena is unfused (no CUDA strip/ring aliasing or fused CUDA kernels):
-  VRAM is ~700 MiB FP16 and ~754 MiB mixed vs the CUDA native handoff's much
-  smaller page arena. Remaining optimization candidates: fuse FC1 calls and
-  `sg_norm`, fuse depthwise branch with interactions/channel workflows,
-  retune conv3 output tiles, alias dead arena regions, and tune the gfx10
-  scalar path.
+- The fp16/mixed arena now uses the CUDA-style alias map (`fea -> x`,
+  `hidden -> qkv[0..2]`, `mix/gated -> qkv[2]`, `conv_in/out -> qkv[0..2]`,
+  upsampler tail reusing `x..`), cutting page peak VRAM by ~43% (642.7 ->
+  364.7 MiB above background on `dat2-4x`). `norm` stays separate because the
+  legacy HIP kernels use it across the block. The fp32 arena remains
+  unaliased for now. Atomic depthwise sums make channel-map order
+  non-deterministic at ~1e-3 scale (inherited from the CUDA branch atomic).
+
+## Pass 1 (Phase 1.3) and Pass 4 (aliasing) update
+
+- Phase 1.3 landed channel-map sigmoid fusion, fused FC1 + SGN LayerNorm,
+  `OutTiles` tuning for `dat2_conv3`, register-softmax spatial attention
+  (`exp2f`, padded shared K, in-place alpha), vectorized padded Gram/apply,
+  16x16 LDS depthwise and fast GELU/sigmoid. Small 16x16 parity: mixed ~75.7
+  dB, FP16 ~71.1 dB, finite across stress set.
+- Pass 4 aliasing measured sequentially with `--timing-only` (`dat2-4x`):
+  - batch-1 **164.24 ms/tile** (was 169.28, -3.0%), throughput **0.308 MPx/s**
+    (was 0.299), peak VRAM **364.7 MiB above background** (was 642.7, -43.2%).
+  - Small 64x64 fp16/mixed parity vs the pre-alias run stayed finite at
+    71.4/77.3 dB; repeat-run differences up to ~0.0015 are explained by the
+    existing atomic depthwise channel-sum ordering. Report:
+    `output/hip/dat2-baseline/dat2-4x/batch-1/hip-fp16-p4-alias/report.json`.
 
 ## Reproduce
 

@@ -157,20 +157,35 @@ fn arena_layout(shape: Dat2Shape, fp16: bool, fp32: bool) -> Layout {
     let x = take(tokens * PAD * wide);
     let res = take(tokens * PAD * wide);
     let qkv = take(3 * plane);
-    let hidden = take(2 * plane);
     let norm = take(plane);
-    let mix = take(plane);
-    let conv_in = take(plane);
-    let conv_out = take(plane);
-    let fea = take(plane);
-    let up0_out = take(tokens * 256 * 2);
-    let up_in = take(tokens * 256 * 2);
-    let (_, height) = shape.strip_rows();
-    let cols = 2 * shape.w as usize;
-    let strip_tokens = height * cols;
-    let up_big = take(strip_tokens * 256 * 2);
-    let up_out = take(strip_tokens * 256 * 2);
-    let up_last = take(strip_tokens * 4 * 8 * 2);
+    let trunk = end;
+
+    // Half-mode aliasing: Q/K/V stores overlap the attention/interaction and
+    // FFN temporaries (mirroring the CUDA shared layout); norm stays separate
+    // because the legacy HIP kernels read/write it across the block.
+    let hidden = qkv;
+    let gated = qkv + 2 * plane;
+    let mix = gated;
+    let conv_in = qkv;
+    let conv_out = qkv + plane;
+    let fea = x;
+
+    // The upsampler reuses the trunk from x onward: up0 -> up_in -> strip buffers.
+    let mut tail = x;
+    let mut take_tail = |size: usize| -> usize {
+        let offset = tail.next_multiple_of(256);
+        tail = offset + size;
+        offset
+    };
+    let strip_tokens = shape.strip_rows().1 * 2 * shape.w as usize;
+    let up0_out = x;
+    let _up0_reserve = take_tail(tokens * 256 * 2);
+    let up_big = take_tail(strip_tokens * 256 * 2);
+    let up_out = take_tail(strip_tokens * 256 * 2);
+    let up_last = take_tail(strip_tokens * 4 * 8 * 2);
+    let up_in = tail.max(qkv);
+    let up_end = up_in + tokens * 256 * 2;
+    let extent = end.max(tail).max(up_end);
     Layout {
         in_packed,
         sums,
@@ -191,7 +206,7 @@ fn arena_layout(shape: Dat2Shape, fp16: bool, fp32: bool) -> Layout {
         up_big,
         up_out,
         up_last,
-        bytes: end.max(256),
+        bytes: extent.next_multiple_of(256).max(256),
     }
 }
 
@@ -1908,7 +1923,7 @@ impl Dat2HipSession {
             return Ok(requested);
         }
         self.stream.synchronize().map_err(hip_error)?;
-        if self.plans.len() == 2 {
+        if self.plans.len() == 4 {
             self.plans.pop_back();
         }
         let plan = HipPlan::capture(self, requested)?;
