@@ -253,3 +253,32 @@ Reports are under `output/hip/fdat-baseline/<preset>/batch-1/`; profiles under
   the dominant costs). Full 8x8 window mega-kernels/strip rings are deferred:
   they require window-aligned attention/depthwise LDS rewrites; current VRAM
   remains 547 MiB vs CUDA 186 MiB.
+
+## Pass 6 update (register normalization epilogues + vector widths)
+
+- `fdat/mega.hpp`: `proj_fc1` and `fc2_qkv` replaced the shared `stage_float`
+  + per-row `layernorm_values` loops with register epilogues. Each lane's 4x8
+  WMMA outputs stay in registers: per-token sums/variance are reduced across
+  warps via a small shared stats scratch, residual/side/cmap/gamma/beta/hidden
+  accesses are 8-wide vectorized half8/float8 loads/stores (preserving FP32/
+  FP16 runtime `fp16` mode), and normalized inputs are packed straight into
+  the shared panel layout (plus the `norm` half plane for `fc2_qkv`). The
+  channel-gate dot in `proj_fc1` is reduced across warp columns at the same
+  time. `fc2_last` remains on the old shared staging path.
+- Full official FP16 batch-1 results (p5 -> p6):
+  `fdat-m-2x` **12.68 -> 10.69 ms/tile** (-15.7%), throughput **3.757 -> 4.458
+  MPx/s**, PSNR 71.27 dB, SSIM2 89.04;
+  `fdat-m-4x` **61.42 -> 54.34 ms/tile** (-11.5%), throughput **0.824 -> 0.932
+  MPx/s**, PSNR 68.31 dB, SSIM2 87.45;
+  `fdat-xl-4x` **279.81 -> 243.82 ms/tile** (-12.9%), throughput **0.181 ->
+  0.208 MPx/s**, PSNR 68.59 dB, SSIM2 86.24.
+  Mixed p6 reports: `fdat-m-2x` 12.05 ms/tile, PSNR 74.61, SSIM2 89.23;
+  `fdat-xl-4x` 280.70 ms/tile, PSNR 72.37, SSIM2 86.67. VRAM unchanged
+  (310.1 / 472.1 / 604.1 MiB fp16). Reports:
+  `output/hip/fdat-baseline/fdat-{m-2x,m-4x,xl-4x}/batch-1/hip-fp16-p6-final/report.json`
+  and `hip-mixed-p6-final` for M2x/XL (p5 reports remain untouched).
+- Small-shape fp16-vs-mixed parity: 2x3x34x50 M2 71.41 dB, 45x83 XL 70.92 dB.
+  `cargo fmt --all -- --check` and all-four-architecture `cargo check
+  --features hip --no-default-features` passed. FDAT-M 2x now beats Vulkan
+  `coop-acc32` (10.69 vs 12.48 ms/tile); M4x/XL remain behind Vulkan but the
+  gaps narrowed from 27.9%/25.3% to 18.6%/14.6%.

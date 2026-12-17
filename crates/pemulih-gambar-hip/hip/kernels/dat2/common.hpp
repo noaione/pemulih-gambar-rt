@@ -342,39 +342,81 @@ extern "C" __global__ void dat2_depthwise(half *out, const half *in, const float
     const float b1 = bias[slot0 + 1];
     float total0 = 0.0f, total1 = 0.0f;
     const half2 *sh2 = reinterpret_cast<const half2 *>(sh) + lane;
-    for (int r = 0; r < 2; ++r) {
-        const int py = warp * 2 + r;
-        if (py >= row_valid)
-            continue;
-        const int y = by + py;
-        const half2 *row_sh = sh2 + py * SH_W * 32;
-        const long long token_row = ((long long)b * h + y) * w + bx;
-        half2 *dst_row = reinterpret_cast<half2 *>(out + token_row * 192 + slot0);
-        const half2 *gate_row = gate ? reinterpret_cast<const half2 *>(gate_in + token_row * 192 + slot0) : nullptr;
-#pragma unroll 2
+    const int first_row = warp * 2;
+    const bool valid0 = first_row < row_valid;
+    const bool valid1 = first_row + 1 < row_valid;
+    if (valid0 || valid1) {
+        const half2 *rows[4];
+#pragma unroll
+        for (int rr = 0; rr < 4; ++rr)
+            rows[rr] = sh2 + (first_row + rr) * SH_W * 32;
+        float2 win[4][3];
+#pragma unroll
+        for (int rr = 0; rr < 4; ++rr) {
+#pragma unroll
+            for (int c = 0; c < 3; ++c)
+                win[rr][c] = __half22float2(rows[rr][c * 32]);
+        }
+        const long long token_row = ((long long)b * h + by + first_row) * w + bx;
+        half2 *dst_row0 = reinterpret_cast<half2 *>(out + token_row * 192 + slot0);
+        half2 *dst_row1 = dst_row0 + (long long)w * 96;
+        const half2 *gate_row0 =
+            gate ? reinterpret_cast<const half2 *>(gate_in + token_row * 192 + slot0) : nullptr;
+        const half2 *gate_row1 = gate ? gate_row0 + (long long)w * 96 : nullptr;
         for (int px = 0; px < col_valid; ++px) {
-            const half2 *p0 = row_sh + px * 32;
-            float a0 = b0, a1 = b1;
+            float2 a0 = make_float2(b0, b1);
+            float2 a1 = make_float2(b0, b1);
 #pragma unroll
             for (int tap = 0; tap < 9; ++tap) {
-                const int off = ((tap / 3) * SH_W + (tap % 3)) * 32;
-                const float2 fv = __half22float2(p0[off]);
-                a0 += fv.x * w0[tap];
-                a1 += fv.y * w1[tap];
+                const int rr = tap / 3, cc = tap % 3;
+                const float2 r0 = win[rr][cc];
+                const float2 r1 = win[rr + 1][cc];
+                a0.x += r0.x * w0[tap];
+                a0.y += r0.y * w1[tap];
+                a1.x += r1.x * w0[tap];
+                a1.y += r1.y * w1[tap];
             }
             if (gate) {
-                const float2 gf = __half22float2(gate_row[px * 96]);
-                a0 *= gf.x;
-                a1 *= gf.y;
+                if (valid0) {
+                    const float2 gf = __half22float2(gate_row0[px * 96]);
+                    a0.x *= gf.x;
+                    a0.y *= gf.y;
+                    dst_row0[px * 96] = __floats2half2_rn(a0.x, a0.y);
+                }
+                if (valid1) {
+                    const float2 gf = __half22float2(gate_row1[px * 96]);
+                    a1.x *= gf.x;
+                    a1.y *= gf.y;
+                    dst_row1[px * 96] = __floats2half2_rn(a1.x, a1.y);
+                }
             } else {
-                a0 = gelu_half(a0);
-                a1 = gelu_half(a1);
-                if (do_sums) {
-                    total0 += a0;
-                    total1 += a1;
+                if (valid0) {
+                    a0.x = gelu_half(a0.x);
+                    a0.y = gelu_half(a0.y);
+                    dst_row0[px * 96] = __floats2half2_rn(a0.x, a0.y);
+                    if (do_sums) {
+                        total0 += a0.x;
+                        total1 += a0.y;
+                    }
+                }
+                if (valid1) {
+                    a1.x = gelu_half(a1.x);
+                    a1.y = gelu_half(a1.y);
+                    dst_row1[px * 96] = __floats2half2_rn(a1.x, a1.y);
+                    if (do_sums) {
+                        total0 += a1.x;
+                        total1 += a1.y;
+                    }
                 }
             }
-            dst_row[px * 96] = __floats2half2_rn(a0, a1);
+            if (px + 1 < col_valid) {
+#pragma unroll
+                for (int rr = 0; rr < 4; ++rr) {
+                    win[rr][0] = win[rr][1];
+                    win[rr][1] = win[rr][2];
+                    win[rr][2] = __half22float2(rows[rr][(px + 3) * 32]);
+                }
+            }
         }
     }
     if (do_sums && !gate) {

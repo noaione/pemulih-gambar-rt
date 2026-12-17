@@ -243,3 +243,34 @@ python scripts/benchmark_esrgan.py dat2-4x hip-fp16 \
   20.45 ms, conv3 15.3 ms, spatial_attn(+shifted) 21.13 ms, channel gram+apply
   11.95 ms. Half depthwise/gelu was retuned (row-major pointer loop, fast GELU
   reciprocal), giving the final 139.70 ms over the earlier 142.10 ms.
+
+## Pass 6 update (register epilogues, WMMA interaction, vector widths)
+
+- `dat2/mega.hpp`: the interaction gate now converts the 11x192 FP32 `si_w1`
+  to FP16 shared panels and computes `W1 * x` for 64 tokens with WMMA (4 warps,
+  12 K16 MMAs), then applies GELU/weighted-sum per token and builds the 64x192
+  result with vectorized half8 loads/stores. This replaces the scalar per-token
+  11-vector dot/GELU loop (~22x fewer warp GELU instructions).
+- Both `proj_fc1` normalization epilogues (projection residual -> fc1 input, and
+  the second fc1 half -> affine norm) now reduce per-token mean/variance across
+  the 3 warp-column groups in registers and a tiny shared float stats array,
+  write the input panel layout directly, and use 16-byte vector loads/stores for
+  residual, bias, gamma/beta, cmap, hidden and interactive vectors (preserving
+  the 1/64 half residual scaling). The old 48 KiB `stage_float`/24 KiB
+  `stage_gelu_half` shared staging paths are gone from the WMMA path.
+- `dat2/common.hpp`: depthwise now shares four staged input rows across each
+  warp's two output rows with a sliding 3-column register window, reducing
+  shared loads (~0.35 ms/tile in isolation; small alongside the epilogue win).
+- Full official `dat2-4x` batch-1 results (p5 -> p6):
+  FP16 **139.70 -> 119.26 ms/tile** (-14.6%), throughput **0.362 -> 0.424
+  MPx/s** (+17.1%), PSNR 68.87 dB (pages 69.13 / 68.41 / 68.88 / 69.12, same
+  as p5), SSIM2 mean 87.43 (p5 87.38), peak device VRAM 422.0 MiB (same);
+  mixed **149.12 -> 135.19 ms/tile** (-9.3%), throughput **0.339 -> 0.374
+  MPx/s** (+10.3%), PSNR 73.37 dB, SSIM2 87.46. Reports:
+  `output/hip/dat2-baseline/dat2-4x/batch-1/{hip-fp16,hip-mixed}-p6-final/report.json`.
+  The previous p5 reports remain untouched.
+- Sequential GPU verification: full pages above; small-shape finite parity
+  (2x3x34x50 fp16 vs mixed 73.09 dB); `cargo fmt --all -- --check`;
+  `PGRT_HIP_ARCHES=gfx11-generic,gfx12-generic,gfx10-1-generic,gfx10-3-generic
+  cargo check -p pemulih-gambar-rt --features hip --no-default-features`
+  passed. DAT2 4x now beats Vulkan `coop-acc32` (119.26 vs 128.59 ms/tile).

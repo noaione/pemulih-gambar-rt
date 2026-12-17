@@ -9,7 +9,7 @@
 - **`get_providers()`, `available_providers()`, and `preload_dll_libraries()`** list compiled backends, probe usable backends, and preload inference libraries across backends.
 - CUDA runtime library discovery searches `CUDA_PATH`, `CUDA_HOME`, and `CUDA_ROOT` before the OS loader's default locations.
 - **ESRGAN, DAT2, SPAN and FDAT on Vulkan** in `fp32`, `mixed` and `fp16`, so every model family now runs on both backends. Existing `.ummodel` files work as they are.
-  - On an RTX 3050 Laptop, whole pages take between 2% less and 22% more time than on CUDA at equal accumulation precision (`fp16` with `fp16_accumulation=1`). They need more VRAM than on CUDA, most for 4× ESRGAN. AMD, Intel and MoltenVK are untested for these four families.
+  - On an RTX 3050 Laptop, whole pages take between 2% less and 22% more time than on CUDA at equal accumulation precision (`fp16` with `fp16_accumulation=1`). They need more VRAM than on CUDA, most for 4× ESRGAN. AMD RADV Mesa 26.0.8 has also been validated for these four families; see [Vulkan RADV validation](docs/dev/vulkan-esrgan-span-fdat-dat2.md). Intel and MoltenVK are untested for these four families.
   - The fast kernels need cooperative matrices and 36–48 KiB of shared memory. Other GPUs use a slower portable path; see [Vulkan requirements](docs/vulkan.md#requirements).
 
 ### Changed
@@ -19,6 +19,11 @@
 - `run_tiled()` on Vulkan blends pages faster.
 - The embedded CUDA kernels are compressed: the Windows CLI shrinks from 91 MB to 27 MB. The wheel download stays about the same size, but takes less space once installed. Session start time and results are unchanged. Existing CUDA plan caches are rebuilt once.
 - Building from source compiles the CUDA kernels on several threads, and `PGRT_KERNEL_CACHE` keeps them between builds.
+- HIP DAT2 and FDAT linear mega-kernels run vectorized register epilogues, and DAT2 uses a WMMA interaction gate; FP16 batch-1 tile latency improves DAT2 4× from 139.7 to 119.3 ms, FDAT-M 2× from 12.68 to 10.69 ms, FDAT-M 4× from 61.4 to 54.3 ms, and FDAT-XL 4× from 279.8 to 243.8 ms.
+
+### Fixed
+
+- Vulkan no longer corrupts portable (`cooperative_matrix=0`) SPAN/ESRGAN output on RADV: the shared CONCAT shader now uses explicit slot selection. On RADV, FP16-accumulating cooperative matrices are also disabled in favor of FP32 accumulation while keeping the fast cooperative-matrix kernels, avoiding the large numerical errors reported by Mesa on gfx12.
 
 ## [0.1.0] - 2026-12-16
 

@@ -245,6 +245,35 @@ Verification (Pass 5):
   `cargo fmt --all -- --check`, `ruff format scripts src`, `ruff check scripts src`,
   and `pyrefly check` all passed.
 
+## Pass 6 - Register epilogues and WMMA interaction
+
+- DAT2 192-column mega-linears: replaced scalar per-token interaction gate
+  (11 dot/GELU values per token) with an FP16 shared WMMA `W1 * x` pass and
+  vectorized result construction; replaced both shared-staging normalization
+  epilogues in `dat2_proj_fc1` with register reductions (small shared stats,
+  direct input-panel stores, vectorized residual/bias/gamma/beta/cmap/hidden
+  I/O). Also shared-staged depthwise rows in a sliding 2-row x 3-column window.
+  Official `dat2-4x` FP16 **139.70 -> 119.26 ms/tile** (-14.6%), throughput
+  **0.362 -> 0.424 MPx/s**, PSNR 68.87 dB, SSIM2 87.43; mixed **149.12 ->
+  135.19 ms/tile** (-9.3%), PSNR 73.37 dB, SSIM2 87.46. DAT2 4x now beats
+  Vulkan `coop-acc32` (119.26 vs 128.59 ms/tile). Reports:
+  `output/hip/dat2-baseline/dat2-4x/batch-1/{hip-fp16,hip-mixed}-p6-final/`.
+- FDAT mega-linears: same register-reduction/epilogue rewrite for
+  `fdat_proj_fc1_h{4,6}_{spatial,channel}` and `fdat_fc2_qkv_h{4,6}` with
+  vectorized residual/hidden/norm access. Official FP16 **fdat-m-2x 12.68 ->
+  10.69 ms/tile** (-15.7%), **fdat-m-4x 61.42 -> 54.34** (-11.5%), **fdat-xl-4x
+  279.81 -> 243.82 ms/tile** (-12.9%); PSNR 71.27 / 68.31 / 68.59 dB, SSIM2
+  89.04 / 87.45 / 86.24; mixed p6 M2x 12.05 ms / 74.61 dB / 89.23, XL 280.70 ms
+  / 72.37 dB / 86.67. FDAT-M 2x now beats Vulkan `coop-acc32` (10.69 vs 12.48
+  ms/tile); M4x/XL gaps narrowed to 18.6%/14.6%.
+  Reports: `output/hip/fdat-baseline/fdat-{m-2x,m-4x,xl-4x}/batch-1/hip-fp16-p6-final/`
+  and `hip-mixed-p6-final` for M2x/XL.
+- Verification: official full-page reports above, small-shape fp16-vs-mixed
+  parity (DAT2 2x3x34x50 73.09 dB; FDAT M2 71.41 dB, XL 70.92 dB), `cargo fmt
+  --all -- --check`, `PGRT_HIP_ARCHES=gfx11-generic,gfx12-generic,gfx10-1-generic,gfx10-3-generic
+  cargo check -p pemulih-gambar-rt --features hip --no-default-features`, and
+  default-feature `cargo test -p pemulih-gambar-rt --lib` all passed.
+
 ## CI integration (AMD HIP)
 
 - The Linux `manylinux_2_34` wheel and Linux standalone CLI are now built with

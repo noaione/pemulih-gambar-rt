@@ -28,6 +28,58 @@ struct Acc4 {
     Float8 v0{}, v1{}, v2{}, v3{};
 };
 
+__device__ __forceinline__ Float8 load_float8(const float *p) {
+    const float4 lo = *reinterpret_cast<const float4 *>(p);
+    const float4 hi = *reinterpret_cast<const float4 *>(p + 4);
+    Float8 v;
+    v[0] = lo.x;
+    v[1] = lo.y;
+    v[2] = lo.z;
+    v[3] = lo.w;
+    v[4] = hi.x;
+    v[5] = hi.y;
+    v[6] = hi.z;
+    v[7] = hi.w;
+    return v;
+}
+
+__device__ __forceinline__ Float8 load_r_tile(const void *p, long long at, int fp16) {
+    Float8 v;
+    if (fp16) {
+        const Half8 raw = __builtin_bit_cast(Half8, *reinterpret_cast<const uint4 *>(
+                                                        static_cast<const half *>(p) + at));
+        v = __builtin_convertvector(raw, Float8);
+    } else {
+        const float4 lo = *reinterpret_cast<const float4 *>(static_cast<const float *>(p) + at);
+        const float4 hi = *reinterpret_cast<const float4 *>(static_cast<const float *>(p) + at + 4);
+        v[0] = lo.x;
+        v[1] = lo.y;
+        v[2] = lo.z;
+        v[3] = lo.w;
+        v[4] = hi.x;
+        v[5] = hi.y;
+        v[6] = hi.z;
+        v[7] = hi.w;
+    }
+    return v;
+}
+
+__device__ __forceinline__ void store_r_tile(void *p, long long at, const Float8 &v, int fp16) {
+    if (fp16) {
+        const Half8 packed = __builtin_convertvector(v, Half8);
+        *reinterpret_cast<uint4 *>(static_cast<half *>(p) + at) = __builtin_bit_cast(uint4, packed);
+    } else {
+        *reinterpret_cast<float4 *>(static_cast<float *>(p) + at) = make_float4(v[0], v[1], v[2], v[3]);
+        *reinterpret_cast<float4 *>(static_cast<float *>(p) + at + 4) =
+            make_float4(v[4], v[5], v[6], v[7]);
+    }
+}
+
+__device__ __forceinline__ Float8 load_half8(const half *p, long long at) {
+    return __builtin_convertvector(
+        __builtin_bit_cast(Half8, *reinterpret_cast<const uint4 *>(p + at)), Float8);
+}
+
 __device__ __forceinline__ int panel_index(int row, int chunk) {
     return row * 2 + (chunk ^ ((row >> 2) & 1));
 }
@@ -307,9 +359,7 @@ __device__ __forceinline__ void proj_fc1_impl(void *x, const void *x_in, const h
                                               const float *beta, half *hidden, const half *fc1_w,
                                               int tokens, int area, int fp16) {
     constexpr int S = Shape<H>::S;
-    constexpr int WARPS = Shape<H>::WARPS;
-    constexpr int THREADS = Shape<H>::THREADS;
-    constexpr int ROWS = Shape<H>::ROWS_PER_WARP;
+    constexpr int COLS = Shape<H>::COL_GROUPS;
     __shared__ __align__(16) half smem[Shape<H>::TOTAL_HALFS];
     uint4 *input = reinterpret_cast<uint4 *>(smem);
     uint4 *weights = reinterpret_cast<uint4 *>(smem + Shape<H>::IN_HALFS);
@@ -322,67 +372,121 @@ __device__ __forceinline__ void proj_fc1_impl(void *x, const void *x_in, const h
 
     Acc4 acc;
     multiply_s<H>(acc, input, weights, proj_w, warp, lane, tid);
-    float *stage = reinterpret_cast<float *>(smem);
-    stage_float<H>(stage, acc, nullptr, warp, lane);
-    __syncthreads();
+    float *stats = reinterpret_cast<float *>(weights);
+    const int warp_row = warp & 3;
+    const int warp_col = warp >> 2;
+    const int p = lane & 15;
+    const int h = lane >> 4;
+    const int lane_row = warp_row * 16 + p;
+    const int token = m0 + lane_row;
+    const bool token_valid = token < tokens;
+    Float8 vals[4] = {acc.v0, acc.v1, acc.v2, acc.v3};
+    float gate_map = 0.0f;
+    if constexpr (!Spatial) {
+        float dot = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int base_slot = warp_col * 64 + i * 16 + h * 8;
+            const Float8 bias = load_float8(proj_b + base_slot);
+            const Float8 gatev = load_float8(gate + base_slot);
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const float pv = vals[i][j] + bias[j];
+                vals[i][j] = pv;
+                dot += pv * gatev[j];
+            }
+        }
+        dot += __shfl_xor(dot, 16, 32);
+        if (h == 0)
+            stats[lane_row * COLS + warp_col] = dot;
+        __syncthreads();
+        float total = 0.0f;
+#pragma unroll
+        for (int c = 0; c < COLS; ++c)
+            total += stats[lane_row * COLS + c];
+        gate_map = sigmoid(total);
+    }
 
-    half2 hold[ROWS][H / 2];
+    const int batch = token / area;
+    const float *cm = cmap + (long long)batch * S;
+    float partial_sum = 0.0f;
 #pragma unroll
-    for (int i = 0; i < ROWS; ++i) {
-        const int row = warp + i * WARPS;
-        const int token = m0 + row;
-        if (row < M && token < tokens) {
-            const bool real = lane < 30;
-            float v[H] = {}, p[H] = {}, c[H] = {};
-#pragma unroll
-            for (int k = 0; k < H; ++k) {
-                const int slot = k * 32 + lane;
-                const long long at = (long long)token * S + slot;
-                v[k] = load_r(x_in, at, fp16);
-                p[k] = stage[stage_offset<H>(row, slot)] + proj_b[slot];
-                c[k] = __half2float(side[at]);
-            }
+    for (int i = 0; i < 4; ++i) {
+        const int base_slot = warp_col * 64 + i * 16 + h * 8;
+        const long long at = (long long)token * S + base_slot;
+        Float8 outv{};
+        if (token_valid) {
+            const Float8 residual = load_r_tile(x_in, at, fp16);
+            const Float8 cv = load_half8(side, at);
             if constexpr (Spatial) {
-                const int batch = token / area;
-                const float *cm = cmap + (long long)batch * S;
+                const Float8 bias = load_float8(proj_b + base_slot);
+                const Float8 cmv = load_float8(cm + base_slot);
 #pragma unroll
-                for (int k = 0; k < H; ++k) {
-                    const int slot = k * 32 + lane;
-                    const float value = v[k] + p[k] * cm[slot] + c[k];
-                    const long long at = (long long)token * S + slot;
-                    store_r(x, at, value, fp16);
-                    v[k] = real ? value : 0.0f;
-                }
+                for (int j = 0; j < 8; ++j)
+                    outv[j] = residual[j] + (vals[i][j] + bias[j]) * cmv[j] + cv[j];
             } else {
-                float dot = 0.0f;
 #pragma unroll
-                for (int k = 0; k < H; ++k) {
-                    const int slot = k * 32 + lane;
-                    dot += p[k] * gate[slot];
-                }
-                const float map = sigmoid(warp_sum(dot));
-#pragma unroll
-                for (int k = 0; k < H; ++k) {
-                    const int slot = k * 32 + lane;
-                    const float value = v[k] + p[k] + c[k] * map;
-                    const long long at = (long long)token * S + slot;
-                    store_r(x, at, value, fp16);
-                    v[k] = real ? value : 0.0f;
-                }
+                for (int j = 0; j < 8; ++j)
+                    outv[j] = residual[j] + vals[i][j] + cv[j] * gate_map;
             }
-            layernorm_values<H>(v, lane, gamma, beta, hold[i]);
-        } else {
+            store_r_tile(x, at, outv, fp16);
+        }
 #pragma unroll
-            for (int c = 0; c < H / 2; ++c)
-                hold[i][c] = __halves2half2(__float2half_rn(0.0f), __float2half_rn(0.0f));
+        for (int j = 0; j < 8; ++j) {
+            const int slot = base_slot + j;
+            const bool valid = (slot & 31) < 30;
+            vals[i][j] = valid ? outv[j] : 0.0f;
+            partial_sum += vals[i][j];
         }
     }
+    partial_sum += __shfl_xor(partial_sum, 16, 32);
+    const int sum_base = M * COLS;
+    if (h == 0)
+        stats[sum_base + lane_row * COLS + warp_col] = partial_sum;
     __syncthreads();
+    const float scale = 1.0f / (30.0f * float(H));
+    float mean = 0.0f;
 #pragma unroll
-    for (int i = 0; i < ROWS; ++i) {
-        const int row = warp + i * WARPS;
-        if (row < M)
-            write_hold<H>(input, row, lane, hold[i]);
+    for (int c = 0; c < COLS; ++c)
+        mean += stats[sum_base + lane_row * COLS + c];
+    mean *= scale;
+    float partial_sq = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int base_slot = warp_col * 64 + i * 16 + h * 8;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int slot = base_slot + j;
+            if ((slot & 31) < 30) {
+                vals[i][j] -= mean;
+                partial_sq += vals[i][j] * vals[i][j];
+            }
+        }
+    }
+    partial_sq += __shfl_xor(partial_sq, 16, 32);
+    const int sq_base = 2 * M * COLS;
+    if (h == 0)
+        stats[sq_base + lane_row * COLS + warp_col] = partial_sq;
+    __syncthreads();
+    float sq = 0.0f;
+#pragma unroll
+    for (int c = 0; c < COLS; ++c)
+        sq += stats[sq_base + lane_row * COLS + c];
+    const float inv = token_valid ? rsqrtf(sq * scale + 1e-5f) : 0.0f;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int base_slot = warp_col * 64 + i * 16 + h * 8;
+        const Float8 gv = load_float8(gamma + base_slot);
+        const Float8 bv = load_float8(beta + base_slot);
+        Float8 outv{};
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int slot = base_slot + j;
+            outv[j] = token_valid && (slot & 31) < 30 ? vals[i][j] * inv * gv[j] + bv[j] : 0.0f;
+        }
+        const Half8 packed = __builtin_convertvector(outv, Half8);
+        input_panel_store<H>(input, lane_row, warp_col * 8 + i * 2 + h,
+                             __builtin_bit_cast(uint4, packed));
     }
     __syncthreads();
 
@@ -454,42 +558,86 @@ __device__ __forceinline__ void fc2_qkv_impl(void *x, const half *mix, const hal
 
     Acc4 acc;
     fc2_multiply<H>(acc, input, weights32, w0, w1, warp, lane, tid);
-    float *stage = reinterpret_cast<float *>(smem);
-    stage_float<H>(stage, acc, nullptr, warp, lane);
-    __syncthreads();
-
-    half2 hold[ROWS][H / 2];
+    constexpr int COLS = Shape<H>::COL_GROUPS;
+    float *stats = reinterpret_cast<float *>(weights32);
+    const int warp_row = warp & 3;
+    const int warp_col = warp >> 2;
+    const int p = lane & 15;
+    const int h = lane >> 4;
+    const int lane_row = warp_row * 16 + p;
+    const int token = m0 + lane_row;
+    const bool token_valid = token < tokens;
+    Float8 vals[4] = {acc.v0, acc.v1, acc.v2, acc.v3};
+    float partial_sum = 0.0f;
 #pragma unroll
-    for (int i = 0; i < ROWS; ++i) {
-        const int row = warp + i * WARPS;
-        const int token = m0 + row;
-        if (row < M && token < tokens) {
-            float vals[H] = {};
-            const bool real = lane < 30;
+    for (int i = 0; i < 4; ++i) {
+        const int base_slot = warp_col * 64 + i * 16 + h * 8;
+        const long long at = (long long)token * S + base_slot;
+        Float8 outv{};
+        if (token_valid) {
+            const Float8 residual = load_r_tile(x, at, fp16);
 #pragma unroll
-            for (int c = 0; c < H; ++c) {
-                const int slot = c * 32 + lane;
-                const long long at = (long long)token * S + slot;
-                const float value = load_r(x, at, fp16) + stage[stage_offset<H>(row, slot)];
-                store_r(x, at, value, fp16);
-                vals[c] = real ? value : 0.0f;
-            }
-            layernorm_values<H>(vals, lane, gamma, beta, hold[i]);
-        } else {
+            for (int j = 0; j < 8; ++j)
+                outv[j] = residual[j] + vals[i][j];
+            store_r_tile(x, at, outv, fp16);
+        }
 #pragma unroll
-            for (int c = 0; c < H / 2; ++c)
-                hold[i][c] = __halves2half2(__float2half_rn(0.0f), __float2half_rn(0.0f));
+        for (int j = 0; j < 8; ++j) {
+            const int slot = base_slot + j;
+            const bool valid = (slot & 31) < 30;
+            vals[i][j] = valid ? outv[j] : 0.0f;
+            partial_sum += vals[i][j];
         }
     }
+    partial_sum += __shfl_xor(partial_sum, 16, 32);
+    if (h == 0)
+        stats[lane_row * COLS + warp_col] = partial_sum;
     __syncthreads();
+    const float scale = 1.0f / (30.0f * float(H));
+    float mean = 0.0f;
 #pragma unroll
-    for (int i = 0; i < ROWS; ++i) {
-        const int row = warp + i * WARPS;
-        const int token = m0 + row;
-        if (row < M && token < tokens) {
-            write_norm_hold<H>(norm, token, lane, hold[i]);
-            write_hold<H>(input, row, lane, hold[i]);
+    for (int c = 0; c < COLS; ++c)
+        mean += stats[lane_row * COLS + c];
+    mean *= scale;
+    float partial_sq = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int base_slot = warp_col * 64 + i * 16 + h * 8;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int slot = base_slot + j;
+            if ((slot & 31) < 30) {
+                vals[i][j] -= mean;
+                partial_sq += vals[i][j] * vals[i][j];
+            }
         }
+    }
+    partial_sq += __shfl_xor(partial_sq, 16, 32);
+    const int sq_base = M * COLS;
+    if (h == 0)
+        stats[sq_base + lane_row * COLS + warp_col] = partial_sq;
+    __syncthreads();
+    float sq = 0.0f;
+#pragma unroll
+    for (int c = 0; c < COLS; ++c)
+        sq += stats[sq_base + lane_row * COLS + c];
+    const float inv = token_valid ? rsqrtf(sq * scale + 1e-5f) : 0.0f;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int base_slot = warp_col * 64 + i * 16 + h * 8;
+        const Float8 gv = load_float8(gamma + base_slot);
+        const Float8 bv = load_float8(beta + base_slot);
+        Float8 outv{};
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int slot = base_slot + j;
+            outv[j] = token_valid && (slot & 31) < 30 ? vals[i][j] * inv * gv[j] + bv[j] : 0.0f;
+        }
+        const Half8 packed = __builtin_convertvector(outv, Half8);
+        const uint4 raw = __builtin_bit_cast(uint4, packed);
+        input_panel_store<H>(input, lane_row, warp_col * 8 + i * 2 + h, raw);
+        if (token_valid)
+            *reinterpret_cast<uint4 *>(norm + (long long)token * S + base_slot) = raw;
     }
     __syncthreads();
     half *outputs[3] = {q, k, v};
