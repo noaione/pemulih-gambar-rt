@@ -9,10 +9,11 @@ __device__ __forceinline__ half2 h2_from_bits(unsigned int bits) { return __buil
 
 } // namespace
 
-template <int Dummy>
+template <int Mode>
 __device__ void conv3x3_scalar(half *output, const half *input, const half *weight, const float *bias, int h, int w,
                                int batch, int in_stride, int cin, int cout, int out_stride, int out_offset,
-                               int post) {
+                               int post, const half *residual, int residual_stride, float scale, half *rrdb,
+                               int rrdb_stride) {
     constexpr int block_threads = 128;
     constexpr int thread_m = 4, thread_n = 4;
     constexpr int tile_n = 8 * thread_n;
@@ -108,20 +109,46 @@ __device__ void conv3x3_scalar(half *output, const half *input, const half *weig
                 float value = acc[i][j];
                 if (bias)
                     value += bias[oc];
-                if (post == 1 && value < 0.0f)
-                    value *= 0.2f;
-                output[static_cast<long long>(pixel) * out_stride + out_offset + oc] = __float2half_rn(value);
+                const long long pixel_off = static_cast<long long>(pixel);
+                if constexpr (Mode == 0) {
+                    if (post == 1 && value < 0.0f)
+                        value *= 0.2f;
+                    output[pixel_off * out_stride + out_offset + oc] = __float2half_rn(value);
+                } else {
+                    value = __half2float(residual[pixel_off * residual_stride + oc]) + scale * value;
+                    if constexpr (Mode == 2) {
+                        half *rp = rrdb + pixel_off * rrdb_stride + oc;
+                        value = __half2float(*rp) + 0.2f * value;
+                        *rp = __float2half_rn(value);
+                    } else {
+                        output[pixel_off * out_stride + out_offset + oc] = __float2half_rn(value);
+                    }
+                }
             }
         }
     }
 }
 
-#define ESRGAN_CONV(N)                                                                                    \
-    extern "C" __global__ void conv3x3_##N(half *output, const half *input, const half *weight,         \
-                                            const float *bias, int h, int w, int batch, int in_stride,    \
-                                            int cin, int cout, int out_stride, int out_offset, int post) { \
-        conv3x3_scalar<N>(output, input, weight, bias, h, w, batch, in_stride, cin, cout, out_stride,    \
-                          out_offset, post);                                                              \
+#define ESRGAN_CONV(N)                                                                                         \
+    extern "C" __global__ void conv3x3_##N(                                                                    \
+        half *output, const half *input, const half *weight, const float *bias, int h, int w, int batch,       \
+        int in_stride, int cin, int cout, int out_stride, int out_offset, int post) {                          \
+        conv3x3_scalar<0>(output, input, weight, bias, h, w, batch, in_stride, cin, cout, out_stride,          \
+                          out_offset, post, nullptr, 0, 0.0f, nullptr, 0);                                     \
+    }                                                                                                          \
+    extern "C" __global__ void conv3x3_res_##N(                                                                \
+        half *output, const half *input, const half *weight, const float *bias, int h, int w, int batch,       \
+        int in_stride, int cin, int cout, int out_stride, int out_offset, const half *residual,                \
+        int residual_stride, float scale) {                                                                    \
+        conv3x3_scalar<1>(output, input, weight, bias, h, w, batch, in_stride, cin, cout, out_stride,          \
+                          out_offset, 0, residual, residual_stride, scale, nullptr, 0);                        \
+    }                                                                                                          \
+    extern "C" __global__ void conv3x3_rrdb_##N(                                                               \
+        const half *input, const half *weight, const float *bias, int h, int w, int batch, int in_stride,      \
+        int cin, int cout, const half *residual, int residual_stride, float scale, half *rrdb,                 \
+        int rrdb_stride) {                                                                                     \
+        conv3x3_scalar<2>(nullptr, input, weight, bias, h, w, batch, in_stride, cin, cout, 0, 0, 0,            \
+                          residual, residual_stride, scale, rrdb, rrdb_stride);                                \
     }
 ESRGAN_CONV(1)
 ESRGAN_CONV(2)

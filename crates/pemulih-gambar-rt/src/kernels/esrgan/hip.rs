@@ -38,11 +38,27 @@ struct Layout {
     rgb: usize,
     fea: usize,
     rrdb: usize,
-    conv5: usize,
     cat: usize,
+    cat_alt: usize,
     tail_a: usize,
     tail_b: usize,
     bytes: usize,
+}
+
+enum ConvEpilogue {
+    None,
+    Residual {
+        residual: *mut c_void,
+        residual_stride: i32,
+        scale: f32,
+    },
+    Rrdb {
+        residual: *mut c_void,
+        residual_stride: i32,
+        scale: f32,
+        rrdb: *mut c_void,
+        rrdb_stride: i32,
+    },
 }
 
 fn arena_layout(arch: Architecture, shape: EsrganShape) -> Layout {
@@ -61,8 +77,8 @@ fn arena_layout(arch: Architecture, shape: EsrganShape) -> Layout {
     let rgb = take(pb * in_lanes * 2);
     let fea = take(pb * nf * 2);
     let rrdb = take(pb * nf * 2);
-    let conv5 = take(pb * nf * 2);
     let cat = take(pb * s_cat * 2);
+    let cat_alt = take(pb * s_cat * 2);
     let tail_size = po * nf.max(RGB_OUT_LANES as usize) * 2;
     let tail_a = take(tail_size);
     let tail_b = take(tail_size);
@@ -70,8 +86,8 @@ fn arena_layout(arch: Architecture, shape: EsrganShape) -> Layout {
         rgb,
         fea,
         rrdb,
-        conv5,
         cat,
+        cat_alt,
         tail_a,
         tail_b,
         bytes,
@@ -115,8 +131,8 @@ impl HipPlan {
         let rgb_buf = arena.at(layout.rgb);
         let fea_buf = arena.at(layout.fea);
         let rrdb_buf = arena.at(layout.rrdb);
-        let conv5_buf = arena.at(layout.conv5);
         let cat_buf = arena.at(layout.cat);
+        let cat_alt_buf = arena.at(layout.cat_alt);
         let tail_a = arena.at(layout.tail_a);
         let tail_b = arena.at(layout.tail_b);
         let net = session.net.clone();
@@ -143,7 +159,8 @@ impl HipPlan {
                          h: i32,
                          w: i32,
                          post: i32,
-                         use_bias: bool|
+                         use_bias: bool,
+                         epilogue: ConvEpilogue|
          -> Result<()> {
             let out_tiles = filter.cout.div_ceil(16);
             if out_tiles == 0 || out_tiles > 8 {
@@ -151,7 +168,6 @@ impl HipPlan {
                     "ESRGAN HIP supports up to 128 output channels per convolution".into(),
                 ));
             }
-            let name = format!("conv3x3_{out_tiles}");
             let weight = weights.wrapping_byte_add(filter.weight);
             let bias = if use_bias {
                 weights.wrapping_byte_add(filter.bias)
@@ -170,30 +186,82 @@ impl HipPlan {
                 )
             } else {
                 (
-                    [(w as u32).div_ceil(16), (h as u32).div_ceil(16), n as u32],
+                    [(w as u32).div_ceil(32), (h as u32).div_ceil(16), n as u32],
                     512,
                 )
             };
-            list.push(
-                &name,
-                grid,
-                threads,
-                vec![
-                    out.into(),
-                    from.into(),
-                    weight.into(),
-                    bias.into(),
-                    h.into(),
-                    w.into(),
-                    n.into(),
-                    in_stride.into(),
-                    (filter.cin as i32).into(),
-                    (filter.cout as i32).into(),
-                    out_stride.into(),
-                    out_offset.into(),
-                    post.into(),
-                ],
-            )
+            let cin = filter.cin as i32;
+            let cout = filter.cout as i32;
+            let (name, args) = match epilogue {
+                ConvEpilogue::None => (
+                    format!("conv3x3_{out_tiles}"),
+                    vec![
+                        out.into(),
+                        from.into(),
+                        weight.into(),
+                        bias.into(),
+                        h.into(),
+                        w.into(),
+                        n.into(),
+                        in_stride.into(),
+                        cin.into(),
+                        cout.into(),
+                        out_stride.into(),
+                        out_offset.into(),
+                        post.into(),
+                    ],
+                ),
+                ConvEpilogue::Residual {
+                    residual,
+                    residual_stride,
+                    scale,
+                } => (
+                    format!("conv3x3_res_{out_tiles}"),
+                    vec![
+                        out.into(),
+                        from.into(),
+                        weight.into(),
+                        bias.into(),
+                        h.into(),
+                        w.into(),
+                        n.into(),
+                        in_stride.into(),
+                        cin.into(),
+                        cout.into(),
+                        out_stride.into(),
+                        out_offset.into(),
+                        residual.into(),
+                        residual_stride.into(),
+                        scale.into(),
+                    ],
+                ),
+                ConvEpilogue::Rrdb {
+                    residual,
+                    residual_stride,
+                    scale,
+                    rrdb,
+                    rrdb_stride,
+                } => (
+                    format!("conv3x3_rrdb_{out_tiles}"),
+                    vec![
+                        from.into(),
+                        weight.into(),
+                        bias.into(),
+                        h.into(),
+                        w.into(),
+                        n.into(),
+                        in_stride.into(),
+                        cin.into(),
+                        cout.into(),
+                        residual.into(),
+                        residual_stride.into(),
+                        scale.into(),
+                        rrdb.into(),
+                        rrdb_stride.into(),
+                    ],
+                ),
+            };
+            list.push(&name, grid, threads, args)
         };
         let pack = if session.fp16 {
             "pack_unshuffle_nhwc_f16"
@@ -229,6 +297,7 @@ impl HipPlan {
             wb,
             0,
             true,
+            ConvEpilogue::None,
         )?;
         // rrdb_buf = fea
         list.push(
@@ -251,8 +320,8 @@ impl HipPlan {
             ],
         )?;
         for block in &net.blocks {
-            // cat_buf[0..nf] = rrdb_buf; the RDB state lives in cat_buf and is
-            // updated in place, avoiding a copy per RDB.
+            // cat_buf[0..nf] = rrdb_buf. The two concat buffers ping-pong
+            // through the RDBs; the last RDB fuses directly into rrdb_buf.
             let copy_grid = [
                 ((requested.body_pixels() * arch.nf() / 8).div_ceil(256)).max(1) as u32,
                 1,
@@ -273,106 +342,112 @@ impl HipPlan {
                     pb.into(),
                 ],
             )?;
+            let mut cat_cur = cat_buf;
+            let mut cat_next = cat_alt_buf;
             for (rdb_idx, rdb) in block.rdbs.iter().enumerate() {
                 push_conv(
                     &mut list,
-                    cat_buf,
+                    cat_cur,
                     s_cat,
                     nf,
-                    cat_buf,
+                    cat_cur,
                     s_cat,
                     rdb.convs[0],
                     hb,
                     wb,
                     1,
                     true,
+                    ConvEpilogue::None,
                 )?;
                 push_conv(
                     &mut list,
-                    cat_buf,
+                    cat_cur,
                     s_cat,
                     nf + gc,
-                    cat_buf,
+                    cat_cur,
                     s_cat,
                     rdb.convs[1],
                     hb,
                     wb,
                     1,
                     true,
+                    ConvEpilogue::None,
                 )?;
                 push_conv(
                     &mut list,
-                    cat_buf,
+                    cat_cur,
                     s_cat,
                     nf + 2 * gc,
-                    cat_buf,
+                    cat_cur,
                     s_cat,
                     rdb.convs[2],
                     hb,
                     wb,
                     1,
                     true,
+                    ConvEpilogue::None,
                 )?;
                 push_conv(
                     &mut list,
-                    cat_buf,
+                    cat_cur,
                     s_cat,
                     nf + 3 * gc,
-                    cat_buf,
+                    cat_cur,
                     s_cat,
                     rdb.convs[3],
                     hb,
                     wb,
                     1,
                     true,
-                )?;
-                push_conv(
-                    &mut list,
-                    conv5_buf,
-                    nf,
-                    0,
-                    cat_buf,
-                    s_cat,
-                    rdb.convs[4],
-                    hb,
-                    wb,
-                    0,
-                    true,
-                )?;
-                let res_count = requested.body_pixels() * arch.nf();
-                let res_grid = [((res_count / 8).div_ceil(256)).max(1) as u32, 1, 1];
-                list.push(
-                    "rdb_residual",
-                    res_grid,
-                    256,
-                    vec![
-                        cat_buf.into(),
-                        s_cat.into(),
-                        conv5_buf.into(),
-                        nf.into(),
-                        nf.into(),
-                        pb.into(),
-                    ],
+                    ConvEpilogue::None,
                 )?;
                 if rdb_idx == 2 {
-                    list.push(
-                        "rrdb_residual",
-                        res_grid,
-                        256,
-                        vec![
-                            rrdb_buf.into(),
-                            cat_buf.into(),
-                            s_cat.into(),
-                            nf.into(),
-                            pb.into(),
-                        ],
+                    push_conv(
+                        &mut list,
+                        ptr::null_mut(),
+                        nf,
+                        0,
+                        cat_cur,
+                        s_cat,
+                        rdb.convs[4],
+                        hb,
+                        wb,
+                        0,
+                        true,
+                        ConvEpilogue::Rrdb {
+                            residual: cat_cur,
+                            residual_stride: s_cat,
+                            scale: 0.2,
+                            rrdb: rrdb_buf,
+                            rrdb_stride: nf,
+                        },
                     )?;
+                } else {
+                    push_conv(
+                        &mut list,
+                        cat_next,
+                        s_cat,
+                        0,
+                        cat_cur,
+                        s_cat,
+                        rdb.convs[4],
+                        hb,
+                        wb,
+                        0,
+                        true,
+                        ConvEpilogue::Residual {
+                            residual: cat_cur,
+                            residual_stride: s_cat,
+                            scale: 0.2,
+                        },
+                    )?;
+                    std::mem::swap(&mut cat_cur, &mut cat_next);
                 }
             }
         }
         push_conv(
             &mut list,
-            conv5_buf,
+            fea_buf,
             nf,
             0,
             rrdb_buf,
@@ -382,14 +457,11 @@ impl HipPlan {
             wb,
             0,
             true,
-        )?;
-        let res_count = requested.body_pixels() * arch.nf();
-        let res_grid = [((res_count / 8).div_ceil(256)).max(1) as u32, 1, 1];
-        list.push(
-            "add_nhwc",
-            res_grid,
-            256,
-            vec![fea_buf.into(), conv5_buf.into(), nf.into(), pb.into()],
+            ConvEpilogue::Residual {
+                residual: fea_buf,
+                residual_stride: nf,
+                scale: 1.0,
+            },
         )?;
         let mut cur_h = hb;
         let mut cur_w = wb;
@@ -412,7 +484,18 @@ impl HipPlan {
             cur_h *= 2;
             cur_w *= 2;
             push_conv(
-                &mut list, tail_a, nf, 0, tail_b, nf, *up, cur_h, cur_w, 1, true,
+                &mut list,
+                tail_a,
+                nf,
+                0,
+                tail_b,
+                nf,
+                *up,
+                cur_h,
+                cur_w,
+                1,
+                true,
+                ConvEpilogue::None,
             )?;
         }
         push_conv(
@@ -427,6 +510,7 @@ impl HipPlan {
             cur_w,
             1,
             true,
+            ConvEpilogue::None,
         )?;
         push_conv(
             &mut list,
@@ -440,6 +524,7 @@ impl HipPlan {
             cur_w,
             0,
             false,
+            ConvEpilogue::None,
         )?;
         let out_h = requested.h * scale;
         let out_w = requested.w * scale;
@@ -844,6 +929,7 @@ impl KernelSession for EsrganHipSession {
 enum Arg {
     Address(*mut c_void),
     Int(i32),
+    Float(f32),
 }
 
 impl From<*mut c_void> for Arg {
@@ -858,11 +944,18 @@ impl From<i32> for Arg {
     }
 }
 
+impl From<f32> for Arg {
+    fn from(value: f32) -> Self {
+        Self::Float(value)
+    }
+}
+
 impl Arg {
     fn as_param(&mut self) -> *mut c_void {
         match self {
             Self::Address(value) => ptr::from_mut(value).cast(),
             Self::Int(value) => ptr::from_mut(value).cast(),
+            Self::Float(value) => ptr::from_mut(value).cast(),
         }
     }
 }
