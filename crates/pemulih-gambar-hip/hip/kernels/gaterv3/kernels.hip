@@ -159,7 +159,8 @@ __device__ void convolute_pointwise_lds(half *output, const half *input, const h
         const int oc = cout_base + oi * 16 + lane / 16 * 8;
         if (oc >= cout)
             continue;
-        store_conv<Epilogue::None>(output, bias, nullptr, pixel, cout, oc, accum[oi]);
+        store_conv<Epilogue::None>(output, bias, nullptr, pixel, cout, oc,
+                                   pgrt_wmma::contiguous_rows(accum[oi], lane));
     }
 }
 

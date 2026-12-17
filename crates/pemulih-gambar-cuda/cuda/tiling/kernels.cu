@@ -99,7 +99,9 @@ __device__ float even_feather(int position, int origin, int tile, int count, int
 __device__ void store_pixel(void* output, Index index, float value, bool raw) {
     if (raw) static_cast<float*>(output)[index] = value;
 #ifdef __HIPCC__
-    else static_cast<unsigned char*>(output)[index] = roundf(fminf(fmaxf(value, 0.0f), 1.0f) * 255.0f);
+    else
+        static_cast<unsigned char*>(output)[index] =
+            static_cast<unsigned char>(rintf(fminf(fmaxf(value, 0.0f), 1.0f) * 255.0f));
 #else
     else static_cast<unsigned char*>(output)[index] = __float2uint_rn(__saturatef(value) * 255.0f);
 #endif
@@ -259,3 +261,7 @@ extern "C" __global__ void finish_strip(TileGrid grid, float* sums, float* weigh
         }
     }
 }
+
+#ifdef __HIPCC__
+#pragma clang fp contract(on)
+#endif

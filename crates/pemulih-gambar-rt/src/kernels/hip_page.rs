@@ -100,6 +100,12 @@ pub(crate) fn run<S: HipTilerSession>(
                     .zero_at(&mut arena, weights, plan.weight_size)
                     .map_err(hip_error)?;
             }
+            if plan.ring_strip {
+                session
+                    .page_stream()
+                    .zero_at(&mut arena, result, plan.result_size)
+                    .map_err(hip_error)?;
+            }
             PageWalk::new(plan).run(&mut HipPage {
                 session,
                 page: arena.at(source),
@@ -205,7 +211,7 @@ impl<S: HipTilerSession> TileOps for HipPage<'_, S> {
         dispatch!(
             self,
             c"blend_tiles",
-            groups(region.width as usize, region.height as usize),
+            groups(region.width as usize, (region.height as usize).div_ceil(16)),
             *grid,
             output,
             self.sums,

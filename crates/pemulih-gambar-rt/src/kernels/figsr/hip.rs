@@ -152,7 +152,7 @@ impl<'a, 'm> Forward<'a, 'm> {
             let fits_spatial = filter.cin == 8
                 && filter.cout == 8
                 && filter.groups == 1
-                && (32 + 2 * ry) * (16 + 2 * rx) <= 44 * 28
+                && (32 + 2 * rx) * (16 + 2 * ry) <= 44 * 28
                 && filter.kh * filter.kw <= 169;
             let fits_halo = filter.kh <= 3 && filter.kw <= 3;
             let (name, grid, threads) = if fits_spatial {
@@ -797,7 +797,7 @@ impl<'a, 'm> Forward<'a, 'm> {
                 let fits_spatial = filter.cin == 8
                     && filter.cout == 8
                     && filter.groups == 1
-                    && (32 + 2 * ry) * (16 + 2 * rx) <= 44 * 28
+                    && (32 + 2 * rx) * (16 + 2 * ry) <= 44 * 28
                     && filter.kh * filter.kw <= 169;
                 if self.list.no_matmul && fits_spatial {
                     let tx = (spatial.w as usize).div_ceil(32);

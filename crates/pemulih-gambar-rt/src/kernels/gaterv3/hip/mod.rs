@@ -255,6 +255,9 @@ impl HipSession {
             let entry = self.plans.remove(index).expect("cached plan index");
             self.plans.push_front(entry);
         } else {
+            // A captured graph binds the allocation address. Drop graphs before
+            // replacing the arena, and avoid overlapping old and new allocations.
+            self.stream.synchronize().map_err(hip_error)?;
             let dims = self.dims(shape)?;
             let resolved = self.model.resolve_with(
                 self.model.padded(dims),

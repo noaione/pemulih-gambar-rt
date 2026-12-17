@@ -355,7 +355,8 @@ fn arena_layout(shape: Gfisrv2Shape, fp16: bool, fused: bool, fp32: bool) -> Are
     };
     let state_elem = if fp32 { 4 } else { elem };
     let fft_bytes = pixels * FOURIER * 4;
-    let freq_bytes = n * bins * FREQ_LANES * 4;
+    let freq_elem = if fp16 && !fp32 { 2 } else { 4 };
+    let freq_bytes = n * bins * FREQ_LANES * freq_elem;
     let freq_stride = freq_bytes.div_ceil(256) * 256;
     let mut end = 0usize;
     let mut take = |size: usize| -> usize {

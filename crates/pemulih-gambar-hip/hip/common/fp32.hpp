@@ -219,7 +219,7 @@ extern "C" __global__ void pgrt_f32_conv_nhwc(float *out, const float *in, const
 extern "C" __global__ void pgrt_f32_depthwise(float *out, const float *in, const float *weight, const float *bias,
                                               int batch, int h, int w, int channels, int kh, int kw, int in_stride,
                                               int in_offset, int out_stride, int out_offset, int activation) {
-    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const long long idx = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
     const int sites = batch * h * w;
     const long long total = static_cast<long long>(sites) * channels;
     if (idx >= total)
