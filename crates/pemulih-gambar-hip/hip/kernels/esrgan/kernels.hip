@@ -200,3 +200,4 @@ ESRGAN_CONV(8)
 #undef ESRGAN_CONV
 
 #include "../../tiling/kernels.hip"
+#include "fp32.hip"

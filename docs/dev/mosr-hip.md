@@ -2,8 +2,8 @@
 
 Status: MoSR HIP is implemented for the FP16/mixed NHWC non-fused path on
 gfx11/gfx12 (WMMA) and gfx10 (scalar fallback), supporting GPS and DySample
-upsamplers (`mosr`, `mosr-l`, `mosr-t` packages). The FP32 NCHW-cuDNN path is
-still CUDA-only.
+upsamplers (`mosr`, `mosr-l`, `mosr-t` packages), plus an NHWC FP32 reference
+path (see `hip-fp32.md`).
 
 ## Workload
 

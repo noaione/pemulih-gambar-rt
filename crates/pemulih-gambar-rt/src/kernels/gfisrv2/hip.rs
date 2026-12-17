@@ -158,6 +158,7 @@ fn pack_conv(
     out_map: impl Fn(usize) -> usize,
     in_map: impl Fn(usize) -> usize,
     what: &str,
+    float_weights: bool,
 ) -> Result<FilterOffsets> {
     let src_w = read_f32s(raw, f.weight, cout * cin * 9);
     let src_b = read_f32s(raw, f.bias, cout);
@@ -171,16 +172,25 @@ fn pack_conv(
             }
         }
     }
-    let weight = blob.push_halves(&w, what)?;
+    let weight = if float_weights {
+        blob.push_f32s(&w)
+    } else {
+        blob.push_halves(&w, what)?
+    };
     let bias = blob.push_f32s(&b);
     Ok(FilterOffsets { weight, bias })
 }
 
-fn pack_weights(net: &Network, raw: &[u8], fp16: bool) -> Result<(Vec<u8>, WeightLayout)> {
+fn pack_weights(
+    net: &Network,
+    raw: &[u8],
+    fp16: bool,
+    fp32: bool,
+) -> Result<(Vec<u8>, WeightLayout)> {
     let mut blob = Blob::new();
     let id = |c: usize| c;
     let first = pack_conv(
-        &mut blob, raw, net.first, 3, CHANNELS, RGB_LANES, id, id, "weights",
+        &mut blob, raw, net.first, 3, CHANNELS, RGB_LANES, id, id, "weights", fp32,
     )?;
     let mut blocks = Vec::with_capacity(BLOCKS);
     for (index, source) in net.body.iter().enumerate() {
@@ -197,6 +207,7 @@ fn pack_weights(net: &Network, raw: &[u8], fp16: bool) -> Result<(Vec<u8>, Weigh
             |o| expand_channel(o, &canon),
             id,
             "weights",
+            fp32,
         )?;
         let pre_scale = blob.push_f32s(&read_f32s(raw, source.fft.pre.scale, 2 * FOURIER));
         let pre_offset = blob.push_f32s(&read_f32s(raw, source.fft.pre.offset, 2 * FOURIER));
@@ -242,6 +253,7 @@ fn pack_weights(net: &Network, raw: &[u8], fp16: bool) -> Result<(Vec<u8>, Weigh
             id,
             |i| canon[i],
             "weights",
+            fp32,
         )?;
         let gamma = blob.push_f32s(&read_f32s(raw, source.gamma, CHANNELS));
         blocks.push(BlockOffsets {
@@ -274,6 +286,7 @@ fn pack_weights(net: &Network, raw: &[u8], fp16: bool) -> Result<(Vec<u8>, Weigh
         id,
         id,
         "weights",
+        fp32,
     )?;
     let tail_project = pack_conv(
         &mut blob,
@@ -285,6 +298,7 @@ fn pack_weights(net: &Network, raw: &[u8], fp16: bool) -> Result<(Vec<u8>, Weigh
         id,
         id,
         "weights",
+        fp32,
     )?;
     let last = pack_conv(
         &mut blob,
@@ -296,6 +310,7 @@ fn pack_weights(net: &Network, raw: &[u8], fp16: bool) -> Result<(Vec<u8>, Weigh
         id,
         id,
         "weights",
+        fp32,
     )?;
     let layout = WeightLayout {
         first_w: first.weight,
@@ -325,15 +340,22 @@ struct ArenaLayout {
     bytes: usize,
 }
 
-fn arena_layout(shape: Gfisrv2Shape, fp16: bool, fused: bool) -> ArenaLayout {
+fn arena_layout(shape: Gfisrv2Shape, fp16: bool, fused: bool, fp32: bool) -> ArenaLayout {
     let n = shape.batch();
     let h = shape.height();
     let w = shape.width();
     let pixels = n * h * w;
     let bins = h * (w / 2 + 1);
-    let elem = if fp16 { 2 } else { 4 };
+    let elem = if fp32 {
+        4
+    } else if fp16 {
+        2
+    } else {
+        4
+    };
+    let state_elem = if fp32 { 4 } else { elem };
     let fft_bytes = pixels * FOURIER * 4;
-    let freq_bytes = n * bins * FREQ_LANES * elem;
+    let freq_bytes = n * bins * FREQ_LANES * 4;
     let freq_stride = freq_bytes.div_ceil(256) * 256;
     let mut end = 0usize;
     let mut take = |size: usize| -> usize {
@@ -341,16 +363,30 @@ fn arena_layout(shape: Gfisrv2Shape, fp16: bool, fused: bool) -> ArenaLayout {
         end = offset + size;
         offset
     };
-    let initial = take(pixels * CHANNELS * elem);
-    let state = take(pixels * CHANNELS * elem);
-    let norm = take(pixels * CHANNELS * 2);
+    let initial = take(pixels * CHANNELS * state_elem);
+    let state = take(pixels * CHANNELS * state_elem);
+    let norm = if fp32 {
+        take(pixels * CHANNELS * 4)
+    } else {
+        take(pixels * CHANNELS * 2)
+    };
     let projected = if fused {
         0
+    } else if fp32 {
+        take(pixels * 2 * HIDDEN * 4)
     } else {
         take(pixels * 2 * HIDDEN * 2)
     };
-    let gated = take(pixels * HIDDEN * 2);
-    let branch_val = take(pixels * 3 * 8 * 2);
+    let gated = if fp32 {
+        take(pixels * HIDDEN * 4)
+    } else {
+        take(pixels * HIDDEN * 2)
+    };
+    let branch_val = if fp32 {
+        take(pixels * 3 * 8 * 4)
+    } else {
+        take(pixels * 3 * 8 * 2)
+    };
     let spectrum = take(n * bins * 2 * FOURIER * 4);
     let fft_buf = take(fft_bytes.max(freq_stride + freq_bytes));
     ArenaLayout {
@@ -563,6 +599,331 @@ fn push_conv<'m>(
     }
 }
 
+fn push_conv_f32<'m>(
+    list: &mut Launches<'m>,
+    weights: *mut c_void,
+    out: *mut c_void,
+    out_stride: i32,
+    input: *mut c_void,
+    in_stride: i32,
+    weight_offset: usize,
+    bias_offset: usize,
+    shape: Gfisrv2Shape,
+    cin: i32,
+    cout: i32,
+) -> Result<()> {
+    let sites = shape.batch() * shape.pixels();
+    list.push_kernel(
+        "pgrt_f32_conv_nhwc",
+        [cdiv(sites, 64), ((cout + 31) / 32).max(1) as u32, 1],
+        256,
+        vec![
+            out.into(),
+            input.into(),
+            weights.wrapping_byte_add(weight_offset).into(),
+            weights.wrapping_byte_add(bias_offset).into(),
+            shape.n.into(),
+            shape.h.into(),
+            shape.w.into(),
+            cin.into(),
+            cout.into(),
+            3i32.into(),
+            3i32.into(),
+            1i32.into(),
+            in_stride.into(),
+            0i32.into(),
+            out_stride.into(),
+            0i32.into(),
+            0i32.into(),
+        ],
+    )
+}
+
+fn build_launches_fp32<'m>(
+    module: &'m Module,
+    packed: &WeightLayout,
+    weights: *mut c_void,
+    arena: &DeviceBuffer,
+    layout: &ArenaLayout,
+    input: *mut c_void,
+    output: *mut c_void,
+    shape: Gfisrv2Shape,
+) -> Result<Launches<'m>> {
+    let mut list = Launches::new(module);
+    let h = shape.h;
+    let w = shape.w;
+    let pixels_per_image = shape.pixels_i32();
+    let total_pixels = shape.area_i32();
+    let w_freq = w / 2 + 1;
+    let bins = h * w_freq;
+    let batch = shape.batch();
+    let fft_scale = (1.0f64 / (shape.pixels() as f64).sqrt()) as f32;
+    let bin_tiles_32 = (bins + 31) / 32;
+    let bin_tiles_64 = (bins + 63) / 64;
+    let wptr = |offset: usize| -> *mut c_void { weights.wrapping_byte_add(offset) };
+    let ap = |offset: usize| -> *mut c_void { arena.at(offset) };
+    let initial = ap(layout.initial);
+    let state = ap(layout.state);
+    let norm = ap(layout.norm);
+    let projected = ap(layout.projected);
+    let gated = ap(layout.gated);
+    let branch_val = ap(layout.branch_val);
+    let spectrum = ap(layout.spectrum);
+    let fft_buf = ap(layout.fft_buf);
+    let freq_a = fft_buf;
+    let freq_b = fft_buf.wrapping_byte_add(layout.freq_stride);
+
+    list.push_kernel(
+        "gfisrv2_f32_pack_rgb",
+        grid_x(total_pixels as usize, 256),
+        256,
+        vec![
+            gated.into(),
+            input.into(),
+            h.into(),
+            w.into(),
+            total_pixels.into(),
+        ],
+    )?;
+    push_conv_f32(
+        &mut list,
+        weights,
+        norm,
+        CHANNELS as i32,
+        gated,
+        RGB_LANES as i32,
+        packed.first_w,
+        packed.first_b,
+        shape,
+        RGB_LANES as i32,
+        CHANNELS as i32,
+    )?;
+    let b0 = packed.blocks[0];
+    list.push_kernel(
+        "gfisrv2_f32_input_bias_rms",
+        grid_x(total_pixels as usize, 256),
+        256,
+        vec![
+            state.into(),
+            initial.into(),
+            norm.into(),
+            wptr(b0.norm_scale).into(),
+            wptr(b0.norm_offset).into(),
+            total_pixels.into(),
+        ],
+    )?;
+    for i in 0..BLOCKS {
+        let block = packed.blocks[i];
+        push_conv_f32(
+            &mut list,
+            weights,
+            projected,
+            (2 * HIDDEN) as i32,
+            norm,
+            CHANNELS as i32,
+            block.expand_w,
+            block.expand_b,
+            shape,
+            CHANNELS as i32,
+            (2 * HIDDEN) as i32,
+        )?;
+        list.push_kernel(
+            "gfisrv2_f32_expand_split",
+            grid_x(total_pixels as usize, 256),
+            256,
+            vec![
+                gated.into(),
+                fft_buf.into(),
+                branch_val.into(),
+                projected.into(),
+                pixels_per_image.into(),
+                total_pixels.into(),
+            ],
+        )?;
+        list.push_kernel(
+            "gfisrv2_f32_branch_dw",
+            grid_x(total_pixels as usize, 256),
+            256,
+            vec![
+                gated.into(),
+                branch_val.into(),
+                wptr(block.bands_w[0]).into(),
+                wptr(block.bands_b[0]).into(),
+                wptr(block.bands_w[1]).into(),
+                wptr(block.bands_b[1]).into(),
+                wptr(block.bands_w[2]).into(),
+                wptr(block.bands_b[2]).into(),
+                h.into(),
+                w.into(),
+                total_pixels.into(),
+            ],
+        )?;
+        list.push_r2c(fft_buf, spectrum);
+        list.push_kernel(
+            "gfisrv2_pack_rms_fft_f32",
+            [(batch * bin_tiles_32 as usize) as u32, 1, 1],
+            256,
+            vec![
+                freq_a.into(),
+                spectrum.into(),
+                wptr(block.pre_scale).into(),
+                wptr(block.pre_offset).into(),
+                bins.into(),
+                bin_tiles_32.into(),
+                fft_scale.into(),
+            ],
+        )?;
+        list.push_kernel(
+            "gfisrv2_spectral_dw_f32",
+            grid_x(batch * bins as usize * FREQ_LANES, 256),
+            256,
+            vec![
+                freq_b.into(),
+                freq_a.into(),
+                wptr(block.position_w).into(),
+                wptr(block.position_b).into(),
+                h.into(),
+                w_freq.into(),
+                shape.n.into(),
+            ],
+        )?;
+        list.push_kernel(
+            "gfisrv2_spectral_proj_unpack_f32",
+            [(batch * bin_tiles_64 as usize) as u32, 1, 1],
+            128,
+            vec![
+                spectrum.into(),
+                freq_b.into(),
+                wptr(block.project_freq_w).into(),
+                wptr(block.project_freq_b).into(),
+                bins.into(),
+                bin_tiles_64.into(),
+            ],
+        )?;
+        list.push_c2r(spectrum, fft_buf);
+        list.push_kernel(
+            "gfisrv2_f32_scale_post_rms_gate",
+            grid_x(total_pixels as usize, 256),
+            256,
+            vec![
+                gated.into(),
+                fft_buf.into(),
+                wptr(block.post_scale).into(),
+                wptr(block.post_offset).into(),
+                pixels_per_image.into(),
+                total_pixels.into(),
+                fft_scale.into(),
+            ],
+        )?;
+        push_conv_f32(
+            &mut list,
+            weights,
+            projected,
+            CHANNELS as i32,
+            gated,
+            HIDDEN as i32,
+            block.project_w,
+            block.project_b,
+            shape,
+            HIDDEN as i32,
+            CHANNELS as i32,
+        )?;
+        let (next_scale, next_offset, do_norm) = if i + 1 < BLOCKS {
+            let next = packed.blocks[i + 1];
+            (wptr(next.norm_scale), wptr(next.norm_offset), 1i32)
+        } else {
+            (ptr::null_mut(), ptr::null_mut(), 0i32)
+        };
+        list.push_kernel(
+            "gfisrv2_f32_residual_rms",
+            grid_x(total_pixels as usize, 256),
+            256,
+            vec![
+                state.into(),
+                norm.into(),
+                projected.into(),
+                wptr(block.gamma).into(),
+                next_scale.into(),
+                next_offset.into(),
+                total_pixels.into(),
+                do_norm.into(),
+            ],
+        )?;
+    }
+    push_conv_f32(
+        &mut list,
+        weights,
+        gated,
+        (2 * CHANNELS) as i32,
+        state,
+        CHANNELS as i32,
+        packed.tail_expand_w,
+        packed.tail_expand_b,
+        shape,
+        CHANNELS as i32,
+        (2 * CHANNELS) as i32,
+    )?;
+    let tail_vec = total_pixels as usize * 96;
+    list.push_kernel(
+        "gfisrv2_f32_silu_inplace",
+        grid_x(tail_vec, 256),
+        256,
+        vec![gated.into(), (tail_vec as i32).into()],
+    )?;
+    push_conv_f32(
+        &mut list,
+        weights,
+        norm,
+        CHANNELS as i32,
+        gated,
+        (2 * CHANNELS) as i32,
+        packed.tail_project_w,
+        packed.tail_project_b,
+        shape,
+        (2 * CHANNELS) as i32,
+        CHANNELS as i32,
+    )?;
+    let tail_add_count = total_pixels as usize * CHANNELS;
+    list.push_kernel(
+        "gfisrv2_f32_tail_add",
+        grid_x(tail_add_count, 256),
+        256,
+        vec![
+            gated.into(),
+            norm.into(),
+            initial.into(),
+            (tail_add_count as i32).into(),
+        ],
+    )?;
+    push_conv_f32(
+        &mut list,
+        weights,
+        norm,
+        CHANNELS as i32,
+        gated,
+        CHANNELS as i32,
+        packed.last_w,
+        packed.last_b,
+        shape,
+        CHANNELS as i32,
+        (3 * SCALE as usize * SCALE as usize) as i32,
+    )?;
+    let total_out = batch * 3 * (SCALE as usize) * (SCALE as usize) * shape.pixels();
+    list.push_kernel(
+        "gfisrv2_f32_shuffle_rgb",
+        grid_x(total_out, 256),
+        256,
+        vec![
+            output.into(),
+            norm.into(),
+            h.into(),
+            w.into(),
+            (total_out as i32).into(),
+        ],
+    )?;
+    Ok(list)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_launches<'m>(
     module: &'m Module,
@@ -574,7 +935,11 @@ fn build_launches<'m>(
     output: *mut c_void,
     shape: Gfisrv2Shape,
     fp16: bool,
+    fp32: bool,
 ) -> Result<Launches<'m>> {
+    if fp32 {
+        return build_launches_fp32(module, packed, weights, arena, layout, input, output, shape);
+    }
     let mut list = Launches::new(module);
     let n = shape.n;
     let h = shape.h;
@@ -974,7 +1339,12 @@ impl HipPlan {
         let output = DeviceBuffer::new(device, out_bytes.max(1)).map_err(hip_error)?;
         let host_input = PinnedBuffer::new(device, in_bytes.max(1)).map_err(hip_error)?;
         let host_output = PinnedBuffer::new(device, out_bytes.max(1)).map_err(hip_error)?;
-        let layout = arena_layout(shape, fp16, !session.module.no_matmul());
+        let layout = arena_layout(
+            shape,
+            fp16,
+            !session.module.no_matmul() && !session.fp32,
+            session.fp32,
+        );
         let arena = DeviceBuffer::new(device, layout.bytes).map_err(hip_error)?;
         let batch = shape.n * FOURIER as i32;
         let (r2c, r2c_bytes) =
@@ -1005,6 +1375,7 @@ impl HipPlan {
             output_ptr,
             shape,
             fp16,
+            session.fp32,
         )?;
         let graph = session
             .stream
@@ -1053,6 +1424,7 @@ struct Gfisrv2HipSession {
     module: Module,
     device: Device,
     fp16: bool,
+    fp32: bool,
 }
 
 pub(in crate::kernels) fn open(
@@ -1064,9 +1436,12 @@ pub(in crate::kernels) fn open(
             "Unsupported GFISRv2 model payload version".into(),
         ));
     }
-    if !matches!(options.precision, Precision::Fp16 | Precision::Mixed) {
+    if !matches!(
+        options.precision,
+        Precision::Fp16 | Precision::Mixed | Precision::Fp32
+    ) {
         return Err(InferError::InvalidArgument(
-            "GFISRv2 HIP requires FP16 or mixed precision".into(),
+            "GFISRv2 HIP requires FP16, mixed, or FP32 precision".into(),
         ));
     }
     if let Some(name) = options.kernel_options.keys().next() {
@@ -1093,7 +1468,8 @@ pub(in crate::kernels) fn open(
         ));
     }
     let fp16 = options.precision == Precision::Fp16;
-    let (blob, packed) = pack_weights(&net, package.section(3), fp16)?;
+    let fp32 = options.precision == Precision::Fp32;
+    let (blob, packed) = pack_weights(&net, package.section(3), fp16, fp32)?;
     let weight_bytes = blob.len();
     let device = Device::open(options.device_id).map_err(hip_error)?;
     let module = Module::gfisrv2(device).map_err(hip_error)?;
@@ -1110,6 +1486,7 @@ pub(in crate::kernels) fn open(
         module,
         device,
         fp16,
+        fp32,
     }))
 }
 
@@ -1129,7 +1506,12 @@ impl Gfisrv2HipSession {
         let elem = if self.fp16 { 2 } else { 4 };
         let pixels = requested.batch() * requested.pixels();
         let io = (pixels * 3 * elem * (1 + (SCALE as usize) * (SCALE as usize))) as u64;
-        let layout = arena_layout(requested, self.fp16, !self.module.no_matmul());
+        let layout = arena_layout(
+            requested,
+            self.fp16,
+            !self.module.no_matmul() && !self.fp32,
+            self.fp32,
+        );
         let buffers = [
             self.weight_bytes as u64,
             layout.bytes as u64,
@@ -1267,7 +1649,12 @@ impl KernelSession for Gfisrv2HipSession {
 
     fn estimate_memory(&self, shape: Shape) -> Result<MemoryInfo> {
         let requested = checked_shape(shape)?;
-        let layout = arena_layout(requested, self.fp16, !self.module.no_matmul());
+        let layout = arena_layout(
+            requested,
+            self.fp16,
+            !self.module.no_matmul() && !self.fp32,
+            self.fp32,
+        );
         let (free, total) = self.device.memory().map_err(hip_error)?;
         let elem = if self.fp16 { 2 } else { 4 };
         let io = if self.plans.front().is_some_and(|entry| entry.0 == shape) {
@@ -1324,7 +1711,9 @@ impl KernelSession for Gfisrv2HipSession {
     }
 
     fn kernel_message(&self) -> String {
-        if self.fp16 {
+        if self.fp32 {
+            "GFISRv2 NHWC FP32 (HIP)".into()
+        } else if self.fp16 {
             "GFISRv2 NHWC FP16 (HIP)".into()
         } else {
             "GFISRv2 NHWC mixed precision (HIP)".into()

@@ -89,6 +89,7 @@ pub(super) fn pack_weights(
     net: &Network,
     package_offsets: &[usize],
     data: &[u8],
+    fp32: bool,
 ) -> Result<PackedWeights> {
     if data.len() % 4 != 0 {
         return Err(InferError::InvalidArgument(
@@ -177,7 +178,8 @@ pub(super) fn pack_weights(
         let start = package_offsets[i] / 4;
         let count: usize = narrow(count, "GateRV2 parameter count")?;
         let slice = &values[start..start + count];
-        if (use_mask[i] & 1) != 0 {
+        let use32 = (use_mask[i] & 1) != 0 || (fp32 && (use_mask[i] & 2) != 0);
+        if use32 {
             let aligned = bytes32.len().next_multiple_of(256);
             bytes32.resize(aligned, 0);
             offsets32[i] = aligned as u64;
@@ -185,7 +187,7 @@ pub(super) fn pack_weights(
                 bytes32.extend_from_slice(&v.to_le_bytes());
             }
         }
-        if (use_mask[i] & 2) != 0 {
+        if !fp32 && (use_mask[i] & 2) != 0 {
             let aligned = bytes16.len().next_multiple_of(256);
             bytes16.resize(aligned, 0);
             offsets16[i] = aligned as u64;

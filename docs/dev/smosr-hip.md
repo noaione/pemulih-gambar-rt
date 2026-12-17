@@ -1,8 +1,8 @@
 # SMoSR HIP migration
 
 Status: SMoSR HIP is implemented for the FP16/mixed NHWC half path on
-gfx11/gfx12 (WMMA) and gfx10 (shared scalar fallback). The FP32 NCHW-cuDNN path
-is still CUDA-only.
+gfx11/gfx12 (WMMA) and gfx10 (shared scalar fallback), plus an NHWC FP32
+reference path (see `hip-fp32.md`).
 
 ## Workload
 

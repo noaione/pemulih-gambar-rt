@@ -13,7 +13,7 @@ use pemulih_gambar_cuda::sys::cuda::CUstream;
 use pemulih_gambar_hip::{Device, DeviceBuffer, GraphExec, Kernel, Module, PinnedBuffer, Stream};
 
 use super::layout::Network;
-use super::{FdatShape, GRAM_SPLITS, RGB_LANES, SUPPORTED_HEADS, minimum_size};
+use super::{FdatShape, GRAM_SPLITS, RGB_LANES, SUPPORTED_HEADS, UP1_LANES, minimum_size};
 use crate::error::{InferError, Result};
 use crate::kernel::KernelSession;
 use crate::kernels::hip_page::{self, HipTilerSession, PageMemory};
@@ -63,12 +63,65 @@ struct Layout {
     sums: usize,
     cmap: usize,
     up0: usize,
+    up0_raw: usize,
     up1: usize,
+    up1_raw: usize,
     last: usize,
     bytes: usize,
 }
 
-fn arena_layout(net: &Network, shape: FdatShape, fp16: bool) -> Layout {
+fn arena_layout(net: &Network, shape: FdatShape, fp16: bool, fp32: bool) -> Layout {
+    if fp32 {
+        let heads = net.spec.heads as usize;
+        let slots = net.slots;
+        let n = shape.n as usize;
+        let tokens = shape.tokens();
+        let plane = tokens * slots * 4;
+        let mut end = 0usize;
+        let mut take = |size: usize| -> usize {
+            let offset = end.next_multiple_of(256);
+            end = offset + size;
+            offset
+        };
+        let in_packed = take(tokens * net.in_lanes * 4);
+        let res = take(tokens * slots * 4);
+        let x = take(tokens * slots * 4);
+        let qkv = take(4 * plane);
+        let gram = take(n * heads * GRAM_SPLITS * 960 * 4);
+        let attn = take(n * heads * 900 * 4);
+        let sums = take(n * slots * 4);
+        let cmap = take(n * slots * 4);
+        let up0 = take(4 * plane);
+        let up0_raw = take(4 * plane);
+        let rgb_plane = 16 * tokens * RGB_LANES * 4;
+        let up1_raw = take(tokens * 16 * UP1_LANES * 4);
+        let up1 = take(rgb_plane);
+        let last = take(rgb_plane);
+        return Layout {
+            in_packed,
+            res,
+            x,
+            qkv,
+            norm: qkv,
+            branch: qkv,
+            kbuf: qkv,
+            vbuf: qkv,
+            conv_out: qkv + plane,
+            proj: qkv + 2 * plane,
+            hidden: qkv,
+            mix: qkv,
+            gram,
+            attn,
+            sums,
+            cmap,
+            up0,
+            up0_raw,
+            up1,
+            up1_raw,
+            last,
+            bytes: end.max(256),
+        };
+    }
     let heads = net.spec.heads as usize;
     let slots = net.slots;
     let n = shape.n as usize;
@@ -119,7 +172,9 @@ fn arena_layout(net: &Network, shape: FdatShape, fp16: bool) -> Layout {
         sums,
         cmap,
         up0,
+        up0_raw: up0,
         up1,
+        up1_raw: up1,
         last,
         bytes: end.max(256),
     }
@@ -198,6 +253,647 @@ impl<'m> Launches<'m> {
 }
 
 #[allow(clippy::too_many_arguments)]
+fn push_conv_f32<'m>(
+    list: &mut Launches<'m>,
+    weights: *mut c_void,
+    out: *mut c_void,
+    out_stride: i32,
+    input: *mut c_void,
+    in_stride: i32,
+    weight_offset: usize,
+    bias: Option<usize>,
+    shape: FdatShape,
+    h: i32,
+    w: i32,
+    cin: i32,
+    cout: i32,
+    kh: i32,
+    kw: i32,
+    groups: i32,
+) -> Result<()> {
+    let sites = shape.n as usize * h as usize * w as usize;
+    let cout_g = cout / groups;
+    let blocks_per_group = (cout_g + 31) / 32;
+    let grid = [cdiv(sites, 64), (groups * blocks_per_group) as u32, 1];
+    let bias = bias.map_or(ptr::null_mut(), |offset| weights.wrapping_byte_add(offset));
+    list.push(
+        "pgrt_f32_conv_nhwc",
+        grid,
+        256,
+        vec![
+            Arg::Address(out),
+            Arg::Address(input),
+            Arg::Address(weights.wrapping_byte_add(weight_offset)),
+            Arg::Address(bias),
+            Arg::Int(shape.n),
+            Arg::Int(h),
+            Arg::Int(w),
+            Arg::Int(cin),
+            Arg::Int(cout),
+            Arg::Int(kh),
+            Arg::Int(kw),
+            Arg::Int(groups),
+            Arg::Int(in_stride),
+            Arg::Int(0),
+            Arg::Int(out_stride),
+            Arg::Int(0),
+            Arg::Int(0),
+        ],
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_gemm_f32<'m>(
+    list: &mut Launches<'m>,
+    weights: *mut c_void,
+    out: *mut c_void,
+    out_stride: i32,
+    input: *mut c_void,
+    in_stride: i32,
+    weight_offset: usize,
+    tokens: i32,
+    cin: i32,
+    cout: i32,
+    accumulate: bool,
+) -> Result<()> {
+    list.push(
+        "pgrt_f32_gemm",
+        [cdiv(tokens as usize, 64), cdiv(cout as usize, 32), 1],
+        256,
+        vec![
+            Arg::Address(out),
+            Arg::Address(input),
+            Arg::Address(weights.wrapping_byte_add(weight_offset)),
+            Arg::Address(ptr::null_mut()),
+            Arg::Int(tokens),
+            Arg::Int(in_stride),
+            Arg::Int(cin),
+            Arg::Int(cout),
+            Arg::Int(out_stride),
+            Arg::Int(0),
+            Arg::Int(0),
+            Arg::Int(i32::from(accumulate)),
+            Arg::Int(0),
+        ],
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_launches_fp32<'m>(
+    module: &'m Module,
+    net: &Network,
+    weights: *mut c_void,
+    arena: &DeviceBuffer,
+    layout: &Layout,
+    input: *mut c_void,
+    output: *mut c_void,
+    shape: FdatShape,
+) -> Result<Launches<'m>> {
+    let mut list = Launches::new(module);
+    let heads = net.spec.heads as i32;
+    let slots = net.slots;
+    let slots_i = slots as i32;
+    let in_lanes = net.in_lanes;
+    let n = shape.n;
+    let h = shape.h;
+    let w = shape.w;
+    let fh = shape.fh;
+    let fw = shape.fw;
+    let tokens = shape.tokens();
+    let tokens_i = tokens as i32;
+    let area = shape.area();
+    let area_i = area as i32;
+    let count = tokens * slots;
+    let count_i = count as i32;
+    let plane = tokens * slots * 4;
+    let square = slots * slots * 4;
+    let aim = net.spec.aim_dim as i32;
+    let unshuffle = net.spec.unshuffle as i32;
+
+    let wptr = |offset: usize| -> *mut c_void { weights.wrapping_byte_add(offset) };
+    let ap = |offset: usize| -> *mut c_void { arena.at(offset) };
+    let null = ptr::null_mut::<c_void>();
+
+    let in_packed = ap(layout.in_packed);
+    let res = ap(layout.res);
+    let x = ap(layout.x);
+    let qkv = ap(layout.qkv);
+    let q = qkv;
+    let k = qkv.wrapping_byte_add(plane);
+    let v = qkv.wrapping_byte_add(2 * plane);
+    let nplane = qkv.wrapping_byte_add(3 * plane);
+    let [gram, attn, sums, cmap] = [layout.gram, layout.attn, layout.sums, layout.cmap].map(ap);
+    let [up0, up0_raw, up1, up1_raw, last] = [
+        layout.up0,
+        layout.up0_raw,
+        layout.up1,
+        layout.up1_raw,
+        layout.last,
+    ]
+    .map(ap);
+
+    let depthwise_grid = |planes: i32| -> [u32; 3] {
+        [
+            (planes * (slots_i / 64)) as u32,
+            cdiv(fw as usize, 8),
+            (n as usize * (fh as usize).div_ceil(8)) as u32,
+        ]
+    };
+
+    list.push(
+        "fdat_f32_pack",
+        grid_x(tokens * in_lanes, 256),
+        256,
+        vec![
+            Arg::Address(in_packed),
+            Arg::Address(input),
+            Arg::Int(n),
+            Arg::Int(h),
+            Arg::Int(w),
+            Arg::Int(fh),
+            Arg::Int(fw),
+            Arg::Int(unshuffle),
+            Arg::Int(in_lanes as i32),
+        ],
+    )?;
+    push_conv_f32(
+        &mut list,
+        weights,
+        x,
+        slots_i,
+        in_packed,
+        in_lanes as i32,
+        net.first_w,
+        None,
+        shape,
+        fh,
+        fw,
+        in_lanes as i32,
+        slots_i,
+        3,
+        3,
+        1,
+    )?;
+    list.push(
+        "fdat_f32_sum",
+        grid_x(count, 256),
+        256,
+        vec![
+            Arg::Address(res),
+            Arg::Address(x),
+            Arg::Address(null),
+            Arg::Address(wptr(net.first_b)),
+            Arg::Int(count_i),
+            Arg::Int(slots_i),
+        ],
+    )?;
+
+    for (group_index, group) in net.groups.iter().enumerate() {
+        let first_block = &group.blocks[0];
+        let conv = if group_index == 0 { null } else { k };
+        list.push(
+            "fdat_f32_norm",
+            grid_x(tokens, 8),
+            256,
+            vec![
+                Arg::Address(nplane),
+                Arg::Address(res),
+                Arg::Address(conv),
+                Arg::Address(wptr(first_block.norm1[0])),
+                Arg::Address(wptr(first_block.norm1[1])),
+                Arg::Int(tokens_i),
+                Arg::Int(heads),
+            ],
+        )?;
+        for part in 0..3usize {
+            let out = [q, k, v][part];
+            push_gemm_f32(
+                &mut list,
+                weights,
+                out,
+                slots_i,
+                nplane,
+                slots_i,
+                first_block.qkv + part * square,
+                tokens_i,
+                slots_i,
+                slots_i,
+                false,
+            )?;
+        }
+        for (block_index, block) in group.blocks.iter().enumerate() {
+            if block.spatial {
+                let windows = (fh as usize).div_ceil(8) * (fw as usize).div_ceil(8);
+                list.push(
+                    "fdat_f32_spatial",
+                    [windows as u32, heads as u32, n as u32],
+                    64,
+                    vec![
+                        Arg::Address(qkv),
+                        Arg::Address(wptr(block.table)),
+                        Arg::Int(n),
+                        Arg::Int(fh),
+                        Arg::Int(fw),
+                        Arg::Int(heads),
+                    ],
+                )?;
+                list.push(
+                    "fdat_zero",
+                    grid_x(n as usize * slots, 256),
+                    256,
+                    vec![Arg::Address(sums), Arg::Int((n as usize * slots) as i32)],
+                )?;
+                list.push(
+                    "fdat_f32_depthwise",
+                    depthwise_grid(1),
+                    256,
+                    vec![
+                        Arg::Address(k),
+                        Arg::Address(nplane),
+                        Arg::Address(wptr(block.branch)),
+                        Arg::Address(sums),
+                        Arg::Int(n),
+                        Arg::Int(fh),
+                        Arg::Int(fw),
+                        Arg::Int(slots_i),
+                        Arg::Int(1),
+                        Arg::Int(1),
+                    ],
+                )?;
+                list.push(
+                    "fdat_f32_channel_map",
+                    [n as u32, 1, 1],
+                    256,
+                    vec![
+                        Arg::Address(cmap),
+                        Arg::Address(sums),
+                        Arg::Address(wptr(block.gate[0])),
+                        Arg::Address(wptr(block.gate[1])),
+                        Arg::Int(n),
+                        Arg::Int(slots_i),
+                        Arg::Int(aim),
+                        Arg::Int(area_i),
+                    ],
+                )?;
+            } else {
+                list.push(
+                    "fdat_f32_gram",
+                    [GRAM_SPLITS as u32, heads as u32, n as u32],
+                    256,
+                    vec![
+                        Arg::Address(gram),
+                        Arg::Address(qkv),
+                        Arg::Int(n),
+                        Arg::Int(heads),
+                        Arg::Int(area_i),
+                    ],
+                )?;
+                list.push(
+                    "fdat_f32_channel_softmax",
+                    [(30 * heads) as u32, n as u32, 1],
+                    32,
+                    vec![
+                        Arg::Address(attn),
+                        Arg::Address(gram),
+                        Arg::Address(wptr(block.table)),
+                        Arg::Int(heads),
+                    ],
+                )?;
+                list.push(
+                    "fdat_f32_channel_apply",
+                    [cdiv(area, 128), heads as u32, n as u32],
+                    256,
+                    vec![
+                        Arg::Address(qkv),
+                        Arg::Address(attn),
+                        Arg::Int(n),
+                        Arg::Int(heads),
+                        Arg::Int(area_i),
+                    ],
+                )?;
+                list.push(
+                    "fdat_f32_depthwise",
+                    depthwise_grid(1),
+                    256,
+                    vec![
+                        Arg::Address(k),
+                        Arg::Address(nplane),
+                        Arg::Address(wptr(block.branch)),
+                        Arg::Address(null),
+                        Arg::Int(n),
+                        Arg::Int(fh),
+                        Arg::Int(fw),
+                        Arg::Int(slots_i),
+                        Arg::Int(1),
+                        Arg::Int(1),
+                    ],
+                )?;
+            }
+            // Project the attention output into the third plane.
+            push_gemm_f32(
+                &mut list,
+                weights,
+                v,
+                slots_i,
+                q,
+                slots_i,
+                block.proj_w,
+                tokens_i,
+                slots_i,
+                slots_i,
+                false,
+            )?;
+            let x_in = if block_index == 0 { res } else { x };
+            let gate = if block.spatial {
+                cmap
+            } else {
+                wptr(block.gate[0])
+            };
+            list.push(
+                "fdat_f32_residual",
+                grid_x(tokens, 8),
+                256,
+                vec![
+                    Arg::Address(x),
+                    Arg::Address(x_in),
+                    Arg::Address(v),
+                    Arg::Address(wptr(block.proj_b)),
+                    Arg::Address(k),
+                    Arg::Address(gate),
+                    Arg::Address(nplane),
+                    Arg::Address(wptr(block.norm2[0])),
+                    Arg::Address(wptr(block.norm2[1])),
+                    Arg::Int(tokens_i),
+                    Arg::Int(area_i),
+                    Arg::Int(heads),
+                    Arg::Int(i32::from(block.spatial)),
+                ],
+            )?;
+            for part in 0..2usize {
+                let out = if part == 0 { q } else { k };
+                push_gemm_f32(
+                    &mut list,
+                    weights,
+                    out,
+                    slots_i,
+                    nplane,
+                    slots_i,
+                    block.fc1 + part * square,
+                    tokens_i,
+                    slots_i,
+                    slots_i,
+                    false,
+                )?;
+            }
+            list.push(
+                "fdat_f32_depthwise",
+                depthwise_grid(2),
+                256,
+                vec![
+                    Arg::Address(v),
+                    Arg::Address(qkv),
+                    Arg::Address(wptr(block.smix)),
+                    Arg::Address(null),
+                    Arg::Int(n),
+                    Arg::Int(fh),
+                    Arg::Int(fw),
+                    Arg::Int(slots_i),
+                    Arg::Int(2),
+                    Arg::Int(0),
+                ],
+            )?;
+            for part in 0..2usize {
+                let input = if part == 0 { v } else { nplane };
+                push_gemm_f32(
+                    &mut list,
+                    weights,
+                    x,
+                    slots_i,
+                    input,
+                    slots_i,
+                    block.fc2 + part * square,
+                    tokens_i,
+                    slots_i,
+                    slots_i,
+                    true,
+                )?;
+            }
+            if let Some(next) = group.blocks.get(block_index + 1) {
+                list.push(
+                    "fdat_f32_norm",
+                    grid_x(tokens, 8),
+                    256,
+                    vec![
+                        Arg::Address(nplane),
+                        Arg::Address(x),
+                        Arg::Address(null),
+                        Arg::Address(wptr(next.norm1[0])),
+                        Arg::Address(wptr(next.norm1[1])),
+                        Arg::Int(tokens_i),
+                        Arg::Int(heads),
+                    ],
+                )?;
+                for part in 0..3usize {
+                    let out = [q, k, v][part];
+                    push_gemm_f32(
+                        &mut list,
+                        weights,
+                        out,
+                        slots_i,
+                        nplane,
+                        slots_i,
+                        next.qkv + part * square,
+                        tokens_i,
+                        slots_i,
+                        slots_i,
+                        false,
+                    )?;
+                }
+            }
+        }
+        push_conv_f32(
+            &mut list, weights, k, slots_i, x, slots_i, group.conv, None, shape, fh, fw, slots_i,
+            slots_i, 3, 3, 1,
+        )?;
+    }
+
+    list.push(
+        "fdat_f32_sum",
+        grid_x(count, 256),
+        256,
+        vec![
+            Arg::Address(q),
+            Arg::Address(k),
+            Arg::Address(res),
+            Arg::Address(null),
+            Arg::Int(count_i),
+            Arg::Int(slots_i),
+        ],
+    )?;
+    push_conv_f32(
+        &mut list,
+        weights,
+        k,
+        slots_i,
+        q,
+        slots_i,
+        net.after_w,
+        None,
+        shape,
+        fh,
+        fw,
+        slots_i,
+        slots_i,
+        3,
+        3,
+        1,
+    )?;
+    push_conv_f32(
+        &mut list,
+        weights,
+        x,
+        slots_i,
+        in_packed,
+        in_lanes as i32,
+        net.first_w,
+        None,
+        shape,
+        fh,
+        fw,
+        in_lanes as i32,
+        slots_i,
+        3,
+        3,
+        1,
+    )?;
+    list.push(
+        "fdat_f32_sum",
+        grid_x(count, 256),
+        256,
+        vec![
+            Arg::Address(x),
+            Arg::Address(k),
+            Arg::Address(x),
+            Arg::Address(wptr(net.first_b)),
+            Arg::Int(count_i),
+            Arg::Int(slots_i),
+        ],
+    )?;
+
+    // First transposed convolution and shuffle with exact GELU.
+    push_conv_f32(
+        &mut list,
+        weights,
+        up0_raw,
+        4 * slots_i,
+        x,
+        slots_i,
+        net.up0_w,
+        None,
+        shape,
+        fh,
+        fw,
+        slots_i,
+        4 * slots_i,
+        3,
+        3,
+        1,
+    )?;
+    list.push(
+        "fdat_f32_shuffle",
+        grid_x(4 * n as usize * fh as usize * fw as usize * slots, 256),
+        256,
+        vec![
+            Arg::Address(up0),
+            Arg::Address(up0_raw),
+            Arg::Address(wptr(net.up0_b)),
+            Arg::Int(n),
+            Arg::Int(fh),
+            Arg::Int(fw),
+            Arg::Int(slots_i),
+            Arg::Int(slots_i),
+            Arg::Int(1),
+        ],
+    )?;
+    let h2 = 2 * fh;
+    let w2 = 2 * fw;
+    push_conv_f32(
+        &mut list,
+        weights,
+        up1_raw,
+        4 * UP1_LANES as i32,
+        up0,
+        slots_i,
+        net.up1_w,
+        None,
+        shape,
+        h2,
+        w2,
+        slots_i,
+        4 * UP1_LANES as i32,
+        3,
+        3,
+        1,
+    )?;
+    list.push(
+        "fdat_f32_shuffle",
+        grid_x(4 * n as usize * h2 as usize * w2 as usize * RGB_LANES, 256),
+        256,
+        vec![
+            Arg::Address(up1),
+            Arg::Address(up1_raw),
+            Arg::Address(wptr(net.up1_b)),
+            Arg::Int(n),
+            Arg::Int(h2),
+            Arg::Int(w2),
+            Arg::Int(UP1_LANES as i32),
+            Arg::Int(RGB_LANES as i32),
+            Arg::Int(0),
+        ],
+    )?;
+    let h4 = 2 * h2;
+    let w4 = 2 * w2;
+    push_conv_f32(
+        &mut list,
+        weights,
+        last,
+        RGB_LANES as i32,
+        up1,
+        RGB_LANES as i32,
+        net.last_w,
+        None,
+        shape,
+        h4,
+        w4,
+        RGB_LANES as i32,
+        RGB_LANES as i32,
+        3,
+        3,
+        1,
+    )?;
+    let scale = net.spec.scale as i32;
+    let oh = h * scale;
+    let ow = w * scale;
+    let output_pixels = n as usize * oh as usize * ow as usize;
+    list.push(
+        "fdat_f32_unpack",
+        grid_x(output_pixels, 256),
+        256,
+        vec![
+            Arg::Address(output),
+            Arg::Address(last),
+            Arg::Address(wptr(net.last_b)),
+            Arg::Int(n),
+            Arg::Int(h4),
+            Arg::Int(w4),
+            Arg::Int(oh),
+            Arg::Int(ow),
+        ],
+    )?;
+    Ok(list)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn build_launches<'m>(
     module: &'m Module,
     net: &Network,
@@ -208,7 +904,11 @@ fn build_launches<'m>(
     output: *mut c_void,
     shape: FdatShape,
     fp16: bool,
+    fp32: bool,
 ) -> Result<Launches<'m>> {
+    if fp32 {
+        return build_launches_fp32(module, net, weights, arena, layout, input, output, shape);
+    }
     let mut list = Launches::new(module);
     let heads = net.spec.heads as i32;
     let slots = net.slots as i32;
@@ -857,7 +1557,7 @@ impl HipPlan {
         let output = DeviceBuffer::new(device, out_bytes.max(1)).map_err(hip_error)?;
         let host_input = PinnedBuffer::new(device, in_bytes.max(1)).map_err(hip_error)?;
         let host_output = PinnedBuffer::new(device, out_bytes.max(1)).map_err(hip_error)?;
-        let layout = arena_layout(&session.network, shape, fp16);
+        let layout = arena_layout(&session.network, shape, fp16, session.fp32);
         let arena = DeviceBuffer::new(device, layout.bytes).map_err(hip_error)?;
         let network = session.network.clone();
         let weights = session.weights.as_ptr();
@@ -871,6 +1571,7 @@ impl HipPlan {
             output.as_ptr(),
             shape,
             fp16,
+            session.fp32,
         )?;
         let graph = session
             .stream
@@ -915,6 +1616,7 @@ struct FdatHipSession {
     module: Module,
     device: Device,
     fp16: bool,
+    fp32: bool,
 }
 
 pub(in crate::kernels) fn open(
@@ -939,9 +1641,12 @@ pub(in crate::kernels) fn open(
             spec.embed_dim
         )));
     }
-    if !matches!(options.precision, Precision::Fp16 | Precision::Mixed) {
+    if !matches!(
+        options.precision,
+        Precision::Fp16 | Precision::Mixed | Precision::Fp32
+    ) {
         return Err(InferError::InvalidArgument(
-            "FDAT HIP requires FP16 or mixed precision".into(),
+            "FDAT HIP requires FP16, mixed, or FP32 precision".into(),
         ));
     }
     if let Some(name) = options.kernel_options.keys().next() {
@@ -950,7 +1655,8 @@ pub(in crate::kernels) fn open(
         )));
     }
     let fp16 = options.precision == Precision::Fp16;
-    let (network, packed) = Network::pack(spec, package.section(3), true)?;
+    let fp32 = options.precision == Precision::Fp32;
+    let (network, packed) = Network::pack(spec, package.section(3), !fp32)?;
     let device = Device::open(options.device_id).map_err(hip_error)?;
     let module = Module::fdat(device).map_err(hip_error)?;
     let mut weights = DeviceBuffer::new(device, packed.len().max(1)).map_err(hip_error)?;
@@ -965,6 +1671,7 @@ pub(in crate::kernels) fn open(
         module,
         device,
         fp16,
+        fp32,
     }))
 }
 
@@ -985,7 +1692,7 @@ impl FdatHipSession {
         let input_bytes = requested.pixels() * 3 * elem;
         let scale = self.network.spec.scale as usize;
         let io = (input_bytes * (1 + scale * scale)) as u64;
-        let layout = arena_layout(&self.network, requested, self.fp16);
+        let layout = arena_layout(&self.network, requested, self.fp16, self.fp32);
         let buffers = [self.network.bytes as u64, layout.bytes as u64, 0, io];
         self.plans.push_front((shape, requested, plan, buffers));
         Ok(requested)
@@ -1120,7 +1827,7 @@ impl KernelSession for FdatHipSession {
 
     fn estimate_memory(&self, shape: Shape) -> Result<MemoryInfo> {
         let requested = FdatShape::from_shape(shape, &self.network.spec)?;
-        let layout = arena_layout(&self.network, requested, self.fp16);
+        let layout = arena_layout(&self.network, requested, self.fp16, self.fp32);
         let (free, total) = self.device.memory().map_err(hip_error)?;
         let elem = if self.fp16 { 2 } else { 4 };
         let scale = self.network.spec.scale as usize;
@@ -1170,7 +1877,9 @@ impl KernelSession for FdatHipSession {
     }
 
     fn kernel_message(&self) -> String {
-        if self.fp16 {
+        if self.fp32 {
+            "FDAT NHWC FP32 (HIP)".into()
+        } else if self.fp16 {
             "FDAT NHWC FP16 (HIP)".into()
         } else {
             "FDAT NHWC mixed precision (HIP)".into()

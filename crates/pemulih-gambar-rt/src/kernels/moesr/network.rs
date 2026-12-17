@@ -43,9 +43,9 @@ impl Network {
         offset
     }
 
-    fn dense(bytes: &mut usize, cin: usize, cout: usize) -> Filter {
+    fn dense(bytes: &mut usize, cin: usize, cout: usize, elem: usize) -> Filter {
         Filter {
-            weight: Self::take(bytes, cin * cout * 9 * 2),
+            weight: Self::take(bytes, cin * cout * 9 * elem),
             bias: Self::take(bytes, cout * 4),
         }
     }
@@ -57,7 +57,7 @@ impl Network {
         }
     }
 
-    fn gated(bytes: &mut usize, padded: bool, fused: bool, hidden: usize) -> Block {
+    fn gated(bytes: &mut usize, padded: bool, fused: bool, hidden: usize, elem: usize) -> Block {
         let width = if padded { lanes(hidden) } else { hidden };
         let expand_cout = if padded {
             expand_width(hidden)
@@ -73,35 +73,41 @@ impl Network {
             norm_weight: Self::take(bytes, CHANNELS * 4),
             norm_bias: Self::take(bytes, CHANNELS * 4),
             expand: Filter {
-                weight: Self::take(bytes, CHANNELS * weight_cout * 9 * 2),
+                weight: Self::take(bytes, CHANNELS * weight_cout * 9 * elem),
                 bias: Self::take(bytes, weight_cout * 4),
             },
             square: Self::depthwise(bytes, 9),
             row: Self::depthwise(bytes, 11),
             column: Self::depthwise(bytes, 11),
-            project: Self::dense(bytes, width, CHANNELS),
+            project: Self::dense(bytes, width, CHANNELS, elem),
             gamma: Self::take(bytes, CHANNELS * 4),
         }
     }
 
-    pub(super) fn new(padded: bool, fused: bool) -> Self {
+    fn build(padded: bool, fused: bool, elem: usize) -> Self {
         let mut bytes = 0usize;
-        let first = Self::dense(&mut bytes, if padded { RGB_LANES } else { 3 }, CHANNELS);
+        let first = Self::dense(
+            &mut bytes,
+            if padded { RGB_LANES } else { 3 },
+            CHANNELS,
+            elem,
+        );
         let mut groups = [Group::default(); 9];
         for group in &mut groups {
             for block in &mut group.full {
-                *block = Self::gated(&mut bytes, padded, fused, FULL_HIDDEN);
+                *block = Self::gated(&mut bytes, padded, fused, FULL_HIDDEN, elem);
             }
-            group.down = Self::dense(&mut bytes, CHANNELS, CHANNELS / 4);
+            group.down = Self::dense(&mut bytes, CHANNELS, CHANNELS / 4, elem);
             for block in &mut group.reduced {
-                *block = Self::gated(&mut bytes, padded, fused, REDUCED_HIDDEN);
+                *block = Self::gated(&mut bytes, padded, fused, REDUCED_HIDDEN, elem);
             }
-            group.up = Self::dense(&mut bytes, CHANNELS, 4 * CHANNELS);
+            group.up = Self::dense(&mut bytes, CHANNELS, 4 * CHANNELS, elem);
         }
         let last = Self::dense(
             &mut bytes,
             CHANNELS,
             3 * (SCALE as usize) * (SCALE as usize),
+            elem,
         );
         Self {
             first,
@@ -109,5 +115,13 @@ impl Network {
             groups,
             bytes,
         }
+    }
+
+    pub(super) fn new(padded: bool, fused: bool) -> Self {
+        Self::build(padded, fused, 2)
+    }
+
+    pub(super) fn fp32() -> Self {
+        Self::build(false, false, 4)
     }
 }

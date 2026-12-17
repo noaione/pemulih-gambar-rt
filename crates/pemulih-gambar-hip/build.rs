@@ -119,6 +119,19 @@ fn emit_stub(out_file: &Path) {
     fs::write(out_file, stub).expect("write embedded_kernels.rs");
 }
 
+fn watch_tree(path: &Path) {
+    let Ok(entries) = fs::read_dir(path) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let child = entry.path();
+        println!("cargo:rerun-if-changed={}", child.display());
+        if child.is_dir() {
+            watch_tree(&child);
+        }
+    }
+}
+
 fn compile(compiler: &Path, source: &Path, dest: &Path, arch: &str) {
     let output = Command::new(compiler)
         .args(["-std=c++17", "-O3", "--genco"])
@@ -169,6 +182,7 @@ fn main() {
         println!("cargo:rerun-if-env-changed=UMZI_{name}");
     }
     println!("cargo:rerun-if-changed=hip");
+    watch_tree(Path::new("hip"));
     println!("cargo:rerun-if-changed=../pemulih-gambar-cuda/cuda/kernels/gaterv3");
     println!("cargo:rerun-if-changed=../pemulih-gambar-cuda/cuda/common/resize_rgb.cuh");
     println!("cargo:rerun-if-changed=../pemulih-gambar-cuda/cuda/tiling");

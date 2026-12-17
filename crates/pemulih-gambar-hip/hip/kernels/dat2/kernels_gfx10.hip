@@ -601,3 +601,4 @@ extern "C" __global__ void dat2_spatial_attn_shifted(half *out, const half *qkv,
 }
 
 #include "../../tiling/kernels.hip"
+#include "fp32.hip"

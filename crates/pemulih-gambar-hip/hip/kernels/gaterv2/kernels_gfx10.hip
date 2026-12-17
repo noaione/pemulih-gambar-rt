@@ -132,3 +132,4 @@ extern "C" __global__ void gaterv2_conv3_h(void *out, const half *input, const h
 }
 
 #include "../../tiling/kernels.hip"
+#include "fp32.hip"

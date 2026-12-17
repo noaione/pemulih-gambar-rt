@@ -14,6 +14,23 @@ use super::HipSession;
 const THREADS: u32 = 256;
 const CONV_THREADS: u32 = 128;
 
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct F32Op {
+    input: [u64; 4],
+    out: u64,
+    weights: [u64; 3],
+    channels: [i32; 4],
+    out_channels: i32,
+    h: i32,
+    w: i32,
+    n: i32,
+    input_h: i32,
+    input_w: i32,
+    kind: i32,
+    scratch: i32,
+}
+
 pub(super) struct Plan {
     // The executable is destroyed before the allocations captured by it.
     graph: GraphExec,
@@ -22,6 +39,7 @@ pub(super) struct Plan {
     host_input: PinnedBuffer,
     host_output: PinnedBuffer,
     _padded_io: Option<(DeviceBuffer, DeviceBuffer)>,
+    _fp32_ops: Option<DeviceBuffer>,
     device: Device,
 }
 
@@ -86,6 +104,248 @@ impl Plan {
             |(x, y)| (x.as_ptr(), y.as_ptr()),
         );
         let mut list = Launches::new(&session.module);
+
+        if session.fp32 {
+            let ops = &session.model.ops;
+            let mut ops_buf = DeviceBuffer::new(
+                device,
+                (ops.len() * 2).max(1) * std::mem::size_of::<F32Op>(),
+            )?;
+            let mut host_ops: Vec<F32Op> = Vec::with_capacity(ops.len() * 2);
+            let act = |id: i32| -> u64 {
+                if id > 0 && tensors[id as usize].offset >= 0 {
+                    arena.at(tensors[id as usize].offset as usize * batch as usize) as u64
+                } else {
+                    0
+                }
+            };
+            let wt = |offset: i32| -> u64 {
+                if offset >= 0 {
+                    session.weights.at(offset as usize * 2) as u64
+                } else {
+                    0
+                }
+            };
+            let channels = |id: i32| if id >= 0 { tensors[id as usize].c } else { 0 };
+            let padded_rgb = batch * 3 * padded.h * padded.w;
+            if padded_io.is_some() {
+                list.push(
+                    "pad_rgb",
+                    [groups(padded_rgb, THREADS), 1, 1],
+                    THREADS,
+                    vec![
+                        rgb_in.into(),
+                        input.as_ptr().into(),
+                        dims.h.into(),
+                        dims.w.into(),
+                        padded.h.into(),
+                        padded.w.into(),
+                        padded_rgb.into(),
+                    ],
+                )?;
+            }
+            for op in ops {
+                let o = tensors[op.out as usize];
+                let source = tensors[op.input[0] as usize];
+                let mut data = F32Op {
+                    out: act(op.out),
+                    out_channels: o.c,
+                    h: o.h,
+                    w: o.w,
+                    n: batch,
+                    input_h: source.h,
+                    input_w: source.w,
+                    kind: op.kind as i32,
+                    ..F32Op::default()
+                };
+                for slot in 0..4 {
+                    let id = op.input[slot];
+                    if id >= 0 {
+                        data.input[slot] = act(id);
+                        data.channels[slot] = channels(id);
+                    }
+                }
+                for slot in 0..3 {
+                    data.weights[slot] = wt(op.weight[slot]);
+                }
+                let total = (o.elements() as usize) * (batch as usize);
+                match op.kind {
+                    OpKind::Conv => {
+                        let cin = source.c - op.y;
+                        let w0 = wt(op.weight[0]) as *mut c_void;
+                        let bias = if op.weight[1] >= 0 {
+                            wt(op.weight[1]) as *mut c_void
+                        } else {
+                            ptr::null_mut()
+                        };
+                        if op.x == 3 && source.c == 32 && o.c == 32 && op.y == 0 {
+                            let idx = host_ops.len();
+                            host_ops.push(data);
+                            let ptr = ops_buf.at(idx * std::mem::size_of::<F32Op>());
+                            list.push(
+                                "gaterv3_conv3x3_32_f32",
+                                [
+                                    ((o.w + 15) / 16) as u32,
+                                    ((o.h + 31) / 32) as u32,
+                                    batch as u32,
+                                ],
+                                256,
+                                vec![ptr.into()],
+                            )?;
+                        } else {
+                            let sites = (batch as usize) * (o.h as usize) * (o.w as usize);
+                            list.push(
+                                "pgrt_f32_conv_nhwc",
+                                [
+                                    sites.div_ceil(64).max(1) as u32,
+                                    (o.c as usize).div_ceil(32).max(1) as u32,
+                                    1,
+                                ],
+                                256,
+                                vec![
+                                    (act(op.out) as *mut c_void).into(),
+                                    (act(op.input[0]) as *mut c_void).into(),
+                                    w0.into(),
+                                    bias.into(),
+                                    batch.into(),
+                                    o.h.into(),
+                                    o.w.into(),
+                                    cin.into(),
+                                    o.c.into(),
+                                    op.x.into(),
+                                    op.x.into(),
+                                    1i32.into(),
+                                    source.c.into(),
+                                    op.y.into(),
+                                    o.c.into(),
+                                    0i32.into(),
+                                    0i32.into(),
+                                ],
+                            )?;
+                        }
+                    }
+                    OpKind::Rms => {
+                        let idx = host_ops.len();
+                        host_ops.push(data);
+                        let ptr = ops_buf.at(idx * std::mem::size_of::<F32Op>());
+                        let grid = ((o.pixels() as usize * batch as usize * 32).div_ceil(256))
+                            .max(1) as u32;
+                        list.push("gaterv3_rms_f32", [grid, 1, 1], THREADS, vec![ptr.into()])?;
+                    }
+                    OpKind::MeanProject => {
+                        let mut mean = data;
+                        mean.out = partial as u64;
+                        let idx = host_ops.len();
+                        host_ops.push(mean);
+                        let ptr = ops_buf.at(idx * std::mem::size_of::<F32Op>());
+                        list.push(
+                            "gaterv3_mean_f32",
+                            [((o.c + 31) / 32) as u32, batch as u32, 1],
+                            THREADS,
+                            vec![ptr.into()],
+                        )?;
+                        let mut project = data;
+                        project.input[0] = partial as u64;
+                        let idx = host_ops.len();
+                        host_ops.push(project);
+                        let ptr = ops_buf.at(idx * std::mem::size_of::<F32Op>());
+                        let grid = (batch as usize * o.c as usize * 32).div_ceil(256).max(1) as u32;
+                        list.push(
+                            "gaterv3_project_f32",
+                            [grid, 1, 1],
+                            THREADS,
+                            vec![ptr.into()],
+                        )?;
+                    }
+                    OpKind::Attention => {
+                        let idx = host_ops.len();
+                        host_ops.push(data);
+                        let ptr = ops_buf.at(idx * std::mem::size_of::<F32Op>());
+                        let query_blocks = (o.pixels() + 63) / 64;
+                        let grid = batch * (o.c / 32) * query_blocks;
+                        list.push(
+                            "gaterv3_attention_f32",
+                            [grid as u32, 1, 1],
+                            64,
+                            vec![ptr.into()],
+                        )?;
+                    }
+                    OpKind::Pack => {
+                        data.input[0] = rgb_in as u64;
+                        data.channels[0] = 3;
+                        let idx = host_ops.len();
+                        host_ops.push(data);
+                        let ptr = ops_buf.at(idx * std::mem::size_of::<F32Op>());
+                        list.push(
+                            "gaterv3_ops_f32",
+                            [groups(total as i32, THREADS), 1, 1],
+                            THREADS,
+                            vec![ptr.into()],
+                        )?;
+                    }
+                    OpKind::Rgb => {
+                        data.out = rgb_out as u64;
+                        data.input[1] = rgb_in as u64;
+                        data.channels[1] = 3;
+                        let idx = host_ops.len();
+                        host_ops.push(data);
+                        let ptr = ops_buf.at(idx * std::mem::size_of::<F32Op>());
+                        list.push(
+                            "gaterv3_ops_f32",
+                            [groups(total as i32, THREADS), 1, 1],
+                            THREADS,
+                            vec![ptr.into()],
+                        )?;
+                    }
+                    _ => {
+                        let idx = host_ops.len();
+                        host_ops.push(data);
+                        let ptr = ops_buf.at(idx * std::mem::size_of::<F32Op>());
+                        list.push(
+                            "gaterv3_ops_f32",
+                            [groups(total as i32, THREADS), 1, 1],
+                            THREADS,
+                            vec![ptr.into()],
+                        )?;
+                    }
+                }
+            }
+            if padded_io.is_some() {
+                let actual = batch * 3 * dims.h * dims.w;
+                list.push(
+                    "crop_rgb",
+                    [groups(actual, THREADS), 1, 1],
+                    THREADS,
+                    vec![
+                        output.as_ptr().into(),
+                        rgb_out.into(),
+                        dims.h.into(),
+                        dims.w.into(),
+                        padded.h.into(),
+                        padded.w.into(),
+                        actual.into(),
+                    ],
+                )?;
+            }
+            let bytes = unsafe {
+                std::slice::from_raw_parts(
+                    host_ops.as_ptr().cast::<u8>(),
+                    host_ops.len() * std::mem::size_of::<F32Op>(),
+                )
+            };
+            ops_buf.upload(bytes)?;
+            let graph = session.stream.capture(|stream| list.enqueue(stream))?;
+            return Ok(Self {
+                graph,
+                input,
+                output,
+                host_input,
+                host_output,
+                _padded_io: padded_io,
+                _fp32_ops: Some(ops_buf),
+                device,
+            });
+        }
 
         macro_rules! launch {
             ($name:expr, $blocks:expr, $($args:expr),+ $(,)?) => {
@@ -547,6 +807,7 @@ impl Plan {
             host_input,
             host_output,
             _padded_io: padded_io,
+            _fp32_ops: None,
             device,
         })
     }

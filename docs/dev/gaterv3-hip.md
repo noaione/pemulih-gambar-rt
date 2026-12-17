@@ -95,7 +95,11 @@ export PYTHONPATH="$PWD/src${PYTHONPATH:+:$PYTHONPATH}"
 python scripts/benchmark_hip.py torch
 python scripts/benchmark_hip.py vulkan
 python scripts/benchmark_hip.py hip
+python scripts/benchmark_hip.py hip --precision fp32
 ```
+
+The optional `--precision fp32` runs the same workload through the HIP FP32
+reference path and writes to `output/hip/hip-fp32/` (see `hip-fp32.md`).
 
 Use `SessionOptions(backend="hip", precision="fp16")` with the exported
 package. Tensor input and output are contiguous float32 arrays. For a page,

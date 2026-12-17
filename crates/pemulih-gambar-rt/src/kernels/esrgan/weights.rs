@@ -19,6 +19,33 @@ fn read_f32(slice: &[u8], idx: usize) -> f32 {
     f32::from_le_bytes(std::array::from_fn(|i| slice[off + i]))
 }
 
+fn write_f32(slice: &mut [u8], idx: usize, val: f32) {
+    let off = idx * 4;
+    slice[off..off + 4].copy_from_slice(&val.to_le_bytes());
+}
+
+/// Pack package FP32 conv weights from OIHW to OHWI in place at the same offsets.
+pub(super) fn pack_f32_weights(src: &Network, raw: &[u8]) -> Vec<u8> {
+    let mut out = raw.to_vec();
+    for entry in &src.entries {
+        if !entry.is_conv {
+            continue;
+        }
+        let base = &raw[entry.offset..entry.offset + entry.count * 4];
+        let dst = &mut out[entry.offset..entry.offset + entry.count * 4];
+        for o in 0..entry.cout {
+            for tap in 0..9 {
+                for i in 0..entry.cin {
+                    let from = (o * entry.cin + i) * 9 + tap;
+                    let to = (o * 9 + tap) * entry.cin + i;
+                    write_f32(dst, to, read_f32(base, from));
+                }
+            }
+        }
+    }
+    out
+}
+
 fn write_u16(slice: &mut [u8], idx: usize, val: u16) {
     let off = idx * 2;
     slice[off..off + 2].copy_from_slice(&val.to_le_bytes());

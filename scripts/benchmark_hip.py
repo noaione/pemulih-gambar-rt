@@ -65,7 +65,7 @@ def open_runner(args: argparse.Namespace) -> tuple[Runner, dict[str, Any]]:
         args.model,
         sess_options=SessionOptions(
             backend=args.backend,
-            precision="fp16",
+            precision=args.precision,
             device_id=args.device,
             kernel_options=kernel_options,
         ),
@@ -80,6 +80,7 @@ def open_runner(args: argparse.Namespace) -> tuple[Runner, dict[str, Any]]:
 
     return infer, {
         "backend": active,
+        "precision": args.precision,
         "device_index": args.device,
         "kernel_options": kernel_options,
         "vulkan_devices": vulkan_devices(),
@@ -120,7 +121,7 @@ def read_vram(path: Path) -> int:
 
 
 def benchmark(args: argparse.Namespace) -> None:
-    directory = args.output / args.backend
+    directory = args.output / (args.backend if args.precision == "fp16" else f"{args.backend}-{args.precision}")
     directory.mkdir(parents=True, exist_ok=True)
     background = read_vram(args.vram_path)
     samples = sorted(p for p in args.inputs.iterdir() if p.suffix.lower() in {".jpg", ".jpeg", ".png", ".webp"})
@@ -252,6 +253,7 @@ def benchmark(args: argparse.Namespace) -> None:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("backend", choices=("torch", "vulkan", "hip"))
+    parser.add_argument("--precision", choices=("fp16", "fp32"), default="fp16")
     parser.add_argument("--model", type=Path, default=Path("output/hip/original.ummodel"))
     parser.add_argument("--checkpoint", type=Path, default=Path("models/1x_umzi_digital_decompress_gaterv3_1.pth"))
     parser.add_argument("--inputs", type=Path, default=Path("samples/input"))

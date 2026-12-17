@@ -1,7 +1,8 @@
 # GateRV2 HIP migration
 
 Status: GateRV2 HIP is implemented for the FP16/mixed NHWC path on gfx11/gfx12
-(WMMA) and gfx10 (scalar fallback), including FP32 linear attention. Validated
+(WMMA) and gfx10 (scalar fallback), including FP32 linear attention, plus an
+NHWC FP32 reference path (see `hip-fp32.md`). Validated
 and benchmarked against the official
 `1x_umzi_dehalftone_gater2_v1_smooth.safetensors` checkpoint (SHA-256
 `4330419414db1b5d16d58a682dde8e9378cb912e98f357c891b7a7183ec106e1`), which

@@ -446,3 +446,4 @@ extern "C" __global__ void mean_partial_dynamic_hip(float *out, const half *in, 
 }
 
 #include "../../tiling/kernels.hip"
+#include "fp32.hip"

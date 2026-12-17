@@ -4,7 +4,8 @@ Status: FiGSR HIP is implemented for the FP16/mixed half-storage NHWC path on
 gfx11/gfx12 (WMMA) and gfx10 (scalar fallback). It uses FP32 linear/FFT,
 spectral, depthwise, attention and pointwise math between half feature planes
 (`fp16` adds half rounding at the CUDA FP16 boundaries; `mixed` keeps FP32
-pointwise math). FP32 NCHW/cuDNN is still CUDA-only.
+pointwise math). An NHWC FP32 reference path is also implemented (see
+`hip-fp32.md`).
 
 ## Workload
 

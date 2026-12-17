@@ -12,7 +12,7 @@ use pemulih_gambar_cuda::sys::cuda::CUstream;
 use pemulih_gambar_hip::{Device, DeviceBuffer, GraphExec, Kernel, Module, PinnedBuffer, Stream};
 
 use super::network::{Architecture, Filter, MosrShape, Network, UpsamplerKind, parse_architecture};
-use super::weights::pack_half_weights;
+use super::weights::{pack_f32_weights, pack_half_weights};
 use crate::error::{InferError, Result, narrow};
 use crate::kernel::KernelSession;
 use crate::kernels::hip_page::{self, HipTilerSession, PageMemory};
@@ -48,11 +48,50 @@ struct Layout {
     bytes: usize,
 }
 
-fn arena_layout(arch: Architecture, shape: MosrShape) -> Layout {
+fn arena_layout(arch: Architecture, shape: MosrShape, fp32: bool) -> Layout {
     let px = shape.pixels();
     let d = arch.d();
     let hd = arch.hd();
     let s = arch.s();
+    if fp32 {
+        let state = 0usize;
+        let norm_out = d;
+        let projected = norm_out + d;
+        let gated = projected + 2 * hd;
+        let rgb = gated + hd;
+        let body_ch = rgb + 3;
+        let mut total_ch = body_ch;
+        let mut upsample = 0usize;
+        let mut dys_off = 0usize;
+        let mut dys_scp = 0usize;
+        let mut dys_smp = 0usize;
+        let mut dys_end = 0usize;
+        if arch.upsampler == UpsamplerKind::Dys as u32 {
+            let off_ch = arch.offset_ch();
+            dys_off = body_ch;
+            dys_scp = dys_off + off_ch;
+            dys_smp = dys_scp + off_ch;
+            dys_end = dys_smp + d * s * s;
+            total_ch = dys_end + 3 * s * s;
+        } else {
+            let up_stride = 3 * s * s * arch.gps_ensemble();
+            upsample = body_ch;
+            total_ch = body_ch + up_stride;
+        }
+        return Layout {
+            state: state * px * 4,
+            norm_out: norm_out * px * 4,
+            projected: projected * px * 4,
+            gated: gated * px * 4,
+            rgb: rgb * px * 4,
+            upsample: upsample * px * 4,
+            dys_off: dys_off * px * 4,
+            dys_scp: dys_scp * px * 4,
+            dys_smp: dys_smp * px * 4,
+            dys_end: dys_end * px * 4,
+            bytes: (total_ch * px * 4).max(16),
+        };
+    }
     let proj_ch = lanes(2 * hd);
     let gated_ch = lanes(hd);
     let state_ch = d;
@@ -129,7 +168,7 @@ impl HipPlan {
         let output = DeviceBuffer::new(device, out_bytes).map_err(hip_error)?;
         let host_input = PinnedBuffer::new(device, in_bytes).map_err(hip_error)?;
         let host_output = PinnedBuffer::new(device, out_bytes).map_err(hip_error)?;
-        let layout = arena_layout(arch, requested);
+        let layout = arena_layout(arch, requested, session.fp32);
         let arena = session.arena.as_ref().expect("prepared MoSR HIP arena");
         let state = arena.at(layout.state);
         let norm_out = arena.at(layout.norm_out);
@@ -156,6 +195,323 @@ impl HipPlan {
         let gated_ch = lanes(arch.hd()) as i32;
         let plain = (hd - d) as usize;
         let mut list = Launches::new(&session.module);
+
+        if session.fp32 {
+            let pixels = requested.pixels();
+            let up_stride = 3 * s * s * arch.gps_ensemble() as i32;
+            let push_conv_f32 = |list: &mut Launches,
+                                 out: *mut c_void,
+                                 out_stride: i32,
+                                 from: *mut c_void,
+                                 in_stride: i32,
+                                 filter: Filter,
+                                 conv_h: i32,
+                                 conv_w: i32|
+             -> Result<()> {
+                let sites = n as usize * conv_h as usize * conv_w as usize;
+                let grid = [
+                    sites.div_ceil(64).max(1) as u32,
+                    (filter.cout as usize).div_ceil(32).max(1) as u32,
+                    1,
+                ];
+                let bias = if filter.bias != 0 {
+                    weights.wrapping_byte_add(filter.bias)
+                } else {
+                    ptr::null_mut()
+                };
+                list.push(
+                    "pgrt_f32_conv_nhwc",
+                    grid,
+                    256,
+                    vec![
+                        out.into(),
+                        from.into(),
+                        weights.wrapping_byte_add(filter.weight).into(),
+                        bias.into(),
+                        n.into(),
+                        conv_h.into(),
+                        conv_w.into(),
+                        (filter.cin as i32).into(),
+                        (filter.cout as i32).into(),
+                        (filter.k as i32).into(),
+                        (filter.k as i32).into(),
+                        1i32.into(),
+                        in_stride.into(),
+                        0i32.into(),
+                        out_stride.into(),
+                        0i32.into(),
+                        0i32.into(),
+                    ],
+                )
+            };
+            let push_elem = |list: &mut Launches,
+                             name: &str,
+                             count: usize,
+                             grid_count: usize,
+                             args: Vec<Arg>|
+             -> Result<()> {
+                let grid = [(grid_count.div_ceil(256)).max(1) as u32, 1, 1];
+                list.push(name, grid, 256, args)
+            };
+            push_elem(
+                &mut list,
+                "mosr_pack_rgb_f32",
+                pixels * 3,
+                pixels * 3,
+                vec![
+                    rgb_buf.into(),
+                    input.as_ptr().into(),
+                    h.into(),
+                    w.into(),
+                    ((pixels * 3) as i32).into(),
+                ],
+            )?;
+            push_conv_f32(&mut list, state, d, rgb_buf, 3, net.stem, h, w)?;
+            let blocks = &net.blocks;
+            if !blocks.is_empty() {
+                let b0 = blocks[0];
+                let nw = weights.wrapping_byte_add(b0.norm_weight);
+                let nb = weights.wrapping_byte_add(b0.norm_bias);
+                push_elem(
+                    &mut list,
+                    "mosr_bias_norm_f32",
+                    pixels,
+                    pixels * 32,
+                    vec![
+                        state.into(),
+                        norm_out.into(),
+                        nw.into(),
+                        nb.into(),
+                        d.into(),
+                        (pixels as i32).into(),
+                    ],
+                )?;
+            }
+            for (idx, blk) in blocks.iter().enumerate() {
+                push_conv_f32(&mut list, projected, 2 * hd, norm_out, d, blk.fc1, h, w)?;
+                let dw_weight = weights.wrapping_byte_add(blk.dw.weight);
+                let dw_bias = weights.wrapping_byte_add(blk.dw.bias);
+                push_elem(
+                    &mut list,
+                    "mosr_gate_f32",
+                    pixels * hd as usize,
+                    pixels * hd as usize,
+                    vec![
+                        gated.into(),
+                        projected.into(),
+                        dw_weight.into(),
+                        dw_bias.into(),
+                        d.into(),
+                        hd.into(),
+                        k.into(),
+                        h.into(),
+                        w.into(),
+                        (pixels as i32).into(),
+                    ],
+                )?;
+                push_conv_f32(&mut list, norm_out, d, gated, hd, blk.fc2, h, w)?;
+                if idx + 1 < blocks.len() {
+                    let next = blocks[idx + 1];
+                    let nw = weights.wrapping_byte_add(next.norm_weight);
+                    let nb = weights.wrapping_byte_add(next.norm_bias);
+                    push_elem(
+                        &mut list,
+                        "mosr_mish_residual_norm_f32",
+                        pixels,
+                        pixels * 32,
+                        vec![
+                            state.into(),
+                            norm_out.into(),
+                            norm_out.into(),
+                            nw.into(),
+                            nb.into(),
+                            d.into(),
+                            (pixels as i32).into(),
+                        ],
+                    )?;
+                } else {
+                    let total = pixels * d as usize;
+                    push_elem(
+                        &mut list,
+                        "mosr_mish_residual_f32",
+                        total,
+                        total,
+                        vec![state.into(), norm_out.into(), (total as i32).into()],
+                    )?;
+                }
+            }
+            push_conv_f32(&mut list, projected, 2 * d, state, d, net.tail0, h, w)?;
+            {
+                let total = pixels * (2 * d) as usize;
+                push_elem(
+                    &mut list,
+                    "mosr_mish_inplace_f32",
+                    total,
+                    total,
+                    vec![projected.into(), (total as i32).into()],
+                )?;
+            }
+            push_conv_f32(&mut list, gated, d, projected, 2 * d, net.tail1, h, w)?;
+            {
+                let total = pixels * d as usize;
+                push_elem(
+                    &mut list,
+                    "mosr_mish_inplace_f32",
+                    total,
+                    total,
+                    vec![gated.into(), (total as i32).into()],
+                )?;
+            }
+            push_conv_f32(&mut list, state, d, gated, d, net.tail2, h, w)?;
+            push_conv_f32(&mut list, norm_out, d, rgb_buf, 3, net.sc0, h, w)?;
+            {
+                let total = pixels * d as usize;
+                push_elem(
+                    &mut list,
+                    "mosr_mish_inplace_f32",
+                    total,
+                    total,
+                    vec![norm_out.into(), (total as i32).into()],
+                )?;
+            }
+            push_conv_f32(&mut list, gated, d, norm_out, d, net.sc1, h, w)?;
+            {
+                let total = pixels * d as usize;
+                push_elem(
+                    &mut list,
+                    "mosr_mish_inplace_f32",
+                    total,
+                    total,
+                    vec![gated.into(), (total as i32).into()],
+                )?;
+            }
+            push_conv_f32(&mut list, projected, d, rgb_buf, 3, net.sc11, h, w)?;
+            {
+                let total = pixels * d as usize;
+                push_elem(
+                    &mut list,
+                    "mosr_combine_f32",
+                    total,
+                    total,
+                    vec![
+                        state.into(),
+                        gated.into(),
+                        projected.into(),
+                        (total as i32).into(),
+                    ],
+                )?;
+            }
+            if arch.upsampler == UpsamplerKind::Dys as u32 {
+                let off_ch = arch.offset_ch() as i32;
+                push_conv_f32(
+                    &mut list,
+                    dys_off_buf,
+                    off_ch,
+                    state,
+                    d,
+                    net.dys_offset,
+                    h,
+                    w,
+                )?;
+                push_conv_f32(
+                    &mut list,
+                    dys_scp_buf,
+                    off_ch,
+                    state,
+                    d,
+                    net.dys_scope,
+                    h,
+                    w,
+                )?;
+                let total = pixels * arch.s() as usize * arch.s() as usize * arch.groups() as usize;
+                push_elem(
+                    &mut list,
+                    "mosr_dysample_f32",
+                    total,
+                    total,
+                    vec![
+                        dys_smp_buf.into(),
+                        state.into(),
+                        dys_off_buf.into(),
+                        dys_scp_buf.into(),
+                        d.into(),
+                        groups.into(),
+                        s.into(),
+                        h.into(),
+                        w.into(),
+                        (total as i32).into(),
+                    ],
+                )?;
+                let dh = h * s;
+                let dw = w * s;
+                push_conv_f32(
+                    &mut list,
+                    dys_end_buf,
+                    3,
+                    dys_smp_buf,
+                    d,
+                    net.dys_end,
+                    dh,
+                    dw,
+                )?;
+                let area = pixels * arch.s() as usize * arch.s() as usize / requested.n as usize;
+                let total = pixels * arch.s() as usize * arch.s() as usize;
+                push_elem(
+                    &mut list,
+                    "mosr_unpack_rgb_f32",
+                    total,
+                    total,
+                    vec![
+                        output.as_ptr().into(),
+                        dys_end_buf.into(),
+                        n.into(),
+                        (area as i32).into(),
+                        3i32.into(),
+                    ],
+                )?;
+            } else {
+                push_conv_f32(
+                    &mut list,
+                    upsample_buf,
+                    up_stride,
+                    state,
+                    d,
+                    net.upsample_conv,
+                    h,
+                    w,
+                )?;
+                let ens = arch.gps_ensemble();
+                let total = pixels * 3 * arch.s() as usize * arch.s() as usize;
+                push_elem(
+                    &mut list,
+                    "mosr_gps_shuffle_f32",
+                    total,
+                    total,
+                    vec![
+                        output.as_ptr().into(),
+                        upsample_buf.into(),
+                        s.into(),
+                        h.into(),
+                        w.into(),
+                        (ens as i32).into(),
+                        up_stride.into(),
+                        (total as i32).into(),
+                    ],
+                )?;
+            }
+            let graph = session
+                .stream
+                .capture(|stream| list.enqueue(stream))
+                .map_err(hip_error)?;
+            return Ok(Self {
+                graph,
+                input,
+                output,
+                host_input,
+                host_output,
+                device,
+            });
+        }
 
         let push_conv = |list: &mut Launches,
                          out: *mut c_void,
@@ -644,6 +1000,7 @@ struct MosrHipSession {
     device: Device,
     arch: Architecture,
     fp16: bool,
+    fp32: bool,
 }
 
 fn checked_shape(arch: Architecture, request: Shape) -> Result<MosrShape> {
@@ -682,9 +1039,12 @@ pub(in crate::kernels) fn open(
     package: &ModelPackage,
     options: &SessionOptions,
 ) -> Result<Box<dyn KernelSession>> {
-    if !matches!(options.precision, Precision::Fp16 | Precision::Mixed) {
+    if !matches!(
+        options.precision,
+        Precision::Fp16 | Precision::Mixed | Precision::Fp32
+    ) {
         return Err(InferError::InvalidArgument(
-            "MoSR HIP requires FP16 or mixed precision".into(),
+            "MoSR HIP requires FP16, mixed, or FP32 precision".into(),
         ));
     }
     if package.schema != 1 {
@@ -708,8 +1068,14 @@ pub(in crate::kernels) fn open(
             "Invalid MoSR weight layout".into(),
         ));
     }
-    let net = Network::build(arch, true, false, false);
-    let packed = pack_half_weights(&source, &net, data, false, false, arch.d(), arch.hd())?;
+    let fp32 = options.precision == Precision::Fp32;
+    let (net, packed) = if fp32 {
+        (source.clone(), pack_f32_weights(&source, data))
+    } else {
+        let net = Network::build(arch, true, false, false);
+        let packed = pack_half_weights(&source, &net, data, false, false, arch.d(), arch.hd())?;
+        (net, packed)
+    };
     let device = Device::open(options.device_id).map_err(hip_error)?;
     let module = Module::mosr(device).map_err(hip_error)?;
     let mut weights = DeviceBuffer::new(device, packed.len()).map_err(hip_error)?;
@@ -726,6 +1092,7 @@ pub(in crate::kernels) fn open(
         device,
         arch,
         fp16: options.precision == Precision::Fp16,
+        fp32,
     }))
 }
 
@@ -738,7 +1105,7 @@ impl MosrHipSession {
             return Ok(requested);
         }
         self.stream.synchronize().map_err(hip_error)?;
-        let layout = arena_layout(self.arch, requested);
+        let layout = arena_layout(self.arch, requested, self.fp32);
         if self
             .arena
             .as_ref()
@@ -873,7 +1240,7 @@ impl KernelSession for MosrHipSession {
     }
     fn estimate_memory(&self, shape: Shape) -> Result<MemoryInfo> {
         let input = checked_shape(self.arch, shape)?;
-        let layout = arena_layout(self.arch, input);
+        let layout = arena_layout(self.arch, input, self.fp32);
         let (free, total) = self.device.memory().map_err(hip_error)?;
         let io = if self.plans.front().is_some_and(|entry| entry.0 == shape) {
             (input.rgb_bytes(self.fp16) * (1 + self.arch.s() * self.arch.s())) as u64
@@ -914,7 +1281,9 @@ impl KernelSession for MosrHipSession {
         info
     }
     fn kernel_message(&self) -> String {
-        if self.fp16 {
+        if self.fp32 {
+            "MoSR NHWC FP32 (HIP)".into()
+        } else if self.fp16 {
             "MoSR NHWC FP16 (HIP)".into()
         } else {
             "MoSR NHWC mixed precision (HIP)".into()

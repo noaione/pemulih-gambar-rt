@@ -31,3 +31,4 @@ MOSR_CONV_W(4)
 #undef MOSR_CONV_W
 
 #include "../../tiling/kernels.hip"
+#include "fp32.hip"

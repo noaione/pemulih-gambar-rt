@@ -295,3 +295,4 @@ extern "C" __global__ void conv_tail_f32(float *output, const half *body, const 
 }
 
 #include "../../tiling/kernels.hip"
+#include "fp32.hip"

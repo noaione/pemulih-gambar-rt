@@ -1,8 +1,8 @@
 # FDAT HIP migration
 
 Status: FDAT HIP is implemented for the FP16/mixed half-storage NHWC path on
-gfx11/gfx12 (WMMA) and gfx10 (scalar fallback). FP32 NCHW/cuDNN/cuBLASLt stays
-CUDA-only.
+gfx11/gfx12 (WMMA) and gfx10 (scalar fallback), plus an NHWC FP32 reference
+path (see `hip-fp32.md`).
 
 ## Workload
 

@@ -46,8 +46,9 @@ NATIVE_BACKENDS = (
     "vulkan-fp32",
     "hip-fp16",
     "hip-mixed",
+    "hip-fp32",
 )
-HIP_BACKENDS = ("hip-fp16", "hip-mixed")
+HIP_BACKENDS = ("hip-fp16", "hip-mixed", "hip-fp32")
 VULKAN_BACKENDS = ("vulkan-fp16", "vulkan-mixed", "vulkan-fp32")
 
 

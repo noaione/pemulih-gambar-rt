@@ -71,8 +71,151 @@ impl HipPlan {
         let host_input = PinnedBuffer::new(device, in_bytes).map_err(hip_error)?;
         let host_output = PinnedBuffer::new(device, out_bytes).map_err(hip_error)?;
         let padded = requested.padded();
-        let lane_bytes = padded.pixels() * 2;
         let arena = session.arena.as_ref().expect("prepared SMoSR HIP arena");
+        if session.fp32 {
+            let lane_bytes = padded.pixels() * 4;
+            let buffer = |channels: usize| arena.at(lane_bytes * channels);
+            let rgb_in = buffer(0);
+            let rgb_skip = buffer(8);
+            let mut saved = buffer(24);
+            let mut state = buffer(72);
+            let hidden = buffer(120);
+            let activated = buffer(168);
+            let projection = buffer(216);
+            let joined = buffer(216);
+            let tail_out = buffer(168);
+            let filters = &session.net;
+            let weight = |filter: Filter| session.weights.at(filter.weight);
+            let bias = |filter: Filter| session.weights.at(filter.bias);
+            let padded_pixels = padded.pixels();
+            let mut list = Launches::new(&session.module);
+            let push_conv = |list: &mut Launches,
+                             out: *mut c_void,
+                             out_stride: i32,
+                             out_offset: i32,
+                             from: *mut c_void,
+                             in_stride: i32,
+                             in_offset: i32,
+                             filter: Filter,
+                             activation: i32|
+             -> Result<()> {
+                let grid = [
+                    padded_pixels.div_ceil(64).max(1) as u32,
+                    (filter.cout as usize).div_ceil(32).max(1) as u32,
+                    1,
+                ];
+                list.push(
+                    "pgrt_f32_conv_nhwc",
+                    grid,
+                    256,
+                    vec![
+                        out.into(),
+                        from.into(),
+                        weight(filter).into(),
+                        bias(filter).into(),
+                        padded.n.into(),
+                        padded.h.into(),
+                        padded.w.into(),
+                        filter.cin.into(),
+                        filter.cout.into(),
+                        filter.k.into(),
+                        filter.k.into(),
+                        1i32.into(),
+                        in_stride.into(),
+                        in_offset.into(),
+                        out_stride.into(),
+                        out_offset.into(),
+                        activation.into(),
+                    ],
+                )
+            };
+            list.push(
+                "smosr_pack_f32",
+                [padded_pixels.div_ceil(256).max(1) as u32, 1, 1],
+                256,
+                vec![
+                    rgb_in.into(),
+                    input.as_ptr().into(),
+                    requested.n.into(),
+                    requested.h.into(),
+                    requested.w.into(),
+                    (padded_pixels as i32).into(),
+                ],
+            )?;
+            push_conv(&mut list, rgb_skip, 16, 0, rgb_in, 8, 0, filters.rgb, 0)?;
+            push_conv(&mut list, saved, 48, 0, rgb_in, 8, 0, filters.first_skip, 0)?;
+            for i in 0..filters.blocks.len() {
+                let [first, second, project] = filters.blocks[i];
+                let from = if i == 0 { rgb_in } else { state };
+                let from_stride = if i == 0 { 8 } else { 48 };
+                let first_cin = if i == 0 { 8 } else { 48 };
+                push_conv(&mut list, hidden, 48, 0, from, from_stride, 0, first, 1)?;
+                let _ = first_cin;
+                push_conv(&mut list, activated, 48, 0, hidden, 48, 0, second, 1)?;
+                push_conv(&mut list, projection, 96, 0, activated, 48, 0, project, 0)?;
+                let out_ptr = if i == STARTS_MIDDLE { saved } else { state };
+                let shortcut = if i == 0 { saved } else { state };
+                let middle = if i == ENDS_MIDDLE {
+                    saved
+                } else {
+                    ptr::null_mut()
+                };
+                list.push(
+                    "smosr_gate_f32",
+                    [((padded_pixels * 48).div_ceil(256)).max(1) as u32, 1, 1],
+                    256,
+                    vec![
+                        out_ptr.into(),
+                        projection.into(),
+                        shortcut.into(),
+                        middle.into(),
+                        (padded_pixels as i32).into(),
+                    ],
+                )?;
+                if i == STARTS_MIDDLE {
+                    std::mem::swap(&mut state, &mut saved);
+                }
+            }
+            push_conv(&mut list, hidden, 48, 0, state, 48, 0, filters.end, 0)?;
+            list.push(
+                "smosr_concat_f32",
+                [((padded_pixels * 64).div_ceil(256)).max(1) as u32, 1, 1],
+                256,
+                vec![
+                    joined.into(),
+                    rgb_skip.into(),
+                    hidden.into(),
+                    (padded_pixels as i32).into(),
+                ],
+            )?;
+            push_conv(&mut list, tail_out, 16, 0, joined, 64, 0, filters.tail, 0)?;
+            let out_count = requested.pixels() * 12;
+            list.push(
+                "smosr_shuffle_f32",
+                [out_count.div_ceil(256).max(1) as u32, 1, 1],
+                256,
+                vec![
+                    output.as_ptr().into(),
+                    tail_out.into(),
+                    requested.n.into(),
+                    requested.h.into(),
+                    requested.w.into(),
+                ],
+            )?;
+            let graph = session
+                .stream
+                .capture(|stream| list.enqueue(stream))
+                .map_err(hip_error)?;
+            return Ok(Self {
+                graph,
+                input,
+                output,
+                host_input,
+                host_output,
+                device,
+            });
+        }
+        let lane_bytes = padded.pixels() * 2;
         let buffer = |channels: usize| arena.at(lane_bytes * channels);
         let rgb_skip = buffer(RGB_SKIP);
         let mut saved = buffer(SAVED);
@@ -274,23 +417,31 @@ struct SmosrHipSession {
     module: Module,
     device: Device,
     fp16: bool,
+    fp32: bool,
 }
 
 fn rgb_bytes(fp16: bool, shape: SmosrShape) -> usize {
     shape.pixels() * 3 * if fp16 { 2 } else { 4 }
 }
 
-fn arena_bytes(padded: SmosrShape) -> usize {
-    padded.pixels() * HALF_CHANNELS * 2
+fn arena_bytes(padded: SmosrShape, fp32: bool) -> usize {
+    if fp32 {
+        padded.pixels() * 312 * 4
+    } else {
+        padded.pixels() * HALF_CHANNELS * 2
+    }
 }
 
 pub(in crate::kernels) fn open(
     package: &ModelPackage,
     options: &SessionOptions,
 ) -> Result<Box<dyn KernelSession>> {
-    if !matches!(options.precision, Precision::Fp16 | Precision::Mixed) {
+    if !matches!(
+        options.precision,
+        Precision::Fp16 | Precision::Mixed | Precision::Fp32
+    ) {
         return Err(InferError::InvalidArgument(
-            "SMoSR HIP requires FP16 or mixed precision".into(),
+            "SMoSR HIP requires FP16, mixed, or FP32 precision".into(),
         ));
     }
     if package.schema != 1 && package.schema != 2 {
@@ -298,9 +449,19 @@ pub(in crate::kernels) fn open(
             "Unsupported SMoSR model payload version".into(),
         ));
     }
+    let fp32 = options.precision == Precision::Fp32;
+    if fp32 && package.schema == 1 {
+        return Err(InferError::InvalidArgument(
+            "SMoSR FP32 requires a schema 2 package. Export the checkpoint again.".into(),
+        ));
+    }
     let half_source = package.schema == 1;
     let source = Network::new(if half_source { 2 } else { 4 });
-    let net = Network::with_rgb_lanes(2, 16);
+    let net = if fp32 {
+        Network::new(4)
+    } else {
+        Network::with_rgb_lanes(2, 16)
+    };
     let mut arch = BinaryReader::new(package.section(1));
     for expected in CONFIGURATION {
         if arch.read_u32()? != expected {
@@ -324,7 +485,11 @@ pub(in crate::kernels) fn open(
             "Invalid SMoSR kernel option: {name}"
         )));
     }
-    let packed = net.hip_weights(&source, data, half_source)?;
+    let packed = if fp32 {
+        data.to_vec()
+    } else {
+        net.hip_weights(&source, data, half_source)?
+    };
     let device = Device::open(options.device_id).map_err(hip_error)?;
     let module = Module::smosr(device).map_err(hip_error)?;
     let mut weights = DeviceBuffer::new(device, net.bytes).map_err(hip_error)?;
@@ -340,6 +505,7 @@ pub(in crate::kernels) fn open(
         module,
         device,
         fp16: options.precision == Precision::Fp16,
+        fp32,
     }))
 }
 
@@ -352,7 +518,7 @@ impl SmosrHipSession {
             return Ok(requested);
         }
         self.stream.synchronize().map_err(hip_error)?;
-        let bytes = arena_bytes(requested.padded());
+        let bytes = arena_bytes(requested.padded(), self.fp32);
         if self
             .arena
             .as_ref()
@@ -514,7 +680,12 @@ impl KernelSession for SmosrHipSession {
             0
         };
         Ok(MemoryInfo {
-            buffer_bytes: [self.net.bytes as u64, arena_bytes(padded) as u64, 0, io],
+            buffer_bytes: [
+                self.net.bytes as u64,
+                arena_bytes(padded, self.fp32) as u64,
+                0,
+                io,
+            ],
             device_free: free as u64,
             device_total: total as u64,
         })
@@ -552,7 +723,9 @@ impl KernelSession for SmosrHipSession {
     }
 
     fn kernel_message(&self) -> String {
-        if self.fp16 {
+        if self.fp32 {
+            "SMoSR NHWC FP32 (HIP)".into()
+        } else if self.fp16 {
             "SMoSR NHWC FP16 (HIP)".into()
         } else {
             "SMoSR NHWC mixed precision (HIP)".into()

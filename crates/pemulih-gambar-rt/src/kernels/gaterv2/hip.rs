@@ -124,12 +124,13 @@ fn to_usize(value: u64, label: &str) -> Result<usize> {
     usize::try_from(value).map_err(|_| InferError::InvalidArgument(format!("{label} overflow")))
 }
 
-fn layout_for(arch: Architecture, padded: GaterShape) -> Result<Layout> {
+fn layout_for(arch: Architecture, padded: GaterShape, fp32: bool) -> Result<Layout> {
     let n = padded.n as u64;
     let pixels = (padded.h as u64) * (padded.w as u64);
     let levels = arch.levels;
+    let elem = if fp32 { 4u64 } else { 2u64 };
     let aligned = |b: u64| (b + 255) & !255;
-    let features = |level: usize| n * (arch.dim(level) as u64) * (pixels >> (2 * level)) * 2;
+    let features = |level: usize| n * (arch.dim(level) as u64) * (pixels >> (2 * level)) * elem;
     let mut prefix = 0u64;
     let mut skip_offsets_all = [0u64; MAX_LEVELS + 1];
     let mut skip_ends = [0u64; MAX_LEVELS + 1];
@@ -1095,6 +1096,713 @@ impl<'a, 'm> Forward<'a, 'm> {
     }
 }
 
+struct Fp32Forward<'a, 'm> {
+    list: Launches<'m>,
+    arch: Architecture,
+    network: &'a Network,
+    offsets32: &'a [u64],
+    weights32: *mut c_void,
+    padded: GaterShape,
+    request: GaterShape,
+    norm: *mut c_void,
+    gated: *mut c_void,
+    skips: [*mut c_void; MAX_LEVELS],
+    projected: [*mut c_void; MAX_LEVELS + 1],
+    downsampled: [*mut c_void; MAX_LEVELS],
+    upsampled: [*mut c_void; MAX_LEVELS],
+    latent_x: *mut c_void,
+    qkv: *mut c_void,
+    key_sum: *mut c_void,
+    value_sum: *mut c_void,
+    matrix: *mut c_void,
+    key_part: *mut c_void,
+    value_part: *mut c_void,
+    matrix_part: *mut c_void,
+    local_part: *mut c_void,
+    multiplier: *mut c_void,
+    input_rgb: *mut c_void,
+    output_rgb: *mut c_void,
+}
+
+impl<'a, 'm> Fp32Forward<'a, 'm> {
+    fn param(&self, index: usize) -> Result<*mut c_void> {
+        let off = self
+            .offsets32
+            .get(index)
+            .copied()
+            .filter(|&value| value != MISSING)
+            .ok_or_else(|| {
+                InferError::InvalidArgument("GateRV2 parameter has no FP32 copy".into())
+            })?;
+        Ok(self.weights32.wrapping_byte_add(off as usize))
+    }
+
+    fn push(&mut self, name: &str, grid: [u32; 3], threads: u32, args: Vec<Arg>) -> Result<()> {
+        self.list.push(name, grid, threads, args)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn gemm_f32(
+        &mut self,
+        out: *mut c_void,
+        out_stride: i32,
+        input: *mut c_void,
+        in_stride: i32,
+        in_offset: i32,
+        weight_idx: usize,
+        bias_idx: usize,
+        rows: i32,
+        cin: i32,
+        cout: i32,
+        accumulate: bool,
+    ) -> Result<()> {
+        let weight = self.param(weight_idx)?;
+        let bias = self.param(bias_idx)?;
+        let grid = [
+            ((rows as usize).div_ceil(64)).max(1) as u32,
+            ((cout as usize).div_ceil(32)).max(1) as u32,
+            1,
+        ];
+        self.push(
+            "pgrt_f32_gemm",
+            grid,
+            256,
+            vec![
+                out.into(),
+                input.into(),
+                weight.into(),
+                bias.into(),
+                rows.into(),
+                in_stride.into(),
+                cin.into(),
+                cout.into(),
+                out_stride.into(),
+                in_offset.into(),
+                0i32.into(),
+                i32::from(accumulate).into(),
+                0i32.into(),
+            ],
+        )
+    }
+
+    fn conv3_f32(
+        &mut self,
+        out: *mut c_void,
+        input: *mut c_void,
+        h: i32,
+        w: i32,
+        cin: i32,
+        cout: i32,
+        weight_idx: usize,
+    ) -> Result<()> {
+        let weight = self.param(weight_idx)?;
+        let batch = self.padded.n;
+        let sites = batch as usize * h as usize * w as usize;
+        let grid = [
+            sites.div_ceil(64).max(1) as u32,
+            (cout as usize).div_ceil(32).max(1) as u32,
+            1,
+        ];
+        let null: *mut c_void = ptr::null_mut();
+        self.push(
+            "pgrt_f32_conv_nhwc",
+            grid,
+            256,
+            vec![
+                out.into(),
+                input.into(),
+                weight.into(),
+                null.into(),
+                batch.into(),
+                h.into(),
+                w.into(),
+                cin.into(),
+                cout.into(),
+                3i32.into(),
+                3i32.into(),
+                1i32.into(),
+                cin.into(),
+                0i32.into(),
+                cout.into(),
+                0i32.into(),
+                0i32.into(),
+            ],
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn pixel_norm(
+        &mut self,
+        mode: i32,
+        out_x: *mut c_void,
+        out_norm: *mut c_void,
+        a: *mut c_void,
+        b: *mut c_void,
+        vec: *mut c_void,
+        scale: Option<usize>,
+        offset: Option<usize>,
+        channels: i32,
+        pixels: i32,
+        width: i32,
+    ) -> Result<()> {
+        if channels <= 0 || channels % 8 != 0 {
+            return Err(InferError::InvalidArgument(format!(
+                "GateRV2 cannot normalize {channels} channels"
+            )));
+        }
+        let vectors = channels / 8;
+        let mut lanes = 1i32;
+        while vectors > 4 * lanes {
+            lanes *= 2;
+        }
+        if vectors % lanes != 0 || lanes > 32 {
+            return Err(InferError::InvalidArgument(format!(
+                "GateRV2 cannot normalize {channels} channels"
+            )));
+        }
+        let null: *mut c_void = ptr::null_mut();
+        let (scale_ptr, offset_ptr) = if out_norm.is_null() {
+            (null, null)
+        } else {
+            let scale = scale.ok_or_else(|| {
+                InferError::InvalidArgument("GateRV2 missing norm scale parameter".into())
+            })?;
+            let offset = offset.ok_or_else(|| {
+                InferError::InvalidArgument("GateRV2 missing norm offset parameter".into())
+            })?;
+            (self.param(scale)?, self.param(offset)?)
+        };
+        let total = self.padded.n * pixels;
+        let grid = [
+            ((total as usize) * (lanes as usize))
+                .div_ceil(THREADS)
+                .max(1) as u32,
+            1,
+            1,
+        ];
+        let inverse_root = (1.0f64 / (channels as f64).sqrt()) as f32;
+        self.push(
+            "gaterv2_f32_pixel_norm",
+            grid,
+            THREADS as u32,
+            vec![
+                out_x.into(),
+                out_norm.into(),
+                a.into(),
+                b.into(),
+                vec.into(),
+                scale_ptr.into(),
+                offset_ptr.into(),
+                channels.into(),
+                lanes.into(),
+                pixels.into(),
+                width.into(),
+                inverse_root.into(),
+                total.into(),
+                mode.into(),
+            ],
+        )
+    }
+
+    fn meta(
+        &mut self,
+        m: Meta,
+        x: *mut c_void,
+        expanded: *mut c_void,
+        h: i32,
+        w: i32,
+        next: Option<(usize, usize)>,
+    ) -> Result<()> {
+        let n = self.padded.n;
+        let pixels = h * w;
+        let rows = n * pixels;
+        let dim = m.dim;
+        let hidden = 3 * dim / 2;
+        let null: *mut c_void = ptr::null_mut();
+
+        self.gemm_f32(
+            expanded,
+            2 * dim,
+            self.norm,
+            dim,
+            0,
+            m.expand_w,
+            m.expand_b,
+            rows,
+            dim,
+            2 * dim,
+            false,
+        )?;
+        let grid = gate_grid(dim, h, w, n);
+        let tiles = (grid.0 as i32)
+            .checked_mul(grid.1 as i32)
+            .ok_or_else(|| InferError::InvalidArgument("GateRV2 gate tile overflow".into()))?;
+        let local_w = self.param(m.local_w)?;
+        let local_b = self.param(m.local_b)?;
+        self.push(
+            "gaterv2_f32_local_gate",
+            [grid.0, grid.1, grid.2],
+            THREADS as u32,
+            vec![
+                self.gated.into(),
+                self.local_part.into(),
+                expanded.into(),
+                local_w.into(),
+                local_b.into(),
+                dim.into(),
+                h.into(),
+                w.into(),
+            ],
+        )?;
+        let sca_w = self.param(m.sca_w)?;
+        let sca_b = self.param(m.sca_b)?;
+        let gamma0 = self.param(m.gamma0)?;
+        self.push(
+            "pool_project",
+            [n as u32, ((dim + 7) / 8) as u32, 1],
+            THREADS as u32,
+            vec![
+                self.multiplier.into(),
+                self.local_part.into(),
+                sca_w.into(),
+                sca_b.into(),
+                gamma0.into(),
+                dim.into(),
+                tiles.into(),
+                pixels.into(),
+            ],
+        )?;
+        self.pixel_norm(
+            3,
+            x,
+            self.norm,
+            self.gated,
+            x,
+            self.multiplier,
+            Some(m.glob_scale),
+            Some(m.glob_offset),
+            dim,
+            pixels,
+            w,
+        )?;
+        self.gemm_f32(
+            expanded,
+            2 * hidden,
+            self.norm,
+            dim,
+            0,
+            m.fc1_w,
+            m.fc1_b,
+            rows,
+            dim,
+            2 * hidden,
+            false,
+        )?;
+        let sq_w = self.param(m.square_w)?;
+        let sq_b = self.param(m.square_b)?;
+        let rw_w = self.param(m.row_w)?;
+        let rw_b = self.param(m.row_b)?;
+        let cl_w = self.param(m.column_w)?;
+        let cl_b = self.param(m.column_b)?;
+        let vectors = hidden / 8;
+        let gate_total = rows * vectors;
+        self.push(
+            "gaterv2_f32_inception_gate",
+            [
+                ((gate_total as usize).div_ceil(THREADS)).max(1) as u32,
+                1,
+                1,
+            ],
+            THREADS as u32,
+            vec![
+                self.gated.into(),
+                expanded.into(),
+                sq_w.into(),
+                sq_b.into(),
+                rw_w.into(),
+                rw_b.into(),
+                cl_w.into(),
+                cl_b.into(),
+                dim.into(),
+                h.into(),
+                w.into(),
+                gate_total.into(),
+            ],
+        )?;
+        self.gemm_f32(
+            expanded, dim, self.gated, hidden, 0, m.fc2_w, m.fc2_b, rows, hidden, dim, false,
+        )?;
+        let gamma1 = self.param(m.gamma1)?;
+        let (out_norm, scale, offset) = match next {
+            Some((scale, offset)) => (self.norm, Some(scale), Some(offset)),
+            None => (null, None, None),
+        };
+        self.pixel_norm(
+            2, x, out_norm, expanded, x, gamma1, scale, offset, dim, pixels, w,
+        )
+    }
+
+    fn run_blocks(
+        &mut self,
+        blocks: &[Meta],
+        x: *mut c_void,
+        expanded: *mut c_void,
+        h: i32,
+        w: i32,
+        after: Option<(usize, usize)>,
+    ) -> Result<()> {
+        for i in 0..blocks.len() {
+            let next = if i + 1 < blocks.len() {
+                Some((blocks[i + 1].norm_scale, blocks[i + 1].norm_offset))
+            } else {
+                after
+            };
+            self.meta(blocks[i], x, expanded, h, w, next)?;
+        }
+        Ok(())
+    }
+
+    fn latent(&mut self, block: Latent, next: Option<(usize, usize)>) -> Result<()> {
+        let expanded = self.projected[self.arch.levels];
+        let n = self.padded.n;
+        let dim = self.arch.latent_dim();
+        let keys = self.arch.keys();
+        let t = tokens(self.arch, self.padded);
+        let rows = n * t;
+        let hidden = 3 * dim / 2;
+        let stride = 2 * keys + dim;
+        let null: *mut c_void = ptr::null_mut();
+
+        self.gemm_f32(
+            expanded,
+            2 * hidden,
+            self.norm,
+            dim,
+            0,
+            block.fc1_w,
+            block.fc1_b,
+            rows,
+            dim,
+            2 * hidden,
+            false,
+        )?;
+        self.gemm_f32(
+            self.qkv,
+            stride,
+            expanded,
+            2 * hidden,
+            2 * hidden - dim,
+            block.qkv_w,
+            block.qkv_b,
+            rows,
+            dim,
+            stride,
+            false,
+        )?;
+        let parts = chunks(self.arch, self.padded);
+        let slices = (dim + 63) / 64;
+        let (ks, vs, mat, final_sums) = if parts == 1 {
+            (self.key_sum, self.value_sum, self.matrix, 1i32)
+        } else {
+            (self.key_part, self.value_part, self.matrix_part, 0i32)
+        };
+        self.push(
+            "attention_prepare",
+            [parts as u32, n as u32, slices as u32],
+            THREADS as u32,
+            vec![
+                self.qkv.into(),
+                ks.into(),
+                vs.into(),
+                mat.into(),
+                keys.into(),
+                dim.into(),
+                t.into(),
+                self.arch.eps.into(),
+                final_sums.into(),
+            ],
+        )?;
+        if parts > 1 {
+            self.push(
+                "attention_reduce",
+                [n as u32, 1, 1],
+                THREADS as u32,
+                vec![
+                    self.key_sum.into(),
+                    self.value_sum.into(),
+                    self.matrix.into(),
+                    self.key_part.into(),
+                    self.value_part.into(),
+                    self.matrix_part.into(),
+                    keys.into(),
+                    dim.into(),
+                    parts.into(),
+                    self.arch.eps.into(),
+                ],
+            )?;
+        }
+        let vectors = hidden / 8;
+        let gate_total = rows * vectors;
+        self.push(
+            "gaterv2_f32_attention_gate",
+            [
+                ((gate_total as usize).div_ceil(THREADS)).max(1) as u32,
+                1,
+                1,
+            ],
+            THREADS as u32,
+            vec![
+                self.gated.into(),
+                expanded.into(),
+                self.qkv.into(),
+                self.key_sum.into(),
+                self.value_sum.into(),
+                self.matrix.into(),
+                keys.into(),
+                dim.into(),
+                t.into(),
+                gate_total.into(),
+            ],
+        )?;
+        self.gemm_f32(
+            expanded,
+            dim,
+            self.gated,
+            hidden,
+            0,
+            block.fc2_w,
+            block.fc2_b,
+            rows,
+            hidden,
+            dim,
+            false,
+        )?;
+        let (out_norm, scale, offset) = match next {
+            Some((scale, offset)) => (self.norm, Some(scale), Some(offset)),
+            None => (null, None, None),
+        };
+        self.pixel_norm(
+            2,
+            self.latent_x,
+            out_norm,
+            expanded,
+            null,
+            null,
+            scale,
+            offset,
+            dim,
+            t,
+            1,
+        )
+    }
+
+    fn first_norm(level: &Level) -> Option<(usize, usize)> {
+        level.blocks.first().map(|m| (m.norm_scale, m.norm_offset))
+    }
+
+    fn forward(&mut self) -> Result<()> {
+        let n = self.padded.n;
+        let height = self.padded.h;
+        let width = self.padded.w;
+        let h0 = self.request.h;
+        let w0 = self.request.w;
+        let base = self.arch.base;
+        let null: *mut c_void = ptr::null_mut();
+        let level0 = Self::first_norm(&self.network.encoder[0]);
+        let in_w = self.param(self.network.in_w)?;
+        let in_b = self.param(self.network.in_b)?;
+        let (l0s, l0o) = match level0 {
+            Some((scale, offset)) => (self.param(scale)?, self.param(offset)?),
+            None => (null, null),
+        };
+        let inv_sqrt = (1.0f64 / (base as f64).sqrt()) as f32;
+        let input_total = n * height * width;
+        self.push(
+            "gaterv2_f32_input_conv",
+            [
+                ((input_total as usize).div_ceil(THREADS)).max(1) as u32,
+                1,
+                1,
+            ],
+            THREADS as u32,
+            vec![
+                self.skips[0].into(),
+                if level0.is_some() {
+                    self.norm.into()
+                } else {
+                    null.into()
+                },
+                self.input_rgb.into(),
+                in_w.into(),
+                in_b.into(),
+                l0s.into(),
+                l0o.into(),
+                base.into(),
+                h0.into(),
+                w0.into(),
+                height.into(),
+                width.into(),
+                inv_sqrt.into(),
+                input_total.into(),
+            ],
+        )?;
+
+        let levels = self.arch.levels;
+        for level in 0..levels {
+            let item = self.network.encoder[level].clone();
+            let h = height >> level;
+            let w = width >> level;
+            self.run_blocks(
+                &item.blocks,
+                self.skips[level],
+                self.projected[level],
+                h,
+                w,
+                None,
+            )?;
+            self.conv3_f32(
+                self.downsampled[level],
+                self.skips[level],
+                h,
+                w,
+                item.dim,
+                item.dim / 2,
+                item.scale_w,
+            )?;
+            let deepest = level + 1 == levels;
+            let next = if deepest {
+                Some((self.network.latent[0].scale, self.network.latent[0].offset))
+            } else {
+                Self::first_norm(&self.network.encoder[level + 1])
+            };
+            let out_x = if deepest {
+                self.latent_x
+            } else {
+                self.skips[level + 1]
+            };
+            let (out_norm, scale, offset) = match next {
+                Some((scale, offset)) => (self.norm, Some(scale), Some(offset)),
+                None => (null, None, None),
+            };
+            self.pixel_norm(
+                1,
+                out_x,
+                out_norm,
+                self.downsampled[level],
+                null,
+                null,
+                scale,
+                offset,
+                2 * item.dim,
+                (h / 2) * (w / 2),
+                w / 2,
+            )?;
+        }
+
+        let latents = self.network.latent.clone();
+        let num_latent = latents.len();
+        for i in 0..num_latent {
+            let next = if i + 1 < num_latent {
+                Some((latents[i + 1].scale, latents[i + 1].offset))
+            } else {
+                None
+            };
+            self.latent(latents[i], next)?;
+        }
+
+        let low_h = height >> levels;
+        let low_w = width >> levels;
+        for i in 0..levels {
+            let level = levels - 1 - i;
+            let item = self.network.decoder[i].clone();
+            let half = item.dim;
+            let dim = 2 * half;
+            let h = low_h << i;
+            let w = low_w << i;
+            let source = if i > 0 {
+                self.skips[level + 1]
+            } else {
+                self.latent_x
+            };
+            let skip = self.skips[level];
+            let up = self.upsampled[level];
+            let concat = self.projected[level];
+            self.conv3_f32(up, source, h, w, dim, 2 * dim, item.scale_w)?;
+            let pixels = 4 * h * w;
+            let total = n * pixels * (dim / 8);
+            self.push(
+                "gaterv2_f32_shuffle_concat",
+                [((total as usize).div_ceil(THREADS)).max(1) as u32, 1, 1],
+                THREADS as u32,
+                vec![
+                    concat.into(),
+                    up.into(),
+                    skip.into(),
+                    half.into(),
+                    (2 * h).into(),
+                    (2 * w).into(),
+                    total.into(),
+                ],
+            )?;
+            self.gemm_f32(
+                skip,
+                half,
+                concat,
+                dim,
+                0,
+                item.shor_w,
+                item.shor_b,
+                n * pixels,
+                dim,
+                half,
+                false,
+            )?;
+            if let Some((scale, offset)) = Self::first_norm(&item) {
+                self.pixel_norm(
+                    0,
+                    null,
+                    self.norm,
+                    skip,
+                    null,
+                    null,
+                    Some(scale),
+                    Some(offset),
+                    half,
+                    pixels,
+                    2 * w,
+                )?;
+            }
+            self.run_blocks(&item.blocks, skip, concat, 2 * h, 2 * w, None)?;
+        }
+
+        let out_w = self.param(self.network.out_w)?;
+        let out_b = self.param(self.network.out_b)?;
+        let output_total = n * h0 * w0;
+        self.push(
+            "gaterv2_f32_output_conv",
+            [
+                ((output_total as usize).div_ceil(THREADS)).max(1) as u32,
+                1,
+                1,
+            ],
+            THREADS as u32,
+            vec![
+                self.output_rgb.into(),
+                self.skips[0].into(),
+                out_w.into(),
+                out_b.into(),
+                self.input_rgb.into(),
+                base.into(),
+                h0.into(),
+                w0.into(),
+                height.into(),
+                width.into(),
+                output_total.into(),
+            ],
+        )
+    }
+}
+
 struct HipPlan {
     graph: GraphExec,
     input: DeviceBuffer,
@@ -1128,7 +1836,7 @@ impl HipPlan {
         let host_output = PinnedBuffer::new(device, raw_bytes).map_err(hip_error)?;
         let arch = session.arch;
         let padded = padded_shape(arch, requested);
-        let layout = layout_for(arch, padded)?;
+        let layout = layout_for(arch, padded, session.fp32)?;
         let arena = session.arena.as_ref().expect("prepared GateRV2 HIP arena");
         let local_part = session
             .local_part
@@ -1161,54 +1869,101 @@ impl HipPlan {
         let offsets16 = session.offsets16.clone();
         let weights32 = session.weights32.as_ptr();
         let weights16 = session.weights16.as_ptr();
-        let mut fwd = Forward {
-            list: Launches::new(&session.module),
-            arch,
-            network: &network,
-            offsets32: &offsets32,
-            offsets16: &offsets16,
-            weights32,
-            weights16,
-            no_matmul: session.module.no_matmul(),
-            fp16,
-            padded,
-            request: requested,
-            norm: arena.at(layout.norm),
-            gated: arena.at(layout.gated),
-            skips,
-            projected,
-            downsampled,
-            upsampled,
-            latent_x: arena.at(layout.latent_x),
-            qkv: arena.at(layout.qkv),
-            key_sum: arena.at(layout.key_sum),
-            value_sum: arena.at(layout.value_sum),
-            matrix: arena.at(layout.matrix),
-            key_part: if chunks(arch, padded) > 1 {
-                arena.at(layout.key_part)
-            } else {
-                null
-            },
-            value_part: if chunks(arch, padded) > 1 {
-                arena.at(layout.value_part)
-            } else {
-                null
-            },
-            matrix_part: if chunks(arch, padded) > 1 {
-                arena.at(layout.matrix_part)
-            } else {
-                null
-            },
-            local_part,
-            multiplier,
-            input_rgb: input.as_ptr(),
-            output_rgb: output.as_ptr(),
+        let graph = if session.fp32 {
+            let mut fwd = Fp32Forward {
+                list: Launches::new(&session.module),
+                arch,
+                network: &network,
+                offsets32: &offsets32,
+                weights32,
+                padded,
+                request: requested,
+                norm: arena.at(layout.norm),
+                gated: arena.at(layout.gated),
+                skips,
+                projected,
+                downsampled,
+                upsampled,
+                latent_x: arena.at(layout.latent_x),
+                qkv: arena.at(layout.qkv),
+                key_sum: arena.at(layout.key_sum),
+                value_sum: arena.at(layout.value_sum),
+                matrix: arena.at(layout.matrix),
+                key_part: if chunks(arch, padded) > 1 {
+                    arena.at(layout.key_part)
+                } else {
+                    null
+                },
+                value_part: if chunks(arch, padded) > 1 {
+                    arena.at(layout.value_part)
+                } else {
+                    null
+                },
+                matrix_part: if chunks(arch, padded) > 1 {
+                    arena.at(layout.matrix_part)
+                } else {
+                    null
+                },
+                local_part,
+                multiplier,
+                input_rgb: input.as_ptr(),
+                output_rgb: output.as_ptr(),
+            };
+            fwd.forward()?;
+            session
+                .stream
+                .capture(|stream| fwd.list.enqueue(stream))
+                .map_err(hip_error)?
+        } else {
+            let mut fwd = Forward {
+                list: Launches::new(&session.module),
+                arch,
+                network: &network,
+                offsets32: &offsets32,
+                offsets16: &offsets16,
+                weights32,
+                weights16,
+                no_matmul: session.module.no_matmul(),
+                fp16,
+                padded,
+                request: requested,
+                norm: arena.at(layout.norm),
+                gated: arena.at(layout.gated),
+                skips,
+                projected,
+                downsampled,
+                upsampled,
+                latent_x: arena.at(layout.latent_x),
+                qkv: arena.at(layout.qkv),
+                key_sum: arena.at(layout.key_sum),
+                value_sum: arena.at(layout.value_sum),
+                matrix: arena.at(layout.matrix),
+                key_part: if chunks(arch, padded) > 1 {
+                    arena.at(layout.key_part)
+                } else {
+                    null
+                },
+                value_part: if chunks(arch, padded) > 1 {
+                    arena.at(layout.value_part)
+                } else {
+                    null
+                },
+                matrix_part: if chunks(arch, padded) > 1 {
+                    arena.at(layout.matrix_part)
+                } else {
+                    null
+                },
+                local_part,
+                multiplier,
+                input_rgb: input.as_ptr(),
+                output_rgb: output.as_ptr(),
+            };
+            fwd.forward()?;
+            session
+                .stream
+                .capture(|stream| fwd.list.enqueue(stream))
+                .map_err(hip_error)?
         };
-        fwd.forward()?;
-        let graph = session
-            .stream
-            .capture(|stream| fwd.list.enqueue(stream))
-            .map_err(hip_error)?;
         Ok(Self {
             graph,
             input,
@@ -1258,13 +2013,17 @@ struct Gaterv2HipSession {
     arch: Architecture,
     network: Network,
     fp16: bool,
+    fp32: bool,
 }
 
 pub(in crate::kernels) fn open(
     package: &ModelPackage,
     options: &SessionOptions,
 ) -> Result<Box<dyn KernelSession>> {
-    if !matches!(options.precision, Precision::Fp16 | Precision::Mixed) {
+    if !matches!(
+        options.precision,
+        Precision::Fp16 | Precision::Mixed | Precision::Fp32
+    ) {
         return Err(InferError::InvalidArgument(
             "Unsupported GateRV2 session precision".into(),
         ));
@@ -1283,7 +2042,8 @@ pub(in crate::kernels) fn open(
     let network = Network::build(arch);
     let package_offsets = super::parameter_offsets(package, &network)?;
     let data = package.section(3);
-    let packed = pack_weights(&network, &package_offsets, data)?;
+    let fp32 = options.precision == Precision::Fp32;
+    let packed = pack_weights(&network, &package_offsets, data, fp32)?;
     let device = Device::open(options.device_id).map_err(hip_error)?;
     let module = Module::gaterv2(device).map_err(hip_error)?;
     let mut weights32 =
@@ -1311,6 +2071,7 @@ pub(in crate::kernels) fn open(
         arch,
         network,
         fp16: options.precision == Precision::Fp16,
+        fp32,
     }))
 }
 
@@ -1324,7 +2085,7 @@ impl Gaterv2HipSession {
         }
         let padded = padded_shape(self.arch, requested);
         total_elements(self.arch, padded)?;
-        let layout = layout_for(self.arch, padded)?;
+        let layout = layout_for(self.arch, padded, self.fp32)?;
         let arena_bytes = layout.arena_bytes.max(256);
         let local_bytes = layout.local_part_bytes.max(256);
         let multiplier_bytes = layout.multiplier_bytes.max(256);
@@ -1523,7 +2284,7 @@ impl KernelSession for Gaterv2HipSession {
         let concrete = checked_shape(self.arch, shape)?;
         let padded = padded_shape(self.arch, concrete);
         total_elements(self.arch, padded)?;
-        let layout = layout_for(self.arch, padded)?;
+        let layout = layout_for(self.arch, padded, self.fp32)?;
         let (free, total) = self.device.memory().map_err(hip_error)?;
         let io = if self.plans.front().is_some_and(|entry| entry.0 == shape) {
             io_bytes_for(concrete, self.fp16) * 2
@@ -1575,7 +2336,9 @@ impl KernelSession for Gaterv2HipSession {
     }
 
     fn kernel_message(&self) -> String {
-        if self.fp16 {
+        if self.fp32 {
+            "GateRV2 FP32 (HIP)".into()
+        } else if self.fp16 {
             "GateRV2 FP16 with FP32 attention (HIP)".into()
         } else {
             "GateRV2 mixed precision with FP32 attention (HIP)".into()

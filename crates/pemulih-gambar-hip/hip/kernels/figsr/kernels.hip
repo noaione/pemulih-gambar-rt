@@ -294,3 +294,4 @@ extern "C" __global__ void figsr_conv8_halo_h(half *out, const half *input, cons
 #undef FIGSR_DIRECT
 
 #include "../../tiling/kernels.hip"
+#include "fp32.hip"

@@ -121,6 +121,30 @@ fn pack_fused_fc2(dst_w: &mut [u8], src_w: &[u8], dim: usize, hidden: usize) -> 
     Ok(())
 }
 
+/// Pack package FP32 dense conv weights from OIHW to OHWI at the same offsets.
+/// Depthwise weights are already `[channel][tap]` in the package layout.
+pub(super) fn pack_f32_weights(src: &Network, raw: &[u8]) -> Vec<u8> {
+    let mut out = raw.to_vec();
+    for entry in &src.entries {
+        if !entry.is_conv {
+            continue;
+        }
+        let base = &raw[entry.offset..entry.offset + entry.count * 4];
+        let dst = &mut out[entry.offset..entry.offset + entry.count * 4];
+        let taps = entry.k * entry.k;
+        for o in 0..entry.cout {
+            for tap in 0..taps {
+                for i in 0..entry.cin {
+                    let from = (o * entry.cin + i) * taps + tap;
+                    let to = (o * taps + tap) * entry.cin + i;
+                    write_f32(dst, to, read_f32(base, from));
+                }
+            }
+        }
+    }
+    out
+}
+
 pub(super) fn pack_half_weights(
     src: &Network,
     dst: &Network,

@@ -169,3 +169,4 @@ MOESR_EXPAND_CONV(8)
 #undef MOESR_EXPAND_CONV
 
 #include "../../tiling/kernels.hip"
+#include "fp32.hip"

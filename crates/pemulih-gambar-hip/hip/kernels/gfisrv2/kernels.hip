@@ -369,3 +369,4 @@ extern "C" __global__ void gfisrv2_spectral_proj_unpack_f16(float2 *spectrum, co
 }
 
 #include "../../tiling/kernels.hip"
+#include "fp32.hip"

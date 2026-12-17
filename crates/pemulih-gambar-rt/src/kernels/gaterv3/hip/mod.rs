@@ -34,6 +34,7 @@ struct HipSession {
     weights: DeviceBuffer,
     module: Module,
     device: Device,
+    fp32: bool,
 }
 
 fn hip_error(error: pemulih_gambar_hip::Error) -> InferError {
@@ -48,11 +49,14 @@ pub(in crate::kernels) fn open(
     package: &ModelPackage,
     options: &SessionOptions,
 ) -> Result<Box<dyn KernelSession>> {
-    if options.precision != Precision::Fp16 || !options.kernel_options.is_empty() {
+    if !matches!(options.precision, Precision::Fp16 | Precision::Fp32)
+        || !options.kernel_options.is_empty()
+    {
         return Err(InferError::InvalidArgument(
-            "GateRV3 HIP requires FP16 precision and accepts no kernel options".into(),
+            "GateRV3 HIP requires FP16 or FP32 precision and accepts no kernel options".into(),
         ));
     }
+    let fp32 = options.precision == Precision::Fp32;
     let model = ModelFile::parse(package)?;
     for (i, op) in model.ops.iter().enumerate() {
         // The native schedule uses the two RGB tensors only for staging. A residual
@@ -74,8 +78,12 @@ pub(in crate::kernels) fn open(
     }
     let device = Device::open(options.device_id).map_err(hip_error)?;
     let module = Module::gaterv3(device).map_err(hip_error)?;
-    let mut weights_data = model.weights_fp16(package).into_owned();
-    let winograd_weights = if module.no_matmul() {
+    let mut weights_data = if fp32 {
+        model.weights_fp32(package).into_owned()
+    } else {
+        model.weights_fp16(package).into_owned()
+    };
+    let winograd_weights = if !fp32 && module.no_matmul() {
         append_winograd_weights(&model, &mut weights_data)?
     } else {
         HashMap::new()
@@ -96,6 +104,7 @@ pub(in crate::kernels) fn open(
         weights,
         module,
         device,
+        fp32,
     }))
 }
 
@@ -223,8 +232,13 @@ impl HipSession {
             .max()
             .unwrap_or(0)
             * dims.n as u64;
+        let weight_bytes = if self.fp32 {
+            self.model.weight_bytes as u64 * 2
+        } else {
+            self.model.weight_bytes as u64
+        };
         [
-            self.model.weight_bytes as u64,
+            weight_bytes,
             resolved.arena_bytes as u64,
             scratch,
             dims.rgb_bytes(false) * 2
@@ -242,7 +256,11 @@ impl HipSession {
             self.plans.push_front(entry);
         } else {
             let dims = self.dims(shape)?;
-            let resolved = self.model.resolve_with(self.model.padded(dims), 2, false)?;
+            let resolved = self.model.resolve_with(
+                self.model.padded(dims),
+                if self.fp32 { 4 } else { 2 },
+                false,
+            )?;
             let buffers = self.buffers(dims, &resolved);
             let bytes = resolved.arena_bytes.next_multiple_of(256) + buffers[2] as usize;
             if self
@@ -320,7 +338,11 @@ impl KernelSession for HipSession {
 
     fn estimate_memory(&self, shape: Shape) -> Result<MemoryInfo> {
         let dims = self.dims(shape)?;
-        let resolved = self.model.resolve_with(self.model.padded(dims), 2, false)?;
+        let resolved = self.model.resolve_with(
+            self.model.padded(dims),
+            if self.fp32 { 4 } else { 2 },
+            false,
+        )?;
         let (free, total) = self.device.memory().map_err(hip_error)?;
         Ok(MemoryInfo {
             buffer_bytes: self.buffers(dims, &resolved),
@@ -350,7 +372,16 @@ impl KernelSession for HipSession {
 
     fn session_info(&self) -> SessionInfo {
         let mut info = SessionInfo {
-            buffer_bytes: [self.model.weight_bytes as u64, 0, 0, 0],
+            buffer_bytes: [
+                if self.fp32 {
+                    self.model.weight_bytes as u64 * 2
+                } else {
+                    self.model.weight_bytes as u64
+                },
+                0,
+                0,
+                0,
+            ],
             ..Default::default()
         };
         if let Some((shape, _, buffers)) = self.plans.front() {

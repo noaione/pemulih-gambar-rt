@@ -346,3 +346,4 @@ GV2_CONV3LDS_H(8)
 #undef GV2_CONV3_H
 
 #include "../../tiling/kernels.hip"
+#include "fp32.hip"

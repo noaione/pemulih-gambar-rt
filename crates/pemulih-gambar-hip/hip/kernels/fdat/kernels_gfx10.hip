@@ -538,3 +538,4 @@ extern "C" __global__ void fdat_upsample_rgb(half *out, const half *in, const ha
 }
 
 #include "../../tiling/kernels.hip"
+#include "fp32.hip"

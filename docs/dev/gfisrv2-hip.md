@@ -1,8 +1,8 @@
 # GFISRv2 HIP migration
 
 Status: GFISRv2 HIP is implemented for the FP16/mixed NHWC half-storage path
-on gfx11/gfx12 (WMMA) and gfx10 (scalar fallback). FP32 NCHW/cuDNN/cuFFT stays
-CUDA-only.
+on gfx11/gfx12 (WMMA) and gfx10 (scalar fallback), plus an NHWC FP32 reference
+path (see `hip-fp32.md`).
 
 ## Workload
 

@@ -1,8 +1,9 @@
 # ESRGAN HIP migration
 
 Status: ESRGAN HIP is implemented for the FP16/mixed NHWC half path on
-gfx11/gfx12 (WMMA) and gfx10 (scalar fallback). The FP32 NCHW-cuDNN path is
-still CUDA-only. All three MangaJaNai presets were validated and benchmarked.
+gfx11/gfx12 (WMMA) and gfx10 (scalar fallback), plus an NHWC FP32 reference
+path (see `hip-fp32.md`). All three MangaJaNai presets were validated and
+benchmarked.
 
 ## Workload
 

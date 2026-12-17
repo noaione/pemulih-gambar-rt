@@ -71,7 +71,62 @@ struct Layout {
     bytes: usize,
 }
 
-fn arena_layout(shape: Dat2Shape, fp16: bool) -> Layout {
+fn arena_layout(shape: Dat2Shape, fp16: bool, fp32: bool) -> Layout {
+    if fp32 {
+        let n = shape.n as usize;
+        let tokens = shape.tokens();
+        let plane = tokens * PAD * 4;
+        let mut end = 0usize;
+        let mut take = |size: usize| -> usize {
+            let offset = end.next_multiple_of(256);
+            end = offset + size;
+            offset
+        };
+        let in_packed = take(tokens * 8 * 4);
+        let sums = take(n * PAD * 4);
+        let cmap = take(n * PAD * 4);
+        let gram = take(n * 6 * GRAM_SPLITS as usize * 960 * 4);
+        let attn_mat = take(n * 6 * 900 * 4);
+        let x = take(tokens * PAD * 4);
+        let res = take(tokens * PAD * 4);
+        let qkv = take(3 * plane);
+        let hidden = take(2 * plane);
+        let norm = take(plane);
+        let mix = take(plane);
+        let conv_in = take(plane);
+        let conv_out = take(plane);
+        let fea = take(plane);
+        let up0_out = take(tokens * 256 * 4);
+        let up_in = take(tokens * 256 * 4);
+        let (_, height) = shape.strip_rows();
+        let cols = 2 * shape.w as usize;
+        let strip_tokens = height * cols;
+        let up_big = take(strip_tokens * 256 * 4);
+        let up_out = take(strip_tokens * 256 * 4);
+        let up_last = take(strip_tokens * 4 * 8 * 4);
+        return Layout {
+            in_packed,
+            sums,
+            cmap,
+            gram,
+            attn_mat,
+            x,
+            res,
+            qkv,
+            hidden,
+            norm,
+            mix,
+            conv_in,
+            conv_out,
+            fea,
+            up0_out,
+            up_in,
+            up_big,
+            up_out,
+            up_last,
+            bytes: end.max(256),
+        };
+    }
     let n = shape.n as usize;
     let tokens = shape.tokens();
     let plane = tokens * PAD * 2;
@@ -201,6 +256,669 @@ impl<'m> Launches<'m> {
 }
 
 #[allow(clippy::too_many_arguments)]
+fn push_conv_f32<'m>(
+    list: &mut Launches<'m>,
+    weights: *mut c_void,
+    out: *mut c_void,
+    out_stride: i32,
+    input: *mut c_void,
+    in_stride: i32,
+    weight_offset: usize,
+    batch: i32,
+    h: i32,
+    w: i32,
+    cin: i32,
+    cout: i32,
+) -> Result<()> {
+    let sites = batch as usize * h as usize * w as usize;
+    list.push(
+        "pgrt_f32_conv_nhwc",
+        [cdiv(sites, 64), ((cout + 31) / 32) as u32, 1],
+        256,
+        vec![
+            Arg::Address(out),
+            Arg::Address(input),
+            Arg::Address(weights.wrapping_byte_add(weight_offset)),
+            Arg::Address(ptr::null_mut()),
+            Arg::Int(batch),
+            Arg::Int(h),
+            Arg::Int(w),
+            Arg::Int(cin),
+            Arg::Int(cout),
+            Arg::Int(3),
+            Arg::Int(3),
+            Arg::Int(1),
+            Arg::Int(in_stride),
+            Arg::Int(0),
+            Arg::Int(out_stride),
+            Arg::Int(0),
+            Arg::Int(0),
+        ],
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_gemm_f32<'m>(
+    list: &mut Launches<'m>,
+    weights: *mut c_void,
+    out: *mut c_void,
+    out_stride: i32,
+    input: *mut c_void,
+    in_stride: i32,
+    weight_offset: usize,
+    bias_offset: Option<usize>,
+    tokens: i32,
+    cin: i32,
+    cout: i32,
+    accumulate: bool,
+) -> Result<()> {
+    let bias = bias_offset.map_or(ptr::null_mut(), |offset| weights.wrapping_byte_add(offset));
+    list.push(
+        "pgrt_f32_gemm",
+        [cdiv(tokens as usize, 64), cdiv(cout as usize, 32), 1],
+        256,
+        vec![
+            Arg::Address(out),
+            Arg::Address(input),
+            Arg::Address(weights.wrapping_byte_add(weight_offset)),
+            Arg::Address(bias),
+            Arg::Int(tokens),
+            Arg::Int(in_stride),
+            Arg::Int(cin),
+            Arg::Int(cout),
+            Arg::Int(out_stride),
+            Arg::Int(0),
+            Arg::Int(0),
+            Arg::Int(i32::from(accumulate)),
+            Arg::Int(0),
+        ],
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_launches_fp32<'m>(
+    module: &'m Module,
+    net: &NetworkLayout,
+    weights: *mut c_void,
+    arena: &DeviceBuffer,
+    layout: &Layout,
+    input: *mut c_void,
+    output: *mut c_void,
+    shape: Dat2Shape,
+) -> Result<Launches<'m>> {
+    let mut list = Launches::new(module);
+    let n = shape.n;
+    let h = shape.h;
+    let w = shape.w;
+    let area = shape.area();
+    let tokens = shape.tokens();
+    let n_us = n as usize;
+    let h_us = h as usize;
+    let w_us = w as usize;
+    let tokens_i = i32_arg("token count", tokens)?;
+    let area_i = i32_arg("pixel count", area)?;
+    let tokens192_i = i32_arg("token channel count", tokens * PAD)?;
+    let tokens64_i = i32_arg("upsampler pixel count", tokens * 64)?;
+    let sums_count = i32_arg("channel sum count", n_us * PAD)?;
+
+    let wptr = |offset: usize| -> *mut c_void { weights.wrapping_byte_add(offset) };
+    let ap = |offset: usize| -> *mut c_void { arena.at(offset) };
+    let null = ptr::null_mut::<c_void>();
+    let in_packed = ap(layout.in_packed);
+    let sums = ap(layout.sums);
+    let cmap = ap(layout.cmap);
+    let gram = ap(layout.gram);
+    let attn_mat = ap(layout.attn_mat);
+    let x = ap(layout.x);
+    let res = ap(layout.res);
+    let qkv = ap(layout.qkv);
+    let hidden = ap(layout.hidden);
+    let att = ap(layout.norm);
+    let cv = ap(layout.mix);
+    let conv_in = ap(layout.conv_in);
+    let conv_out = ap(layout.conv_out);
+    let fea = ap(layout.fea);
+    let up0_out = ap(layout.up0_out);
+    let up_in = ap(layout.up_in);
+    let up_big = ap(layout.up_big);
+    let up_out = ap(layout.up_out);
+    let up_last = ap(layout.up_last);
+    let gated = att;
+
+    list.push(
+        "dat2_f32_pack",
+        grid_x(tokens * 8, 256),
+        256,
+        vec![
+            Arg::Address(in_packed),
+            Arg::Address(input),
+            Arg::Int(n),
+            Arg::Int(h),
+            Arg::Int(w),
+        ],
+    )?;
+    push_conv_f32(
+        &mut list,
+        weights,
+        fea,
+        192,
+        in_packed,
+        8,
+        net.conv_first_w,
+        n,
+        h,
+        w,
+        8,
+        192,
+    )?;
+
+    list.push(
+        "dat2_f32_ln_init",
+        grid_x(tokens, 8),
+        256,
+        vec![
+            Arg::Address(x),
+            Arg::Address(fea),
+            Arg::Address(wptr(net.conv_first_b)),
+            Arg::Address(wptr(net.before_rg_g)),
+            Arg::Address(wptr(net.before_rg_b)),
+            Arg::Int(tokens_i),
+        ],
+    )?;
+
+    let padded_h = (h + 31) / 32 * 32;
+    let padded_w = (w + 31) / 32 * 32;
+    let windows0 = ((padded_h / 8) as usize) * ((padded_w / 32) as usize);
+    let windows1 = ((padded_h / 32) as usize) * ((padded_w / 8) as usize);
+
+    for group in &net.groups {
+        list.push(
+            "dat2_f32_copy",
+            grid_x(tokens * PAD, 256),
+            256,
+            vec![Arg::Address(res), Arg::Address(x), Arg::Int(tokens192_i)],
+        )?;
+        for block in &group.blocks {
+            list.push(
+                "dat2_f32_ln_bare",
+                grid_x(tokens, 8),
+                256,
+                vec![Arg::Address(att), Arg::Address(x), Arg::Int(tokens_i)],
+            )?;
+            push_gemm_f32(
+                &mut list,
+                weights,
+                qkv,
+                576,
+                att,
+                192,
+                block.qkv_w,
+                Some(block.qkv_b),
+                tokens_i,
+                192,
+                576,
+                false,
+            )?;
+            if block.spatial {
+                list.push(
+                    "dat2_zero",
+                    grid_x(n_us * PAD, 256),
+                    256,
+                    vec![Arg::Address(sums), Arg::Int(sums_count)],
+                )?;
+                let (shifted, sy0, sx0, sy1, sx1) = if block.shifted {
+                    (true, 4, 16, 16, 4)
+                } else {
+                    (false, 0, 0, 0, 0)
+                };
+                list.push(
+                    "dat2_f32_spatial",
+                    [windows0 as u32, 3, n as u32],
+                    256,
+                    vec![
+                        Arg::Address(att),
+                        Arg::Address(qkv),
+                        Arg::Address(wptr(block.pos0)),
+                        Arg::Int(n),
+                        Arg::Int(h),
+                        Arg::Int(w),
+                        Arg::Int(8),
+                        Arg::Int(32),
+                        Arg::Int(sy0),
+                        Arg::Int(sx0),
+                        Arg::Int(padded_h),
+                        Arg::Int(padded_w),
+                        Arg::Int(0),
+                        Arg::Int(i32::from(shifted)),
+                    ],
+                )?;
+                list.push(
+                    "dat2_f32_spatial",
+                    [windows1 as u32, 3, n as u32],
+                    256,
+                    vec![
+                        Arg::Address(att),
+                        Arg::Address(qkv),
+                        Arg::Address(wptr(block.pos1)),
+                        Arg::Int(n),
+                        Arg::Int(h),
+                        Arg::Int(w),
+                        Arg::Int(32),
+                        Arg::Int(8),
+                        Arg::Int(sy1),
+                        Arg::Int(sx1),
+                        Arg::Int(padded_h),
+                        Arg::Int(padded_w),
+                        Arg::Int(3),
+                        Arg::Int(i32::from(shifted)),
+                    ],
+                )?;
+                list.push(
+                    "dat2_f32_depthwise",
+                    [3, cdiv(w_us, 8), (n_us * h_us.div_ceil(8)) as u32],
+                    256,
+                    vec![
+                        Arg::Address(cv),
+                        Arg::Address(qkv),
+                        Arg::Address(wptr(block.dw_w)),
+                        Arg::Address(wptr(block.dw_b)),
+                        Arg::Address(sums),
+                        Arg::Int(n),
+                        Arg::Int(h),
+                        Arg::Int(w),
+                        Arg::Int(1),
+                    ],
+                )?;
+                list.push(
+                    "dat2_f32_channel_map",
+                    [n as u32, 1, 1],
+                    256,
+                    vec![
+                        Arg::Address(cmap),
+                        Arg::Address(sums),
+                        Arg::Address(wptr(block.ci_w1)),
+                        Arg::Address(wptr(block.ci_b1)),
+                        Arg::Address(wptr(block.ci_w2)),
+                        Arg::Address(wptr(block.ci_b2)),
+                        Arg::Int(n),
+                        Arg::Int(area_i),
+                    ],
+                )?;
+                list.push(
+                    "dat2_f32_interaction",
+                    grid_x(tokens, 8),
+                    256,
+                    vec![
+                        Arg::Address(qkv),
+                        Arg::Address(att),
+                        Arg::Address(cv),
+                        Arg::Address(cmap),
+                        Arg::Address(wptr(block.si_w1)),
+                        Arg::Address(wptr(block.si_b1)),
+                        Arg::Address(wptr(block.si_w2)),
+                        Arg::Address(wptr(block.si_b2)),
+                        Arg::Int(tokens_i),
+                        Arg::Int(area_i),
+                        Arg::Int(1),
+                    ],
+                )?;
+            } else {
+                list.push(
+                    "dat2_zero",
+                    grid_x(n_us * PAD, 256),
+                    256,
+                    vec![Arg::Address(sums), Arg::Int(sums_count)],
+                )?;
+                list.push(
+                    "dat2_f32_channel_gram",
+                    [GRAM_SPLITS, 6, n as u32],
+                    256,
+                    vec![
+                        Arg::Address(gram),
+                        Arg::Address(qkv),
+                        Arg::Int(n),
+                        Arg::Int(area_i),
+                    ],
+                )?;
+                list.push(
+                    "dat2_channel_softmax",
+                    [180, n as u32, 1],
+                    32,
+                    vec![
+                        Arg::Address(attn_mat),
+                        Arg::Address(gram),
+                        Arg::Address(wptr(block.temp)),
+                        Arg::Int(n),
+                    ],
+                )?;
+                list.push(
+                    "dat2_f32_channel_apply",
+                    [cdiv(area, 128), 6, n as u32],
+                    256,
+                    vec![
+                        Arg::Address(att),
+                        Arg::Address(qkv),
+                        Arg::Address(attn_mat),
+                        Arg::Address(sums),
+                        Arg::Int(n),
+                        Arg::Int(area_i),
+                    ],
+                )?;
+                list.push(
+                    "dat2_f32_depthwise",
+                    [3, cdiv(w_us, 8), (n_us * h_us.div_ceil(8)) as u32],
+                    256,
+                    vec![
+                        Arg::Address(cv),
+                        Arg::Address(qkv),
+                        Arg::Address(wptr(block.dw_w)),
+                        Arg::Address(wptr(block.dw_b)),
+                        Arg::Address(null),
+                        Arg::Int(n),
+                        Arg::Int(h),
+                        Arg::Int(w),
+                        Arg::Int(0),
+                    ],
+                )?;
+                list.push(
+                    "dat2_f32_channel_map",
+                    [n as u32, 1, 1],
+                    256,
+                    vec![
+                        Arg::Address(cmap),
+                        Arg::Address(sums),
+                        Arg::Address(wptr(block.ci_w1)),
+                        Arg::Address(wptr(block.ci_b1)),
+                        Arg::Address(wptr(block.ci_w2)),
+                        Arg::Address(wptr(block.ci_b2)),
+                        Arg::Int(n),
+                        Arg::Int(area_i),
+                    ],
+                )?;
+                list.push(
+                    "dat2_f32_interaction",
+                    grid_x(tokens, 8),
+                    256,
+                    vec![
+                        Arg::Address(qkv),
+                        Arg::Address(att),
+                        Arg::Address(cv),
+                        Arg::Address(cmap),
+                        Arg::Address(wptr(block.si_w1)),
+                        Arg::Address(wptr(block.si_b1)),
+                        Arg::Address(wptr(block.si_w2)),
+                        Arg::Address(wptr(block.si_b2)),
+                        Arg::Int(tokens_i),
+                        Arg::Int(area_i),
+                        Arg::Int(0),
+                    ],
+                )?;
+            }
+            push_gemm_f32(
+                &mut list,
+                weights,
+                x,
+                192,
+                qkv,
+                192,
+                block.proj_w,
+                Some(block.proj_b),
+                tokens_i,
+                192,
+                192,
+                true,
+            )?;
+            list.push(
+                "dat2_f32_ln_bare",
+                grid_x(tokens, 8),
+                256,
+                vec![Arg::Address(att), Arg::Address(x), Arg::Int(tokens_i)],
+            )?;
+            push_gemm_f32(
+                &mut list,
+                weights,
+                hidden,
+                384,
+                att,
+                192,
+                block.fc1_w,
+                Some(block.fc1_b),
+                tokens_i,
+                192,
+                384,
+                false,
+            )?;
+            list.push(
+                "dat2_f32_gate",
+                [1, cdiv(w_us, 8), (n_us * h_us.div_ceil(4)) as u32],
+                256,
+                vec![
+                    Arg::Address(gated),
+                    Arg::Address(hidden),
+                    Arg::Address(wptr(block.sg_norm_g)),
+                    Arg::Address(wptr(block.sg_norm_b)),
+                    Arg::Address(wptr(block.sg_conv_w)),
+                    Arg::Address(wptr(block.sg_conv_b)),
+                    Arg::Int(n),
+                    Arg::Int(h),
+                    Arg::Int(w),
+                ],
+            )?;
+            push_gemm_f32(
+                &mut list,
+                weights,
+                x,
+                192,
+                gated,
+                192,
+                block.fc2_w,
+                Some(block.fc2_b),
+                tokens_i,
+                192,
+                192,
+                true,
+            )?;
+        }
+        list.push(
+            "dat2_f32_convert_x",
+            grid_x(tokens * PAD, 256),
+            256,
+            vec![
+                Arg::Address(conv_in),
+                Arg::Address(x),
+                Arg::Int(tokens192_i),
+            ],
+        )?;
+        push_conv_f32(
+            &mut list,
+            weights,
+            conv_out,
+            192,
+            conv_in,
+            192,
+            group.conv_w,
+            n,
+            h,
+            w,
+            192,
+            192,
+        )?;
+        list.push(
+            "dat2_f32_group_residual",
+            grid_x(tokens * PAD, 256),
+            256,
+            vec![
+                Arg::Address(x),
+                Arg::Address(res),
+                Arg::Address(conv_out),
+                Arg::Address(wptr(group.conv_b)),
+                Arg::Int(tokens192_i),
+            ],
+        )?;
+    }
+
+    list.push(
+        "dat2_f32_ln_affine",
+        grid_x(tokens, 8),
+        256,
+        vec![
+            Arg::Address(conv_in),
+            Arg::Address(x),
+            Arg::Address(wptr(net.final_norm_g)),
+            Arg::Address(wptr(net.final_norm_b)),
+            Arg::Int(tokens_i),
+        ],
+    )?;
+    push_conv_f32(
+        &mut list,
+        weights,
+        conv_out,
+        192,
+        conv_in,
+        192,
+        net.conv_after_w,
+        n,
+        h,
+        w,
+        192,
+        192,
+    )?;
+    push_conv_f32(
+        &mut list,
+        weights,
+        fea,
+        192,
+        in_packed,
+        8,
+        net.conv_first_w,
+        n,
+        h,
+        w,
+        8,
+        192,
+    )?;
+    list.push(
+        "dat2_f32_body_output",
+        grid_x(tokens * PAD, 256),
+        256,
+        vec![
+            Arg::Address(conv_in),
+            Arg::Address(conv_out),
+            Arg::Address(wptr(net.conv_after_b)),
+            Arg::Address(fea),
+            Arg::Address(wptr(net.conv_first_b)),
+            Arg::Int(tokens192_i),
+        ],
+    )?;
+    push_conv_f32(
+        &mut list,
+        weights,
+        conv_out,
+        64,
+        conv_in,
+        192,
+        net.before_up_w,
+        n,
+        h,
+        w,
+        192,
+        64,
+    )?;
+    list.push(
+        "dat2_f32_bias_leaky",
+        grid_x(tokens * 64, 256),
+        256,
+        vec![
+            Arg::Address(conv_out),
+            Arg::Address(wptr(net.before_up_b)),
+            Arg::Int(tokens64_i),
+        ],
+    )?;
+    push_conv_f32(
+        &mut list, weights, up0_out, 256, conv_out, 64, net.up0_w, n, h, w, 64, 256,
+    )?;
+    list.push(
+        "dat2_f32_shuffle",
+        grid_x(tokens * 64, 256),
+        256,
+        vec![
+            Arg::Address(up_in),
+            Arg::Address(up0_out),
+            Arg::Address(wptr(net.up0_b)),
+            Arg::Int(n),
+            Arg::Int(h),
+            Arg::Int(w),
+        ],
+    )?;
+
+    let (core, height) = shape.strip_rows();
+    let rows2 = 2 * h as usize;
+    let cols2 = 2 * w as usize;
+    let plane_out = 4 * rows2 * cols2;
+    let plane_out_i = i32_arg("output plane size", plane_out)?;
+    for item in 0..n_us {
+        for first in (0..rows2).step_by(core) {
+            let last = (first + core).min(rows2);
+            let top = first.saturating_sub(STRIP_HALO).min(rows2 - height);
+            let in_off = (item * rows2 + top) * cols2 * 64 * 4;
+            let up_in_ptr = up_in.wrapping_byte_add(in_off);
+            let strip_sites = height * cols2;
+            push_conv_f32(
+                &mut list,
+                weights,
+                up_big,
+                256,
+                up_in_ptr,
+                64,
+                net.up1_w,
+                1,
+                height as i32,
+                cols2 as i32,
+                64,
+                256,
+            )?;
+            list.push(
+                "dat2_f32_shuffle",
+                grid_x(strip_sites * 64, 256),
+                256,
+                vec![
+                    Arg::Address(up_out),
+                    Arg::Address(up_big),
+                    Arg::Address(wptr(net.up1_b)),
+                    Arg::Int(1),
+                    Arg::Int(height as i32),
+                    Arg::Int(cols2 as i32),
+                ],
+            )?;
+            let h2 = 2 * height;
+            let w2 = 2 * cols2;
+            push_conv_f32(
+                &mut list, weights, up_last, 8, up_out, 64, net.last_w, 1, h2 as i32, w2 as i32,
+                64, 8,
+            )?;
+            let count = 4 * (last - first) * cols2;
+            let written = item * 3 * plane_out + 4 * first * cols2;
+            let out_ptr = output.wrapping_byte_add(written * 4);
+            let last_off = 4 * (first - top) * cols2 * 8 * 4;
+            let up_last_ptr = up_last.wrapping_byte_add(last_off);
+            list.push(
+                "dat2_f32_unpack",
+                grid_x(count, 256),
+                256,
+                vec![
+                    Arg::Address(out_ptr),
+                    Arg::Address(up_last_ptr),
+                    Arg::Address(wptr(net.last_b)),
+                    Arg::Int(plane_out_i),
+                    Arg::Int(i32_arg("unpack count", count)?),
+                ],
+            )?;
+        }
+    }
+    Ok(list)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn build_launches<'m>(
     module: &'m Module,
     net: &NetworkLayout,
@@ -211,7 +929,11 @@ fn build_launches<'m>(
     output: *mut c_void,
     shape: Dat2Shape,
     fp16: bool,
+    fp32: bool,
 ) -> Result<Launches<'m>> {
+    if fp32 {
+        return build_launches_fp32(module, net, weights, arena, layout, input, output, shape);
+    }
     let mut list = Launches::new(module);
     let n = shape.n;
     let h = shape.h;
@@ -1007,7 +1729,7 @@ impl HipPlan {
         let output = DeviceBuffer::new(device, out_bytes.max(1)).map_err(hip_error)?;
         let host_input = PinnedBuffer::new(device, in_bytes.max(1)).map_err(hip_error)?;
         let host_output = PinnedBuffer::new(device, out_bytes.max(1)).map_err(hip_error)?;
-        let layout = arena_layout(shape, fp16);
+        let layout = arena_layout(shape, fp16, session.fp32);
         let arena = DeviceBuffer::new(device, layout.bytes).map_err(hip_error)?;
         let network = session.network.clone();
         let weights = session.weights.as_ptr();
@@ -1021,6 +1743,7 @@ impl HipPlan {
             output.as_ptr(),
             shape,
             fp16,
+            session.fp32,
         )?;
         let graph = session
             .stream
@@ -1065,6 +1788,7 @@ struct Dat2HipSession {
     module: Module,
     device: Device,
     fp16: bool,
+    fp32: bool,
 }
 
 pub(in crate::kernels) fn open(
@@ -1081,9 +1805,12 @@ pub(in crate::kernels) fn open(
             "Invalid DAT2 model metadata".into(),
         ));
     }
-    if !matches!(options.precision, Precision::Fp16 | Precision::Mixed) {
+    if !matches!(
+        options.precision,
+        Precision::Fp16 | Precision::Mixed | Precision::Fp32
+    ) {
         return Err(InferError::InvalidArgument(
-            "DAT2 HIP requires FP16 or mixed precision".into(),
+            "DAT2 HIP requires FP16, mixed, or FP32 precision".into(),
         ));
     }
     if let Some(name) = options.kernel_options.keys().next() {
@@ -1097,26 +1824,32 @@ pub(in crate::kernels) fn open(
             "Invalid DAT2 weight layout".into(),
         ));
     }
-    let network = NetworkLayout::build(true)?;
-    let data = package.section(3);
-    let mut host = vec![0u8; network.bytes];
-    for (src, dst) in packed.tensors.iter().zip(&network.tensors) {
-        let from = &data[src.offset..src.offset + src.floats * 4];
-        if dst.half {
-            let to = &mut host[dst.offset..dst.offset + dst.floats * 2];
-            for (h, f) in to
-                .as_chunks_mut::<2>()
-                .0
-                .iter_mut()
-                .zip(from.as_chunks::<4>().0)
-            {
-                *h = float_to_half(f32::from_le_bytes(*f)).to_le_bytes();
-            }
-        } else {
-            host[dst.offset..dst.offset + from.len()].copy_from_slice(from);
-        }
-    }
     let fp16 = options.precision == Precision::Fp16;
+    let fp32 = options.precision == Precision::Fp32;
+    let network = NetworkLayout::build(!fp32)?;
+    let data = package.section(3);
+    let host = if fp32 {
+        data.to_vec()
+    } else {
+        let mut host = vec![0u8; network.bytes];
+        for (src, dst) in packed.tensors.iter().zip(&network.tensors) {
+            let from = &data[src.offset..src.offset + src.floats * 4];
+            if dst.half {
+                let to = &mut host[dst.offset..dst.offset + dst.floats * 2];
+                for (h, f) in to
+                    .as_chunks_mut::<2>()
+                    .0
+                    .iter_mut()
+                    .zip(from.as_chunks::<4>().0)
+                {
+                    *h = float_to_half(f32::from_le_bytes(*f)).to_le_bytes();
+                }
+            } else {
+                host[dst.offset..dst.offset + from.len()].copy_from_slice(from);
+            }
+        }
+        host
+    };
     let device = Device::open(options.device_id).map_err(hip_error)?;
     let module = Module::dat2(device).map_err(hip_error)?;
     let mut weights = DeviceBuffer::new(device, network.bytes.max(1)).map_err(hip_error)?;
@@ -1131,6 +1864,7 @@ pub(in crate::kernels) fn open(
         module,
         device,
         fp16,
+        fp32,
     }))
 }
 
@@ -1150,7 +1884,7 @@ impl Dat2HipSession {
         let elem = if self.fp16 { 2 } else { 4 };
         let in_bytes = requested.tokens() * 3 * elem;
         let io = (in_bytes * 17) as u64;
-        let layout = arena_layout(requested, self.fp16);
+        let layout = arena_layout(requested, self.fp16, self.fp32);
         let buffers = [self.network.bytes as u64, layout.bytes as u64, 0, io];
         self.plans.push_front((shape, requested, plan, buffers));
         Ok(requested)
@@ -1283,7 +2017,7 @@ impl KernelSession for Dat2HipSession {
 
     fn estimate_memory(&self, shape: Shape) -> Result<MemoryInfo> {
         let requested = Dat2Shape::from_shape(shape)?;
-        let layout = arena_layout(requested, self.fp16);
+        let layout = arena_layout(requested, self.fp16, self.fp32);
         let (free, total) = self.device.memory().map_err(hip_error)?;
         let elem = if self.fp16 { 2 } else { 4 };
         let io = if self.plans.front().is_some_and(|entry| entry.0 == shape) {
@@ -1331,7 +2065,9 @@ impl KernelSession for Dat2HipSession {
     }
 
     fn kernel_message(&self) -> String {
-        if self.fp16 {
+        if self.fp32 {
+            "DAT2 NHWC FP32 (HIP)".into()
+        } else if self.fp16 {
             "DAT2 NHWC FP16 (HIP)".into()
         } else {
             "DAT2 NHWC mixed precision (HIP)".into()

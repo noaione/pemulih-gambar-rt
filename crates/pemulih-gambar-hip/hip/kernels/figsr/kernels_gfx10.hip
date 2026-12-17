@@ -311,3 +311,4 @@ extern "C" __global__ void figsr_conv_spatial_fused(half *dst, const half *expan
 }
 
 #include "../../tiling/kernels.hip"
+#include "fp32.hip"
