@@ -1,6 +1,6 @@
 # Python inference quickstart
 
-`pemulih-gambar-rt` runs packed `.ummodel` models through one Python API (`InferenceSession`), on NVIDIA GPUs with CUDA or on other GPUs with the [Vulkan backend](vulkan.md). Supported families: **GateRV3**, **GateRV2**, **MoESR**, **GFISRv2**, **SMoSR**, **FiGSR**, **MoSR**, **ESRGAN**, **DAT2**, **SPAN**, and **FDAT**. All of them run on both backends.
+`pemulih-gambar-rt` runs packed `.ummodel` models through one Python API (`InferenceSession`), on NVIDIA GPUs with CUDA, on AMD GPUs with the Linux HIP build, or on other GPUs with the [Vulkan backend](vulkan.md). Supported families: **GateRV3**, **GateRV2**, **MoESR**, **GFISRv2**, **SMoSR**, **FiGSR**, **MoSR**, **ESRGAN**, **DAT2**, **SPAN**, and **FDAT**. All of them run on all three backends.
 
 **Prerequisites:**
 
@@ -104,7 +104,7 @@ Pass a `pg.SessionOptions(...)` instance to `InferenceSession` to configure prec
 | Field | Default | What it does |
 | --- | --- | --- |
 | `precision` | `"mixed"` | `"mixed"` (FP32 NumPy I/O, half-precision weights/ops where supported), `"fp16"` (FP16 NumPy I/O), or `"fp32"` (every family except GateRV2 and MoESR on CUDA). On Vulkan, every mode takes FP32 NumPy I/O. |
-| `backend` | `"cuda"` | `"cuda"`, `"vulkan"` (see [Vulkan backend](vulkan.md)), or `"auto"`. `"auto"` tries CUDA when the session opens and falls back to Vulkan if CUDA cannot open the model (no NVIDIA driver, device or CUDA libraries, or an option CUDA lacks). On macOS it opens Vulkan directly. `session.get_backend()` returns the backend that opened; `get_session_info()` and `repr(session)` also report it (see below). `kernel_options` go to whichever backend opens, so options for the other one raise an error. |
+| `backend` | `"cuda"` | `"cuda"`, `"vulkan"` (see [Vulkan backend](vulkan.md)), `"hip"` (Linux wheel/CLI or a source build with `--features hip`; see [HIP build options](setup.md#build-environment-variables)), or `"auto"`. `"auto"` tries CUDA when the session opens and falls back to Vulkan if CUDA cannot open the model (no NVIDIA driver, device or CUDA libraries, or an option CUDA lacks). On macOS it opens Vulkan directly. `session.get_backend()` returns the backend that opened; `get_session_info()` and `repr(session)` also report it (see below). `kernel_options` go to whichever backend opens, so options for the other one raise an error. |
 | `device_id` | `0` | GPU index: a CUDA device (respects `CUDA_VISIBLE_DEVICES`), or a `vulkan_devices()` index on Vulkan, including after an `"auto"` fallback. |
 | `cache_dir` | `None` | Writable directory for saving tuned GPU algorithm choices (`.umplan` files) so subsequent runs skip tuning. Used by GateRV3, GateRV2, MoESR, MoSR, GFISRv2 (`mixed`/`fp16`), FiGSR (`tune_convolutions=1`), ESRGAN, DAT2, and FDAT. CUDA Graphs are still captured per process. Vulkan sessions of every family also keep their compiled pipelines there (`vulkan_<driver cache UUID>_<shader hash>.umpipeline`), so later sessions skip SPIR-V compilation; GPU drivers keep their own shader caches as well. |
 | `enable_cuda_graph` | `True` | Captures the forward pass into a CUDA Graph and replays it to reduce CPU launch overhead. Set `False` to submit kernels directly. |
@@ -412,7 +412,7 @@ print(info.family_name, info.supported, info.problems)
 - **`repr(session)`:** model path, kernel, backend (with `requested_backend='auto'` when it was chosen automatically), precision and device, e.g. `InferenceSession(model='…/gaterv3.ummodel', kernel='gaterv3', backend='vulkan', requested_backend='auto', precision='mixed', device_id=0)`.
 - **Properties:** `session.kernel` (`"gaterv3"`, `"gaterv2"`, `"moesr"`, `"gfisrv2"`, `"smosr"`, `"figsr"`, `"mosr"`, `"esrgan"`, `"dat2"`, `"span"`, or `"fdat"`), `session.scale_factor`, `session.context`, `session.library_path`, `session.closed`.
 - **Runtime diagnostics (`session.get_session_info()`):** Call after `prepare()` or `run()` to inspect:
-  - `backend`: `"cuda"` or `"vulkan"`, the backend that opened. `requested_backend` is the one asked for (`"cuda"`, `"vulkan"` or `"auto"`), and `backend_fallback` is the CUDA error that made `"auto"` fall back to Vulkan (`None` otherwise).
+  - `backend`: `"cuda"`, `"vulkan"`, or `"hip"`, the backend that opened. `requested_backend` is the one asked for (`"cuda"`, `"vulkan"`, `"hip"`, or `"auto"`), and `backend_fallback` is the CUDA error that made `"auto"` fall back to Vulkan (`None` otherwise).
   - `padded_shape`: actual padded `(N, 3, H, W)` shape running on the GPU (`None` before first prepare).
   - `cache_status`:
     - `"disabled"` — `cache_dir` was not set, or the active mode/family does not use disk plan caching.

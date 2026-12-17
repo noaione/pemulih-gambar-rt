@@ -244,3 +244,17 @@ Verification (Pass 5):
   cargo check -p pemulih-gambar-rt --features hip --no-default-features`,
   `cargo fmt --all -- --check`, `ruff format scripts src`, `ruff check scripts src`,
   and `pyrefly check` all passed.
+
+## CI integration (AMD HIP)
+
+- The Linux `manylinux_2_34` wheel and Linux standalone CLI are now built with
+  `--features hip`, so they ship CUDA, Vulkan, and the AMD HIP backend together.
+  Windows and macOS wheels keep HIP disabled.
+- CI installs `rocm[devel]==10.2.0` from
+  `https://stable.repo.amd.com/rocm/whl-next/` (plus PyPI for the sdist build
+  dependency), expands it with `rocm-sdk init`, and compiles HIP kernels for
+  `gfx11-generic`, `gfx12-generic`, `gfx10-1-generic`, and `gfx10-3-generic`
+  using `PGRT_HIP_ROOT`/`HIPCXX` before packaging. The wheel verification also
+  checks the HIP runtime loader symbol, absence of the no-HIP stub, embedded
+  code-image arch markers, CLI HIP loader strings, and the manylinux 2.34 ELF
+  baseline. Build SDK files are removed before artifact verification/upload.

@@ -18,6 +18,7 @@ If you find any problems, please report them on the [issues](https://github.com/
 > **Requirements**:
 > - NVIDIA GPU with compute capability 7.5 or newer (Turing / RTX 20 series and later)
 > - CUDA 13-compatible NVIDIA driver, cuBLASLt 13, and cuDNN 9 (plus cuFFT 12 for **GFISRv2** and **FiGSR**)
+> - OR, AMD GPU with ROCm 10.2 runtime libraries on Linux x64 for the HIP backend
 > - OR, Vulkan 1.2 compatible GPU for the Vulkan backend
 
 ### Installing
@@ -32,13 +33,15 @@ OUTER_DESC_TEMPLATE = """---
 
 Following are the files included in this release:
 - `pemulih_gambar_rt-{version}-cp312-abi3-win_amd64.whl` (Python 3.12+ wheel, Windows x64)
-- `pemulih_gambar_rt-{version}-cp312-abi3-manylinux_2_34_x86_64.whl` (Python 3.12+ wheel, Linux x64 `manylinux_2_34`)
+- `pemulih_gambar_rt-{version}-cp312-abi3-manylinux_2_34_x86_64.whl` (Python 3.12+ wheel,
+  Linux x64 `manylinux_2_34`; CUDA, Vulkan, and AMD HIP)
 - `pemulih_gambar_rt-{version}-cp312-abi3-macosx_11_0_arm64.whl` (Python 3.12+ wheel, macOS arm64)
 - `pemulih-gambar-cli-windows-x64.exe` (Standalone CLI, Windows x64)
-- `pemulih-gambar-cli-linux-x64` (Standalone CLI, Linux x64)
+- `pemulih-gambar-cli-linux-x64` (Standalone CLI, Linux x64; CUDA, Vulkan, and AMD HIP)
 - `pemulih-gambar-cli-macos-arm64` (Standalone CLI, macOS arm64)
 
-Please make sure to download the correct file for your system.
+The Linux x64 artifacts include the HIP backend for AMD GPUs and need the ROCm 10.2
+runtime libraries at run time. Please make sure to download the correct file for your system.
 """
 
 

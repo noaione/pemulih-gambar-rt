@@ -5,8 +5,9 @@
 - **Python:** 3.12 or newer
 - **GPU:** NVIDIA GPU with compute capability 7.5 or newer (Turing / RTX 20 series and later)
 - **Runtime libraries:** CUDA 13-compatible NVIDIA driver, cuBLASLt 13, and cuDNN 9 (plus cuFFT 12 for **GFISRv2** and **FiGSR**)
+- **Or, for AMD HIP (Linux):** an AMD GPU and the ROCm 10.2 runtime libraries (`libamdhip64.so.7`; plus hipFFT for **GFISRv2** and **FiGSR**)
 
-The [Vulkan backend](vulkan.md) needs none of the CUDA libraries below, only a Vulkan 1.2 GPU driver.
+The [Vulkan backend](vulkan.md) needs none of the CUDA libraries below, only a Vulkan 1.2 GPU driver. The Linux x64 wheel and CLI are built with the `hip` feature, so they include the AMD HIP backend alongside CUDA and Vulkan. Windows and macOS wheels leave HIP disabled.
 
 ## Install
 
@@ -23,7 +24,7 @@ The base Python package only depends on NumPy. To export `.safetensors` / `.pth`
 The macOS arm64 wheel uses Vulkan and does not include CUDA kernels, the Vulkan loader, or
 MoltenVK. Install the loader and MoltenVK separately; the full Vulkan SDK is optional. See
 [Vulkan requirements](vulkan.md#requirements) for a Homebrew example.
-The standalone CLI downloads currently cover Windows and Linux; build it from source on macOS.
+The standalone CLI downloads currently cover Windows and Linux; build it from source on macOS. The Linux CLI includes the HIP backend as well.
 
 ## CUDA library loading
 
@@ -115,6 +116,8 @@ The older `UMZI_*` names still work; a `PGRT_*` variable wins when both are set.
 | `PGRT_SKIP_HIP` | Set to `1` to build the `hip` feature without embedding HIP code images. |
 | `PGRT_HIPFFT_LIBRARY` | Override the hipFFT library path used by the FiGSR and GFISRv2 HIP paths (defaults to `libhipfft.so.0` / `libhipfft.so` in the ROCm lib directories). |
 
-With the `hip` feature, `backend="hip"` runs GateRV3, GateRV2, SPAN, SMoSR, ESRGAN, MoSR, MoESR, FiGSR, FDAT, DAT2 and GFISRv2 in FP16 or mixed precision (each family has a gfx11/gfx12 WMMA image and a gfx10 scalar fallback); FP32 paths are still CUDA-only.
+With the `hip` feature (enabled in the Linux x64 wheel and CLI), `backend="hip"` runs GateRV3, GateRV2, SPAN, SMoSR, ESRGAN, MoSR, MoESR, FiGSR, FDAT, DAT2 and GFISRv2 in FP16 or mixed precision (each family has a gfx11/gfx12 WMMA image and a gfx10 scalar fallback), plus FP32 reference paths. CI installs the ROCm 10.2 compiler SDK from `https://stable.repo.amd.com/rocm/whl-next/` (`rocm[devel]==10.2.0`) and builds the Linux wheel and CLI with `--features hip` for `gfx11-generic`, `gfx12-generic`, `gfx10-1-generic`, and `gfx10-3-generic`.
+
+The HIP runtime is loaded dynamically when a HIP session or `hip_devices()` is opened. Set `PGRT_HIP_LIBRARY` to the full `libamdhip64.so.7` path and `PGRT_HIPFFT_LIBRARY` to `libhipfft.so.0` when they are outside `ROCM_PATH`/`HIP_PATH`/`ROCM_HOME` or the default loader path.
 
 On a HIP build, `hip_devices()` lists the HIP adapters (`index`, name, versions, compute capability, CU count, clocks, L2/shared-memory limits and current free/total memory) and `hip_device_memory(device_id)` returns the current free/used/total bytes for one device. Rust callers have the matching `pemulih_gambar_rt::{hip_adapters, hip_device_vram_info}` and `pemulih_gambar_hip::{Device, DeviceInfo, VramInfo, Event, enumerate_devices, device_vram_info, device_used_bytes, require_device_memory}` APIs.

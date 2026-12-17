@@ -37,6 +37,7 @@ See [Exporting checkpoints](docs/export.md) for the exact checkpoint topologies 
 - **GPU:** NVIDIA GPU with compute capability 7.5 or newer (Turing / RTX 20 series and later)
 - **GPU runtime:** CUDA 13-compatible NVIDIA driver, cuBLASLt 13, and cuDNN 9 (plus cuFFT 12 for GFISRv2 and FiGSR)
 - **Or, for the Vulkan backend:** any GPU with a Vulkan 1.2 driver; see [Vulkan backend](docs/vulkan.md)
+- **Or, for the AMD HIP backend:** an AMD GPU with the ROCm 10.2 runtime libraries (`libamdhip64.so.7`; plus hipFFT for GFISRv2 and FiGSR). The Linux x64 wheel and CLI include the HIP backend.
 
 The simplest way to load the CUDA runtime libraries is to `import torch` from a CUDA-enabled PyTorch install before opening a session. You can also point `SessionOptions(dll_dirs=...)` at standalone NVIDIA library directories without PyTorch — see [CUDA library loading](docs/setup.md#cuda-library-loading).
 
@@ -50,7 +51,7 @@ Install a release from the private package index (Windows x64, Linux `manylinux_
 python -m pip install --extra-index-url https://pypi.serik.at/simple/ pemulih-gambar-rt
 ```
 
-The macOS wheel needs a separately installed Vulkan loader and MoltenVK; see [Vulkan requirements](docs/vulkan.md#requirements). To export `.safetensors` / `.pth` checkpoints into `.ummodel` files or run quick CLI tests, download the standalone `pemulih-gambar-cli` binary (Windows, Linux or macOS) from [GitHub Releases](https://github.com/noaione/pemulih-gambar-rt/releases) or build it from source.
+The Linux x64 wheel and CLI include the HIP backend for AMD GPUs alongside CUDA and Vulkan; use `SessionOptions(backend="hip")` and have the ROCm 10.2 runtime libraries available at run time. The macOS wheel needs a separately installed Vulkan loader and MoltenVK; see [Vulkan requirements](docs/vulkan.md#requirements). To export `.safetensors` / `.pth` checkpoints into `.ummodel` files or run quick CLI tests, download the standalone `pemulih-gambar-cli` binary (Windows, Linux or macOS) from [GitHub Releases](https://github.com/noaione/pemulih-gambar-rt/releases) or build it from source.
 
 ### Building from source
 
@@ -62,7 +63,7 @@ python -m pip install .
 cargo build --release -p pemulih-gambar-cli
 ```
 
-See [Installation and CUDA setup](docs/setup.md) for standalone library loading, development builds, and build options.
+See [Installation and CUDA setup](docs/setup.md) for standalone library loading, development builds, HIP build options, and build instructions.
 
 ## Quick start
 

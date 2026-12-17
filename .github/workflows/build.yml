@@ -171,7 +171,7 @@ jobs:
           if-no-files-found: error
 
   linux-x64:
-    name: Linux x64 wheel and CLI
+    name: Linux x64 wheel and CLI (CUDA/Vulkan/HIP)
     needs: prepare
     runs-on: ubuntu-24.04
     container:
@@ -199,6 +199,18 @@ jobs:
           key: kernels-${{ runner.os }}-${{ hashFiles('crates/pemulih-gambar-cuda/cuda/**', 'crates/pemulih-gambar-cuda/build.rs') }}
           restore-keys: kernels-${{ runner.os }}-
 
+      - name: Install ROCm HIP compiler
+        id: rocm
+        run: |
+          set -euo pipefail
+          PYTHON=/opt/python/cp312-cp312/bin/python
+          "$PYTHON" -m pip install --no-cache-dir \
+            --index-url https://stable.repo.amd.com/rocm/whl-next/ \
+            --extra-index-url https://pypi.org/simple \
+            "rocm[devel]==10.2.0"
+          "$PYTHON" -m rocm_sdk init --quiet
+          echo "root=$("$PYTHON" -m rocm_sdk path --root)" >> "$GITHUB_OUTPUT"
+
       - name: Apply pre-release wheel version
         if: needs.prepare.outputs.is_rc_dispatch == 'true'
         env:
@@ -209,19 +221,25 @@ jobs:
 
       - name: Build platform wheel and standalone CLI
         env:
-          MATURIN_PEP517_ARGS: --manylinux 2_34
+          MATURIN_PEP517_ARGS: --manylinux 2_34 --features hip
+          ROCM_ROOT: ${{ steps.rocm.outputs.root }}
         run: |
           set -euo pipefail
           PYTHON=/opt/python/cp312-cp312/bin/python
           "$PYTHON" -m pip install --no-deps --target "$RUNNER_TEMP/cuda" "nvidia-cuda-runtime>=13.4,<13.5" "nvidia-cuda-nvrtc>=13.0.88,<13.1" "nvidia-cuda-crt>=13.4,<13.5" "nvidia-cuda-cccl>=13.3,<14"
           export PGRT_CUDA_ROOT="$RUNNER_TEMP/cuda/nvidia/cu13"
           export PGRT_KERNEL_CACHE="$GITHUB_WORKSPACE/.kernel-cache"
+          export PGRT_HIP_ROOT="$ROCM_ROOT"
+          export HIPCXX="$ROCM_ROOT/bin/hipcc"
+          export ROCM_PATH="$ROCM_ROOT"
+          export PGRT_HIP_ARCHES="gfx11-generic gfx12-generic gfx10-1-generic gfx10-3-generic"
           "$PYTHON" -m pip wheel --no-deps --wheel-dir dist .
-          cargo build --release -p pemulih-gambar-cli
+          cargo build --release -p pemulih-gambar-cli --features hip
 
           mkdir -p dist/cli
           cp target/release/pemulih-gambar-cli dist/cli/pemulih-gambar-cli-linux-x64
           chmod +x dist/cli/pemulih-gambar-cli-linux-x64
+          rm -rf "$ROCM_ROOT"
 
       - name: Verify the installed wheel, CLI, and ELF ABI
         env:
@@ -256,10 +274,17 @@ jobs:
 
           assert callable(pemulih_gambar.InferenceSession)
           assert callable(pemulih_gambar.peek_model)
+          assert callable(pemulih_gambar.hip_devices)
+          assert callable(pemulih_gambar.hip_device_memory)
           assert not hasattr(pemulih_gambar, "exporter")
           assert pemulih_gambar._native.__file__ is not None
           native_lib = Path(pemulih_gambar._native.__file__)
           assert native_lib.is_file(), f"Missing extension binary: {native_lib}"
+          native_bytes = native_lib.read_bytes()
+          assert b"Could not load HIP runtime" in native_bytes, "Linux wheel is missing the HIP backend"
+          assert b"This build of pemulih-gambar has no HIP backend" not in native_bytes
+          for arch in (b"gfx11-generic", b"gfx12-generic", b"gfx10-1-generic", b"gfx10-3-generic"):
+              assert arch in native_bytes, f"Linux wheel is missing HIP code images for {arch!r}"
           syms = subprocess.check_output(["readelf", "-sW", "--dyn-syms", str(native_lib)], text=True)
           glibc = [(int(a), int(b)) for a, b in re.findall(r"@GLIBC_(\d+)\.(\d+)", syms)]
           max_glibc = max(glibc, default=(0, 0))
@@ -273,6 +298,14 @@ jobs:
           for cmd in read export run; do
             ./dist/cli/pemulih-gambar-cli-linux-x64 "$cmd" --help >/dev/null
           done
+          if grep -aq "This build of pemulih-gambar has no HIP backend" dist/cli/pemulih-gambar-cli-linux-x64; then
+            echo "Linux CLI is missing the HIP backend" >&2
+            exit 1
+          fi
+          if ! grep -aq "Could not load HIP runtime" dist/cli/pemulih-gambar-cli-linux-x64; then
+            echo "Linux CLI is missing the HIP runtime loader" >&2
+            exit 1
+          fi
 
       - name: Upload Linux wheel
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0

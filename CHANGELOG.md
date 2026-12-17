@@ -4,6 +4,7 @@
 
 ### Added
 
+- **AMD HIP backend in Linux CI artifacts:** the Linux x64 wheel and CLI now include the HIP backend for all 11 model families alongside CUDA and Vulkan. CI installs the ROCm 10.2 compiler SDK and compiles kernels for `gfx11-generic`, `gfx12-generic`, `gfx10-1-generic`, and `gfx10-3-generic`; AMD systems need the ROCm 10.2 runtime libraries. Windows and macOS wheels keep HIP disabled.
 - **ESRGAN, DAT2, SPAN and FDAT on Vulkan** in `fp32`, `mixed` and `fp16`, so every model family now runs on both backends. Existing `.ummodel` files work as they are.
   - On an RTX 3050 Laptop, whole pages take between 2% less and 22% more time than on CUDA at equal accumulation precision (`fp16` with `fp16_accumulation=1`). They need more VRAM than on CUDA, most for 4× ESRGAN. AMD, Intel and MoltenVK are untested for these four families.
   - The fast kernels need cooperative matrices and 36–48 KiB of shared memory. Other GPUs use a slower portable path; see [Vulkan requirements](docs/vulkan.md#requirements).
