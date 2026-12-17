@@ -25,13 +25,8 @@
 #define TAP_LOOP [[dont_unroll]]
 #endif
 
-const int CHUNK = 4; // staged at a time, in 8-channel blocks
-const int CHUNKS = CIN / 32;
-const int CHUNK_SIZE = (TH + 2) * HW * CHUNK;
-const int LOADS = (CHUNK_SIZE + 9 * THREADS - 1) / (9 * THREADS); // per invocation and tap
-
 void main() {
-    ConvTile t = convTile();
+    ConvTile t = convTile(groupIndex());
     if (t.batch >= op.batch) return;
     SUM_MATRIX sum[ROWS][COLS];
     HALF_MATRIX result[ROWS][COLS];
@@ -47,30 +42,7 @@ void main() {
             ACCUMULATE_TAP(sum, 4 * q + tap, q / 2 + tap / 2, q % 2 + tap % 2, 0, PLANES, 0)
         }
 #else
-    // Two chunks are staged: while one is convolved, the next one loads.
-    CLEAR(sum)
-    stageHalo(t, 0, CHUNK);
-    CHUNK_LOOP for (int c = 0; c < CHUNKS; ++c) {
-        int slot = c % 2;
-        bool more = c + 1 < CHUNKS;
-        TAP_LOOP for (int tap = 0; tap < 9; ++tap) {
-            int i = tap * LOADS * THREADS + int(gl_LocalInvocationIndex);
-            uvec4 next[LOADS];
-            if (more) {
-                [[unroll]] for (int k = 0; k < LOADS; ++k)
-                    next[k] = loadHalo(t, (c + 1) * CHUNK, CHUNK, min(i + k * THREADS, CHUNK_SIZE - 1));
-            }
-            ACCUMULATE_TAP(sum, tap, tap / 3, tap % 3, 2 * c, 2, 2 * slot)
-            if (more) {
-                [[unroll]] for (int k = 0; k < LOADS; ++k) {
-                    int at = i + k * THREADS;
-                    if (at < CHUNK_SIZE)
-                        halo[at / CHUNK * STRIDE + CHUNK * (1 - slot) + at % CHUNK] = next[k];
-                }
-            }
-        }
-        if (more) barrier();
-    }
+    CONVOLVE_CHUNKS(sum, 0, 9, tap / 3, tap % 3)
 #endif
         [[unroll]] for (int j = 0; j < COLS; ++j) {
             FLOAT_MATRIX bias;

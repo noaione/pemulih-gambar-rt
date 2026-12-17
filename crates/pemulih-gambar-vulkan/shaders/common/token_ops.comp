@@ -1,0 +1,240 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "quartets.glsl"
+
+// Operations of the FDAT transformer blocks without cooperative matrices. Features are NHWC with each
+// head of 30 channels in 32 slots; the two spare slots stay zero. Parameters are FP32.
+layout(local_size_x = 64) in;
+
+const int NORM = 0;      // LayerNorm with scale weights.x, shift weights.y and epsilon 1e-5
+const int WINDOW = 1;    // attention of Q, K and V in 8x8 windows, with the bias table at weights.x
+const int DEPTHWISE = 2; // 3x3 filters [tap][channel] at weights.x, then GELU if `kernelSize` is 1
+const int ROW_SUM = 3;   // sums over the width into an [h][1][c] FP32 tensor
+const int CHANNEL_MAP = 4;
+const int GRAM = 5;
+const int SOFTMAX = 6;
+const int APPLY = 7;
+const int INTERACT_SPATIAL = 8; // x + p * map + c
+const int INTERACT_CHANNEL = 9; // x + p + c * sigmoid(dot(weights.x, p))
+
+// Partial channel attention matrices per head: a [32][32] Gram matrix of FP32 sums, then the squared
+// norms of Q and K.
+const int SPLITS = 128;
+const int PARTIAL = 1088;
+const int WINDOW_SIDE = 8;
+const float ATTENTION_SCALE = 0.18257418583505536; // 30^-0.5
+
+layout(set = 0, binding = 1, std430) readonly buffer Params4 { vec4 params4[]; };
+layout(set = 0, binding = 0, std430) readonly buffer Floats4 { vec4 floats4[]; };
+shared vec4 stageA[512];
+shared vec4 stageB[512];
+
+vec4 param4(int byteOffset, int quad) { return params4[byteOffset / 16 + quad]; }
+// Zero for the two spare slots of a head.
+vec4 realSlots(int quad) { return quad % 8 == 7 ? vec4(1, 1, 0, 0) : vec4(1); }
+int tokens() { return op.batch * op.h * op.w; }
+
+void norm(int token) {
+    int quads = op.outputChannels / 4, at = op.offsets.x + token * op.outputChannels;
+    if (token >= tokens()) return;
+    float n = float(op.outputChannels / 32 * 30), sum = 0.0, squares = 0.0;
+    for (int q = 0; q < quads; ++q) sum += dot(load4(at + 4 * q), vec4(1));
+    for (int q = 0; q < quads; ++q) {
+        vec4 v = (load4(at + 4 * q) - sum / n) * realSlots(q);
+        squares += dot(v, v);
+    }
+    float scale = inversesqrt(squares / n + 1e-5);
+    for (int q = 0; q < quads; ++q) {
+        vec4 v = (load4(at + 4 * q) - sum / n) * scale * param4(op.weights.x, q) + param4(op.weights.y, q);
+        store4(op.outputOffset + token * op.outputChannels + 4 * q, v * realSlots(q));
+    }
+}
+
+// Tokens past the right and bottom edges have zero Q, K and V, but keep their share of the softmax.
+void windowAttention(int group) {
+    int heads = op.outputChannels / 32, head = group % heads, window = group / heads;
+    int columns = (op.w + WINDOW_SIDE - 1) / WINDOW_SIDE, rows = (op.h + WINDOW_SIDE - 1) / WINDOW_SIDE;
+    int n = window / (columns * rows);
+    if (n >= op.batch) return;
+    ivec2 origin = ivec2(window % columns, window / columns % rows) * WINDOW_SIDE;
+    int query = int(gl_LocalInvocationIndex);
+    for (int i = query; i < 512; i += 64) {
+        ivec2 at = origin + ivec2(i / 8 % WINDOW_SIDE, i / 8 / WINDOW_SIDE);
+        bool valid = at.x < op.w && at.y < op.h;
+        int token = ((n * op.h + at.y) * op.w + at.x) * op.outputChannels + head * 32 + i % 8 * 4;
+        stageA[i] = valid ? load4(op.offsets.y + token) : vec4(0);
+        stageB[i] = valid ? load4(op.offsets.z + token) : vec4(0);
+    }
+    barrier();
+    ivec2 at = origin + ivec2(query % WINDOW_SIDE, query / WINDOW_SIDE);
+    if (at.x >= op.w || at.y >= op.h) return;
+    int token = ((n * op.h + at.y) * op.w + at.x) * op.outputChannels + head * 32;
+    vec4 q[8], v[8];
+    for (int k = 0; k < 8; ++k) q[k] = load4(op.offsets.x + token + 4 * k);
+    float score[64], top = -1e30, sum = 0.0;
+    for (int j = 0; j < 64; ++j) {
+        float s = 0.0;
+        for (int k = 0; k < 8; ++k) s += dot(q[k], stageA[j * 8 + k]);
+        score[j] = s * ATTENTION_SCALE + paramF32(op.weights.x, (head * 64 + query) * 64 + j);
+        top = max(top, score[j]);
+    }
+    for (int k = 0; k < 8; ++k) v[k] = vec4(0);
+    for (int j = 0; j < 64; ++j) {
+        float p = exp(score[j] - top);
+        sum += p;
+        for (int k = 0; k < 8; ++k) v[k] += p * stageB[j * 8 + k];
+    }
+    for (int k = 0; k < 8; ++k) store4(op.outputOffset + token + 4 * k, v[k] / sum);
+}
+
+void depthwise(int i) {
+    int c = op.outputChannels, quads = c / 4;
+    if (i >= tokens() * quads) return;
+    int token = i / quads, q = i % quads, n = token / (op.h * op.w);
+    int y = token / op.w % op.h, x = token % op.w;
+    vec4 v = vec4(0);
+    for (int tap = 0; tap < 9; ++tap) {
+        int sy = y + tap / 3 - 1, sx = x + tap % 3 - 1;
+        if (sy < 0 || sy >= op.h || sx < 0 || sx >= op.w) continue;
+        v += load4(op.offsets.x + ((n * op.h + sy) * op.w + sx) * c + 4 * q) *
+             param4(op.weights.x, tap * quads + q);
+    }
+    store4(op.outputOffset + i * 4, op.kernelSize == 1 ? gelu4(v) : v);
+}
+
+void rowSum(int i) {
+    int c = op.outputChannels;
+    if (i >= op.batch * op.h * c / 4) return;
+    vec4 v = vec4(0);
+    for (int x = 0; x < op.inputW; ++x)
+        v += load4(op.offsets.x + (i / (c / 4) * op.inputW + x) * c + i % (c / 4) * 4);
+    for (int k = 0; k < 4; ++k) rgb[floatIndex(op.outputOffset) + i * 4 + k] = v[k];
+}
+
+// sigmoid(W2 GELU(W1 mean)) per batch item, from `inputH` partial sums. W1 is at weights.x and W2 at
+// weights.y, with the `kernelSize` hidden channels, at most 256, padded to `weights.z` quads. `scratch` is
+// the pixel count.
+void channelMap(int n) {
+    int c = op.outputChannels, me = int(gl_LocalInvocationIndex), wide = op.weights.z;
+    if (n >= op.batch) return;
+    for (int q = me; q < c / 4; q += 64) {
+        vec4 v = vec4(0);
+        for (int y = 0; y < op.inputH; ++y)
+            for (int k = 0; k < 4; ++k)
+                v[k] += rgb[floatIndex(op.offsets.x) + (n * op.inputH + y) * c + 4 * q + k];
+        stageA[q] = v / float(op.scratch);
+    }
+    barrier();
+    for (int q = me; q < wide; q += 64) {
+        vec4 v = vec4(0);
+        for (int k = 0; k < 4; ++k) {
+            if (4 * q + k >= op.kernelSize) break;
+            for (int i = 0; i < c / 4; ++i)
+                v[k] += dot(param4(op.weights.x, (4 * q + k) * (c / 4) + i), stageA[i]);
+        }
+        stageB[q] = gelu4(v);
+    }
+    barrier();
+    for (int i = me; i < c; i += 64) {
+        float v = 0.0;
+        for (int q = 0; q < wide; ++q) v += dot(param4(op.weights.y, i * wide + q), stageB[q]);
+        rgb[floatIndex(op.outputOffset) + n * c + i] = sigmoid(v);
+    }
+}
+
+void gram(int group) {
+    int heads = op.channels.x / 32, split = group % SPLITS, head = group / SPLITS % heads;
+    int n = group / (SPLITS * heads), area = op.inputH * op.inputW;
+    if (n >= op.batch) return;
+    // Not `split * area / SPLITS`, which could overflow.
+    int start = split * (area / SPLITS) + split * (area % SPLITS) / SPLITS;
+    int end = (split + 1) * (area / SPLITS) + (split + 1) * (area % SPLITS) / SPLITS;
+    int to = floatIndex(op.outputOffset) + ((n * heads + head) * SPLITS + split) * PARTIAL;
+    for (int i = int(gl_LocalInvocationIndex); i < 256 + 16; i += 64) {
+        int row = i / 8, quad = i % 8;
+        vec4 sum = vec4(0);
+        for (int t = start; t < end; ++t) {
+            int at = (n * area + t) * op.channels.x + head * 32;
+            if (row < 32) {
+                sum += loadActivation(op.offsets.x + at + row) * load4(op.offsets.y + at + 4 * quad);
+            } else {
+                vec4 v = load4((row == 32 ? op.offsets.x : op.offsets.y) + at + 4 * quad);
+                sum += v * v;
+            }
+        }
+        for (int k = 0; k < 4; ++k) rgb[to + i * 4 + k] = sum[k];
+    }
+}
+
+// One head's attention matrix, [32][32] with zeros in the spare slots.
+void channelSoftmax(int group) {
+    int heads = op.kernelSize, i = int(gl_LocalInvocationIndex);
+    if (group >= op.batch * heads) return;
+    int from = floatIndex(op.offsets.x) / 4 + group * SPLITS * (PARTIAL / 4);
+    for (int q = i; q < PARTIAL / 4; q += 64) {
+        vec4 sum = vec4(0);
+        for (int s = 0; s < SPLITS; ++s) sum += floats4[from + s * (PARTIAL / 4) + q];
+        stageA[q] = sum;
+    }
+    barrier();
+    if (i >= 32) return;
+    vec4 g[8];
+    float qn = max(sqrt(stageA[256 + i / 4][i % 4]), 1e-12), top = -1e30, sum = 0.0;
+    float temperature = paramF32(op.weights.x, group % heads);
+    for (int q = 0; q < 8; ++q) {
+        g[q] = stageA[i * 8 + q] * temperature / (qn * max(sqrt(stageA[264 + q]), vec4(1e-12)));
+        if (q == 7) g[q].zw = vec2(-1e30);
+        top = max(top, max(max(g[q].x, g[q].y), max(g[q].z, g[q].w)));
+    }
+    for (int q = 0; q < 8; ++q) {
+        g[q] = exp(g[q] - top) * realSlots(q);
+        sum += dot(g[q], vec4(1));
+    }
+    for (int q = 0; q < 8; ++q)
+        store4(op.outputOffset + (group * 32 + i) * 32 + 4 * q, i < 30 ? g[q] / sum : vec4(0));
+}
+
+void channelApply(int i) {
+    int quads = op.outputChannels / 4;
+    if (i >= tokens() * quads) return;
+    int token = i / quads, q = i % quads, head = q / 8;
+    int attention = op.offsets.y + (token / (op.h * op.w) * (quads / 8) + head) * 1024 + q % 8 * 128;
+    vec4 v = vec4(0);
+    for (int j = 0; j < 8; ++j) {
+        vec4 value = load4(op.offsets.x + token * op.outputChannels + head * 32 + 4 * j);
+        for (int k = 0; k < 4; ++k) v[k] += dot(load4(attention + k * 32 + 4 * j), value);
+    }
+    store4(op.outputOffset + i * 4, v);
+}
+
+void interact(int token) {
+    int c = op.outputChannels, at = token * c, n = token / (op.h * op.w);
+    if (token >= tokens()) return;
+    float map = 0.0;
+    if (op.kind == INTERACT_CHANNEL) {
+        for (int q = 0; q < c / 4; ++q) map += dot(load4(op.offsets.y + at + 4 * q), param4(op.weights.x, q));
+        map = sigmoid(map);
+    }
+    for (int q = 0; q < c / 4; ++q) {
+        vec4 p = load4(op.offsets.y + at + 4 * q), side = load4(op.offsets.z + at + 4 * q);
+        if (op.kind == INTERACT_CHANNEL) {
+            side *= map;
+        } else {
+            for (int k = 0; k < 4; ++k) p[k] *= rgb[floatIndex(op.offsets.w) + n * c + 4 * q + k];
+        }
+        store4(op.outputOffset + at + 4 * q, load4(op.offsets.x + at + 4 * q) + p + side);
+    }
+}
+
+void main() {
+    int i = 64 * groupIndex() + int(gl_LocalInvocationIndex);
+    if (op.kind == NORM) norm(i);
+    if (op.kind == WINDOW) windowAttention(groupIndex());
+    if (op.kind == DEPTHWISE) depthwise(i);
+    if (op.kind == ROW_SUM) rowSum(i);
+    if (op.kind == CHANNEL_MAP) channelMap(groupIndex());
+    if (op.kind == GRAM) gram(groupIndex());
+    if (op.kind == SOFTMAX) channelSoftmax(groupIndex());
+    if (op.kind == APPLY) channelApply(i);
+    if (op.kind >= INTERACT_SPATIAL) interact(i);
+}

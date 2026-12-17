@@ -1,0 +1,366 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// FDAT's fused block steps on tiles of 64 tokens: 8x8 windows for attention, 16x4 elsewhere.
+//   NORM_ATTENTION  N = LN(x), out = window attention of N
+//   PROJECT         x = input + interaction of the projected attention and the depthwise branch, then
+//                   hidden = GELU(fc1(LN(x))). CHANNEL computes both inputs here, from V and N
+//   FFN             x + fc2(depthwise(hidden)), stored in `out`, or in x and followed by the next block's
+//                   norm and ATTENTION (as above) or GRAM (sums for channel attention; out = V)
+// Weights are bundles: [branch][proj bias][norm][map][proj][fc1] or [smix][fc2] at weights.x, and the next
+// block's [norm][qkv][bias table] at weights.y.
+#define TILE_H (64 / TILE_W)
+#include "../common/token_tile.glsl"
+
+const int SQUARE = S * S * 2; // bytes of an FP16 matrix
+const int VECTOR = S * 4;     // bytes of an FP32 vector
+const float EPSILON = 1e-5;
+const float ATTENTION_SCALE = 0.18257418583505536; // 30^-0.5
+const int SPLITS = 128;                            // partial sums per head, as in token_ops.comp
+const int PARTIAL = 1088;                          // floats each
+
+#if defined(NORM_ATTENTION) || defined(ATTENTION)
+// Attention of the normalized rows in tile A. Tokens outside the image are zero rows there, but keep
+// their share of the softmax through the bias table. Values wait in the output plane, because more than
+// 80 registers per invocation would halve how many six-head workgroups NVIDIA GPUs run at once.
+void attention(Window w, int weights, int table) {
+    LEFT q[2][2], p[2][4];
+    {
+        SUM sum[2][2];
+        CLEAR(sum)
+        MULTIPLY(sum, weights + 2 * SQUARE)
+        STORE_TILE(TILE_B, sum)
+        barrier();
+        parkPlane(TILE_B, op.outputOffset, w);
+        CLEAR(sum)
+        MULTIPLY(sum, weights)
+        barrier();
+        STORE_TILE(TILE_B, sum)
+        barrier();
+        [[unroll]] for (int i = 0; i < 2; ++i) [[unroll]]
+            for (int k = 0; k < 2; ++k)
+                coopMatLoad(q[i][k], tile, tileMatrix(TILE_B, firstRow() + M * i, 2 * head() + k),
+                            TILE_STRIDE, ROW_MAJOR);
+        CLEAR(sum)
+        MULTIPLY(sum, weights + SQUARE)
+        barrier();
+        STORE_TILE(TILE_B, sum)
+        barrier();
+    }
+    // 16 queries at a time. The softmax goes through 2 KiB of tile A per subgroup, with two invocations
+    // per query, so it does not depend on how the driver spreads matrices over invocations.
+    int region = TILE_A + 128 * subgroup(), query = lane() % 16, side = lane() / 16;
+    PART_LOOP for (int i = 0; i < 2; ++i) {
+        vec4 s[8];
+        float top = -1e30, total = 0.0;
+        int bias = table / 16 + (head() * 64 + firstRow() + M * i + query) * 16;
+        [[unroll]] for (int part = 0; part < 2; ++part) {
+            [[unroll]] for (int step = 0; step < 2; ++step) {
+                SUM score = SUM(0.0);
+                [[unroll]] for (int k = 0; k < 2; ++k) {
+                    RIGHT key;
+                    coopMatLoad(key, tile, tileMatrix(TILE_B, M * (2 * part + step), 2 * head() + k),
+                                TILE_STRIDE, COLUMN_MAJOR);
+                    score = coopMatMulAdd(q[i][k], key, score);
+                }
+                coopMatStore(FLOAT_SUM(score), tile, uint(region + 64 * step), 4u, ROW_MAJOR);
+            }
+            barrier();
+            // Each invocation reads every second pair of vectors of its query.
+            [[unroll]] for (int k = 0; k < 4; ++k) {
+                int step = k / 2, at = 2 * side + k % 2;
+                vec4 v = uintBitsToFloat(tile[region + 64 * step + 4 * query + at]) * ATTENTION_SCALE;
+                v += params4[bias + 8 * part + 4 * step + at];
+                top = max(top, max(max(v.x, v.y), max(v.z, v.w)));
+                s[4 * part + k] = v;
+            }
+            barrier();
+        }
+        top = max(top, subgroupShuffleXor(top, 16u));
+        [[unroll]] for (int k = 0; k < 8; ++k) {
+            s[k] = exp(s[k] - top);
+            total += dot(s[k], vec4(1));
+        }
+        float scale = 1.0 / (total + subgroupShuffleXor(total, 16u));
+        [[unroll]] for (int k = 0; k < 4; ++k)
+            tile[region + 32 * k + 2 * query + side] =
+                uvec4(packHalf2x16(s[2 * k].xy * scale), packHalf2x16(s[2 * k].zw * scale),
+                      packHalf2x16(s[2 * k + 1].xy * scale), packHalf2x16(s[2 * k + 1].zw * scale));
+        barrier();
+        [[unroll]] for (int step = 0; step < 4; ++step)
+            coopMatLoad(p[i][step], tile, uint(region + 32 * step), 2u, ROW_MAJOR);
+        barrier();
+    }
+    BUFFER_BARRIER;
+    unparkPlane(TILE_B, op.outputOffset, w);
+    barrier();
+    [[unroll]] for (int j = 0; j < 2; ++j) {
+        FLOAT_SUM o[2];
+        o[0] = FLOAT_SUM(0.0);
+        o[1] = FLOAT_SUM(0.0);
+        [[unroll]] for (int step = 0; step < 4; ++step) {
+            RIGHT value;
+            coopMatLoad(value, tile, tileMatrix(TILE_B, M * step, 2 * head() + j), TILE_STRIDE, ROW_MAJOR);
+            [[unroll]] for (int i = 0; i < 2; ++i)
+                o[i] = coopMatMulAdd(p[i][step], value, o[i]);
+        }
+        [[unroll]] for (int i = 0; i < 2; ++i)
+            coopMatStore(HALF_SUM(o[i]), tile, tileMatrix(TILE_A, firstRow() + M * i, 2 * head() + j),
+                         TILE_STRIDE, ROW_MAJOR);
+    }
+    barrier();
+    writePlane(TILE_A, op.outputOffset, w);
+}
+#endif
+
+#if defined(NORM_ATTENTION) || defined(ATTENTION) || defined(GRAM)
+// Stores LN(v) of the next block in its N plane and in tile A.
+void nextNorm(vec2 v[PAIRS], int plane, int token, int row, bool ok) {
+    int norm = op.weights.y;
+    layerNorm(v, norm, norm + VECTOR, EPSILON);
+    [[unroll]] for (int k = 0; k < PAIRS; ++k) {
+        if (ok) storePair(plane, token, 32 * k + lane(), v[k]);
+        storeTilePair(TILE_A, row, 32 * k + lane(), ok ? v[k] : vec2(0));
+    }
+}
+#endif
+
+#ifdef NORM_ATTENTION
+void main() {
+    Window w = windowAt(groupIndex() / windowCount(), groupIndex() % windowCount());
+    if (w.batch >= op.batch) return;
+    ROW_LOOP for (int i = 0; i < ROWS; ++i) {
+        int row = subgroup() + i * SUBGROUPS;
+        if (row >= 64) break;
+        bool ok = valid(w, row);
+        int token = ok ? tokenAt(w, row) : 0;
+        vec2 v[PAIRS];
+        [[unroll]] for (int k = 0; k < PAIRS; ++k)
+            v[k] = loadResidual(op.offsets.x, token, 32 * k + lane());
+        nextNorm(v, op.offsets.y, token, row, ok);
+    }
+    barrier();
+    int qkv = op.weights.y + 2 * VECTOR;
+    attention(w, qkv, qkv + 3 * SQUARE);
+}
+#endif
+
+#ifdef PROJECT
+void main() {
+    Window w = windowAt(groupIndex() / windowCount(), groupIndex() % windowCount());
+    if (w.batch >= op.batch) return;
+    int branchW = op.weights.x, projB = branchW + 9 * VECTOR, norm = projB + VECTOR;
+    int map = norm + 2 * VECTOR, projW = map + VECTOR, fc1 = projW + SQUARE;
+    SUM sum[2][2];
+    stagePlane(TILE_A, op.offsets.y, w);
+    barrier();
+#ifdef CHANNEL
+    // Each head's values times its attention matrix.
+    FLOAT_SUM o[2][2];
+    [[unroll]] for (int j = 0; j < 2; ++j) {
+        o[0][j] = FLOAT_SUM(0.0);
+        o[1][j] = FLOAT_SUM(0.0);
+        [[unroll]] for (int k = 0; k < 2; ++k) {
+            RIGHT b;
+            coopMatLoad(b, blocks,
+                        uint(op.more[0].x / 8 + ((w.batch * HEADS + head()) * 32 + M * j) * 4 + 2 * k), 4u,
+                        COLUMN_MAJOR);
+            [[unroll]] for (int i = 0; i < 2; ++i) {
+                LEFT a;
+                coopMatLoad(a, tile, tileMatrix(TILE_A, firstRow() + M * i, 2 * head() + k), TILE_STRIDE,
+                            ROW_MAJOR);
+                o[i][j] = coopMatMulAdd(a, b, o[i][j]);
+            }
+        }
+    }
+    barrier();
+    STORE_TILE(TILE_A, o)
+    barrier();
+#endif
+    CLEAR(sum)
+    MULTIPLY(sum, projW)
+    barrier();
+    STORE_TILE(TILE_B, sum)
+    barrier();
+#ifdef CHANNEL
+    uint branch[ROWS][PAIRS];
+    GROUP_LOOP for (int group = 0; group < PAIRS; ++group) {
+        vec2 sums[ROWS];
+        stageHalo(TILE_A, op.offsets.z, group, w);
+        barrier();
+        depthwise(sums, TILE_A, group, branchW);
+        barrier();
+        ROW_LOOP for (int i = 0; i < ROWS; ++i) branch[i][group] = packHalf2x16(fastGelu(sums[i]));
+    }
+#endif
+    ROW_LOOP for (int i = 0; i < ROWS; ++i) {
+        int row = subgroup() + i * SUBGROUPS;
+        if (row >= 64) break;
+        bool ok = valid(w, row);
+        int token = ok ? tokenAt(w, row) : 0;
+        vec2 v[PAIRS], p[PAIRS], c[PAIRS];
+        [[unroll]] for (int k = 0; k < PAIRS; ++k) {
+            int pair = 32 * k + lane();
+            v[k] = loadResidual(op.offsets.x, token, pair);
+            p[k] = tilePair(TILE_B, row, pair) + param(projB, pair);
+#ifdef CHANNEL
+            c[k] = unpackHalf2x16(branch[i][k]);
+#else
+            c[k] = loadPair(op.offsets.z, token, pair);
+#endif
+        }
+#ifdef CHANNEL
+        float d = 0.0;
+        [[unroll]] for (int k = 0; k < PAIRS; ++k)
+            d += dot(p[k], param(map, 32 * k + lane()));
+        d = sigmoid(subgroupAdd(d));
+        [[unroll]] for (int k = 0; k < PAIRS; ++k)
+            v[k] += p[k] + c[k] * d;
+#else
+        [[unroll]] for (int k = 0; k < PAIRS; ++k)
+            v[k] += p[k] * floatPairs[op.more[0].x / 4 + w.batch * (S / 2) + 32 * k + lane()] + c[k];
+#endif
+        [[unroll]] for (int k = 0; k < PAIRS; ++k)
+            if (ok) storeResidual(op.outputOffset, token, 32 * k + lane(), v[k]);
+        layerNorm(v, norm, norm + VECTOR, EPSILON);
+        [[unroll]] for (int k = 0; k < PAIRS; ++k)
+            storeTilePair(TILE_A, row, 32 * k + lane(), v[k]);
+    }
+    int plane = op.batch * op.h * op.w * S;
+    PART_LOOP for (int part = 0; part < 2; ++part) {
+        barrier();
+        CLEAR(sum)
+        MULTIPLY(sum, fc1 + part * SQUARE)
+        [[unroll]] for (int i = 0; i < 2; ++i) [[unroll]]
+            for (int j = 0; j < 2; ++j) {
+                HALF_SUM v;
+                [[unroll]] for (int e = 0; e < v.length(); ++e)
+                    v[e] = float16_t(fastGelu(float(sum[i][j][e])));
+                coopMatStore(v, tile, tileMatrix(TILE_B, firstRow() + M * i, 2 * head() + j), TILE_STRIDE,
+                             ROW_MAJOR);
+            }
+        barrier();
+        writePlane(TILE_B, op.offsets.w + part * plane, w);
+    }
+}
+#endif
+
+#ifdef FFN
+void ffn(Window w) {
+    int smix = op.weights.x, fc2 = smix + 18 * VECTOR, plane = op.batch * op.h * op.w * S;
+    SUM sum[2][2];
+    CLEAR(sum)
+    PART_LOOP for (int part = 0; part < 2; ++part) {
+        GROUP_LOOP for (int group = 0; group < PAIRS; ++group) {
+            vec2 sums[ROWS];
+            stageHalo(TILE_B, op.offsets.y + part * plane, group, w);
+            barrier();
+            depthwise(sums, TILE_B, group, smix + part * 9 * VECTOR);
+            ROW_LOOP for (int i = 0; i < ROWS; ++i) {
+                int row = subgroup() + i * SUBGROUPS;
+                if (row < 64) storeTilePair(TILE_A, row, 32 * group + lane(), sums[i]);
+            }
+            barrier();
+        }
+        MULTIPLY(sum, fc2 + part * SQUARE)
+        barrier();
+    }
+    STORE_TILE(TILE_B, sum)
+    barrier();
+    ROW_LOOP for (int i = 0; i < ROWS; ++i) {
+        int row = subgroup() + i * SUBGROUPS;
+        if (row >= 64) break;
+        bool ok = valid(w, row);
+        int token = ok ? tokenAt(w, row) : 0;
+        vec2 v[PAIRS];
+        [[unroll]] for (int k = 0; k < PAIRS; ++k)
+            v[k] = loadResidual(op.offsets.x, token, 32 * k + lane());
+        [[unroll]] for (int k = 0; k < PAIRS; ++k)
+            v[k] += tilePair(TILE_B, row, 32 * k + lane());
+#if defined(ATTENTION) || defined(GRAM)
+        [[unroll]] for (int k = 0; k < PAIRS; ++k)
+            if (ok) storeResidual(op.offsets.x, token, 32 * k + lane(), v[k]);
+        nextNorm(v, op.offsets.z, token, row, ok);
+#else
+        [[unroll]] for (int k = 0; k < PAIRS; ++k)
+            if (ok) storePair(op.outputOffset, token, 32 * k + lane(), v[k]);
+#endif
+    }
+    barrier();
+}
+
+#ifdef GRAM
+// Adds to `norms` this invocation's share of the squared norms of the head's channels in tile B.
+void addNorms(inout vec2 norms) {
+    vec2 sum = vec2(0);
+    [[unroll]] for (int i = 0; i < 32; ++i) {
+        vec2 v = tilePair(TILE_B, lane() / 16 * 32 + i, 16 * head() + lane() % 16);
+        sum += v * v;
+    }
+    norms += sum + subgroupShuffleXor(sum, 16u);
+}
+
+// A workgroup handles every SPLITS-th tile and adds to one set of partial sums. The Gram matrix stays in
+// the buffer between tiles to free registers, see `attention`.
+void main() {
+    int batch = groupIndex() / SPLITS, split = groupIndex() % SPLITS;
+    if (batch >= op.batch) return;
+    int qkv = op.weights.y + 2 * VECTOR, side = subgroup() % 2;
+    int to = op.offsets.w / 8 + ((batch * HEADS + head()) * SPLITS + split) * (PARTIAL / 4);
+    vec2 norms = vec2(0); // of Q in the first subgroup of a head, and of K in the second
+    if (split >= windowCount()) {
+        [[unroll]] for (int j = 0; j < 2; ++j)
+            coopMatStore(FLOAT_SUM(0.0), parked, uint(to + side * M * 8 + 4 * j), 8u, ROW_MAJOR);
+    }
+    for (int index = split; index < windowCount(); index += SPLITS) {
+        Window w = windowAt(batch, index);
+        ffn(w);
+        SUM sum[2][2];
+        CLEAR(sum)
+        MULTIPLY(sum, qkv + 2 * SQUARE)
+        STORE_TILE(TILE_B, sum)
+        barrier();
+        writePlane(TILE_B, op.outputOffset, w);
+        CLEAR(sum)
+        MULTIPLY(sum, qkv)
+        barrier();
+        STORE_TILE(TILE_B, sum)
+        barrier();
+        if (side == 0) addNorms(norms);
+        // The columns of 16 channels, for this subgroup's rows of Q^T K.
+        LEFT q[4];
+        [[unroll]] for (int step = 0; step < 4; ++step)
+            coopMatLoad(q[step], tile, tileMatrix(TILE_B, M * step, 2 * head() + side), TILE_STRIDE,
+                        COLUMN_MAJOR);
+        CLEAR(sum)
+        MULTIPLY(sum, qkv + SQUARE)
+        barrier();
+        STORE_TILE(TILE_B, sum)
+        barrier();
+        if (side == 1) addNorms(norms);
+        [[unroll]] for (int j = 0; j < 2; ++j) {
+            uint at = uint(to + side * M * 8 + 4 * j);
+            FLOAT_SUM gram = FLOAT_SUM(0.0);
+            if (index != split) coopMatLoad(gram, parked, at, 8u, ROW_MAJOR);
+            [[unroll]] for (int step = 0; step < 4; ++step) {
+                RIGHT k;
+                coopMatLoad(k, tile, tileMatrix(TILE_B, M * step, 2 * head() + j), TILE_STRIDE, ROW_MAJOR);
+                gram = coopMatMulAdd(q[step], k, gram);
+            }
+            coopMatStore(gram, parked, at, 8u, ROW_MAJOR);
+        }
+        BUFFER_BARRIER;
+    }
+    if (lane() < 16) floatPairs[to * 2 + 512 + 16 * side + lane()] = norms;
+}
+#else
+void main() {
+    Window w = windowAt(groupIndex() / windowCount(), groupIndex() % windowCount());
+    if (w.batch >= op.batch) return;
+    ffn(w);
+#ifdef ATTENTION
+    int qkv = op.weights.y + 2 * VECTOR;
+    attention(w, qkv, qkv + 3 * SQUARE);
+#endif
+}
+#endif
+#endif

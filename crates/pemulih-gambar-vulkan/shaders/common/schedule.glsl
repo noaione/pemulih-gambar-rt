@@ -17,6 +17,9 @@ layout(push_constant, std430) uniform Schedule {
     int channelOffset;
     int mixed;
     int scratch;
+#ifdef MORE_BUFFERS
+    ivec4 more[2];
+#endif
 }
 op;
 

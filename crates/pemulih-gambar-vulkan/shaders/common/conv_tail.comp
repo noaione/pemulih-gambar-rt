@@ -1,17 +1,20 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
 // Last 3x3 convolution and pixel shuffle in one kernel: CIN channels to planar FP32 RGB, cropped to
-// the output. `scratch` is the shuffle factor. Sums and output are FP32 in every precision.
+// the output. `scratch` is the shuffle factor. Sums and output are
+// FP32 in every precision.
 #undef FULL_HALF_ACCUMULATION
+#define CHUNK_LOOP [[unroll]]
+#define TAP_LOOP [[unroll]]
 #include "matrix_conv.glsl"
 
 float result(int lane, int pixel) { return uintBitsToFloat(halo[(pixel * COUT + lane) / 4][lane % 4]); }
 
 void main() {
-    ConvTile t = convTile();
+    ConvTile t = convTile(groupIndex());
     if (t.batch >= op.batch) return;
-    stageHalo(t, 0, CIN / 8);
     SUM_MATRIX sum[ROWS][COLS];
+    stageHalo(t, 0, CIN / 8);
     CONVOLVE(sum)
     barrier();
     [[unroll]] for (int j = 0; j < COLS; ++j) {

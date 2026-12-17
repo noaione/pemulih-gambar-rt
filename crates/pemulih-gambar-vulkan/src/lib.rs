@@ -73,6 +73,8 @@ pub struct Adapter {
     pub family: u32,
     pub timestamp_bits: u32,
     pub subgroup32_arithmetic: bool,
+    /// Compute subgroups have arithmetic and shuffle operations.
+    subgroup_operations: bool,
     pub info: AdapterInfo,
 }
 
@@ -230,6 +232,12 @@ impl Context {
                 && subgroup
                     .supported_operations
                     .contains(vk::SubgroupFeatureFlags::ARITHMETIC);
+            let subgroup_operations = subgroup
+                .supported_stages
+                .contains(vk::ShaderStageFlags::COMPUTE)
+                && subgroup.supported_operations.contains(
+                    vk::SubgroupFeatureFlags::ARITHMETIC | vk::SubgroupFeatureFlags::SHUFFLE,
+                );
             let limits = &properties.limits;
             let info = AdapterInfo {
                 index: supported.len(),
@@ -255,6 +263,7 @@ impl Context {
                 family: family as u32,
                 timestamp_bits: families[family].timestamp_valid_bits,
                 subgroup32_arithmetic: subgroup32,
+                subgroup_operations,
                 info,
             });
         }
@@ -262,7 +271,8 @@ impl Context {
     }
 
     /// Whether the adapter has a subgroup `tile`³ FP16×FP16 cooperative matrix that
-    /// accumulates in FP32, or in FP16 when `half_accumulator` is set.
+    /// accumulates in FP32, or in FP16 when `half_accumulator` is set. Fused shaders also need
+    /// subgroup arithmetic and shuffles.
     pub fn supports_fp16_matrix(
         &self,
         adapter: &Adapter,
@@ -273,6 +283,7 @@ impl Context {
         if self.instance_version < vk::API_VERSION_1_3
             || info.api_version < vk::API_VERSION_1_3
             || !info.cooperative_matrix
+            || !adapter.subgroup_operations
             || !self.subgroup32_available(adapter)
         {
             return Ok(false);

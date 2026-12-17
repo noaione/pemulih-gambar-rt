@@ -58,9 +58,7 @@ fn open_vulkan(package: &ModelPackage, options: &SessionOptions) -> Result<Box<d
             "Vulkan kernel is not implemented for DAT2".into(),
         )),
         ModelFamily::SPAN => span::vulkan::open(package, options),
-        ModelFamily::FDAT => Err(InferError::InvalidArgument(
-            "Vulkan kernel is not implemented for FDAT".into(),
-        )),
+        ModelFamily::FDAT => fdat::vulkan::open(package, options),
     }
 }
 
@@ -74,7 +72,7 @@ fn open_vulkan(_: &ModelPackage, _: &SessionOptions) -> Result<Box<dyn KernelSes
 
 /// Whether [`open_kernel`] has a Vulkan kernel for `family` in this build.
 pub fn vulkan_supports(family: ModelFamily) -> bool {
-    cfg!(feature = "vulkan") && !matches!(family, ModelFamily::DAT2 | ModelFamily::FDAT)
+    cfg!(feature = "vulkan") && family != ModelFamily::DAT2
 }
 
 /// Spatial size and channel counts of one convolution in a kernel's forward pass.

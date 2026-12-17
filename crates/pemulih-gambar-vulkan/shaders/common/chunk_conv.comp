@@ -1,0 +1,68 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// 3x3 convolution of CIN to OUT_CHANNELS channels, 64 of them per workgroup.
+//   SHORTCUT: adds the tensor at offsets.y, which is FP32 if FLOAT_SHORTCUT is defined
+//   UPCONV:   transposed 4x4 convolution of stride 2 as 4 output phases of 2x2 input taps
+//   GELU:     applied last
+#define COUT 64
+#ifdef UPCONV
+#define PHASES 4
+#else
+#define PHASES 1
+#endif
+#define SLICES (OUT_CHANNELS / 64)
+#define OUT_FIRST (64 * (groupIndex() % SLICES))
+#define STAGED min(CIN, 64)
+#define CHUNK_LOOP [[unroll]]
+#define TAP_LOOP [[dont_unroll]]
+#include "matrix_conv.glsl"
+#include "gelu.glsl"
+
+#ifdef FLOAT_SHORTCUT
+#define SHORTCUT_COMPONENT float
+const int SHORTCUT_BLOCK = 4; // channels per uvec4
+#else
+#define SHORTCUT_COMPONENT float16_t
+const int SHORTCUT_BLOCK = 8;
+#endif
+
+void main() {
+    ConvTile t = convTile(groupIndex() / (SLICES * PHASES));
+    if (t.batch >= op.batch) return;
+    SUM_MATRIX sum[ROWS][COLS];
+#ifdef UPCONV
+    const int s = 2, q = groupIndex() / SLICES % 4;
+    ivec2 phase = ivec2(q % 2, q / 2);
+    CONVOLVE_CHUNKS(sum, 4 * q, 4, phase.y + tap / 2, phase.x + tap % 2)
+#else
+    const int s = 1;
+    const ivec2 phase = ivec2(0);
+    CONVOLVE_CHUNKS(sum, 0, 9, tap / 3, tap % 3)
+#endif
+    OUT_MATRIX result[ROWS][COLS];
+    [[unroll]] for (int j = 0; j < COLS; ++j) {
+        FLOAT_MATRIX bias = FLOAT_MATRIX(0.0);
+        if (op.weights.y >= 0) LOAD_BIAS(bias, j)
+        [[unroll]] for (int i = 0; i < ROWS; ++i) {
+#ifdef SHORTCUT
+            coopmat<SHORTCUT_COMPONENT, gl_ScopeSubgroup, M, M, gl_MatrixUseAccumulator> shortcut;
+            ivec2 at = rowOrigin(t, i);
+            at.y = min(at.y, op.h - 1); // rows past the edge are not stored
+            int first = ((t.batch * op.h + at.y) * op.w + at.x) * OUT_CHANNELS + OUT_FIRST + M * j;
+            coopMatLoad(shortcut, blocks, uint(op.offsets.y / 8 + first / SHORTCUT_BLOCK),
+                        uint(OUT_CHANNELS / SHORTCUT_BLOCK), gl_CooperativeMatrixLayoutRowMajor);
+#endif
+            [[unroll]] for (int e = 0; e < bias.length(); ++e) {
+                float v = float(sum[i][j][e]) + bias[e];
+#ifdef SHORTCUT
+                v += float(shortcut[e]);
+#endif
+#ifdef GELU
+                v = fastGelu(v);
+#endif
+                result[i][j][e] = OUT_COMPONENT(v);
+            }
+        }
+    }
+    STORE_PHASE(result, t, op.outputOffset, s, phase)
+}

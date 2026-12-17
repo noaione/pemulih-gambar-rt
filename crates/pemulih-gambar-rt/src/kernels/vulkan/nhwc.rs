@@ -38,8 +38,11 @@ pub(in crate::kernels) struct Push {
     pub channel_offset: i32,
     pub mixed: i32,
     pub scratch: i32,
+    /// Inputs after the first four, for shaders that define `MORE_BUFFERS`.
+    pub more: [i32; 8],
 }
-const _: () = assert!(size_of::<Push>() == 96);
+// Vulkan guarantees 128 bytes.
+const _: () = assert!(size_of::<Push>() == 128);
 
 impl Push {
     fn bytes(&self) -> &[u8] {
@@ -78,8 +81,16 @@ pub(in crate::kernels) struct Tensor {
 
 #[derive(Clone)]
 enum StepKind {
-    Conv { silu: bool, fp32_out: bool },
-    Custom { pipe: Option<usize>, work: WorkSize },
+    Conv {
+        silu: bool,
+        fp32_out: bool,
+    },
+    Custom {
+        pipe: Option<usize>,
+        work: WorkSize,
+    },
+    /// Only reserves memory for `out`.
+    Alloc,
 }
 
 #[derive(Clone)]
@@ -101,6 +112,7 @@ pub(in crate::kernels) struct Graph {
     steps: Vec<Step>,
     next_id: usize,
     cooperative_matrix: bool,
+    half_accumulation: bool,
 }
 
 impl Graph {
@@ -113,6 +125,33 @@ impl Graph {
         self.cooperative_matrix
     }
 
+    /// Whether those pipelines accumulate in FP16, rather than FP32.
+    pub fn half_accumulation(&self) -> bool {
+        self.half_accumulation
+    }
+
+    /// Reserves a tensor that later steps fill in place. It lives until its last use as an input.
+    pub fn alloc(&mut self, c: i32, h: i32, w: i32, fp32: bool) -> Tensor {
+        let out = Tensor {
+            id: self.next_id,
+            c,
+            h,
+            w,
+            fp32,
+        };
+        self.next_id += 1;
+        self.steps.push(Step {
+            kind: StepKind::Alloc,
+            inputs: Vec::new(),
+            out,
+            extra_out: None,
+            in_place: false,
+            push: Push::default(),
+            stage: 0,
+        });
+        out
+    }
+
     pub fn new(n: i32, silu_kind: Option<i32>, silu_stage: usize) -> Self {
         Self {
             n,
@@ -121,6 +160,7 @@ impl Graph {
             steps: Vec::new(),
             next_id: 1,
             cooperative_matrix: false,
+            half_accumulation: false,
         }
     }
 
@@ -511,9 +551,17 @@ impl Graph {
 
         let mut compiled_steps = Vec::with_capacity(self.steps.len());
         for mut step in self.steps {
+            if matches!(step.kind, StepKind::Alloc) {
+                continue;
+            }
             step.push.offsets = [-1; 4];
-            for (slot, inp) in step.inputs.iter().enumerate().take(4) {
-                step.push.offsets[slot] = resolve_offset(inp.id);
+            step.push.more = [-1; 8];
+            for (slot, inp) in step.inputs.iter().enumerate() {
+                let offset = resolve_offset(inp.id);
+                match slot {
+                    0..4 => step.push.offsets[slot] = offset,
+                    _ => step.push.more[slot - 4] = offset,
+                }
             }
             if let Some(extra) = step.extra_out {
                 step.push.offsets[3] = resolve_offset(extra.id);
@@ -538,8 +586,8 @@ impl Graph {
     }
 }
 
-/// 16 pixels of 256 FP16 channels.
-const EDGE_READ_BYTES: usize = 16 * 256 * 2;
+/// 16 pixels of 256 FP32 channels.
+const EDGE_READ_BYTES: usize = 16 * 256 * 4;
 
 struct CompiledStep {
     kind: StepKind,
@@ -1589,6 +1637,7 @@ impl NhwcSession {
         let [n, _, h, w] = shape.dimensions.map(|v| v as i32);
         let mut g = Graph::new(n, self.model.silu_kind, self.model.silu_stage);
         g.cooperative_matrix = self.model.matrix;
+        g.half_accumulation = self.model.matrix && self.options.coopmat_fp16_accumulation();
         let input = Tensor {
             id: 0,
             c: 3,
@@ -2025,6 +2074,7 @@ impl NhwcSession {
                     };
                     (handle, groups)
                 }
+                StepKind::Alloc => unreachable!("dropped when the graph was compiled"),
             };
             unsafe {
                 device.cmd_bind_pipeline(core, vk::PipelineBindPoint::COMPUTE, pipeline);

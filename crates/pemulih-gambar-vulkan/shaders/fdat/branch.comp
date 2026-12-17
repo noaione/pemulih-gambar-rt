@@ -1,0 +1,64 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// GELU of a 3x3 depthwise convolution of 64 channels on one 16x16 tile, and the FP32 sums of the result
+// over the tile. Subgroup i computes channels 8 * i to 8 * i + 7.
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes : require
+#include "../common/gelu.glsl"
+#include "../common/schedule.glsl"
+
+const int T = 16;
+const int HALO_W = T + 2;
+const int STAGED = HALO_W * HALO_W * 8;
+const int THREADS = 256;
+layout(local_size_x = THREADS) in;
+layout(set = 0, binding = 0, std430) buffer ActivationBlocks { uvec4 blocks[]; };
+layout(set = 0, binding = 0, std430) buffer ActivationFloats { vec4 floats4[]; };
+layout(set = 0, binding = 1, std430) readonly buffer FilterQuads { vec4 params4[]; };
+// Odd strides avoid shared-memory bank conflicts.
+shared uvec4 halo[HALO_W * HALO_W * 9];
+
+void main() {
+    int columns = (op.w + T - 1) / T, tiles = columns * ((op.h + T - 1) / T), slices = op.outputChannels / 64;
+    int group = groupIndex(), slice = group % slices, index = group / slices, batch = index / tiles;
+    if (batch >= op.batch) return;
+    ivec2 origin = ivec2(index % tiles % columns, index % tiles / columns) * T;
+    int image = batch * op.h * op.w, width = op.outputChannels / 8;
+    [[unroll]] for (int start = 0; start < STAGED; start += THREADS) {
+        int i = start + int(gl_LocalInvocationIndex), pixel = i / 8;
+        ivec2 at = origin + ivec2(pixel % HALO_W, pixel / HALO_W) - 1;
+        bool inside = all(greaterThanEqual(at, ivec2(0))) && at.x < op.w && at.y < op.h;
+        int token = inside ? image + at.y * op.w + at.x : 0;
+        uvec4 v = blocks[op.offsets.x / 8 + token * width + slice * 8 + i % 8];
+        if (i < STAGED) halo[pixel * 9 + i % 8] = inside ? v : uvec4(0);
+    }
+    barrier();
+    int block = int(gl_SubgroupID), lane = int(gl_SubgroupInvocationID), channel = slice * 8 + block;
+    vec4 taps[9][2], total[2] = vec4[2](vec4(0), vec4(0));
+    [[unroll]] for (int tap = 0; tap < 9; ++tap) [[unroll]]
+        for (int k = 0; k < 2; ++k)
+            taps[tap][k] = params4[op.weights.x / 16 + (tap * width + channel) * 2 + k];
+    [[unroll]] for (int i = lane; i < T * T; i += 32) {
+        ivec2 at = ivec2(i % T, i / T);
+        vec4 sum[2] = vec4[2](vec4(0), vec4(0));
+        [[unroll]] for (int tap = 0; tap < 9; ++tap) {
+            uvec4 v = halo[((at.y + tap / 3) * HALO_W + at.x + tap % 3) * 9 + block];
+            sum[0] += vec4(unpackHalf2x16(v.x), unpackHalf2x16(v.y)) * taps[tap][0];
+            sum[1] += vec4(unpackHalf2x16(v.z), unpackHalf2x16(v.w)) * taps[tap][1];
+        }
+        at += origin;
+        if (at.x >= op.w || at.y >= op.h) continue;
+        [[unroll]] for (int k = 0; k < 2; ++k) {
+            sum[k] = vec4(fastGelu(sum[k].xy), fastGelu(sum[k].zw));
+            total[k] += sum[k];
+        }
+        blocks[op.outputOffset / 8 + (image + at.y * op.w + at.x) * width + channel] =
+            uvec4(packHalf2x16(sum[0].xy), packHalf2x16(sum[0].zw), packHalf2x16(sum[1].xy),
+                  packHalf2x16(sum[1].zw));
+    }
+    [[unroll]] for (int k = 0; k < 2; ++k) {
+        vec4 v = subgroupAdd(total[k]);
+        if (lane == 0) floats4[op.offsets.w / 8 + (index * width + channel) * 2 + k] = v;
+    }
+}

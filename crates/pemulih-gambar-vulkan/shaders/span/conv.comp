@@ -16,7 +16,7 @@ float silu(float v) {
 }
 
 void main() {
-    ConvTile t = convTile();
+    ConvTile t = convTile(groupIndex());
     if (t.batch >= op.batch) return;
     stageHalo(t, 0, CIN / 8);
     SUM_MATRIX sum[ROWS][COLS];

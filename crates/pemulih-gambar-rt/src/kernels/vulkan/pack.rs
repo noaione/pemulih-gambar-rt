@@ -75,9 +75,22 @@ impl Packer {
         Ok(Offsets { weight, bias })
     }
 
-    /// Weights for `common/matrix_conv.glsl`: `[tap][16-input plane][output][16 inputs]` from
-    /// `weight(output, tap, input)`, and the bias as 16 equal FP32 rows. The channel counts are
-    /// multiples of 16.
+    /// Weights for the fused kernels, always FP16: `[tap][16-input plane][output][16 inputs]` from
+    /// `weight(output, tap, input)`. The channel counts are multiples of 16.
+    pub fn matrices(
+        &mut self,
+        taps: usize,
+        cin: usize,
+        cout: usize,
+        weight: impl Fn(usize, usize, usize) -> f32,
+    ) -> Result<usize> {
+        self.halves((0..taps * cin * cout).map(|i| {
+            let (tap, plane) = (i / (cin * cout), i / (16 * cout) % (cin / 16));
+            weight(i / 16 % cout, tap, plane * 16 + i % 16)
+        }))
+    }
+
+    /// [`Self::matrices`] and a bias, as 16 equal FP32 rows, for `common/matrix_conv.glsl`.
     pub fn matrix(
         &mut self,
         taps: usize,
@@ -86,10 +99,7 @@ impl Packer {
         weight: impl Fn(usize, usize, usize) -> f32,
         bias: &[f32],
     ) -> Result<Offsets> {
-        let weight = self.halves((0..taps * cin * cout).map(|i| {
-            let (tap, plane) = (i / (cin * cout), i / (16 * cout) % (cin / 16));
-            weight(i / 16 % cout, tap, plane * 16 + i % 16)
-        }))?;
+        let weight = self.matrices(taps, cin, cout, weight)?;
         let bias = Some(self.floats(&bias.repeat(16)));
         Ok(Offsets { weight, bias })
     }
