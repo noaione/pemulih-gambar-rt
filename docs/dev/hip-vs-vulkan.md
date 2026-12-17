@@ -139,9 +139,11 @@ different scopes; compare within a column).
   (63.44 vs 52.83) and FDAT-M 4x (68.34 vs 63.69). `‡` On FDAT-M 4x,
   `vk-coop-acc32`'s `image_004.jpg` page measured 58.62 dB vs 64.17 dB for
   `vk-nocm-acc32` and 65.92 dB for HIP; the other three pages were 69.0-70.2 dB.
-- **Latency:** HIP is faster on 17 of the 18 rows, effectively tied on GateRV3
-  IDC (2.43 vs 2.42 ms). All ten older rows are HIP-faster, as are SPAN, all
-  three ESRGAN presets, DAT2 4x, FDAT-M 2x, FDAT-M 4x and FDAT-XL 4x. The HIP
+- **Latency:** HIP is faster on 17 of the 18 rows, while GateRV3 IDC is about
+  2% slower on synchronized batch-1 tile latency (see retest above; HIP is
+  ~30% faster there on batch-16 throughput). All ten older rows are HIP-faster,
+  as are SPAN, all three ESRGAN presets, DAT2 4x, FDAT-M 2x, FDAT-M 4x and
+  FDAT-XL 4x. The HIP
   Pass 6 inline epilogues improved DAT2 4x from 139.94 to 119.26 ms/tile
   (-14.8%) and FDAT-M 2x/M 4x/XL from 12.73/61.37/278.62 to
   10.69/54.34/243.82 ms. Pass 7 fused FDAT's hidden depthwise into window `fc2`
@@ -150,6 +152,20 @@ different scopes; compare within a column).
   44.25/43.62 ms), FDAT-XL 4x **243.82 -> 197.84 ms/tile** (-18.9%, now faster
   than Vulkan's 208.26/208.55 ms). Mixed FDAT p7 is 49.15 ms (M4x) and
   224.21 ms (XL).
+- **GateRV3 IDC retest:** five fresh official `benchmark_hip.py` runs in
+  alternating order (correct IDC checkpoint digest `6856db3d…`; the archived
+  `vulkan-coop-acc32` report's digest metadata points at the default
+  checkpoint although its inference used `output/hip/idc.ummodel`) measured
+  HIP **2.504 ms/tile** (range 2.497-2.509, **10.55 MPx/s** batch-16) vs
+  `vk-coop-acc16` 2.455 ms mean (2.437-2.472) and `vk-coop-acc32` 2.469 ms
+  median (2.453-2.482, one 2.845 ms thermal outlier). The ~1.8% batch-1
+  latency gap is reproducible, but HIP remains ~30% faster on batch-16
+  throughput. Scaling from batch 1 to batch 16 shows the fixed per-call
+  dispatch/sync overhead is ~0.99 ms on HIP vs ~0.49 ms on Vulkan; warmed
+  profiles show HIP's ~202 kernels sum ~2.06 ms while Vulkan's 212 timestamped
+  dispatches span ~2.28 ms. IDC's tiny 32-channel model makes that per-dispatch
+  overhead dominate one synchronized tile, whereas batching amortizes it and
+  HIP's convolution kernels are faster.
 - **VRAM:** comparing HIP with `vk-coop-acc32`, HIP peak device VRAM is higher
   on every row. Examples: GateRV3 original 454.5 vs 286.9 MiB, SPAN 275.6 vs
   103.5, ESRGAN 2x-1300 311.8 vs 177.8, DAT2 422.0 vs 417.2 (small gap),
