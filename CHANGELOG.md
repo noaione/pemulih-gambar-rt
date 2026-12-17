@@ -19,7 +19,7 @@
 - `run_tiled()` on Vulkan blends pages faster.
 - The embedded CUDA kernels are compressed: the Windows CLI shrinks from 91 MB to 27 MB. The wheel download stays about the same size, but takes less space once installed. Session start time and results are unchanged. Existing CUDA plan caches are rebuilt once.
 - Building from source compiles the CUDA kernels on several threads, and `PGRT_KERNEL_CACHE` keeps them between builds.
-- HIP DAT2 and FDAT linear mega-kernels run vectorized register epilogues, and DAT2 uses a WMMA interaction gate; FP16 batch-1 tile latency improves DAT2 4× from 139.7 to 119.3 ms, FDAT-M 2× from 12.68 to 10.69 ms, FDAT-M 4× from 61.4 to 54.3 ms, and FDAT-XL 4× from 279.8 to 243.8 ms.
+- HIP DAT2 and FDAT linear mega-kernels run vectorized register epilogues, and DAT2 uses a WMMA interaction gate; FP16 batch-1 tile latency improves DAT2 4× from 139.7 to 119.3 ms, FDAT-M 2× from 12.68 to 10.69 ms, FDAT-M 4× from 61.4 to 54.3 ms, and FDAT-XL 4× from 279.8 to 243.8 ms. FDAT's Pass 7 window-fused depthwise/fc2 and all-heads spatial-attention/channel-apply workgroups take FDAT-M 4× to 42.4 ms/tile and FDAT-XL 4× to 197.8 ms/tile, now faster than Vulkan on both.
 
 ### Fixed
 

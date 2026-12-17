@@ -19,7 +19,6 @@ struct Shape {
     static constexpr int IN_HALFS = M * S;
     static constexpr int W_HALFS = 4 * S * 16;
     static constexpr int TOTAL_HALFS = IN_HALFS + W_HALFS;
-    static constexpr int FC2_TOTAL_HALFS = 2 * IN_HALFS + 2 * S * 16;
     static constexpr int ROWS_PER_WARP = (M + WARPS - 1) / WARPS;
     static constexpr int CHUNKS8 = S / 8;
 };
@@ -108,6 +107,43 @@ __device__ __forceinline__ Operand input_operand(const uint4 *stage, int chunk16
     return pgrt_wmma::panel_load(stage + chunk16 * M * 2, row, lane >> 4);
 }
 
+// One 8x8 window of tokens (rows 0..63) for the fused window kernels.
+struct Window {
+    int h, w, batch, y0, x0;
+
+    __device__ __forceinline__ bool valid(int row) const {
+        return y0 + (row >> 3) < h && x0 + (row & 7) < w;
+    }
+    __device__ __forceinline__ long long token(int row) const {
+        return ((long long)batch * h + y0 + (row >> 3)) * w + x0 + (row & 7);
+    }
+};
+
+__device__ __forceinline__ Window window_at(int h, int w) {
+    const int columns = (w + 7) / 8;
+    return Window{h, w, int(blockIdx.y), int(blockIdx.x / columns) * 8, int(blockIdx.x % columns) * 8};
+}
+
+// Operand of a [64][64] row-major K tile. Unlike the panel layout, rows are contiguous.
+template <int H>
+__device__ __forceinline__ Operand input_operand_window(const half *stage, int chunk16, int row, int lane) {
+    const half *at = stage + row * 64 + chunk16 * 16;
+#if defined(__GFX11__)
+    const Half8 lo = pgrt_wmma::load_vector(at);
+    const Half8 hi = pgrt_wmma::load_vector(at + 8);
+    Operand values;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        values[i] = lo[i];
+        values[8 + i] = hi[i];
+    }
+    return values;
+#else
+    (void)lane;
+    return pgrt_wmma::load_vector(at + (lane >> 4) * 8);
+#endif
+}
+
 template <int H>
 __device__ __forceinline__ void load_weight_panel(uint4 *stage, const half *weight, int panel, int tid) {
     constexpr int S = Shape<H>::S;
@@ -165,6 +201,22 @@ __device__ __forceinline__ void store_plain(half *out, const Acc4 &acc, int m0, 
         return;
     const int c = (warp >> 2) * 64 + (lane >> 4) * 8;
     half *dst = out + (long long)token * S;
+    store_plain_tile<H>(dst, acc.v0, c, lane);
+    store_plain_tile<H>(dst, acc.v1, c + 16, lane);
+    store_plain_tile<H>(dst, acc.v2, c + 32, lane);
+    store_plain_tile<H>(dst, acc.v3, c + 48, lane);
+}
+
+template <int H>
+__device__ __forceinline__ void store_plain_window(half *out, const Acc4 &acc, const Window &win,
+                                                   int warp, int lane) {
+    constexpr int S = Shape<H>::S;
+    const int row = (warp & 3) * 16 + (lane & 15);
+    if (!win.valid(row))
+        return;
+    const long long token = win.token(row);
+    const int c = (warp >> 2) * 64 + (lane >> 4) * 8;
+    half *dst = out + token * S;
     store_plain_tile<H>(dst, acc.v0, c, lane);
     store_plain_tile<H>(dst, acc.v1, c + 16, lane);
     store_plain_tile<H>(dst, acc.v2, c + 32, lane);
@@ -499,80 +551,130 @@ __device__ __forceinline__ void proj_fc1_impl(void *x, const void *x_in, const h
 }
 
 template <int H>
-__device__ __forceinline__ void fc2_multiply(Acc4 &acc, const uint4 *input, uint4 *weights,
-                                             const half *w0, const half *w1, int warp, int lane, int tid) {
+__device__ __forceinline__ void depthwise_group_window(half *dw, uint4 *halo, const half *hidden,
+                                                       const float *smix, const Window &win, int group, int tid,
+                                                       int warp, int lane) {
     constexpr int S = Shape<H>::S;
-    constexpr int PANELS = 2 * S / 32;
-    const int warp_row = warp & 3;
-    const int warp_col = warp >> 2;
-    const int p = lane & 15;
+    constexpr int WARPS = Shape<H>::WARPS;
+    constexpr int THREADS = Shape<H>::THREADS;
+    constexpr int GROUPS_PER_HALF = H / 2;
+    const int hidden_part = group / GROUPS_PER_HALF;
+    const int local_base = group % GROUPS_PER_HALF * 64;
+    const int channel_base = group * 64;
+    for (int idx = tid; idx < 800; idx += THREADS) {
+        const int pixel = idx >> 3;
+        const int chunk = idx & 7;
+        const int y = win.y0 + pixel / 10 - 1;
+        const int x = win.x0 + pixel % 10 - 1;
+        uint4 value{};
+        if (y >= 0 && y < win.h && x >= 0 && x < win.w) {
+            const long long token = ((long long)win.batch * win.h + y) * win.w + x;
+            value = *reinterpret_cast<const uint4 *>(hidden + token * (2 * S) + channel_base + chunk * 8);
+        }
+        halo[idx] = value;
+    }
+    __syncthreads();
+    float2 taps[9];
+#pragma unroll
+    for (int tap = 0; tap < 9; ++tap) {
+        const float *at = smix + (long long)(hidden_part * 9 + tap) * S + local_base + lane * 2;
+        taps[tap] = make_float2(at[0], at[1]);
+    }
+    const half *scratch = reinterpret_cast<const half *>(halo) + lane * 2;
+#pragma unroll 1
+    for (int row = warp; row < M; row += WARPS) {
+        const half *corner = scratch + ((row >> 3) * 10 + (row & 7)) * 64;
+        float2 sum = make_float2(0.0f, 0.0f);
+#pragma unroll
+        for (int tap = 0; tap < 9; ++tap) {
+            const half2 raw = *reinterpret_cast<const half2 *>(corner + (tap / 3 * 10 + tap % 3) * 64);
+            const float2 value = __half22float2(raw);
+            sum.x += value.x * taps[tap].x;
+            sum.y += value.y * taps[tap].y;
+        }
+        *reinterpret_cast<half2 *>(dw + row * 64 + lane * 2) = __floats2half2_rn(sum.x, sum.y);
+    }
+    __syncthreads();
+}
+
+// Depthwise of the two hidden planes followed by fc2, all from a window's hidden pixels.
+template <int H>
+__device__ __forceinline__ void fc2_depthwise_multiply(half *smem, Acc4 &acc, const half *hidden,
+                                                      const float *smix, const half *w0, const half *w1,
+                                                      const Window &win) {
+    constexpr int S = Shape<H>::S;
+    constexpr int GROUPS = 2 * S / 64;
+    half *dw = smem;
+    uint4 *halo = reinterpret_cast<uint4 *>(smem + M * 64);
+    uint4 *weights = reinterpret_cast<uint4 *>(smem + M * 64 + 100 * 64);
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
     const int h = lane >> 4;
     const int row = tid >> 1;
     const int chunk = tid & 1;
-    const int in_row = warp_row * 16 + p;
+    const int in_row = (warp & 3) * 16 + (lane & 15);
 #pragma unroll 1
-    for (int panel = 0; panel < PANELS; ++panel) {
-        const int k0 = panel * 32;
+    for (int group = 0; group < GROUPS; ++group) {
+        depthwise_group_window<H>(dw, halo, hidden, smix, win, group, tid, warp, lane);
+        const int hidden_part = group / (H / 2);
+        const int local_base = group % (H / 2) * 64;
+        const half *weight = hidden_part == 0 ? w0 : w1;
+#pragma unroll 1
+        for (int panel = 0; panel < 2; ++panel) {
 #pragma unroll
-        for (int part = 0; part < 2; ++part) {
-            const int col = k0 + part * 16 + chunk * 8;
-            const half *base = col < S ? w0 : w1;
-            const int local = col < S ? col : col - S;
-            const uint4 value = *reinterpret_cast<const uint4 *>(base + (long long)row * S + local);
-            pgrt_wmma::panel_store(weights + part * S * 2, row, chunk, value);
-        }
-        __syncthreads();
+            for (int part = 0; part < 2; ++part) {
+                const int col = local_base + panel * 32 + part * 16 + chunk * 8;
+                const uint4 value = *reinterpret_cast<const uint4 *>(weight + (long long)row * S + col);
+                pgrt_wmma::panel_store(weights + part * S * 2, row, chunk, value);
+            }
+            __syncthreads();
 #pragma unroll
-        for (int part = 0; part < 2; ++part) {
-            const Operand b = input_operand<H>(input, panel * 2 + part, in_row, lane);
-            const uint4 *wpanel = weights + part * S * 2;
-            const int base = warp_col * 64 + p;
-            acc.v0 = pgrt_wmma::mma(pgrt_wmma::panel_load(wpanel, base, h), b, acc.v0);
-            acc.v1 = pgrt_wmma::mma(pgrt_wmma::panel_load(wpanel, base + 16, h), b, acc.v1);
-            acc.v2 = pgrt_wmma::mma(pgrt_wmma::panel_load(wpanel, base + 32, h), b, acc.v2);
-            acc.v3 = pgrt_wmma::mma(pgrt_wmma::panel_load(wpanel, base + 48, h), b, acc.v3);
+            for (int part = 0; part < 2; ++part) {
+                const Operand b = input_operand_window<H>(dw, panel * 2 + part, in_row, lane);
+                const uint4 *wpanel = weights + part * S * 2;
+                const int base = (warp >> 2) * 64 + (lane & 15);
+                acc.v0 = pgrt_wmma::mma(pgrt_wmma::panel_load(wpanel, base, h), b, acc.v0);
+                acc.v1 = pgrt_wmma::mma(pgrt_wmma::panel_load(wpanel, base + 16, h), b, acc.v1);
+                acc.v2 = pgrt_wmma::mma(pgrt_wmma::panel_load(wpanel, base + 32, h), b, acc.v2);
+                acc.v3 = pgrt_wmma::mma(pgrt_wmma::panel_load(wpanel, base + 48, h), b, acc.v3);
+            }
+            __syncthreads();
         }
-        __syncthreads();
     }
 }
 
 template <int H>
-__device__ __forceinline__ void fc2_qkv_impl(void *x, const half *mix, const half *w0,
-                                             const half *w1, const float *gamma, const float *beta,
-                                             half *norm, const half *qkv_w, half *q, half *k,
-                                             half *v, int tokens, int fp16) {
+__device__ __forceinline__ void fc2_qkv_impl(void *x, const half *hidden, const float *smix,
+                                             const half *w0, const half *w1, const float *gamma,
+                                             const float *beta, half *norm, const half *qkv_w, half *q,
+                                             half *k, half *v, int h, int w, int fp16) {
     constexpr int S = Shape<H>::S;
-    constexpr int WARPS = Shape<H>::WARPS;
     constexpr int THREADS = Shape<H>::THREADS;
-    constexpr int ROWS = Shape<H>::ROWS_PER_WARP;
-    __shared__ __align__(16) half smem[Shape<H>::FC2_TOTAL_HALFS];
+    __shared__ __align__(16) half smem[Shape<H>::TOTAL_HALFS];
     uint4 *input = reinterpret_cast<uint4 *>(smem);
-    uint4 *weights32 = reinterpret_cast<uint4 *>(smem + 2 * Shape<H>::IN_HALFS);
-    uint4 *weights64 = reinterpret_cast<uint4 *>(smem + Shape<H>::IN_HALFS);
+    uint4 *weights = reinterpret_cast<uint4 *>(smem + Shape<H>::IN_HALFS);
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
-    const int m0 = blockIdx.x * M;
-    stage_global_input<H>(input, mix, m0, tokens, 2 * S, tid);
-    __syncthreads();
-
-    Acc4 acc;
-    fc2_multiply<H>(acc, input, weights32, w0, w1, warp, lane, tid);
+    const Window win = window_at(h, w);
+    Acc4 acc{};
+    fc2_depthwise_multiply<H>(smem, acc, hidden, smix, w0, w1, win);
     constexpr int COLS = Shape<H>::COL_GROUPS;
-    float *stats = reinterpret_cast<float *>(weights32);
+    float *stats = reinterpret_cast<float *>(smem + Shape<H>::IN_HALFS);
     const int warp_row = warp & 3;
     const int warp_col = warp >> 2;
     const int p = lane & 15;
-    const int h = lane >> 4;
+    const int hpart = lane >> 4;
     const int lane_row = warp_row * 16 + p;
-    const int token = m0 + lane_row;
-    const bool token_valid = token < tokens;
+    const bool token_valid = win.valid(lane_row);
+    const long long token = token_valid ? win.token(lane_row) : 0;
     Float8 vals[4] = {acc.v0, acc.v1, acc.v2, acc.v3};
     float partial_sum = 0.0f;
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
-        const int base_slot = warp_col * 64 + i * 16 + h * 8;
-        const long long at = (long long)token * S + base_slot;
+        const int base_slot = warp_col * 64 + i * 16 + hpart * 8;
+        const long long at = token * S + base_slot;
         Float8 outv{};
         if (token_valid) {
             const Float8 residual = load_r_tile(x, at, fp16);
@@ -590,7 +692,7 @@ __device__ __forceinline__ void fc2_qkv_impl(void *x, const half *mix, const hal
         }
     }
     partial_sum += __shfl_xor(partial_sum, 16, 32);
-    if (h == 0)
+    if (hpart == 0)
         stats[lane_row * COLS + warp_col] = partial_sum;
     __syncthreads();
     const float scale = 1.0f / (30.0f * float(H));
@@ -602,7 +704,7 @@ __device__ __forceinline__ void fc2_qkv_impl(void *x, const half *mix, const hal
     float partial_sq = 0.0f;
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
-        const int base_slot = warp_col * 64 + i * 16 + h * 8;
+        const int base_slot = warp_col * 64 + i * 16 + hpart * 8;
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
             const int slot = base_slot + j;
@@ -614,7 +716,7 @@ __device__ __forceinline__ void fc2_qkv_impl(void *x, const half *mix, const hal
     }
     partial_sq += __shfl_xor(partial_sq, 16, 32);
     const int sq_base = M * COLS;
-    if (h == 0)
+    if (hpart == 0)
         stats[sq_base + lane_row * COLS + warp_col] = partial_sq;
     __syncthreads();
     float sq = 0.0f;
@@ -624,7 +726,7 @@ __device__ __forceinline__ void fc2_qkv_impl(void *x, const half *mix, const hal
     const float inv = token_valid ? rsqrtf(sq * scale + 1e-5f) : 0.0f;
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
-        const int base_slot = warp_col * 64 + i * 16 + h * 8;
+        const int base_slot = warp_col * 64 + i * 16 + hpart * 8;
         const Float8 gv = load_float8(gamma + base_slot);
         const Float8 bv = load_float8(beta + base_slot);
         Float8 outv{};
@@ -635,51 +737,47 @@ __device__ __forceinline__ void fc2_qkv_impl(void *x, const half *mix, const hal
         }
         const Half8 packed = __builtin_convertvector(outv, Half8);
         const uint4 raw = __builtin_bit_cast(uint4, packed);
-        input_panel_store<H>(input, lane_row, warp_col * 8 + i * 2 + h, raw);
+        input_panel_store<H>(input, lane_row, warp_col * 8 + i * 2 + hpart, raw);
         if (token_valid)
-            *reinterpret_cast<uint4 *>(norm + (long long)token * S + base_slot) = raw;
+            *reinterpret_cast<uint4 *>(norm + token * S + base_slot) = raw;
     }
     __syncthreads();
     half *outputs[3] = {q, k, v};
 #pragma unroll
     for (int part = 0; part < 3; ++part) {
-        Acc4 qacc;
-        multiply_s<H>(qacc, input, weights64, qkv_w + part * S * S, warp, lane, tid);
-        store_plain<H>(outputs[part], qacc, m0, tokens, warp, lane);
+        Acc4 qacc{};
+        multiply_s<H>(qacc, input, weights, qkv_w + part * S * S, warp, lane, tid);
+        store_plain_window<H>(outputs[part], qacc, win, warp, lane);
     }
 }
 
 template <int H>
-__device__ __forceinline__ void fc2_last_impl(void *x, half *out_half, const half *mix,
-                                              const half *w0, const half *w1, int tokens, int fp16) {
+__device__ __forceinline__ void fc2_last_impl(void *x, half *out_half, const half *hidden,
+                                              const float *smix, const half *w0, const half *w1, int h,
+                                              int w, int fp16) {
     constexpr int S = Shape<H>::S;
     constexpr int WARPS = Shape<H>::WARPS;
     constexpr int ROWS = Shape<H>::ROWS_PER_WARP;
-    __shared__ __align__(16) half smem[Shape<H>::FC2_TOTAL_HALFS];
-    uint4 *input = reinterpret_cast<uint4 *>(smem);
-    uint4 *weights = reinterpret_cast<uint4 *>(smem + 2 * Shape<H>::IN_HALFS);
-    const int tid = threadIdx.x;
-    const int warp = tid >> 5;
-    const int lane = tid & 31;
-    const int m0 = blockIdx.x * M;
-    stage_global_input<H>(input, mix, m0, tokens, 2 * S, tid);
-    __syncthreads();
-    Acc4 acc;
-    fc2_multiply<H>(acc, input, weights, w0, w1, warp, lane, tid);
+    __shared__ __align__(16) half smem[Shape<H>::TOTAL_HALFS];
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const Window win = window_at(h, w);
+    Acc4 acc{};
+    fc2_depthwise_multiply<H>(smem, acc, hidden, smix, w0, w1, win);
     float *stage = reinterpret_cast<float *>(smem);
     stage_float<H>(stage, acc, nullptr, warp, lane);
     __syncthreads();
 #pragma unroll
     for (int i = 0; i < ROWS; ++i) {
         const int row = warp + i * WARPS;
-        const int token = m0 + row;
-        if (row >= M || token >= tokens)
+        if (row >= M || !win.valid(row))
             continue;
-        half *dst = out_half + (long long)token * S;
+        const long long token = win.token(row);
+        half *dst = out_half + token * S;
 #pragma unroll
         for (int c = 0; c < H; ++c) {
             const int slot = c * 32 + lane;
-            const long long at = (long long)token * S + slot;
+            const long long at = token * S + slot;
             const float value = load_r(x, at, fp16) + stage[stage_offset<H>(row, slot)];
             store_r(x, at, value, fp16);
             dst[slot] = __float2half_rn(value);
@@ -723,15 +821,16 @@ FDAT_MEGA_LN(6)
                                            beta, hidden, fc1_w, tokens, area, fp16);                    \
     }                                                                                                   \
     extern "C" __global__ void __launch_bounds__(64 * H) fdat_fc2_qkv_h##H(                            \
-        void *x, const half *mix, const half *w0, const half *w1, const float *gamma,                   \
-        const float *beta, half *norm, const half *qkv_w, half *q, half *k, half *v, int tokens,         \
-        int fp16) {                                                                                     \
-        fdat_mega::fc2_qkv_impl<H>(x, mix, w0, w1, gamma, beta, norm, qkv_w, q, k, v, tokens, fp16);     \
+        void *x, const half *hidden, const float *smix, const half *w0, const half *w1,                \
+        const float *gamma, const float *beta, half *norm, const half *qkv_w, half *q, half *k,         \
+        half *v, int h, int w, int fp16) {                                                              \
+        fdat_mega::fc2_qkv_impl<H>(x, hidden, smix, w0, w1, gamma, beta, norm, qkv_w, q, k, v, h, w,    \
+                                   fp16);                                                               \
     }                                                                                                   \
     extern "C" __global__ void __launch_bounds__(64 * H) fdat_fc2_h##H(                                \
-        void *x, half *out_half, const half *mix, const half *w0, const half *w1, int tokens,           \
-        int fp16) {                                                                                     \
-        fdat_mega::fc2_last_impl<H>(x, out_half, mix, w0, w1, tokens, fp16);                            \
+        void *x, half *out_half, const half *hidden, const float *smix, const half *w0,                 \
+        const half *w1, int h, int w, int fp16) {                                                        \
+        fdat_mega::fc2_last_impl<H>(x, out_half, hidden, smix, w0, w1, h, w, fp16);                     \
     }
 FDAT_MEGA_PROJ(4)
 FDAT_MEGA_PROJ(6)

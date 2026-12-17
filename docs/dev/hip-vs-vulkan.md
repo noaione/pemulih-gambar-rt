@@ -2,7 +2,7 @@
 
 Status: measured on 2026-12-17 with the RX 9060 XT (gfx1200), Ubuntu, ROCm
 10.2.0 SDK, RADV Mesa 26.0.8-1ubuntu0.3, and the default-arch HIP build; updated
-2026-12-18 after the RADV Vulkan fixes and the HIP Pass 6 optimizations. All
+2026-12-18 after the RADV Vulkan fixes and the HIP Pass 6/7 optimizations. All
 measurements use the official family benchmarks and checkpoints. This comparison
 now covers all 11 families: GateRV3 (original and IDC), GateRV2, MoESR, MoSR
 (`mosr`, `mosr-l`, `mosr-t`), SMoSR, FiGSR, GFISRv2, SPAN, ESRGAN (`2x-1300`,
@@ -47,8 +47,9 @@ reports:
   `output/hip/{span,esrgan,dat2,fdat}-baseline/<preset>/batch-1/vulkan-fp16-vulkan-{coop-acc16,coop-acc32,nocm-acc16,nocm-acc32}/`.
 - HIP reports: `output/hip/vulkan-compare/gaterv3-*/hip-fp16/` and the
   `<family>-baseline` directories (`hip-fp16-final`, `hip-fp16-opt` for
-  MoSR/MoSR-L/MoSR-T, `hip-fp16-compare-hip` for SMoSR/SPAN/ESRGAN, or
-  `hip-fp16-p6-final` for DAT2/FDAT).
+  MoSR/MoSR-L/MoSR-T, `hip-fp16-compare-hip` for SMoSR/SPAN/ESRGAN,
+  `hip-fp16-p6-final` for DAT2 and FDAT-M 2x, and `hip-fp16-p7-final` for
+  FDAT-M 4x/XL; mixed FDAT p7 reports are `hip-mixed-p7-final`).
 
 ## Latency and throughput
 
@@ -79,8 +80,8 @@ configurations per row (`HIP` versus `vk-coop-acc32`).
 | ESRGAN 4x-1300 | **55.71 (0.623)** | 68.05 (0.510) | 68.11 (0.510) | 240.29 (0.144) | 226.37 (0.153) |
 | DAT2 4x | **119.26 (0.424)** | 127.94 (0.396) | 128.59 (0.394) | 484.04 (0.105) | 493.93 (0.102) |
 | FDAT-M 2x | **10.69 (4.458)** | 11.63 (4.096) | 12.48 (3.819) | 45.19 (1.055) | 45.56 (1.046) |
-| FDAT-M 4x | 54.34 (0.932) | 43.62 (1.160) | **44.25 (1.144)** | 184.98 (0.274) | 185.73 (0.273) |
-| FDAT-XL 4x | 243.82 (0.208) | 208.55 (0.243) | **208.26 (0.243)** | 806.15 (0.063) | 822.90 (0.062) |
+| FDAT-M 4x | **42.39 (1.194)** | 43.62 (1.160) | 44.25 (1.144) | 184.98 (0.274) | 185.73 (0.273) |
+| FDAT-XL 4x | **197.84 (0.256)** | 208.55 (0.243) | 208.26 (0.243) | 806.15 (0.063) | 822.90 (0.062) |
 
 ## Quality and VRAM
 
@@ -107,8 +108,8 @@ different scopes; compare within a column).
 | ESRGAN 4x-1300 | 59.56 / 87.14 (365.8) | 60.01 / 87.19 (357.9) | 60.01 / 87.19 (357.9) | 44.34 / 82.27 (340.8) | 57.52 / 87.02 (340.8) |
 | DAT2 4x | 68.87 / 87.43 (422.0) | 74.39 / 87.44 (417.2) | 74.39 / 87.44 (417.2) | 57.01 / 87.15 (436.5) | 72.87 / 87.43 (436.5) |
 | FDAT-M 2x | 71.27 / 89.04 (310.1) | 73.59 / 89.09 (130.0) | 73.59 / 89.09 (130.0) | 60.17 / 88.64 (120.2) | 71.59 / 89.04 (120.2) |
-| FDAT-M 4x | 68.31 / 87.45 (472.1) | 63.69 / 87.29 (295.1) | 63.69 / 87.29 (295.1)‡ | 56.07 / 86.79 (261.3) | 67.02 / 87.44 (261.3) |
-| FDAT-XL 4x | 68.59 / 86.24 (604.1) | 70.02 / 86.46 (443.4) | 70.02 / 86.46 (443.3) | 56.55 / 86.00 (393.6) | 69.15 / 86.38 (393.6) |
+| FDAT-M 4x | 68.34 / 87.40 (472.1) | 63.69 / 87.29 (295.1) | 63.69 / 87.29 (295.1)‡ | 56.07 / 86.79 (261.3) | 67.02 / 87.44 (261.3) |
+| FDAT-XL 4x | 68.58 / 86.28 (604.2) | 70.02 / 86.46 (443.4) | 70.02 / 86.46 (443.3) | 56.55 / 86.00 (393.6) | 69.15 / 86.38 (393.6) |
 
 ## Notes and findings
 
@@ -135,20 +136,24 @@ different scopes; compare within a column).
   match HIP PSNR on most rows, with SSIMULACRA2 means within 0.74 points of HIP
   everywhere (largest gap GFISRv2 86.52 HIP vs 85.78 Vulkan). HIP PSNR is
   higher on GateRV3 IDC (71.82 vs 71.75), SMoSR (72.96 vs 72.24), GFISRv2
-  (63.44 vs 52.83) and FDAT-M 4x (68.31 vs 63.69). `‡` On FDAT-M 4x,
+  (63.44 vs 52.83) and FDAT-M 4x (68.34 vs 63.69). `‡` On FDAT-M 4x,
   `vk-coop-acc32`'s `image_004.jpg` page measured 58.62 dB vs 64.17 dB for
-  `vk-nocm-acc32` and 65.97 dB for HIP; the other three pages were 69.0-70.2 dB.
-- **Latency:** HIP is faster on 15 of the 18 rows, effectively tied on GateRV3
-  IDC (2.43 vs 2.42 ms), and Vulkan wins FDAT-M 4x (44.25 vs 54.34 ms, -18.6%)
-  and FDAT-XL 4x (208.26 vs 243.82 ms, -14.6%). All ten older rows remain
-  HIP-faster, as do SPAN, all three ESRGAN presets, DAT2 4x and FDAT-M 2x.
-  The HIP Pass 6 inline epilogues improved DAT2 4x from 139.94 to 119.26 ms/tile
-  (-14.8%; HIP now beats Vulkan by 7.3%) and FDAT-M 2x/M 4x/XL from
-  12.73/61.37/278.62 to 10.69/54.34/243.82 ms.
+  `vk-nocm-acc32` and 65.92 dB for HIP; the other three pages were 69.0-70.2 dB.
+- **Latency:** HIP is faster on 17 of the 18 rows, effectively tied on GateRV3
+  IDC (2.43 vs 2.42 ms). All ten older rows are HIP-faster, as are SPAN, all
+  three ESRGAN presets, DAT2 4x, FDAT-M 2x, FDAT-M 4x and FDAT-XL 4x. The HIP
+  Pass 6 inline epilogues improved DAT2 4x from 139.94 to 119.26 ms/tile
+  (-14.8%) and FDAT-M 2x/M 4x/XL from 12.73/61.37/278.62 to
+  10.69/54.34/243.82 ms. Pass 7 fused FDAT's hidden depthwise into window `fc2`
+  and grouped all heads per workgroup for spatial attention/channel apply:
+  FDAT-M 4x **54.34 -> 42.39 ms/tile** (-22.0%, now faster than Vulkan's
+  44.25/43.62 ms), FDAT-XL 4x **243.82 -> 197.84 ms/tile** (-18.9%, now faster
+  than Vulkan's 208.26/208.55 ms). Mixed FDAT p7 is 49.15 ms (M4x) and
+  224.21 ms (XL).
 - **VRAM:** comparing HIP with `vk-coop-acc32`, HIP peak device VRAM is higher
   on every row. Examples: GateRV3 original 454.5 vs 286.9 MiB, SPAN 275.6 vs
   103.5, ESRGAN 2x-1300 311.8 vs 177.8, DAT2 422.0 vs 417.2 (small gap),
-  FDAT-M 4x 472.1 vs 295.1, FDAT-XL 604.1 vs 443.3, MoSR-L 507.9 vs 378.7 and
+  FDAT-M 4x 472.1 vs 295.1, FDAT-XL 604.2 vs 443.3, MoSR-L 507.9 vs 378.7 and
   GFISRv2 492.3 vs 308.9 (the older rows retain the same unfused-arena gap).
 - **Overall #5 gfx10 no-matmul:** the scalar fallback beats the required
   `vk-nocm-acc32` target on all 10 older rows and the beta `vk-nocm-acc16`

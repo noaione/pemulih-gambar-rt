@@ -37,6 +37,12 @@ Torch ROCm FP32 was measured once per preset; every HIP repeat used
   phases), `upsample_rgb`, WMMA spatial attention (QK^T, shared-memory
   softmax, PV) and WMMA channel attention apply. Shared-memory weight panels
   are reused by all warps in a block.
+- `crates/pemulih-gambar-hip/hip/kernels/fdat/mega.hpp`: fused WMMA linears
+  (`fdat_ln_qkv`, `fdat_proj_fc1_{spatial,channel}`, `fdat_fc2_qkv`,
+  `fdat_fc2`). Pass 7 added 8x8-window `fc2` kernels that compute the hidden
+  depthwise directly into shared WMMA input, plus all-heads workgroups for
+  spatial attention and channel apply; the rest of the block pipeline remains
+  unfused token-major planes.
 - `crates/pemulih-gambar-hip/hip/kernels/fdat/kernels_gfx10.hip`: scalar
   `amd_mixed_dot` gemm/conv/upsample/spatial-attention/channel-apply fallback
   for gfx10 and `PGRT_HIP_VARIANT=no-matmul`.
@@ -50,11 +56,12 @@ Torch ROCm FP32 was measured once per preset; every HIP repeat used
   `FDAT_IMAGES` / `Module::fdat`; `kernels/mod.rs` dispatches
   `ModelFamily::FDAT` to `fdat::hip::open`.
 
-The HIP arena currently mirrors the unfused pipeline buffers (packed input,
+The HIP arena mirrors the unfused pipeline buffers (packed input,
 residual stream, feature planes, hidden/mix planes, projection FP32 buffer,
-Gram/attention buffers, upsampling planes). It does not yet implement the
-CUDA fused window kernels or the strip/ring aliasing, so VRAM is higher than
-CUDA native (see below).
+Gram/attention buffers, upsampling planes). Pass 7 reuses the FP32 projection
+region for the two half-precision hidden planes so the window-fused `fc2`
+kernel can read hidden while writing QKV; full strip/ring aliasing is still
+not implemented, so VRAM is higher than CUDA native (see below).
 
 ## Results on RX 9060 XT (gfx1200)
 
@@ -282,3 +289,60 @@ Reports are under `output/hip/fdat-baseline/<preset>/batch-1/`; profiles under
   --features hip --no-default-features` passed. FDAT-M 2x now beats Vulkan
   `coop-acc32` (10.69 vs 12.48 ms/tile); M4x/XL remain behind Vulkan but the
   gaps narrowed from 27.9%/25.3% to 18.6%/14.6%.
+
+## Pass 7 update (window-fused depthwise/fc2 + all-heads attention blocks)
+
+- **Root cause after Pass 6:** the XL one-tile profile was still
+  `fdat_fc2_qkv_h6` 60.7 ms, separate hidden depthwise ~30.5 ms plus branch
+  depthwise 18.3 ms, `fdat_spatial_attn` 39.6 ms, `fdat_proj_fc1_*` 43.5 ms,
+  `fdat_gram` 18.2 ms and `fdat_channel_apply` 10.1 ms. Vulkan's fused
+  `window.comp` stages (FFN+Gram 50.7 ms, FFN+attention 43.7 ms,
+  project+channel 41.3 ms) keep hidden, FFN depthwise and next-block
+  QKV/attention on 64-token tiles in shared memory, while HIP still paid the
+  hidden `mix` global write/read and separate attention/apply launches with
+  four-warp blocks. This was structural, not one slow GEMM.
+- `fdat_fc2_qkv_h{4,6}` and `fdat_fc2_h{4,6}` now operate on 8x8 windows
+  (`Window` in `fdat/mega.hpp`) and fuse the two hidden depthwise planes into
+  fc2: each 64-channel group stages a 10x10 hidden halo in shared memory,
+  computes the depthwise tile row-major, feeds WMMA through
+  `input_operand_window`, and scatters residual/norm/QKV/store outputs using
+  window token indices. Hidden lives in the idle FP32 projection region and
+  `mix` uses the dead k/v region (`fdat/hip.rs`) so the fused kernel can read
+  hidden while writing q/k/v. This removes the `mix` write/read round-trip and
+  the separate depthwise launch.
+- `fdat_spatial_attn` and `fdat_channel_apply` now put all heads of one window
+  in one workgroup (`128 * heads` threads, grid y=1; 512/768 threads for 4/6
+  heads, with per-head shared arrays). The 128-thread-per-head work is
+  unchanged, but the larger workgroup raises occupancy and removes the
+  4-warp block scheduling/latency bottleneck; XL `fdat_spatial_attn` fell from
+  39.9 to 22.3 ms and channel apply from 10.1 to 8.3 ms. Scalar `no_matmul`
+  launches in `kernels_gfx10.hip` remain one block per head.
+- Rejected experiments (not in shipping code): fusing branch depthwise into
+  `proj_fc1_channel` made XL slower (only one `warp_col` group of warps is
+  active per 64-channel group, and the window branch work cost more than the
+  saved branch plane traffic; +3 ms). Parallelizing Gram's `qn`/`kn` norms
+  across warps and replacing `exp2f` with `__expf` in spatial attention had no
+  measurable win and changed rounding, so both were reverted.
+- Full official FP16 batch-1 results (p6 -> p7):
+  `fdat-m-4x`: **54.34 -> 42.39 ms/tile** (-22.0%), throughput **0.932 ->
+  1.194 MPx/s** (+28.1%), PSNR 68.34 dB, SSIM2 87.40, peak background VRAM
+  414.9 MiB (page device 472.1 MiB);
+  `fdat-xl-4x`: **243.82 -> 197.84 ms/tile** (-18.9%), throughput **0.208 ->
+  0.256 MPx/s** (+23.1%), PSNR 68.58 dB, SSIM2 86.28, peak background VRAM
+  547.0 MiB (page device 604.2 MiB).
+  Both now beat Vulkan `coop-acc32` (`fdat-m-4x` 42.39 vs 44.25 ms/tile;
+  `fdat-xl-4x` 197.84 vs 208.26 ms/tile).
+  Mixed p7: `fdat-m-4x` 49.15 ms/tile, PSNR 70.82, SSIM2 87.37;
+  `fdat-xl-4x` **280.70 -> 224.21 ms/tile** (-20.1%), PSNR 72.31, SSIM2 86.66.
+  Reports:
+  `output/hip/fdat-baseline/fdat-{m-4x,xl-4x}/batch-1/hip-{fp16,mixed}-p7-final/report.json`
+  (all p6/p5 reports preserved).
+- Verification: `cargo fmt --all -- --check`, all-four-architecture `cargo
+  check -p pemulih-gambar-rt --features hip --no-default-features`,
+  `cargo test -p pemulih-gambar-rt --lib` (19 passed, 7 ignored), and
+  `ruff format/check scripts src` + `pyrefly check` passed. Small-shape Torch
+  FP32 parity stayed at the prior level: M4x 16x16 fp16/mixed 64.74/67.08 dB,
+  5x9 65.07/68.14; XL 16x16 64.59/69.55, 5x9 65.42/69.84; batch-2 2x3x34x50
+  M4x 64.91/67.96, XL 64.58/69.67; batch-2 2x3x17x23 M4x 64.07/67.27, XL
+  64.79/69.80. Scalar `PGRT_HIP_VARIANT=no-matmul` 16x16 parity stayed finite
+  (M4x 64.94/67.63 dB fp16/mixed; XL 64.68/69.73).

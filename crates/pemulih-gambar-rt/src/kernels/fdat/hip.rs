@@ -136,15 +136,15 @@ fn arena_layout(net: &Network, shape: FdatShape, fp16: bool, fp32: bool) -> Layo
     let qkv = take(plane);
     let norm = take(plane);
     let plane_aligned = plane.next_multiple_of(256);
-    // kbuf and vbuf overlap each other's dead lifetimes and the two FFN planes:
-    // hidden spans the same 2-plane region as kbuf+vbuf; conv_out aliases kbuf;
-    // mix aliases the FP32 projection buffer after interact consumes it.
+    // kbuf and vbuf alias conv_out and each other. The FP32 projection buffer
+    // becomes the two half hidden planes, so the fused fc2 window kernel can
+    // read hidden while writing QKV, and mix uses the dead k/v planes.
     let kbuf = take(2 * plane_aligned);
     let vbuf = kbuf + plane_aligned;
     let branch = take(plane);
     let proj = take(tokens * slots * 4);
-    let hidden = kbuf;
-    let mix = proj;
+    let hidden = proj;
+    let mix = kbuf;
     let conv_out = kbuf;
     let x = take(tokens * slots * wide);
     let res = take(tokens * slots * wide);
@@ -1160,11 +1160,16 @@ fn build_launches<'m>(
             )?;
             if block.spatial {
                 let windows = (fh as usize).div_ceil(8) * (fw as usize).div_ceil(8);
-                let attn_threads = if list.no_matmul { 64 } else { 128 };
+                let attn_threads = if list.no_matmul {
+                    64
+                } else {
+                    128 * heads as u32
+                };
+                let attn_grid_y = if list.no_matmul { heads as usize } else { 1 };
                 push(
                     &mut list,
                     "fdat_spatial_attn",
-                    [cdiv(windows, 1), cdiv(heads as usize, 1), n as u32],
+                    [windows as u32, attn_grid_y as u32, n as u32],
                     attn_threads,
                     vec![
                         Arg::Address(qkv),
@@ -1223,11 +1228,16 @@ fn build_launches<'m>(
                     ],
                 )?;
                 let apply_rows = if scalar_kernels { 128 } else { 64 };
-                let apply_threads = if scalar_kernels { 256 } else { 128 };
+                let apply_threads = if scalar_kernels {
+                    256
+                } else {
+                    128 * heads as u32
+                };
+                let apply_grid_y = if scalar_kernels { heads as usize } else { 1 };
                 push(
                     &mut list,
                     "fdat_channel_apply",
-                    [cdiv(area, apply_rows), heads as u32, n as u32],
+                    [cdiv(area, apply_rows), apply_grid_y as u32, n as u32],
                     apply_threads,
                     vec![
                         Arg::Address(qkv),
@@ -1355,25 +1365,27 @@ fn build_launches<'m>(
                     ],
                 )?;
             }
-            push(
-                &mut list,
-                "fdat_depthwise",
-                depthwise_grid(fh, fw, n, hidden_channels),
-                256,
-                vec![
-                    Arg::Address(mix),
-                    Arg::Address(hidden),
-                    Arg::Address(wptr(block.smix)),
-                    Arg::Address(null),
-                    Arg::Int(n),
-                    Arg::Int(fh),
-                    Arg::Int(fw),
-                    Arg::Int(slots),
-                    Arg::Int(hidden_channels),
-                    Arg::Int(0),
-                    Arg::Int(0),
-                ],
-            )?;
+            if !use_mega {
+                push(
+                    &mut list,
+                    "fdat_depthwise",
+                    depthwise_grid(fh, fw, n, hidden_channels),
+                    256,
+                    vec![
+                        Arg::Address(mix),
+                        Arg::Address(hidden),
+                        Arg::Address(wptr(block.smix)),
+                        Arg::Address(null),
+                        Arg::Int(n),
+                        Arg::Int(fh),
+                        Arg::Int(fw),
+                        Arg::Int(slots),
+                        Arg::Int(hidden_channels),
+                        Arg::Int(0),
+                        Arg::Int(0),
+                    ],
+                )?;
+            }
             if list.no_matmul {
                 push(
                     &mut list,
@@ -1430,15 +1442,17 @@ fn build_launches<'m>(
                     )?;
                 }
             } else if use_mega {
+                let windows = ((fh as usize).div_ceil(8) * (fw as usize).div_ceil(8)) as u32;
                 if let Some(next) = group.blocks.get(block_index + 1) {
                     push(
                         &mut list,
                         &format!("fdat_fc2_qkv_h{heads}"),
-                        [cdiv(tokens, 64), 1, 1],
+                        [windows, n as u32, 1],
                         mega_threads,
                         vec![
                             Arg::Address(x),
-                            Arg::Address(mix),
+                            Arg::Address(hidden),
+                            Arg::Address(wptr(block.smix)),
                             Arg::Address(wptr(block.fc2)),
                             Arg::Address(wptr(block.fc2 + square_bytes)),
                             Arg::Address(wptr(next.norm1[0])),
@@ -1448,7 +1462,8 @@ fn build_launches<'m>(
                             Arg::Address(qkv),
                             Arg::Address(kbuf),
                             Arg::Address(vbuf),
-                            Arg::Int(tokens_i),
+                            Arg::Int(fh),
+                            Arg::Int(fw),
                             Arg::Int(fp16i),
                         ],
                     )?;
@@ -1456,15 +1471,17 @@ fn build_launches<'m>(
                     push(
                         &mut list,
                         &format!("fdat_fc2_h{heads}"),
-                        [cdiv(tokens, 64), 1, 1],
+                        [windows, n as u32, 1],
                         mega_threads,
                         vec![
                             Arg::Address(x),
                             Arg::Address(qkv),
-                            Arg::Address(mix),
+                            Arg::Address(hidden),
+                            Arg::Address(wptr(block.smix)),
                             Arg::Address(wptr(block.fc2)),
                             Arg::Address(wptr(block.fc2 + square_bytes)),
-                            Arg::Int(tokens_i),
+                            Arg::Int(fh),
+                            Arg::Int(fw),
                             Arg::Int(fp16i),
                         ],
                     )?;

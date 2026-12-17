@@ -181,12 +181,13 @@ and compared with HIP FP16; full tables are in [hip-vs-vulkan.md](hip-vs-vulkan.
 and reports under `output/hip/{span,esrgan,dat2,fdat}-baseline/`.
 
 - `cooperative_matrix=1, fp16_accumulation=0` (`vk-coop-acc32`) is the reliable
-  fast mode on RADV. HIP beats it on SPAN, all ESRGAN presets, DAT2 4x and
-  FDAT-M 2x, while Vulkan still beats HIP on FDAT-M 4x/XL (updated HIP Pass 6
-  numbers: DAT2 4x HIP 119.26 vs Vulkan 128.59 ms/tile; FDAT-M 2x 10.69 vs
-  12.48; FDAT-M 4x 54.34 vs 44.25; FDAT-XL 243.82 vs 208.26). `coop-acc32`
-  quality matched or exceeded HIP except FDAT-M 4x's `image_004.jpg` page
-  (58.62 dB vs 64.17 dB `vk-nocm-acc32` and 65.97 dB HIP).
+  fast mode on RADV. HIP beats it on every SPAN, ESRGAN, DAT2 and FDAT row
+  (and on 17 of the 18 overall comparison rows; GateRV3 IDC is effectively
+  tied); updated HIP Pass 7 numbers: DAT2 4x HIP 119.26 vs Vulkan 128.59
+  ms/tile; FDAT-M 2x 10.69 vs 12.48; FDAT-M 4x **42.39 vs 44.25**; FDAT-XL
+  **197.84 vs 208.26**. `coop-acc32` quality matched or exceeded HIP except
+  FDAT-M 4x's `image_004.jpg` page (58.62 dB vs 64.17 dB `vk-nocm-acc32` and
+  65.92 dB HIP).
 - On RADV, `cooperative_matrix=1, fp16_accumulation=1` (`vk-coop-acc16`) keeps
   the cooperative-matrix backend but accumulates in FP32: RADV reported
   FP16-accumulating cooperative matrices, yet the `FULL_HALF_ACCUMULATION`

@@ -549,19 +549,22 @@ extern "C" __global__ void __launch_bounds__(128) fdat_gram(float *partial, cons
     }
 }
 
-extern "C" __global__ void __launch_bounds__(128) fdat_spatial_attn(half *q, const half *k, const half *v,
+extern "C" __global__ void __launch_bounds__(768) fdat_spatial_attn(half *q, const half *k, const half *v,
                                                              const float *table, int batch,
                                                              int h, int w, int S, int heads) {
-    __shared__ __align__(16) half ksh[64 * 36];
-    __shared__ __align__(16) half vt[32 * 68];
-    const int t = threadIdx.x;
+    __shared__ __align__(16) half ksh_all[6 * 64 * 36];
+    __shared__ __align__(16) half vt_all[6 * 32 * 68];
+    const int slot_head = threadIdx.x >> 7;
+    const int t = threadIdx.x & 127;
+    half *ksh = ksh_all + slot_head * 64 * 36;
+    half *vt = vt_all + slot_head * 32 * 68;
     const int lane = t & 31;
     const int warp = t >> 5;
     const int p = lane & 15;
     const int hpart = lane >> 4;
     const int k_half = pgrt_wmma::operand_start(lane);
     const int win = blockIdx.x;
-    const int head = blockIdx.y;
+    const int head = slot_head;
     const int b = blockIdx.z;
     const int columns = (w + 7) / 8;
     const int y0 = (win / columns) * 8;
@@ -690,15 +693,17 @@ extern "C" __global__ void __launch_bounds__(128) fdat_spatial_attn(half *q, con
     }
 }
 
-extern "C" __global__ void __launch_bounds__(128) fdat_channel_apply(half *out, const half *v, const float *attn, int batch, int heads,
+extern "C" __global__ void __launch_bounds__(768) fdat_channel_apply(half *out, const half *v, const float *attn, int batch, int heads,
                                               int area) {
-    __shared__ half am[32][32];
-    const int t = threadIdx.x;
+    __shared__ half am_all[6 * 32 * 32];
+    const int slot_head = threadIdx.x >> 7;
+    const int t = threadIdx.x & 127;
+    half *am = am_all + slot_head * 32 * 32;
     const int lane = t % 32;
     const int warp = t / 32;
     const int p = lane % 16;
     const int k_half = pgrt_wmma::operand_start(lane);
-    const int head = blockIdx.y;
+    const int head = slot_head;
     const int b = blockIdx.z;
     const int S = 32 * heads;
     const float *am_src = attn + ((long long)b * heads + head) * 900;
@@ -707,7 +712,7 @@ extern "C" __global__ void __launch_bounds__(128) fdat_channel_apply(half *out, 
         half val = __float2half_rn(0.0f);
         if (i < 30 && j < 30)
             val = __float2half_rn(am_src[i * 30 + j]);
-        am[i][j] = val;
+        am[i * 32 + j] = val;
     }
     __syncthreads();
     const int row = blockIdx.x * 64 + warp * 16 + p;
@@ -721,7 +726,7 @@ extern "C" __global__ void __launch_bounds__(128) fdat_channel_apply(half *out, 
 #pragma unroll
         for (int nt = 0; nt < 2; ++nt) {
             const int orow = nt * 16 + p;
-            const Operand aop = pgrt_wmma::load(&am[orow][channel], 16 - k_half);
+            const Operand aop = pgrt_wmma::load(&am[orow * 32 + channel], 16 - k_half);
             accum[nt] = pgrt_wmma::mma(aop, bop, accum[nt]);
         }
     }

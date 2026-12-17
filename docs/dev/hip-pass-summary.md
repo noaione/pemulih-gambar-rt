@@ -274,6 +274,41 @@ Verification (Pass 5):
   cargo check -p pemulih-gambar-rt --features hip --no-default-features`, and
   default-feature `cargo test -p pemulih-gambar-rt --lib` all passed.
 
+## Pass 7 - Window-fused FDAT fc2/depthwise and all-heads attention blocks
+
+- FDAT XL profile after Pass 6 still had `fdat_fc2_qkv_h6` 60.7 ms, separate
+  hidden+branch `fdat_depthwise` 48.8 ms, `fdat_spatial_attn` 39.6 ms,
+  `fdat_proj_fc1_*` 43.5 ms, `fdat_gram` 18.2 ms and `fdat_channel_apply`
+  10.1 ms. Vulkan's `window.comp` stages fuse hidden depthwise, fc2, next
+  norm/QKV and attention/Gram on 8x8 tiles in shared memory; HIP still paid
+  the `mix` global write/read and four-warp attention/apply blocks.
+- `fdat_fc2_qkv_h{4,6}` and `fdat_fc2_h{4,6}` now process 8x8 token windows and
+  compute both hidden depthwise planes from a 10x10 shared halo directly into
+  WMMA input (row-major `input_operand_window`), scattering residual, norm and
+  QKV by window token index. The idle FP32 projection region holds hidden and
+  mix uses the dead k/v region, so hidden can be read while q/k/v are written.
+  `fdat_spatial_attn` and `fdat_channel_apply` put all heads of a window in one
+  workgroup (`128 * heads` threads, per-head shared slices) so 4-warp blocks
+  become 16/24-warp blocks; scalar `no_matmul` kernels are unchanged.
+- Rejected: fusing branch depthwise into `proj_fc1_channel` was slower
+  (+3 ms XL) because only one warp column group is active per 64-channel
+  group; parallelizing Gram norms and `__expf` in place of `exp2f` gave no
+  speedup and changed rounding, so both were reverted.
+- Official FP16 batch-1: `fdat-m-4x` **54.34 -> 42.39 ms/tile** (-22.0%),
+  throughput **0.932 -> 1.194 MPx/s**, PSNR 68.34 dB, SSIM2 87.40;
+  `fdat-xl-4x` **243.82 -> 197.84 ms/tile** (-18.9%), throughput **0.208 ->
+  0.256 MPx/s**, PSNR 68.58 dB, SSIM2 86.28. Both now beat Vulkan
+  `coop-acc32` (44.25 and 208.26 ms/tile). Mixed p7: M4x 49.15 ms / 70.82 dB /
+  87.37; XL **280.70 -> 224.21 ms** (-20.1%) / 72.31 dB / 86.66. Reports:
+  `output/hip/fdat-baseline/fdat-{m-4x,xl-4x}/batch-1/hip-{fp16,mixed}-p7-final/`.
+- Verification: small-shape Torch FP32 parity M4x 16x16 fp16/mixed
+  64.74/67.08 dB, 5x9 65.07/68.14; XL 16x16 64.59/69.55, 5x9 65.42/69.84;
+  batch-2 odd shapes finite/high (M4x 2x3x34x50 64.91/67.96, XL 64.58/69.67);
+  scalar no-matmul 16x16 finite (M4x 64.94/67.63, XL 64.68/69.73). `cargo fmt
+  --all -- --check`, all-four-architecture `cargo check --features hip
+  --no-default-features`, `cargo test -p pemulih-gambar-rt --lib`, and
+  `ruff`/`pyrefly` all passed.
+
 ## CI integration (AMD HIP)
 
 - The Linux `manylinux_2_34` wheel and Linux standalone CLI are now built with
