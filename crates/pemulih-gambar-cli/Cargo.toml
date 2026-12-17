@@ -13,9 +13,11 @@ path = "src/main.rs"
 
 [dependencies]
 clap.workspace = true
+half.workspace = true
 pemulih-gambar-common.workspace = true
 pemulih-gambar-export.workspace = true
 pemulih-gambar-rt = { workspace = true, default-features = false }
+png.workspace = true
 
 [features]
 default = ["vulkan"]

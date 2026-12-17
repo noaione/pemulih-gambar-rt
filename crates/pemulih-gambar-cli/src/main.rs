@@ -1,7 +1,13 @@
-use std::path::PathBuf;
+use std::fs::File;
+use std::io::{BufReader, BufWriter, IsTerminal};
+use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use clap::{Parser, Subcommand, ValueEnum};
-use pemulih_gambar_rt::{Backend, InferenceSession, Precision, SessionOptions, Shape};
+use half::f16;
+use pemulih_gambar_common::Shape;
+use pemulih_gambar_common::model::Dtype;
+use pemulih_gambar_rt::{Backend, CacheStatus, InferenceSession, Precision, SessionOptions};
 
 #[derive(Parser)]
 #[command(name = "pemulih-gambar-cli", about = "pemulih-gambar inference CLI")]
@@ -23,20 +29,20 @@ enum Command {
         #[arg(long)]
         kernel: Option<String>,
     },
-    /// Run synchronous tensor inference on raw binary input
+    /// Run and benchmark image inference on a PNG
     Run {
         #[arg(long)]
         model: PathBuf,
         #[arg(long)]
-        batch: u32,
-        #[arg(long)]
-        height: u32,
-        #[arg(long)]
-        width: u32,
-        #[arg(long)]
         input: PathBuf,
         #[arg(long)]
         output: PathBuf,
+        /// Inference passes to discard before timing
+        #[arg(long, default_value_t = 2)]
+        warmup: u32,
+        /// Number of timed inference passes
+        #[arg(long, default_value_t = 5)]
+        runs: u32,
         #[arg(long, default_value = "mixed")]
         precision: PrecisionArg,
         #[arg(long, default_value = "cuda")]
@@ -88,6 +94,162 @@ impl From<PrecisionArg> for Precision {
     }
 }
 
+fn read_png(path: &Path) -> Result<(u32, u32, Vec<u8>), Box<dyn std::error::Error>> {
+    let decoder = png::Decoder::new(BufReader::new(File::open(path)?));
+    let mut decoder = decoder;
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder.read_info()?;
+    let (width, height) = (reader.info().width, reader.info().height);
+    let pixels = usize::try_from(width)?
+        .checked_mul(usize::try_from(height)?)
+        .ok_or("PNG dimensions are too large")?;
+    let buffer_size = reader
+        .output_buffer_size()
+        .ok_or("PNG output buffer size overflow")?;
+    if buffer_size
+        > pixels
+            .checked_mul(4)
+            .ok_or("PNG dimensions are too large")?
+    {
+        return Err("PNG output buffer exceeds its dimensions".into());
+    }
+    let mut decoded = vec![0; buffer_size];
+    let frame = reader.next_frame(&mut decoded)?;
+    let decoded = &decoded[..frame.buffer_size()];
+    if frame.width != width || frame.height != height {
+        return Err("Animated PNG input is not supported".into());
+    }
+    let channels = match frame.color_type {
+        png::ColorType::Grayscale => 1,
+        png::ColorType::GrayscaleAlpha => 2,
+        png::ColorType::Rgb => 3,
+        png::ColorType::Rgba => 4,
+        png::ColorType::Indexed => return Err("PNG palette was not expanded".into()),
+    };
+    let expected_bytes = pixels
+        .checked_mul(channels)
+        .ok_or("PNG dimensions are too large")?;
+    let rgb_bytes = pixels
+        .checked_mul(3)
+        .ok_or("PNG dimensions are too large")?;
+    if frame.bit_depth != png::BitDepth::Eight || decoded.len() != expected_bytes {
+        return Err("PNG decoder returned an unsupported pixel layout".into());
+    }
+
+    let mut rgb = Vec::with_capacity(rgb_bytes);
+    match frame.color_type {
+        png::ColorType::Grayscale => {
+            for &gray in decoded {
+                rgb.extend_from_slice(&[gray, gray, gray]);
+            }
+        }
+        png::ColorType::GrayscaleAlpha => {
+            for pixel in decoded.chunks_exact(2) {
+                rgb.extend_from_slice(&[pixel[0], pixel[0], pixel[0]]);
+            }
+        }
+        png::ColorType::Rgb => rgb.extend_from_slice(decoded),
+        png::ColorType::Rgba => {
+            for pixel in decoded.chunks_exact(4) {
+                rgb.extend_from_slice(&pixel[..3]);
+            }
+        }
+        png::ColorType::Indexed => unreachable!("palette layout was rejected above"),
+    }
+    Ok((frame.width, frame.height, rgb))
+}
+
+fn rgb_to_tensor(rgb: &[u8], dtype: Dtype) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let capacity = (rgb.len() / 3)
+        .checked_mul(3 * dtype.element_bytes())
+        .ok_or("PNG dimensions are too large")?;
+    let mut tensor = Vec::new();
+    tensor.try_reserve_exact(capacity)?;
+    for channel in 0..3 {
+        for pixel in rgb.chunks_exact(3) {
+            let value = f32::from(pixel[channel]) / 255.0;
+            match dtype {
+                Dtype::Float16 => {
+                    tensor.extend_from_slice(&f16::from_f32(value).to_bits().to_le_bytes())
+                }
+                Dtype::Float32 => tensor.extend_from_slice(&value.to_le_bytes()),
+            }
+        }
+    }
+    Ok(tensor)
+}
+
+fn tensor_sample(bytes: &[u8], index: usize, dtype: Dtype) -> f32 {
+    match dtype {
+        Dtype::Float16 => {
+            let offset = index * 2;
+            f16::from_bits(u16::from_le_bytes([bytes[offset], bytes[offset + 1]])).to_f32()
+        }
+        Dtype::Float32 => {
+            let offset = index * 4;
+            f32::from_le_bytes(
+                bytes[offset..offset + 4]
+                    .try_into()
+                    .expect("sample is four bytes"),
+            )
+        }
+    }
+}
+
+fn tensor_to_rgb(
+    bytes: &[u8],
+    shape: Shape,
+    dtype: Dtype,
+) -> Result<(u32, u32, Vec<u8>), Box<dyn std::error::Error>> {
+    let [batch, channels, height, width] = shape.dimensions;
+    if shape.rank != 4 || batch != 1 || channels != 3 {
+        return Err("PNG output requires a single 3-channel NCHW tensor".into());
+    }
+    let pixels = usize::try_from(height)?
+        .checked_mul(usize::try_from(width)?)
+        .ok_or("Model output dimensions are too large")?;
+    let expected = pixels
+        .checked_mul(3 * dtype.element_bytes())
+        .ok_or("Model output dimensions are too large")?;
+    if bytes.len() != expected {
+        return Err(format!(
+            "Model output has {} bytes; expected {expected}",
+            bytes.len()
+        )
+        .into());
+    }
+    let mut rgb = vec![0; pixels * 3];
+    for pixel in 0..pixels {
+        for channel in 0..3 {
+            let value = tensor_sample(bytes, channel * pixels + pixel, dtype).clamp(0.0, 1.0);
+            rgb[pixel * 3 + channel] = (value * 255.0).round() as u8;
+        }
+    }
+    Ok((width, height, rgb))
+}
+
+fn write_png(
+    path: &Path,
+    width: u32,
+    height: u32,
+    rgb: &[u8],
+) -> Result<(), Box<dyn std::error::Error>> {
+    let file = BufWriter::new(File::create(path)?);
+    let mut encoder = png::Encoder::new(file, width, height);
+    encoder.set_color(png::ColorType::Rgb);
+    encoder.set_depth(png::BitDepth::Eight);
+    encoder.write_header()?.write_image_data(rgb)?;
+    Ok(())
+}
+
+fn paint(text: impl std::fmt::Display, color: &str, enabled: bool) -> String {
+    if enabled {
+        format!("\x1b[{color}m{text}\x1b[0m")
+    } else {
+        text.to_string()
+    }
+}
+
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
     match cli.command {
@@ -111,11 +273,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         Command::Run {
             model,
-            batch,
-            height,
-            width,
             input,
             output,
+            warmup,
+            runs,
             precision,
             backend,
             device,
@@ -128,7 +289,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 backend: backend.into(),
                 precision: precision.into(),
                 enable_cuda_graph: !direct,
-                cache_dir,
+                cache_dir: cache_dir.clone(),
                 ..Default::default()
             };
             for entry in options {
@@ -139,21 +300,172 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 opts.kernel_options.insert(name.to_string(), val.parse()?);
             }
 
+            if runs == 0 {
+                return Err("--runs must be at least 1".into());
+            }
             let mut session = InferenceSession::open(&model, opts)?;
-            let shape = Shape::nchw(batch, 3, height, width);
+            let (width, height, pixels) = read_png(&input)?;
+            let shape = Shape::nchw(1, 3, height, width);
             let io = session.describe(shape)?;
-            let input_bytes = std::fs::read(&input)?;
-            if input_bytes.len() as u64 != io.input.bytes {
+            let input_tensor = rgb_to_tensor(&pixels, io.input.dtype)?;
+            if input_tensor.len() as u64 != io.input.bytes {
                 return Err(format!(
-                    "Raw input must contain exactly {} bytes (got {})",
-                    io.input.bytes,
-                    input_bytes.len()
+                    "Input tensor has {} bytes; expected {}",
+                    input_tensor.len(),
+                    io.input.bytes
                 )
                 .into());
             }
-            let mut out_bytes = vec![0u8; io.output.bytes as usize];
-            session.run(shape, &input_bytes, &mut out_bytes)?;
-            std::fs::write(&output, &out_bytes)?;
+            let mut out_bytes = vec![0u8; usize::try_from(io.output.bytes)?];
+            session.prepare(shape)?;
+            let setup = session.session_info();
+            let mut warmup_times = Vec::with_capacity(usize::try_from(warmup)?);
+            for _ in 0..warmup {
+                let started = Instant::now();
+                session.run(shape, &input_tensor, &mut out_bytes)?;
+                warmup_times.push(started.elapsed().as_secs_f64() * 1000.0);
+            }
+
+            let mut run_times = Vec::with_capacity(usize::try_from(runs)?);
+            for _ in 0..runs {
+                let started = Instant::now();
+                session.run(shape, &input_tensor, &mut out_bytes)?;
+                run_times.push(started.elapsed().as_secs_f64() * 1000.0);
+            }
+            let (output_width, output_height, output_rgb) =
+                tensor_to_rgb(&out_bytes, io.output.shape, io.output.dtype)?;
+            write_png(&output, output_width, output_height, &output_rgb)?;
+
+            let model_info = session.model_info();
+            let final_info = session.session_info();
+            let shape_setup_ms: f64 = setup.shape_setup_ms.iter().sum();
+            let mean_ms = run_times.iter().sum::<f64>() / f64::from(runs);
+            let mut sorted_times = run_times.clone();
+            sorted_times.sort_by(f64::total_cmp);
+            let middle = sorted_times.len() / 2;
+            let median_ms = if sorted_times.len() % 2 == 0 {
+                (sorted_times[middle - 1] + sorted_times[middle]) / 2.0
+            } else {
+                sorted_times[middle]
+            };
+
+            let color = std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none();
+            let cache_color = match final_info.cache_status {
+                CacheStatus::Hit => "32;1",
+                CacheStatus::Miss | CacheStatus::Rebuilt => "33;1",
+                CacheStatus::Unavailable => "31;1",
+                CacheStatus::Disabled => "2",
+            };
+            let label = |text: &str| paint(format!("{text:<11}"), "1;37", color);
+
+            println!(
+                "\n  {}",
+                paint("pemulih-gambar · inference bench", "1;36", color)
+            );
+            println!(
+                "  {}",
+                paint(
+                    "─────────────────────────────────────────────────────",
+                    "2",
+                    color
+                )
+            );
+            println!("  {} {}", label("Model"), model.display());
+            println!(
+                "  {} {} × {}  ·  {}",
+                label("Image"),
+                width,
+                height,
+                input.display()
+            );
+            println!(
+                "  {} {} × {}  ·  {}",
+                label("Output"),
+                output_width,
+                output_height,
+                paint(output.display(), "32", color)
+            );
+            println!(
+                "  {} {}  ·  {:?}  ·  {:?}  ·  device {}",
+                label("Engine"),
+                model_info.kernel,
+                session.backend(),
+                session.precision(),
+                session.device_id()
+            );
+            println!(
+                "  {} {}{}",
+                label("Cache"),
+                paint(format!("{:?}", final_info.cache_status), cache_color, color),
+                cache_dir
+                    .as_ref()
+                    .map_or(String::new(), |path| format!("  ·  {}", path.display()))
+            );
+            println!(
+                "  {} load {:.2} ms  ·  shape {:.2} ms",
+                label("Setup"),
+                setup.model_load_ms,
+                shape_setup_ms
+            );
+            if warmup_times.is_empty() {
+                println!("  {} skipped", label("Warm-up"));
+            } else {
+                println!(
+                    "  {} {} runs  ·  {:.2} ms total",
+                    label("Warm-up"),
+                    warmup_times.len(),
+                    warmup_times.iter().sum::<f64>()
+                );
+                for (index, elapsed) in warmup_times.iter().enumerate() {
+                    println!(
+                        "              {}  {:>9.3} ms",
+                        paint(format!("{:>2}", index + 1), "33", color),
+                        elapsed
+                    );
+                }
+            }
+            println!(
+                "\n  {} {:>10}  {:>12}",
+                label("Timed runs"),
+                paint("time", "1;37", color),
+                paint("input MPx/s", "1;37", color)
+            );
+            for (index, elapsed) in run_times.iter().enumerate() {
+                let megapixels_per_second =
+                    f64::from(width) * f64::from(height) / (elapsed * 1000.0);
+                println!(
+                    "  {}  {:>9.3} ms  {:>10.2}",
+                    paint(format!("{:>10}", index + 1), "36", color),
+                    elapsed,
+                    megapixels_per_second
+                );
+            }
+            let min_ms = sorted_times[0];
+            let max_ms = sorted_times[sorted_times.len() - 1];
+            let megapixels_per_second = f64::from(width) * f64::from(height) / (mean_ms * 1000.0);
+            println!(
+                "  {}",
+                paint(
+                    "─────────────────────────────────────────────────────",
+                    "2",
+                    color
+                )
+            );
+            println!(
+                "  {} {mean_ms:>9.3} ms  {megapixels_per_second:>10.2} MPx/s",
+                paint(format!("{:<11}", "Mean"), "1;32", color)
+            );
+            println!(
+                "  {} {median_ms:>9.3} ms",
+                paint(format!("{:<11}", "Median"), "36", color)
+            );
+            println!(
+                "  {} {min_ms:.3}–{max_ms:.3} ms",
+                paint(format!("{:<11}", "Range"), "36", color)
+            );
+            if !session.cache_message().is_empty() {
+                println!("  {} {}", label("Cache note"), session.cache_message());
+            }
         }
     }
     Ok(())

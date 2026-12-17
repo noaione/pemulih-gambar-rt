@@ -85,10 +85,12 @@ print(info.family_name, info.supported, info.problems)
 
 ## Run a quick CLI inference test
 
-`pemulih-gambar-cli run` executes synchronous inference against raw NCHW binary input (`float32` for `mixed`/`fp32`, `float16` for `fp16`) for quick runtime verification:
+`pemulih-gambar-cli run` reads one PNG, runs direct single-image inference, and saves the result as PNG. It converts the input to RGB, normalizes pixels to `[0, 1]`, and discards alpha. By default it performs two warm-up runs, then prints each timed run and a summary. Timings include synchronous inference and host transfers; model loading and shape preparation are shown separately, while warm-up and PNG decoding/encoding stay outside timed runs.
 
 ```powershell
-pemulih-gambar-cli run --model output/native/moesr.ummodel --batch 1 --height 128 --width 128 --input input.bin --output output.bin --precision mixed
+pemulih-gambar-cli run --model output/native/moesr.ummodel --input input.png --output output.png --precision mixed --warmup 2 --runs 5 --cache-dir output/cache
 ```
+
+Use `--warmup 0` to skip warm-up or `--runs N` to choose the number of measured passes. The report includes cache status, setup time, per-run latency, median, range, and input megapixels per second. This command runs the PNG dimensions as one inference shape; use the Python page tiler for larger images that exceed a model's supported shape.
 
 For the binary `.ummodel` layout and C ABI details, see the [runtime and format spec](dev/runtime-plan.md).
