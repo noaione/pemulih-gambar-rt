@@ -392,3 +392,15 @@ throughput at Even overlap 0, batch 16 improved from 7.793 to 8.553 MPx/s
 IDC. The GPU profile total fell from 173.31 to 158.30 ms (−8.7%). Reports are
 in `output/hip/opt-final-*`, `output/hip/page-final-*`, and
 `output/hip/profile-final/`.
+
+## Pass 4 completion update (unified page tiler, dead kernel purge)
+
+- GateRV3 now implements the shared `HipTilerSession` and uses
+  `hip_page::run`; the duplicate `gaterv3/hip/page.rs` (-231 LOC) is deleted.
+  Tiling kernels load from the standalone tiling module and the five handles
+  are cached once per session; ring-strip D2H uses the shared second stream.
+- HIP builds no longer include CUDA `fp16.cuh` or the unused `*16`/normal16
+  CUDA-only kernels; shared tiling/FP32 modules reduce gfx1200 HSACO total
+  4.12 -> 0.699 MB (global kernels 627 -> 431).
+- Tiled even/overlap/ring-strip pages and direct runs finite; tiled eval output
+  bit-identical old vs new.

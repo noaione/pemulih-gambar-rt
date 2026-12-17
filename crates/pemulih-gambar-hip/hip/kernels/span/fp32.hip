@@ -1,7 +1,5 @@
 // SPAN FP32 reference path kernels (NHWC FP32 activations, NCHW FP32 RGB I/O).
 #include <hip/hip_runtime.h>
-#include "../../common/fp32.hpp"
-
 extern "C" __global__ void span_pack_rgb_f32(float *out, const float *in, int batch, int h, int w) {
     const long long idx = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
     const long long pixels = static_cast<long long>(batch) * h * w;

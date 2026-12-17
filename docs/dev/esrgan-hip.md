@@ -120,3 +120,16 @@ python scripts/benchmark_esrgan.py 2x-1300 hip-fp16 --native-model output/hip/mj
 python scripts/benchmark_esrgan.py 2x-1300 hip-fp16 --native-model output/hip/mjn_2x_1300.ummodel \
   --output output/hip/esrgan-baseline --tag final --timing-only
 ```
+
+## Pass 4 completion update (dead kernels, fast-tail interleaved check)
+
+- Removed dead `rdb_residual`/`rrdb_residual`/`add_nhwc` kernels and capped
+  WMMA `OutTiles` instantiations to {1,2,4} (both WMMA and gfx10 fallback);
+  shared tiling/FP32 modules and lazy pinned staging apply. Direct 2x/4x output
+  finite and bit-identical old vs new.
+- Fast-tail interleaved A/B against the pre-tail commit (`2c5891d`, reports
+  under `output/hip/esrgan-baseline/{2x-1300,4x-1300}/batch-1/hip-fp16-ab-*`):
+  2x old 17.537/17.4867/17.5339 vs current 17.5473/17.5457 ms/tile (first
+  current run 20.2906 was a cold outlier); 4x old 55.4987/55.7877 vs current
+  55.4006/56.0717 ms/tile. Fast tail is latency-neutral within noise, with
+  ~48/182 MiB smaller feature buffers at 2x/4x.

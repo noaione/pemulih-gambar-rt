@@ -174,29 +174,6 @@ extern "C" __global__ void dat2_group_start(void *res, const half *conv, const f
     }
 }
 
-extern "C" __global__ void dat2_residual_norm(void *x_out, const void *x_in, const float *add, half *norm,
-                                              int tokens, int res_half) {
-    const int warp = threadIdx.x >> 5;
-    const int lane = threadIdx.x & 31;
-    const int token = blockIdx.x * 8 + warp;
-    if (token >= tokens)
-        return;
-    float v[6];
-#pragma unroll
-    for (int k = 0; k < 6; ++k) {
-        const long long at = (long long)token * 192 + k * 32 + lane;
-        const float val = load_res(x_in, at, res_half) + add[at];
-        store_res(x_out, at, val, res_half);
-        v[k] = lane < 30 ? val : 0.0f;
-    }
-    normalize6(v, lane);
-#pragma unroll
-    for (int k = 0; k < 6; ++k) {
-        const long long at = (long long)token * 192 + k * 32 + lane;
-        norm[at] = __float2half_rn(v[k]);
-    }
-}
-
 extern "C" __global__ void dat2_norm_bare(half *out, const void *x, int tokens, int res_half) {
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
@@ -258,15 +235,6 @@ extern "C" __global__ void dat2_ln_final(half *out, const void *x, const float *
         const long long at = (long long)token * 192 + slot;
         out[at] = __float2half_rn(lane < 30 ? v[k] * gamma[slot] + beta[slot] : 0.0f);
     }
-}
-
-extern "C" __global__ void dat2_group_conv_input(half *conv_in, const void *x, const float *add, int count,
-                                                 int res_half) {
-    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= count)
-        return;
-    const float v = load_res(x, idx, res_half) + add[idx];
-    conv_in[idx] = __float2half_rn(v * (1.0f / 64.0f));
 }
 
 extern "C" __global__ void dat2_group_residual(void *x, const void *res, const half *conv, const float *bias,

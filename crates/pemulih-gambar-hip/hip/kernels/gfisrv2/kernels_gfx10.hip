@@ -50,5 +50,4 @@ extern "C" __global__ void __launch_bounds__(256) gfisrv2_spectral_proj_unpack_f
     spectrum[(static_cast<long long>(image) * 30 + kpair) * bins + bin] = make_float2(re, im);
 }
 
-#include "../../tiling/kernels.hip"
 #include "fp32.hip"

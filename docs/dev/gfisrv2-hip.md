@@ -204,3 +204,12 @@ python scripts/benchmark_architectures.py gfisrv2 hip-fp16 \
   --output output/hip/gfisrv2-baseline --tag final-timing --timing-only
 # Repeat the last two commands with hip-mixed / tag final-timing.
 ```
+
+## Pass 4 completion update (shared arena/FFT, lazy staging, dead kernels)
+
+- Session shares arena + FFT workspace across cached shapes and lazy pinned
+  staging; two-shape prepare `(1,3,256,256)` then `(1,3,128,256)` measured VRAM
+  after second shape 318.59 -> 290.51 MiB (-28.1 MiB).
+- Removed unreachable `gfisrv2_conv3_h_4/8` instantiations (CHANNELS=48 uses
+  tile 3); shared tiling/FP32 modules; smoke/tiled raw+uint8 finite and direct
+  output bit-identical old vs new.

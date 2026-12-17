@@ -456,5 +456,4 @@ extern "C" __global__ void __launch_bounds__(512) moesr_project_fused_res(
                               w, batch, cin);
 }
 
-#include "../../tiling/kernels.hip"
 #include "fp32.hip"

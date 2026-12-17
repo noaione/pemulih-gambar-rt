@@ -214,3 +214,17 @@ python scripts/benchmark_esrgan.py fdat-m-2x hip-fp16 --native-model output/hip/
 
 Reports are under `output/hip/fdat-baseline/<preset>/batch-1/`; profiles under
 `output/hip/fdat-profile*`.
+
+## Pass 4 completion update (shared arena, lazy staging, page tiler)
+
+- Session shares one activation arena across cached plans and allocates pinned
+  staging only in `run_host`; preparing `(1,3,256,256)` then `(1,3,128,256)`
+  measured VRAM after the second shape 285.01 -> 254.94 MiB (-30.1 MiB).
+- Shared `hip_page.rs` now caches the five tiling kernel handles from the
+  standalone tiling module, downloads ring strips asynchronously on a second
+  stream with per-strip events, and uses host-offset copies. Interleaved
+  ring-strip page (2000x1404, tile 128, batch 2, overlap 19 centered, uint8):
+  857.39 -> 854.21 ms (3.28 -> 3.29 MPx/s), peak page VRAM 290.9 -> 305.6 MiB
+  (separate tiling HSACO module load).
+- Tiled output old-vs-new raw float PSNR 67.85 dB / uint8 max 1 LSB (atomic
+  depthwise noise floor); direct output bit-identical.

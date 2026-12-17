@@ -1,7 +1,5 @@
 // ESRGAN FP32 reference path helpers: NCHW RGB I/O -> NHWC FP32 activations.
 #include <hip/hip_runtime.h>
-#include "../../common/fp32.hpp"
-
 namespace {
 
 __device__ __forceinline__ int esrgan_reflect(int idx, int len) {

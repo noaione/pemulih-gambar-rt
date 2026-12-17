@@ -1,7 +1,5 @@
 // FDAT FP32 reference path kernels (NHWC FP32 features, NCHW FP32 RGB I/O).
 #include <hip/hip_runtime.h>
-#include "../../common/fp32.hpp"
-
 namespace {
 
 constexpr float fdat_f32_attn_scale = 0.18257418583505536f;

@@ -222,12 +222,6 @@ extern "C" __global__ void __launch_bounds__(128) dat2_gemm_gelu_h(half *out, co
     gemm_wmma<6, half, true, false>(out, in, weight, bias, rows, in_stride, cin, cout, out_stride, 0, 0);
 }
 
-extern "C" __global__ void __launch_bounds__(128) dat2_gemm_f32(float *out, const half *in, const half *weight, const float *bias,
-                                         int rows, int in_stride, int cin, int cout, int out_stride,
-                                         int accumulate) {
-    gemm_wmma<6, float, false, false>(out, in, weight, bias, rows, in_stride, cin, cout, out_stride, accumulate, 0);
-}
-
 // Fused FC1 (two 192-channel halves) with GELU and the SGFN LayerNorm folded
 // into the x2 half, avoiding a second kernel launch and extra norm reads.
 extern "C" __global__ void __launch_bounds__(128) dat2_fc1(half *hidden, const half *norm, const half *weight,
@@ -833,5 +827,4 @@ extern "C" __global__ void __launch_bounds__(512) dat2_spatial_attn_shifted(half
                             head_base);
 }
 
-#include "../../tiling/kernels.hip"
 #include "fp32.hip"

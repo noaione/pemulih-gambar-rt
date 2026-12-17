@@ -1,15 +1,14 @@
 //! Shape-specific scheduling, kernel binding, and HIP graph replay.
 
-use std::collections::HashMap;
-use std::ffi::{CString, c_void};
+use std::ffi::c_void;
 use std::ptr;
 
-use pemulih_gambar_hip::{
-    Device, DeviceBuffer, GraphExec, Kernel, Module, PinnedBuffer, Result, Stream,
-};
+use pemulih_gambar_hip::{Device, DeviceBuffer, GraphExec, Result, Stream};
 
 use super::super::network::{GateShape, OpKind, ResolvedModel, TensorGeom};
 use super::HipSession;
+use crate::kernels::hip_common::{HipArg as Arg, HipLaunches as Launches};
+use crate::kernels::hip_staging::HostStaging;
 
 const THREADS: u32 = 256;
 const CONV_THREADS: u32 = 128;
@@ -36,8 +35,6 @@ pub(super) struct Plan {
     graph: GraphExec,
     input: DeviceBuffer,
     output: DeviceBuffer,
-    host_input: PinnedBuffer,
-    host_output: PinnedBuffer,
     _padded_io: Option<(DeviceBuffer, DeviceBuffer)>,
     _fp32_ops: Option<DeviceBuffer>,
     device: Device,
@@ -68,8 +65,6 @@ impl Plan {
         let bytes = dims.rgb_bytes(false) as usize;
         let input = DeviceBuffer::new(device, bytes)?;
         let output = DeviceBuffer::new(device, bytes)?;
-        let host_input = PinnedBuffer::new(device, bytes)?;
-        let host_output = PinnedBuffer::new(device, bytes)?;
         let arena = session.arena.as_ref().expect("prepared HIP arena");
         let padded_io = (padded != dims)
             .then(|| {
@@ -339,8 +334,6 @@ impl Plan {
                 graph,
                 input,
                 output,
-                host_input,
-                host_output,
                 _padded_io: padded_io,
                 _fp32_ops: Some(ops_buf),
                 device,
@@ -576,7 +569,8 @@ impl Plan {
                         }
                         let next = &ops[i];
                         i += 1;
-                        list.push_mean_project(
+                        push_mean_project(
+                            &mut list,
                             batch,
                             o.c,
                             [
@@ -635,7 +629,8 @@ impl Plan {
                             chunks
                         );
                     }
-                    list.push_mean_project(
+                    push_mean_project(
+                        &mut list,
                         batch,
                         o.c,
                         [y, partial, w0, w1],
@@ -841,29 +836,34 @@ impl Plan {
             graph,
             input,
             output,
-            host_input,
-            host_output,
             _padded_io: padded_io,
             _fp32_ops: None,
             device,
         })
     }
 
-    pub(super) fn run(&mut self, stream: &Stream, input: &[u8], output: &mut [u8]) -> Result<()> {
+    pub(super) fn run(
+        &mut self,
+        stream: &Stream,
+        input: &[u8],
+        output: &mut [u8],
+        staging: &mut HostStaging,
+    ) -> Result<()> {
         self.device.select()?;
         // SAFETY: The graph and copies are on one stream. The preceding run drained
         // that stream, and the buffers and module outlive the submitted work.
+        let (host_input, host_output) = staging.parts();
         unsafe {
-            self.host_input.write(input);
+            host_input.write(input);
             let status = stream
-                .upload(&mut self.input, &self.host_input)
+                .upload_at(&mut self.input, 0, host_input, 0, input.len())
                 .and_then(|()| self.graph.launch(stream))
-                .and_then(|()| stream.download(&mut self.host_output, &self.output));
+                .and_then(|()| stream.download_at(host_output, 0, &self.output, 0, output.len()));
             // Drain the stream even if submission failed partway through.
             let synchronized = stream.synchronize();
             status?;
             synchronized?;
-            self.host_output.read(output);
+            host_output.read(output);
         }
         Ok(())
     }
@@ -879,106 +879,20 @@ fn overlaps(a: TensorGeom, b: TensorGeom) -> bool {
     a_base < b_base + b.elements() as usize * 2 && b_base < a_base + a.elements() as usize * 2
 }
 
-enum Arg {
-    Address(*mut c_void),
-    Int(i32),
-}
-
-impl From<*mut c_void> for Arg {
-    fn from(value: *mut c_void) -> Self {
-        Self::Address(value)
-    }
-}
-
-impl From<i32> for Arg {
-    fn from(value: i32) -> Self {
-        Self::Int(value)
-    }
-}
-
-impl Arg {
-    fn as_param(&mut self) -> *mut c_void {
-        match self {
-            Self::Address(value) => ptr::from_mut(value).cast(),
-            Self::Int(value) => ptr::from_mut(value).cast(),
-        }
-    }
-}
-
-struct Launch<'module> {
-    kernel: Kernel<'module>,
-    grid: [u32; 3],
-    threads: u32,
-    args: Vec<Arg>,
-}
-
-struct Launches<'module> {
-    module: &'module Module,
-    kernels: HashMap<String, Kernel<'module>>,
-    dispatches: Vec<Launch<'module>>,
-}
-
-impl<'module> Launches<'module> {
-    fn new(module: &'module Module) -> Self {
-        Self {
-            module,
-            kernels: HashMap::new(),
-            dispatches: Vec::new(),
-        }
-    }
-
-    fn push_mean_project(
-        &mut self,
-        batch: i32,
-        channels: i32,
-        buffers: [*mut c_void; 4],
-        pixels: i32,
-        chunks: i32,
-    ) -> Result<()> {
-        let (name, blocks, threads) = if batch == 1 {
-            ("mean_project_batch1", channels as u32 / 4, 128)
-        } else {
-            ("mean_project", batch as u32, THREADS)
-        };
-        let mut args = Vec::from(buffers.map(Arg::from));
-        args.extend([pixels, channels, chunks].map(Arg::from));
-        self.push(name, [blocks, 1, 1], threads, args)
-    }
-
-    fn push(&mut self, name: &str, grid: [u32; 3], threads: u32, args: Vec<Arg>) -> Result<()> {
-        let kernel = if let Some(&kernel) = self.kernels.get(name) {
-            kernel
-        } else {
-            let symbol = CString::new(name).expect("GateRV3 kernel symbol");
-            let kernel = self.module.kernel(&symbol)?;
-            self.kernels.insert(name.into(), kernel);
-            kernel
-        };
-        self.dispatches.push(Launch {
-            kernel,
-            grid,
-            threads,
-            args,
-        });
-        Ok(())
-    }
-
-    fn enqueue(&mut self, stream: &Stream) -> Result<()> {
-        let mut params = Vec::new();
-        for launch in &mut self.dispatches {
-            params.clear();
-            params.extend(launch.args.iter_mut().map(Arg::as_param));
-            // SAFETY: Every launch matches its declared kernel signature. ModelFile
-            // validated tensor and weight ranges, and the plan owns all allocations.
-            unsafe {
-                stream.launch(
-                    launch.kernel,
-                    launch.grid,
-                    [launch.threads, 1, 1],
-                    &mut params,
-                )
-            }?;
-        }
-        Ok(())
-    }
+fn push_mean_project(
+    list: &mut Launches<'_>,
+    batch: i32,
+    channels: i32,
+    buffers: [*mut c_void; 4],
+    pixels: i32,
+    chunks: i32,
+) -> Result<()> {
+    let (name, blocks, threads) = if batch == 1 {
+        ("mean_project_batch1", channels as u32 / 4, 128)
+    } else {
+        ("mean_project", batch as u32, THREADS)
+    };
+    let mut args = Vec::from(buffers.map(Arg::from));
+    args.extend([pixels, channels, chunks].map(Arg::from));
+    list.push(name, [blocks, 1, 1], threads, args)
 }

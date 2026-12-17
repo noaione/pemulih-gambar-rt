@@ -8,20 +8,20 @@ use pemulih_gambar_common::{
     ModelInfo, ModelPackage, Precision, Shape, TilingConstraints, TilingOptions,
 };
 use pemulih_gambar_cuda::sys::cuda::CUstream;
-use pemulih_gambar_hip::{Device, DeviceBuffer, Module, PinnedBuffer, Stream};
+use pemulih_gambar_hip::{Device, DeviceBuffer, Module, Stream};
 
 use self::forward::Plan;
-use self::page::PageMemory;
+use crate::kernels::hip_page::{self, HipTilerSession, PageMemory};
 
 use super::network::{GateShape, ModelFile, OpKind, ResolvedModel};
 use crate::error::{InferError, Result};
 use crate::kernel::KernelSession;
+use crate::kernels::hip_staging::HostStaging;
 use crate::session::{MemoryInfo, SessionInfo, SessionOptions};
 use crate::tiler::PageBuffers;
 use crate::tiling::plan_page;
 
 mod forward;
-mod page;
 
 struct HipSession {
     // Graphs retain arena, module, and weight addresses, so release them first.
@@ -29,20 +29,13 @@ struct HipSession {
     arena: Option<DeviceBuffer>,
     page_memory: PageMemory,
     stream: Stream,
+    host: HostStaging,
     model: ModelFile,
     winograd_weights: HashMap<i32, usize>,
     weights: DeviceBuffer,
     module: Module,
     device: Device,
     fp32: bool,
-}
-
-fn hip_error(error: pemulih_gambar_hip::Error) -> InferError {
-    if error.is_out_of_memory() {
-        InferError::OutOfMemory(error.to_string())
-    } else {
-        InferError::InvalidArgument(error.to_string())
-    }
 }
 
 pub(in crate::kernels) fn open(
@@ -76,8 +69,8 @@ pub(in crate::kernels) fn open(
             )));
         }
     }
-    let device = Device::open(options.device_id).map_err(hip_error)?;
-    let module = Module::gaterv3(device).map_err(hip_error)?;
+    let device = Device::open(options.device_id).map_err(InferError::from)?;
+    let module = Module::gaterv3(device).map_err(InferError::from)?;
     let mut weights_data = if fp32 {
         model.weights_fp32(package).into_owned()
     } else {
@@ -88,17 +81,15 @@ pub(in crate::kernels) fn open(
     } else {
         HashMap::new()
     };
-    let mut weights = DeviceBuffer::new(device, weights_data.len()).map_err(hip_error)?;
-    weights.upload(&weights_data).map_err(hip_error)?;
-    let stream = Stream::new(device).map_err(hip_error)?;
+    let mut weights = DeviceBuffer::new(device, weights_data.len()).map_err(InferError::from)?;
+    weights.upload(&weights_data).map_err(InferError::from)?;
+    let stream = Stream::new(device).map_err(InferError::from)?;
     Ok(Box::new(HipSession {
         plans: VecDeque::new(),
         arena: None,
-        page_memory: PageMemory {
-            arena: None,
-            host: None,
-        },
+        page_memory: PageMemory::default(),
         stream,
+        host: HostStaging::new(),
         model,
         winograd_weights,
         weights,
@@ -257,7 +248,7 @@ impl HipSession {
         } else {
             // A captured graph binds the allocation address. Drop graphs before
             // replacing the arena, and avoid overlapping old and new allocations.
-            self.stream.synchronize().map_err(hip_error)?;
+            self.stream.synchronize().map_err(InferError::from)?;
             let dims = self.dims(shape)?;
             let resolved = self.model.resolve_with(
                 self.model.padded(dims),
@@ -276,37 +267,45 @@ impl HipSession {
                 // replacing the arena, and avoid overlapping old and new allocations.
                 self.plans.clear();
                 self.arena = None;
-                self.arena = Some(DeviceBuffer::new(self.device, bytes).map_err(hip_error)?);
+                self.arena = Some(DeviceBuffer::new(self.device, bytes).map_err(InferError::from)?);
             }
             if self.plans.len() == 4 {
                 self.plans.pop_back();
             }
-            let plan = Plan::capture(self, dims, &resolved).map_err(hip_error)?;
+            let plan = Plan::capture(self, dims, &resolved).map_err(InferError::from)?;
             self.plans.push_front((shape, plan, buffers));
         }
         Ok(())
     }
+}
 
-    fn take_page_arena(&mut self, bytes: usize) -> Result<DeviceBuffer> {
-        if let Some(arena) = self.page_memory.arena.take()
-            && arena.capacity() >= bytes
-        {
-            return Ok(arena);
-        }
-        DeviceBuffer::new(self.device, bytes).map_err(hip_error)
+impl HipTilerSession for HipSession {
+    fn page_device(&self) -> Device {
+        self.device
     }
 
-    fn take_page_host(&mut self, bytes: usize) -> Result<PinnedBuffer> {
-        if let Some(host) = self.page_memory.host.take()
-            && host.capacity() >= bytes
-        {
-            return Ok(host);
-        }
-        PinnedBuffer::new(self.device, bytes).map_err(hip_error)
+    fn page_state(&mut self) -> (&Stream, &mut PageMemory) {
+        (&self.stream, &mut self.page_memory)
     }
 
-    fn restore_page_memory(&mut self, memory: PageMemory) {
-        self.page_memory = memory;
+    fn page_prepared(&self, shape: Shape) -> bool {
+        self.plans.iter().any(|entry| entry.0 == shape)
+    }
+
+    fn page_prepare(&mut self, shape: Shape) -> Result<()> {
+        self.prepare(shape)
+    }
+
+    fn page_model_ptrs(&mut self) -> (*mut std::ffi::c_void, *mut std::ffi::c_void) {
+        let plan = &mut self.plans.front_mut().expect("prepared GateRV3 HIP plan").1;
+        (plan.input_ptr(), plan.output_ptr())
+    }
+
+    fn page_enqueue(&mut self) -> Result<()> {
+        let stream = &self.stream;
+        let plan = &mut self.plans.front_mut().expect("prepared GateRV3 HIP plan").1;
+        // SAFETY: The plan and its captured allocations remain live on the session stream.
+        unsafe { plan.enqueue(stream) }.map_err(InferError::from)
     }
 }
 
@@ -348,7 +347,7 @@ impl KernelSession for HipSession {
             !self.fp32 && !self.module.no_matmul(),
             false,
         )?;
-        let (free, total) = self.device.memory().map_err(hip_error)?;
+        let (free, total) = self.device.memory().map_err(InferError::from)?;
         Ok(MemoryInfo {
             buffer_bytes: self.buffers(dims, &resolved),
             device_free: free as u64,
@@ -363,12 +362,18 @@ impl KernelSession for HipSession {
     fn run_host(&mut self, shape: Shape, input: &[u8], output: &mut [u8]) -> Result<()> {
         let bytes = self.describe(shape)?.input.bytes as usize;
         self.prepare(shape)?;
+        self.host.ensure(self.device, bytes, bytes)?;
         self.plans
             .front_mut()
             .expect("prepared HIP graph")
             .1
-            .run(&self.stream, &input[..bytes], &mut output[..bytes])
-            .map_err(hip_error)
+            .run(
+                &self.stream,
+                &input[..bytes],
+                &mut output[..bytes],
+                &mut self.host,
+            )
+            .map_err(InferError::from)
     }
 
     fn enqueue_device(&mut self, _: Shape, _: u64, _: u64, _: CUstream) -> Result<()> {
@@ -411,6 +416,6 @@ impl KernelSession for HipSession {
             opts,
             variable,
         )?;
-        page::run(self, page, &plan)
+        hip_page::run(self, page, &plan)
     }
 }

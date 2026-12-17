@@ -210,3 +210,16 @@ python scripts/benchmark_esrgan.py dat2-4x hip-fp16 \
   --tag final-timing --timing-only
 # Repeat with hip-mixed for the mixed-precision row.
 ```
+
+## Pass 4 completion update (shared arena, lazy staging, dead-kernel purge)
+
+- Plan pins no host staging until `run_host`; session owns one shared arena and
+  one lazy `HostStaging` (`hip_staging.rs`). Preparing `(1,3,256,256)` then
+  `(1,3,128,256)` measured VRAM after the second shape 443.10 -> 369.00 MiB
+  (-74.1 MiB); pinned RSS for `prepare((16,3,128,128))` above session-open went
+  28.5 -> 2.7 MiB (second shape +32.6 -> +3.6 MiB).
+- Removed unused `dat2_gemm_f32`, `dat2_residual_norm`, `dat2_group_conv_input`
+  and split shared tiling/FP32 modules; native `.so` 10.99 -> 7.58 MB, gfx1200
+  HSACO total 4.12 -> 0.699 MB.
+- Output verification vs pre-Pass4 binary: direct 71.11 dB / tiled raw 67.85 dB
+  (uint8 max 1 LSB), matching existing atomic depthwise-sum ordering noise.

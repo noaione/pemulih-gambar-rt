@@ -281,6 +281,7 @@ pub struct Module {
     raw: Handle,
     no_matmul: bool,
     functions: Mutex<HashMap<String, usize>>,
+    fp32_raw: Mutex<Option<Handle>>,
 }
 
 // SAFETY: The module has exclusive ownership and is scoped to the selected device.
@@ -309,6 +310,7 @@ impl Module {
                     raw,
                     no_matmul: image.no_matmul,
                     functions: Mutex::new(HashMap::new()),
+                    fp32_raw: Mutex::new(None),
                 });
             }
             // SAFETY: HIP returns an immutable, NUL-terminated error string.
@@ -369,30 +371,85 @@ impl Module {
         Self::load_images(device, GFISRV2_IMAGES, "GFISRv2")
     }
 
-    pub fn no_matmul(&self) -> bool {
-        self.no_matmul
+    pub fn tiling(device: Device) -> Result<Self> {
+        Self::load_images(device, TILING_IMAGES, "HIP tiling")
     }
 
-    pub fn kernel(&self, name: &CStr) -> Result<Kernel<'_>> {
+    fn load_aux_image(&self, images: &[KernelImage], what: &str) -> Result<Handle> {
+        if images.is_empty() {
+            return Err(Error::Load(format!(
+                "No {what} HIP code images were built for this device"
+            )));
+        }
+        self.device.select()?;
+        let mut errors = Vec::with_capacity(images.len());
+        for image in images {
+            let mut raw = ptr::null_mut();
+            // SAFETY: image.data is an embedded code object that lives for the program.
+            let code = unsafe {
+                (self.device.api.hip_module_load_data)(&mut raw, image.data.as_ptr().cast())
+            };
+            if code == 0 {
+                return Ok(raw);
+            }
+            // SAFETY: HIP returns an immutable, NUL-terminated error string.
+            let reason = unsafe { CStr::from_ptr((self.device.api.hip_get_error_string)(code)) };
+            errors.push(format!(
+                "{}: {} ({code})",
+                image.arch,
+                reason.to_string_lossy()
+            ));
+        }
+        Err(Error::Load(format!(
+            "Could not load a {what} HIP code image for this device: {}",
+            errors.join("; ")
+        )))
+    }
+
+    fn fp32_module(&self) -> Result<Handle> {
+        let mut slot = self.fp32_raw.lock().expect("FP32 module cache");
+        if let Some(raw) = *slot {
+            return Ok(raw);
+        }
+        let raw = self.load_aux_image(FP32_COMMON_IMAGES, "common FP32")?;
+        *slot = Some(raw);
+        Ok(raw)
+    }
+
+    pub fn bind_kernel(&self, name: &CStr) -> Result<KernelHandle> {
         let key = name.to_string_lossy().into_owned();
         if let Some(&cached) = self.functions.lock().expect("kernel cache").get(&key) {
-            return Ok(Kernel {
+            return Ok(KernelHandle {
                 raw: cached as Handle,
-                _module: PhantomData,
             });
         }
+        let is_fp32 = key.starts_with("pgrt_f32_");
+        let module = if is_fp32 {
+            self.fp32_module()?
+        } else {
+            self.raw
+        };
         self.device.select()?;
         let mut raw = ptr::null_mut();
         // SAFETY: The module and NUL-terminated name are live for the call.
         self.device
             .check("hipModuleGetFunction", unsafe {
-                (self.device.api.hip_module_get_function)(&mut raw, self.raw, name.as_ptr())
+                (self.device.api.hip_module_get_function)(&mut raw, module, name.as_ptr())
             })
             .map_err(|error| Error::Load(format!("Could not bind HIP kernel {name:?}: {error}")))?;
         self.functions
             .lock()
             .expect("kernel cache")
             .insert(key, raw as usize);
+        Ok(KernelHandle { raw })
+    }
+
+    pub fn no_matmul(&self) -> bool {
+        self.no_matmul
+    }
+
+    pub fn kernel(&self, name: &CStr) -> Result<Kernel<'_>> {
+        let raw = self.bind_kernel(name)?.raw;
         Ok(Kernel {
             raw,
             _module: PhantomData,
@@ -405,9 +462,28 @@ impl Drop for Module {
         if self.device.select().is_ok() {
             // SAFETY: The module was loaded on this device and belongs to Self.
             unsafe { (self.device.api.hip_module_unload)(self.raw) };
+            if let Some(raw) = *self.fp32_raw.lock().expect("FP32 module cache") {
+                // SAFETY: The auxiliary module was loaded on this device and belongs to Self.
+                unsafe { (self.device.api.hip_module_unload)(raw) };
+            }
         }
     }
 }
+
+/// Cached function handle resolved from a [`Module`].
+///
+/// The module that produced it must stay live while the handle is launched;
+/// [`Stream::launch_handle`] takes that module, enforcing the lifetime at call sites.
+#[derive(Clone, Copy)]
+pub struct KernelHandle {
+    raw: Handle,
+}
+
+// SAFETY: The handle is an opaque module-scoped value; launching selects its
+// owning module's device and requires the module to outlive the launch.
+unsafe impl Send for KernelHandle {}
+// SAFETY: Handles are immutable identifiers; driver calls are externally synchronized.
+unsafe impl Sync for KernelHandle {}
 
 #[derive(Clone, Copy)]
 pub struct Kernel<'module> {
@@ -469,6 +545,38 @@ impl Stream {
         block: [u32; 3],
         args: &mut [Handle],
     ) -> Result<()> {
+        // SAFETY: The caller supplies valid argument storage and guarantees GPU lifetimes.
+        self.device.check("hipModuleLaunchKernel", unsafe {
+            (self.device.api.hip_module_launch_kernel)(
+                kernel.raw,
+                grid[0],
+                grid[1],
+                grid[2],
+                block[0],
+                block[1],
+                block[2],
+                0,
+                self.raw,
+                args.as_mut_ptr(),
+                ptr::null_mut(),
+            )
+        })
+    }
+
+    /// Launch a handle previously resolved from `module`.
+    ///
+    /// # Safety
+    /// Same requirements as [`Stream::launch`], and `module` must be the module
+    /// that produced `kernel` and must stay live through execution.
+    pub unsafe fn launch_handle(
+        &self,
+        module: &Module,
+        kernel: KernelHandle,
+        grid: [u32; 3],
+        block: [u32; 3],
+        args: &mut [Handle],
+    ) -> Result<()> {
+        assert_eq!(module.device.ordinal, self.device.ordinal);
         // SAFETY: The caller supplies valid argument storage and guarantees GPU lifetimes.
         self.device.check("hipModuleLaunchKernel", unsafe {
             (self.device.api.hip_module_launch_kernel)(

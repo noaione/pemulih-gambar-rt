@@ -325,5 +325,4 @@ extern "C" __global__ void __launch_bounds__(256) conv_tail_f32(float *output, c
     convolve_tail_wmma(output, input, weight, bias, h, w, batch);
 }
 
-#include "../../tiling/kernels.hip"
 #include "fp32.hip"

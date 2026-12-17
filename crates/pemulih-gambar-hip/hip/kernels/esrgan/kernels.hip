@@ -380,12 +380,7 @@ __device__ void hr_conv1_unpack_impl(T *out, const half *src, const half *w_hr1,
     }
 ESRGAN_CONV(1)
 ESRGAN_CONV(2)
-ESRGAN_CONV(3)
 ESRGAN_CONV(4)
-ESRGAN_CONV(5)
-ESRGAN_CONV(6)
-ESRGAN_CONV(7)
-ESRGAN_CONV(8)
 #undef ESRGAN_CONV
 
 extern "C" __global__ void __launch_bounds__(128) upconv_nearest2x_leaky_f16(
@@ -405,5 +400,4 @@ extern "C" __global__ void __launch_bounds__(128) hr_conv1_unpack_f32(
     hr_conv1_unpack_impl<float>(out, src, w_hr1, bias, src_row, rows, out_h, out_w, full_h, full_w);
 }
 
-#include "../../tiling/kernels.hip"
 #include "fp32.hip"

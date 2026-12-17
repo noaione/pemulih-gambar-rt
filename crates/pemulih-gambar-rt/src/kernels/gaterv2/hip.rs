@@ -1,7 +1,7 @@
 //! GateRV2 HIP adapter for the FP16/mixed NHWC path with FP32 linear attention.
 
 use std::collections::VecDeque;
-use std::ffi::{CString, c_void};
+use std::ffi::c_void;
 use std::ptr;
 
 use pemulih_gambar_common::model::{Dtype, IoDesc, TensorDesc};
@@ -9,28 +9,22 @@ use pemulih_gambar_common::{
     ModelInfo, ModelPackage, Precision, Shape, TilingConstraints, TilingOptions,
 };
 use pemulih_gambar_cuda::sys::cuda::CUstream;
-use pemulih_gambar_hip::{Device, DeviceBuffer, GraphExec, Kernel, Module, PinnedBuffer, Stream};
+use pemulih_gambar_hip::{Device, DeviceBuffer, GraphExec, Module, Stream};
 
 use super::hip_weights::pack_weights;
 use super::network::{Architecture, Latent, Level, Meta, Network, parse_architecture};
 use super::{GaterShape, MAX_LEVELS};
 use crate::error::{InferError, Result, narrow};
 use crate::kernel::KernelSession;
+use crate::kernels::hip_common::{HipArg as Arg, HipLaunches as Launches};
 use crate::kernels::hip_page::{self, HipTilerSession, PageMemory};
+use crate::kernels::hip_staging::HostStaging;
 use crate::session::{CacheStatus, MemoryInfo, SessionInfo, SessionOptions};
 use crate::tiler::PageBuffers;
 use crate::tiling::plan_page;
 
 const THREADS: usize = 256;
 const MISSING: u64 = u64::MAX;
-
-fn hip_error(error: pemulih_gambar_hip::Error) -> InferError {
-    if error.is_out_of_memory() {
-        InferError::OutOfMemory(error.to_string())
-    } else {
-        InferError::InvalidArgument(error.to_string())
-    }
-}
 
 fn checked_shape(arch: Architecture, shape: Shape) -> Result<GaterShape> {
     if shape.rank != 4 || shape.dimensions[1] != 3 {
@@ -338,7 +332,9 @@ impl<'a, 'm> Forward<'a, 'm> {
     }
 
     fn push(&mut self, name: &str, grid: [u32; 3], threads: u32, args: Vec<Arg>) -> Result<()> {
-        self.list.push(name, grid, threads, args)
+        self.list
+            .push(name, grid, threads, args)
+            .map_err(InferError::from)
     }
 
     fn elementwise(&mut self, name: &str, total: i32, mut args: Vec<Arg>) -> Result<()> {
@@ -1138,7 +1134,9 @@ impl<'a, 'm> Fp32Forward<'a, 'm> {
     }
 
     fn push(&mut self, name: &str, grid: [u32; 3], threads: u32, args: Vec<Arg>) -> Result<()> {
-        self.list.push(name, grid, threads, args)
+        self.list
+            .push(name, grid, threads, args)
+            .map_err(InferError::from)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1807,8 +1805,6 @@ struct HipPlan {
     graph: GraphExec,
     input: DeviceBuffer,
     output: DeviceBuffer,
-    host_input: PinnedBuffer,
-    host_output: PinnedBuffer,
     device: Device,
 }
 
@@ -1830,10 +1826,8 @@ impl HipPlan {
         let device = session.device;
         let fp16 = session.fp16;
         let raw_bytes = io_bytes_for(requested, fp16) as usize;
-        let input = DeviceBuffer::new(device, raw_bytes).map_err(hip_error)?;
-        let output = DeviceBuffer::new(device, raw_bytes).map_err(hip_error)?;
-        let host_input = PinnedBuffer::new(device, raw_bytes).map_err(hip_error)?;
-        let host_output = PinnedBuffer::new(device, raw_bytes).map_err(hip_error)?;
+        let input = DeviceBuffer::new(device, raw_bytes).map_err(InferError::from)?;
+        let output = DeviceBuffer::new(device, raw_bytes).map_err(InferError::from)?;
         let arch = session.arch;
         let padded = padded_shape(arch, requested);
         let layout = layout_for(arch, padded, session.fp32)?;
@@ -1913,7 +1907,7 @@ impl HipPlan {
             session
                 .stream
                 .capture(|stream| fwd.list.enqueue(stream))
-                .map_err(hip_error)?
+                .map_err(InferError::from)?
         } else {
             let mut fwd = Forward {
                 list: Launches::new(&session.module),
@@ -1962,32 +1956,37 @@ impl HipPlan {
             session
                 .stream
                 .capture(|stream| fwd.list.enqueue(stream))
-                .map_err(hip_error)?
+                .map_err(InferError::from)?
         };
         Ok(Self {
             graph,
             input,
             output,
-            host_input,
-            host_output,
             device,
         })
     }
 
-    fn run(&mut self, stream: &Stream, input: &[u8], output: &mut [u8]) -> Result<()> {
-        self.device.select().map_err(hip_error)?;
+    fn run(
+        &mut self,
+        stream: &Stream,
+        input: &[u8],
+        output: &mut [u8],
+        staging: &mut HostStaging,
+    ) -> Result<()> {
+        self.device.select().map_err(InferError::from)?;
         // SAFETY: The graph and copies are on one stream. The caller drained the
         // stream, and the buffers and module outlive the submitted work.
+        let (host_input, host_output) = staging.parts();
         unsafe {
-            self.host_input.write(input);
+            host_input.write(input);
             let status = stream
-                .upload(&mut self.input, &self.host_input)
+                .upload_at(&mut self.input, 0, host_input, 0, input.len())
                 .and_then(|()| self.graph.launch(stream))
-                .and_then(|()| stream.download(&mut self.host_output, &self.output));
+                .and_then(|()| stream.download_at(host_output, 0, &self.output, 0, output.len()));
             let synchronized = stream.synchronize();
-            status.map_err(hip_error)?;
-            synchronized.map_err(hip_error)?;
-            self.host_output.read(output);
+            status.map_err(InferError::from)?;
+            synchronized.map_err(InferError::from)?;
+            host_output.read(output);
         }
         Ok(())
     }
@@ -2002,6 +2001,7 @@ struct Gaterv2HipSession {
     multiplier: Option<DeviceBuffer>,
     page_memory: PageMemory,
     stream: Stream,
+    host: HostStaging,
     weights32: DeviceBuffer,
     weights16: DeviceBuffer,
     offsets32: Vec<u64>,
@@ -2044,15 +2044,19 @@ pub(in crate::kernels) fn open(
     let data = package.section(3);
     let fp32 = options.precision == Precision::Fp32;
     let packed = pack_weights(&network, &package_offsets, data, fp32)?;
-    let device = Device::open(options.device_id).map_err(hip_error)?;
-    let module = Module::gaterv2(device).map_err(hip_error)?;
+    let device = Device::open(options.device_id).map_err(InferError::from)?;
+    let module = Module::gaterv2(device).map_err(InferError::from)?;
     let mut weights32 =
-        DeviceBuffer::new(device, packed.bytes32.len().max(256)).map_err(hip_error)?;
-    weights32.upload(&packed.bytes32).map_err(hip_error)?;
+        DeviceBuffer::new(device, packed.bytes32.len().max(256)).map_err(InferError::from)?;
+    weights32
+        .upload(&packed.bytes32)
+        .map_err(InferError::from)?;
     let mut weights16 =
-        DeviceBuffer::new(device, packed.bytes16.len().max(256)).map_err(hip_error)?;
-    weights16.upload(&packed.bytes16).map_err(hip_error)?;
-    let stream = Stream::new(device).map_err(hip_error)?;
+        DeviceBuffer::new(device, packed.bytes16.len().max(256)).map_err(InferError::from)?;
+    weights16
+        .upload(&packed.bytes16)
+        .map_err(InferError::from)?;
+    let stream = Stream::new(device).map_err(InferError::from)?;
     Ok(Box::new(Gaterv2HipSession {
         plans: VecDeque::new(),
         arena: None,
@@ -2060,6 +2064,7 @@ pub(in crate::kernels) fn open(
         multiplier: None,
         page_memory: PageMemory::default(),
         stream,
+        host: HostStaging::new(),
         weights32,
         weights16,
         offsets32: packed.offsets32,
@@ -2089,7 +2094,7 @@ impl Gaterv2HipSession {
         let arena_bytes = layout.arena_bytes.max(256);
         let local_bytes = layout.local_part_bytes.max(256);
         let multiplier_bytes = layout.multiplier_bytes.max(256);
-        self.stream.synchronize().map_err(hip_error)?;
+        self.stream.synchronize().map_err(InferError::from)?;
         let recreate = self
             .arena
             .as_ref()
@@ -2110,7 +2115,8 @@ impl Gaterv2HipSession {
                 .is_none_or(|buf| buf.capacity() < arena_bytes)
             {
                 self.arena = None;
-                self.arena = Some(DeviceBuffer::new(self.device, arena_bytes).map_err(hip_error)?);
+                self.arena =
+                    Some(DeviceBuffer::new(self.device, arena_bytes).map_err(InferError::from)?);
             }
             if self
                 .local_part
@@ -2119,7 +2125,7 @@ impl Gaterv2HipSession {
             {
                 self.local_part = None;
                 self.local_part =
-                    Some(DeviceBuffer::new(self.device, local_bytes).map_err(hip_error)?);
+                    Some(DeviceBuffer::new(self.device, local_bytes).map_err(InferError::from)?);
             }
             if self
                 .multiplier
@@ -2127,8 +2133,9 @@ impl Gaterv2HipSession {
                 .is_none_or(|buf| buf.capacity() < multiplier_bytes)
             {
                 self.multiplier = None;
-                self.multiplier =
-                    Some(DeviceBuffer::new(self.device, multiplier_bytes).map_err(hip_error)?);
+                self.multiplier = Some(
+                    DeviceBuffer::new(self.device, multiplier_bytes).map_err(InferError::from)?,
+                );
             }
         }
         if self.plans.len() == 4 {
@@ -2159,65 +2166,25 @@ impl HipTilerSession for Gaterv2HipSession {
         self.device
     }
 
-    fn page_stream(&self) -> &Stream {
-        &self.stream
+    fn page_state(&mut self) -> (&Stream, &mut PageMemory) {
+        (&self.stream, &mut self.page_memory)
     }
 
     fn page_prepared(&self, shape: Shape) -> bool {
         self.plans.iter().any(|entry| entry.0 == shape)
     }
-
     fn page_prepare(&mut self, shape: Shape) -> Result<()> {
         self.prepare(shape).map(|_| ())
     }
-
-    fn page_sync(&mut self) -> Result<()> {
-        self.stream.synchronize().map_err(hip_error)
-    }
-
     fn page_model_ptrs(&mut self) -> (*mut c_void, *mut c_void) {
         let plan = &mut self.plans.front_mut().expect("prepared GateRV2 HIP plan").2;
         (plan.input_ptr(), plan.output_ptr())
     }
-
     fn page_enqueue(&mut self) -> Result<()> {
         let stream = &self.stream;
         let plan = &mut self.plans.front_mut().expect("prepared GateRV2 HIP plan").2;
         // SAFETY: The plan and its captured allocations remain live on the stream.
-        unsafe { plan.enqueue(stream) }.map_err(hip_error)
-    }
-
-    fn page_launch(
-        &self,
-        name: &std::ffi::CStr,
-        grid: [u32; 3],
-        args: &mut [*mut c_void],
-    ) -> Result<()> {
-        let kernel = self.module.kernel(name).map_err(hip_error)?;
-        // SAFETY: Tiling dispatches match the shared kernel signatures.
-        unsafe { self.stream.launch(kernel, grid, [256, 1, 1], args) }.map_err(hip_error)
-    }
-
-    fn take_page_arena(&mut self, bytes: usize) -> Result<DeviceBuffer> {
-        if let Some(arena) = self.page_memory.arena.take()
-            && arena.capacity() >= bytes
-        {
-            return Ok(arena);
-        }
-        DeviceBuffer::new(self.device, bytes).map_err(hip_error)
-    }
-
-    fn take_page_host(&mut self, bytes: usize) -> Result<PinnedBuffer> {
-        if let Some(host) = self.page_memory.host.take()
-            && host.capacity() >= bytes
-        {
-            return Ok(host);
-        }
-        PinnedBuffer::new(self.device, bytes).map_err(hip_error)
-    }
-
-    fn restore_page_memory(&mut self, memory: PageMemory) {
-        self.page_memory = memory;
+        unsafe { plan.enqueue(stream) }.map_err(InferError::from)
     }
 }
 
@@ -2285,7 +2252,7 @@ impl KernelSession for Gaterv2HipSession {
         let padded = padded_shape(self.arch, concrete);
         total_elements(self.arch, padded)?;
         let layout = layout_for(self.arch, padded, self.fp32)?;
-        let (free, total) = self.device.memory().map_err(hip_error)?;
+        let (free, total) = self.device.memory().map_err(InferError::from)?;
         let io = if self.plans.front().is_some_and(|entry| entry.0 == shape) {
             io_bytes_for(concrete, self.fp16) * 2
         } else {
@@ -2312,10 +2279,14 @@ impl KernelSession for Gaterv2HipSession {
     fn run_host(&mut self, shape: Shape, input: &[u8], output: &mut [u8]) -> Result<()> {
         let requested = self.prepare(shape)?;
         let bytes = io_bytes_for(requested, self.fp16) as usize;
+        self.host.ensure(self.device, bytes, bytes)?;
         let entry = self.plans.front_mut().expect("prepared GateRV2 HIP plan");
-        entry
-            .2
-            .run(&self.stream, &input[..bytes], &mut output[..bytes])
+        entry.2.run(
+            &self.stream,
+            &input[..bytes],
+            &mut output[..bytes],
+            &mut self.host,
+        )
     }
 
     fn enqueue_device(&mut self, _: Shape, _: u64, _: u64, _: CUstream) -> Result<()> {
@@ -2361,101 +2332,5 @@ impl KernelSession for Gaterv2HipSession {
             variable,
         )?;
         hip_page::run(self, page, &plan)
-    }
-}
-
-enum Arg {
-    Address(*mut c_void),
-    Int(i32),
-    Float(f32),
-}
-
-impl From<*mut c_void> for Arg {
-    fn from(value: *mut c_void) -> Self {
-        Self::Address(value)
-    }
-}
-impl From<i32> for Arg {
-    fn from(value: i32) -> Self {
-        Self::Int(value)
-    }
-}
-impl From<f32> for Arg {
-    fn from(value: f32) -> Self {
-        Self::Float(value)
-    }
-}
-impl Arg {
-    fn as_param(&mut self) -> *mut c_void {
-        match self {
-            Self::Address(value) => ptr::from_mut(value).cast(),
-            Self::Int(value) => ptr::from_mut(value).cast(),
-            Self::Float(value) => ptr::from_mut(value).cast(),
-        }
-    }
-}
-
-struct Launch<'module> {
-    kernel: Kernel<'module>,
-    grid: [u32; 3],
-    threads: u32,
-    args: Vec<Arg>,
-}
-
-struct Launches<'module> {
-    module: &'module Module,
-    kernels: std::collections::HashMap<String, Kernel<'module>>,
-    dispatches: Vec<Launch<'module>>,
-}
-
-impl<'module> Launches<'module> {
-    fn new(module: &'module Module) -> Self {
-        Self {
-            module,
-            kernels: std::collections::HashMap::new(),
-            dispatches: Vec::new(),
-        }
-    }
-
-    fn push(&mut self, name: &str, grid: [u32; 3], threads: u32, args: Vec<Arg>) -> Result<()> {
-        if grid.iter().any(|v| *v == 0) {
-            return Err(InferError::InvalidArgument(
-                "zero GateRV2 launch grid".into(),
-            ));
-        }
-        let kernel = if let Some(&kernel) = self.kernels.get(name) {
-            kernel
-        } else {
-            let symbol = CString::new(name).expect("GateRV2 kernel symbol");
-            let kernel = self.module.kernel(&symbol).map_err(hip_error)?;
-            self.kernels.insert(name.into(), kernel);
-            kernel
-        };
-        self.dispatches.push(Launch {
-            kernel,
-            grid,
-            threads,
-            args,
-        });
-        Ok(())
-    }
-
-    fn enqueue(&mut self, stream: &Stream) -> pemulih_gambar_hip::Result<()> {
-        let mut params = Vec::new();
-        for launch in &mut self.dispatches {
-            params.clear();
-            params.extend(launch.args.iter_mut().map(Arg::as_param));
-            // SAFETY: Every launch matches its declared kernel signature and the
-            // captured allocations stay live for the lifetime of the graph.
-            unsafe {
-                stream.launch(
-                    launch.kernel,
-                    launch.grid,
-                    [launch.threads, 1, 1],
-                    &mut params,
-                )
-            }?;
-        }
-        Ok(())
     }
 }

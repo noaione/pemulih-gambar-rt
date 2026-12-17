@@ -320,12 +320,6 @@ extern "C" __global__ void dat2_gemm_gelu_h(half *out, const half *in, const hal
     gemm_scalar<half, true>(out, in, weight, bias, rows, in_stride, cin, cout, out_stride, 0);
 }
 
-extern "C" __global__ void dat2_gemm_f32(float *out, const half *in, const half *weight, const float *bias,
-                                         int rows, int in_stride, int cin, int cout, int out_stride,
-                                         int accumulate) {
-    gemm_scalar<float, false>(out, in, weight, bias, rows, in_stride, cin, cout, out_stride, accumulate);
-}
-
 extern "C" __global__ void dat2_qkv(half *out, const half *in, const half *weight, const float *bias, int rows,
                                     int cin) {
     constexpr int block_threads = 128;
@@ -600,5 +594,4 @@ extern "C" __global__ void dat2_spatial_attn_shifted(half *out, const half *qkv,
                               head_base);
 }
 
-#include "../../tiling/kernels.hip"
 #include "fp32.hip"

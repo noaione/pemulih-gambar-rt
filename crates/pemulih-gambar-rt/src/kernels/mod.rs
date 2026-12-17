@@ -6,7 +6,11 @@ pub mod gaterv2;
 pub mod gaterv3;
 pub mod gfisrv2;
 #[cfg(feature = "hip")]
+pub(crate) mod hip_common;
+#[cfg(feature = "hip")]
 pub(crate) mod hip_page;
+#[cfg(feature = "hip")]
+pub(crate) mod hip_staging;
 pub mod moesr;
 pub mod mosr;
 pub mod smosr;

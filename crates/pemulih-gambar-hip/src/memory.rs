@@ -50,6 +50,13 @@ unsafe impl Sync for DeviceBuffer {}
 
 impl DeviceBuffer {
     pub fn new(device: Device, bytes: usize) -> Result<Self> {
+        if bytes == 0 {
+            return Ok(Self {
+                device,
+                ptr: NonNull::dangling(),
+                bytes: 0,
+            });
+        }
         device.select()?;
         let mut ptr = ptr::null_mut();
         // SAFETY: HIP writes the allocation pointer to a live local.
@@ -115,7 +122,7 @@ impl DeviceBuffer {
 
 impl Drop for DeviceBuffer {
     fn drop(&mut self) {
-        if self.device.select().is_ok() {
+        if self.bytes != 0 && self.device.select().is_ok() {
             // SAFETY: This allocation belongs to this buffer.
             unsafe { (self.device.api.hip_free)(self.as_ptr()) };
         }
@@ -134,6 +141,13 @@ unsafe impl Send for PinnedBuffer {}
 
 impl PinnedBuffer {
     pub fn new(device: Device, bytes: usize) -> Result<Self> {
+        if bytes == 0 {
+            return Ok(Self {
+                device,
+                ptr: NonNull::dangling(),
+                bytes: 0,
+            });
+        }
         device.select()?;
         let mut ptr = ptr::null_mut();
         // SAFETY: HIP writes the allocation pointer to a live local.
@@ -178,11 +192,31 @@ impl PinnedBuffer {
     fn as_ptr(&self) -> Handle {
         self.ptr.as_ptr()
     }
+
+    /// Pinned host slice for one completed copy.
+    ///
+    /// # Safety
+    /// No GPU copy may access this buffer while the slice is alive.
+    pub unsafe fn as_slice(&self, offset: usize, bytes: usize) -> &[u8] {
+        assert!(offset <= self.bytes && bytes <= self.bytes - offset);
+        // SAFETY: The range is initialized and not concurrently accessed by DMA.
+        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr().cast::<u8>().add(offset), bytes) }
+    }
+
+    /// Mutable pinned host slice for one pending copy.
+    ///
+    /// # Safety
+    /// No GPU copy may access this buffer while the slice is alive.
+    pub unsafe fn as_mut_slice(&mut self, offset: usize, bytes: usize) -> &mut [u8] {
+        assert!(offset <= self.bytes && bytes <= self.bytes - offset);
+        // SAFETY: The range is writable and not concurrently accessed by DMA.
+        unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr().cast::<u8>().add(offset), bytes) }
+    }
 }
 
 impl Drop for PinnedBuffer {
     fn drop(&mut self) {
-        if self.device.select().is_ok() {
+        if self.bytes != 0 && self.device.select().is_ok() {
             // SAFETY: This allocation belongs to this buffer.
             unsafe { (self.device.api.hip_host_free)(self.as_ptr()) };
         }
@@ -199,7 +233,7 @@ impl Stream {
         source: &PinnedBuffer,
     ) -> Result<()> {
         // SAFETY: The caller guarantees lifetime and ordering.
-        unsafe { self.upload_at(destination, 0, source, source.bytes) }
+        unsafe { self.upload_at(destination, 0, source, 0, source.bytes) }
     }
 
     /// Enqueue a copy from the start of a pinned buffer to an offset in device memory.
@@ -211,19 +245,23 @@ impl Stream {
     pub unsafe fn upload_at(
         &self,
         destination: &mut DeviceBuffer,
-        offset: usize,
+        destination_offset: usize,
         source: &PinnedBuffer,
+        source_offset: usize,
         bytes: usize,
     ) -> Result<()> {
-        assert!(offset <= destination.bytes && bytes <= destination.bytes - offset);
-        assert!(bytes <= source.bytes);
+        assert!(
+            destination_offset <= destination.bytes
+                && bytes <= destination.bytes - destination_offset
+        );
+        assert!(source_offset <= source.bytes && bytes <= source.bytes - source_offset);
         assert_eq!(destination.device.ordinal, self.device.ordinal);
         // SAFETY: The caller guarantees lifetime and ordering, and sizes match.
         self.device
             .check("hipMemcpyAsync (host to device)", unsafe {
                 (self.device.api.hip_memcpy_async)(
-                    destination.at(offset),
-                    source.as_ptr(),
+                    destination.at(destination_offset),
+                    source.as_ptr().cast::<u8>().add(source_offset).cast(),
                     bytes,
                     HIP_MEMCPY_HOST_TO_DEVICE,
                     self.raw,
@@ -240,7 +278,7 @@ impl Stream {
         source: &DeviceBuffer,
     ) -> Result<()> {
         // SAFETY: The caller guarantees lifetime and ordering.
-        unsafe { self.download_at(destination, source, 0, source.bytes) }
+        unsafe { self.download_at(destination, 0, source, 0, source.bytes) }
     }
 
     /// Enqueue a copy from a device buffer offset to the start of a pinned buffer.
@@ -252,19 +290,27 @@ impl Stream {
     pub unsafe fn download_at(
         &self,
         destination: &mut PinnedBuffer,
+        destination_offset: usize,
         source: &DeviceBuffer,
-        offset: usize,
+        source_offset: usize,
         bytes: usize,
     ) -> Result<()> {
-        assert!(offset <= source.bytes && bytes <= source.bytes - offset);
-        assert!(bytes <= destination.bytes);
+        assert!(source_offset <= source.bytes && bytes <= source.bytes - source_offset);
+        assert!(
+            destination_offset <= destination.bytes
+                && bytes <= destination.bytes - destination_offset
+        );
         assert_eq!(source.device.ordinal, self.device.ordinal);
         // SAFETY: The caller guarantees lifetime and ordering, and sizes match.
         self.device
             .check("hipMemcpyAsync (device to host)", unsafe {
                 (self.device.api.hip_memcpy_async)(
-                    destination.as_ptr(),
-                    source.at(offset),
+                    destination
+                        .as_ptr()
+                        .cast::<u8>()
+                        .add(destination_offset)
+                        .cast(),
+                    source.at(source_offset),
                     bytes,
                     HIP_MEMCPY_DEVICE_TO_HOST,
                     self.raw,

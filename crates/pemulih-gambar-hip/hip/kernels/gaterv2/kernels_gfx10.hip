@@ -131,5 +131,4 @@ extern "C" __global__ void gaterv2_conv3_h(void *out, const half *input, const h
     scalar_conv_impl<false>(out, input, weight, bias, h, w, stride, cin, cout, batch, ksize);
 }
 
-#include "../../tiling/kernels.hip"
 #include "fp32.hip"

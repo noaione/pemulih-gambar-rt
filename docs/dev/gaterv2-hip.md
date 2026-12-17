@@ -121,3 +121,9 @@ python scripts/benchmark_architectures.py gaterv2 hip-fp16 \
 ```
 
 Reports under `output/hip/gaterv2-baseline/gaterv2/batch-16/` are from the official checkpoint; synthetic-checkpoint reports are in `output/hip/gaterv2-baseline-synthetic/`.
+
+## Pass 4 completion update (dead kernel purge, lazy staging)
+
+- Removed 24 dead non-LDS WMMA kernels/helpers, unreachable `_lds_` tiles 5/7,
+  and unused `weights_to_half`; shared tiling/FP32 modules and lazy pinned
+  staging apply. Direct fp16 output finite and bit-identical old vs new.

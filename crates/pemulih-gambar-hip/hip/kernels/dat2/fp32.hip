@@ -1,7 +1,5 @@
 // DAT2 FP32 reference path kernels (NHWC/head-slot FP32 features, NCHW FP32 I/O).
 #include <hip/hip_runtime.h>
-#include "../../common/fp32.hpp"
-
 namespace {
 
 constexpr int df32_pad = 192;

@@ -71,9 +71,7 @@ __device__ void conv3_impl(half *output, const half *input, const half *weight, 
         conv3_impl<N>(output, input, weight, h, w, cin, cout, batch);                                      \
     }
 GFISRV2_CONV3(3)
-GFISRV2_CONV3(4)
 GFISRV2_CONV3(6)
-GFISRV2_CONV3(8)
 #undef GFISRV2_CONV3
 
 extern "C" __global__ void __launch_bounds__(128) gfisrv2_expand3_h(half *gated, float *fft_buf, half *branch_val, const half *input,
@@ -368,5 +366,4 @@ extern "C" __global__ void __launch_bounds__(128) gfisrv2_spectral_proj_unpack_f
     }
 }
 
-#include "../../tiling/kernels.hip"
 #include "fp32.hip"

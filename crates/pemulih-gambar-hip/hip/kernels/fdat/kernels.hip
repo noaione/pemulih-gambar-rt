@@ -876,5 +876,4 @@ extern "C" __global__ void __launch_bounds__(128) fdat_upsample_rgb(half *out, c
     *reinterpret_cast<uint4 *>(out + out_pixel * 8) = __builtin_bit_cast(uint4, packed);
 }
 
-#include "../../tiling/kernels.hip"
 #include "fp32.hip"

@@ -120,3 +120,15 @@ python scripts/benchmark_architectures.py figsr hip-fp16 --native-model output/h
 
 Reports are under `output/hip/figsr-baseline/figsr/batch-1/`; profiles under
 `output/hip/figsr-profile*`.
+
+## Pass 4 completion update (shared arena/FFT, lazy staging, dead kernels)
+
+- Session shares one arena and FFT workspace across cached shapes and allocates
+  pinned staging only in `run_host`; two-shape prepare `(1,3,256,256)` then
+  `(1,3,128,256)` measured VRAM after second shape 314.76 -> 282.62 MiB
+  (-32.1 MiB).
+- Removed unused generic scalar convolution kernel and unreachable WMMA tiles
+  3,4,6,7,8 (fixed model uses tiles 1,2,5); shared tiling/FP32 modules shrink
+  gfx1200 HSACO total 4.12 -> 0.699 MB.
+- Interleaved ring-strip page (2000x1404, tile 128, batch 4, overlap 19
+  centered, uint8): 1407.77 -> 1407.37 ms; outputs bit-identical old vs new.

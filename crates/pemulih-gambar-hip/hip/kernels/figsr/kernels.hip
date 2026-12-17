@@ -379,28 +379,13 @@ __device__ void conv8_fused_impl(half *values, const half *expanded, const half 
     }
 FIGSR_PROJ(1)
 FIGSR_PROJ(2)
-FIGSR_PROJ(3)
-FIGSR_PROJ(4)
 FIGSR_PROJ(5)
-FIGSR_PROJ(6)
-FIGSR_PROJ(7)
-FIGSR_PROJ(8)
 FIGSR_CONV3(1)
 FIGSR_CONV3(2)
-FIGSR_CONV3(3)
-FIGSR_CONV3(4)
 FIGSR_CONV3(5)
-FIGSR_CONV3(6)
-FIGSR_CONV3(7)
-FIGSR_CONV3(8)
 FIGSR_DIRECT(1)
 FIGSR_DIRECT(2)
-FIGSR_DIRECT(3)
-FIGSR_DIRECT(4)
 FIGSR_DIRECT(5)
-FIGSR_DIRECT(6)
-FIGSR_DIRECT(7)
-FIGSR_DIRECT(8)
 extern "C" __global__ void __launch_bounds__(512) figsr_conv8_halo_h(half *out, const half *input, const half *weight, int h, int w, int kh,
                                               int kw, int batch) {
     conv8_halo_impl(out, input, weight, h, w, kh, kw, batch);
@@ -416,5 +401,4 @@ extern "C" __global__ void __launch_bounds__(512) figsr_conv8_fused_h(
                      batch, fp16);
 }
 
-#include "../../tiling/kernels.hip"
 #include "fp32.hip"

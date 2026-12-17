@@ -12,7 +12,7 @@ use pemulih_gambar_common::{
 use pemulih_gambar_cuda::float_to_half;
 use pemulih_gambar_cuda::sys::cuda::CUstream;
 use pemulih_gambar_hip::fft::{C2R, FftPlan, R2C};
-use pemulih_gambar_hip::{Device, DeviceBuffer, GraphExec, Kernel, Module, PinnedBuffer, Stream};
+use pemulih_gambar_hip::{Device, DeviceBuffer, GraphExec, Kernel, Module, Stream};
 
 use super::memory::{Gfisrv2Shape, checked_shape};
 use super::network::{Filter, Network};
@@ -20,18 +20,12 @@ use super::weights::block_canon;
 use super::{BAND, BLOCKS, CHANNELS, CONFIGURATION, FOURIER, FREQ_LANES, HIDDEN, RGB_LANES, SCALE};
 use crate::error::{InferError, Result};
 use crate::kernel::KernelSession;
+use crate::kernels::hip_common::HipArg as Arg;
 use crate::kernels::hip_page::{self, HipTilerSession, PageMemory};
+use crate::kernels::hip_staging::HostStaging;
 use crate::session::{CacheStatus, MemoryInfo, SessionInfo, SessionOptions};
 use crate::tiler::PageBuffers;
 use crate::tiling::plan_page;
-
-fn hip_error(error: pemulih_gambar_hip::Error) -> InferError {
-    if error.is_out_of_memory() {
-        InferError::OutOfMemory(error.to_string())
-    } else {
-        InferError::InvalidArgument(error.to_string())
-    }
-}
 
 fn cdiv(a: usize, b: usize) -> u32 {
     (a.div_ceil(b).max(1)) as u32
@@ -404,40 +398,6 @@ fn arena_layout(shape: Gfisrv2Shape, fp16: bool, fused: bool, fp32: bool) -> Are
     }
 }
 
-enum Arg {
-    Address(*mut c_void),
-    Int(i32),
-    Float(f32),
-}
-
-impl From<*mut c_void> for Arg {
-    fn from(value: *mut c_void) -> Self {
-        Self::Address(value)
-    }
-}
-
-impl From<i32> for Arg {
-    fn from(value: i32) -> Self {
-        Self::Int(value)
-    }
-}
-
-impl From<f32> for Arg {
-    fn from(value: f32) -> Self {
-        Self::Float(value)
-    }
-}
-
-impl Arg {
-    fn as_param(&mut self) -> *mut c_void {
-        match self {
-            Self::Address(value) => ptr::from_mut(value).cast(),
-            Self::Int(value) => ptr::from_mut(value).cast(),
-            Self::Float(value) => ptr::from_mut(value).cast(),
-        }
-    }
-}
-
 enum Op<'m> {
     Kernel {
         kernel: Kernel<'m>,
@@ -488,7 +448,7 @@ impl<'m> Launches<'m> {
             kernel
         } else {
             let symbol = CString::new(name).expect("GFISRv2 kernel symbol");
-            let kernel = self.module.kernel(&symbol).map_err(hip_error)?;
+            let kernel = self.module.kernel(&symbol).map_err(InferError::from)?;
             self.kernels.insert(name.into(), kernel);
             kernel
         };
@@ -1309,14 +1269,8 @@ struct HipPlan {
     graph: GraphExec,
     input: DeviceBuffer,
     output: DeviceBuffer,
-    host_input: PinnedBuffer,
-    host_output: PinnedBuffer,
-    #[allow(dead_code)]
-    arena: DeviceBuffer,
     #[allow(dead_code)]
     fft: [FftPlan; 2],
-    #[allow(dead_code)]
-    fft_workspace: Option<DeviceBuffer>,
     device: Device,
     fft_bytes: usize,
 }
@@ -1342,33 +1296,55 @@ impl HipPlan {
         let pixels = shape.batch() * shape.pixels();
         let in_bytes = pixels * 3 * elem;
         let out_bytes = in_bytes * (SCALE as usize) * (SCALE as usize);
-        let input = DeviceBuffer::new(device, in_bytes.max(1)).map_err(hip_error)?;
-        let output = DeviceBuffer::new(device, out_bytes.max(1)).map_err(hip_error)?;
-        let host_input = PinnedBuffer::new(device, in_bytes.max(1)).map_err(hip_error)?;
-        let host_output = PinnedBuffer::new(device, out_bytes.max(1)).map_err(hip_error)?;
+        let input = DeviceBuffer::new(device, in_bytes.max(1)).map_err(InferError::from)?;
+        let output = DeviceBuffer::new(device, out_bytes.max(1)).map_err(InferError::from)?;
         let layout = arena_layout(
             shape,
             fp16,
             !session.module.no_matmul() && !session.fp32,
             session.fp32,
         );
-        let arena = DeviceBuffer::new(device, layout.bytes).map_err(hip_error)?;
         let batch = shape.n * FOURIER as i32;
         let (r2c, r2c_bytes) =
-            FftPlan::make_2d([shape.h, shape.w], R2C, batch).map_err(hip_error)?;
+            FftPlan::make_2d([shape.h, shape.w], R2C, batch).map_err(InferError::from)?;
         let (c2r, c2r_bytes) =
-            FftPlan::make_2d([shape.h, shape.w], C2R, batch).map_err(hip_error)?;
+            FftPlan::make_2d([shape.h, shape.w], C2R, batch).map_err(InferError::from)?;
         let fft_bytes = r2c_bytes.max(c2r_bytes);
-        let fft_workspace = if fft_bytes > 0 {
-            let buffer = DeviceBuffer::new(device, fft_bytes).map_err(hip_error)?;
-            r2c.set_work_area(buffer.as_ptr()).map_err(hip_error)?;
-            c2r.set_work_area(buffer.as_ptr()).map_err(hip_error)?;
-            Some(buffer)
-        } else {
-            None
-        };
-        r2c.set_stream(&session.stream).map_err(hip_error)?;
-        c2r.set_stream(&session.stream).map_err(hip_error)?;
+        let needs_arena = session
+            .arena
+            .as_ref()
+            .is_none_or(|arena| arena.capacity() < layout.bytes);
+        let needs_fft = fft_bytes > 0
+            && session
+                .fft_workspace
+                .as_ref()
+                .is_none_or(|buffer| buffer.capacity() < fft_bytes);
+        if needs_arena || needs_fft {
+            session.plans.clear();
+            if needs_arena {
+                session.arena = None;
+                session.arena =
+                    Some(DeviceBuffer::new(device, layout.bytes).map_err(InferError::from)?);
+            }
+            if needs_fft {
+                session.fft_workspace = None;
+                session.fft_workspace =
+                    Some(DeviceBuffer::new(device, fft_bytes).map_err(InferError::from)?);
+            }
+        }
+        let arena = session.arena.as_ref().expect("prepared GFISRv2 HIP arena");
+        if fft_bytes > 0 {
+            let workspace = session
+                .fft_workspace
+                .as_ref()
+                .expect("prepared GFISRv2 HIP FFT workspace");
+            r2c.set_work_area(workspace.at(0))
+                .map_err(InferError::from)?;
+            c2r.set_work_area(workspace.at(0))
+                .map_err(InferError::from)?;
+        }
+        r2c.set_stream(&session.stream).map_err(InferError::from)?;
+        c2r.set_stream(&session.stream).map_err(InferError::from)?;
         let input_ptr = input.as_ptr();
         let output_ptr = output.as_ptr();
         let weights_ptr = session.weights.as_ptr();
@@ -1387,35 +1363,38 @@ impl HipPlan {
         let graph = session
             .stream
             .capture(|stream| list.enqueue(stream, [&r2c, &c2r]))
-            .map_err(hip_error)?;
+            .map_err(InferError::from)?;
         Ok(Self {
             graph,
             input,
             output,
-            host_input,
-            host_output,
-            arena,
             fft: [r2c, c2r],
-            fft_workspace,
             device,
             fft_bytes,
         })
     }
 
-    fn run(&mut self, stream: &Stream, input: &[u8], output: &mut [u8]) -> Result<()> {
-        self.device.select().map_err(hip_error)?;
+    fn run(
+        &mut self,
+        stream: &Stream,
+        input: &[u8],
+        output: &mut [u8],
+        staging: &mut HostStaging,
+    ) -> Result<()> {
+        self.device.select().map_err(InferError::from)?;
         // SAFETY: The graph and copies are on one stream. The caller drained the
         // stream, and the buffers and module outlive the submitted work.
+        let (host_input, host_output) = staging.parts();
         unsafe {
-            self.host_input.write(input);
+            host_input.write(input);
             let status = stream
-                .upload(&mut self.input, &self.host_input)
+                .upload_at(&mut self.input, 0, host_input, 0, input.len())
                 .and_then(|()| self.graph.launch(stream))
-                .and_then(|()| stream.download(&mut self.host_output, &self.output));
+                .and_then(|()| stream.download_at(host_output, 0, &self.output, 0, output.len()));
             let synchronized = stream.synchronize();
-            status.map_err(hip_error)?;
-            synchronized.map_err(hip_error)?;
-            self.host_output.read(output);
+            status.map_err(InferError::from)?;
+            synchronized.map_err(InferError::from)?;
+            host_output.read(output);
         }
         Ok(())
     }
@@ -1425,6 +1404,9 @@ struct Gfisrv2HipSession {
     plans: VecDeque<(Shape, Gfisrv2Shape, HipPlan, [u64; 4])>,
     page_memory: PageMemory,
     stream: Stream,
+    arena: Option<DeviceBuffer>,
+    fft_workspace: Option<DeviceBuffer>,
+    host: HostStaging,
     weights: DeviceBuffer,
     weight_bytes: usize,
     packed: WeightLayout,
@@ -1478,15 +1460,18 @@ pub(in crate::kernels) fn open(
     let fp32 = options.precision == Precision::Fp32;
     let (blob, packed) = pack_weights(&net, package.section(3), fp16, fp32)?;
     let weight_bytes = blob.len();
-    let device = Device::open(options.device_id).map_err(hip_error)?;
-    let module = Module::gfisrv2(device).map_err(hip_error)?;
-    let mut weights = DeviceBuffer::new(device, weight_bytes.max(1)).map_err(hip_error)?;
-    weights.upload(&blob).map_err(hip_error)?;
-    let stream = Stream::new(device).map_err(hip_error)?;
+    let device = Device::open(options.device_id).map_err(InferError::from)?;
+    let module = Module::gfisrv2(device).map_err(InferError::from)?;
+    let mut weights = DeviceBuffer::new(device, weight_bytes.max(1)).map_err(InferError::from)?;
+    weights.upload(&blob).map_err(InferError::from)?;
+    let stream = Stream::new(device).map_err(InferError::from)?;
     Ok(Box::new(Gfisrv2HipSession {
         plans: VecDeque::new(),
         page_memory: PageMemory::default(),
         stream,
+        arena: None,
+        fft_workspace: None,
+        host: HostStaging::new(),
         weights,
         weight_bytes,
         packed,
@@ -1505,7 +1490,7 @@ impl Gfisrv2HipSession {
             self.plans.push_front(entry);
             return Ok(requested);
         }
-        self.stream.synchronize().map_err(hip_error)?;
+        self.stream.synchronize().map_err(InferError::from)?;
         if self.plans.len() == 4 {
             self.plans.pop_back();
         }
@@ -1541,65 +1526,25 @@ impl HipTilerSession for Gfisrv2HipSession {
         self.device
     }
 
-    fn page_stream(&self) -> &Stream {
-        &self.stream
+    fn page_state(&mut self) -> (&Stream, &mut PageMemory) {
+        (&self.stream, &mut self.page_memory)
     }
 
     fn page_prepared(&self, shape: Shape) -> bool {
         self.plans.iter().any(|entry| entry.0 == shape)
     }
-
     fn page_prepare(&mut self, shape: Shape) -> Result<()> {
         self.prepare(shape).map(|_| ())
     }
-
-    fn page_sync(&mut self) -> Result<()> {
-        self.stream.synchronize().map_err(hip_error)
-    }
-
     fn page_model_ptrs(&mut self) -> (*mut c_void, *mut c_void) {
         let plan = &mut self.plans.front_mut().expect("prepared GFISRv2 HIP plan").2;
         (plan.input_ptr(), plan.output_ptr())
     }
-
     fn page_enqueue(&mut self) -> Result<()> {
         let stream = &self.stream;
         let plan = &mut self.plans.front_mut().expect("prepared GFISRv2 HIP plan").2;
         // SAFETY: The plan and its captured allocations remain live on the stream.
-        unsafe { plan.enqueue(stream) }.map_err(hip_error)
-    }
-
-    fn page_launch(
-        &self,
-        name: &std::ffi::CStr,
-        grid: [u32; 3],
-        args: &mut [*mut c_void],
-    ) -> Result<()> {
-        let kernel = self.module.kernel(name).map_err(hip_error)?;
-        // SAFETY: Tiling dispatches match the shared kernel signatures.
-        unsafe { self.stream.launch(kernel, grid, [256, 1, 1], args) }.map_err(hip_error)
-    }
-
-    fn take_page_arena(&mut self, bytes: usize) -> Result<DeviceBuffer> {
-        if let Some(arena) = self.page_memory.arena.take()
-            && arena.capacity() >= bytes
-        {
-            return Ok(arena);
-        }
-        DeviceBuffer::new(self.device, bytes.max(1)).map_err(hip_error)
-    }
-
-    fn take_page_host(&mut self, bytes: usize) -> Result<PinnedBuffer> {
-        if let Some(host) = self.page_memory.host.take()
-            && host.capacity() >= bytes
-        {
-            return Ok(host);
-        }
-        PinnedBuffer::new(self.device, bytes.max(1)).map_err(hip_error)
-    }
-
-    fn restore_page_memory(&mut self, memory: PageMemory) {
-        self.page_memory = memory;
+        unsafe { plan.enqueue(stream) }.map_err(InferError::from)
     }
 }
 
@@ -1662,7 +1607,7 @@ impl KernelSession for Gfisrv2HipSession {
             !self.module.no_matmul() && !self.fp32,
             self.fp32,
         );
-        let (free, total) = self.device.memory().map_err(hip_error)?;
+        let (free, total) = self.device.memory().map_err(InferError::from)?;
         let elem = if self.fp16 { 2 } else { 4 };
         let io = if self.plans.front().is_some_and(|entry| entry.0 == shape) {
             (requested.batch()
@@ -1694,10 +1639,14 @@ impl KernelSession for Gfisrv2HipSession {
         let pixels = requested.batch() * requested.pixels();
         let in_bytes = pixels * 3 * elem;
         let out_bytes = in_bytes * (SCALE as usize) * (SCALE as usize);
+        self.host.ensure(self.device, in_bytes, out_bytes)?;
         let entry = self.plans.front_mut().expect("prepared GFISRv2 HIP plan");
-        entry
-            .2
-            .run(&self.stream, &input[..in_bytes], &mut output[..out_bytes])
+        entry.2.run(
+            &self.stream,
+            &input[..in_bytes],
+            &mut output[..out_bytes],
+            &mut self.host,
+        )
     }
 
     fn enqueue_device(&mut self, _: Shape, _: u64, _: u64, _: CUstream) -> Result<()> {

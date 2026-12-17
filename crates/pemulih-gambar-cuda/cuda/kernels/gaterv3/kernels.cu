@@ -466,8 +466,8 @@ extern "C" __global__ void shuffle_concat(half2* out, const half2* in, const hal
     }
 }
 
-#include "fp16.cuh"
 #if !defined(__HIPCC__)
+#include "fp16.cuh"
 #include "fp32.cuh"
 #endif
 
@@ -554,6 +554,7 @@ __device__ void gate_pool(half2* out, void* partial, const half2* in,
         base = (blockIdx.x / chunks) * pixels + start;
         count = min(chunk, pixels - start);
     }
+#if !defined(__HIPCC__)
     if constexpr (Full) {
         __shared__ half2 sums[pixels_per_step][groups];
         half2 acc = splat16(0);
@@ -570,7 +571,9 @@ __device__ void gate_pool(half2* out, void* partial, const half2* in,
             for (int p = 1; p < pixels_per_step; ++p) acc = __hadd2(acc, sums[p][g]);
             static_cast<half2*>(partial)[blockIdx.x * groups + g] = acc;
         }
-    } else {
+    } else
+#endif
+    {
         __shared__ float2 sums[pixels_per_step][groups];
         float2 acc{0.f, 0.f};
         for (int p = lane_pixel; p < count; p += pixels_per_step) {
@@ -597,18 +600,22 @@ extern "C" __global__ void gate_pool32(half2* y, float2* p, const half2* x,
                                         const half2* k, const half2* b) {
     gate_pool<false, 128>(y, p, x, k, b);
 }
+#if !defined(__HIPCC__)
 extern "C" __global__ void gate_pool16_32(half2* y, half2* p, const half2* x,
                                           const half2* k, const half2* b) {
     gate_pool<true, 128>(y, p, x, k, b);
 }
+#endif
 extern "C" __global__ void gate_pool32_dynamic(half2* y, float2* p, const half2* x,
                                                 const half2* k, const half2* b, int h, int w, int chunks) {
     gate_pool<false, 0>(y, p, x, k, b, h, w, chunks);
 }
+#if !defined(__HIPCC__)
 extern "C" __global__ void gate_pool16_32_dynamic(half2* y, half2* p, const half2* x,
                                                   const half2* k, const half2* b, int h, int w, int chunks) {
     gate_pool<true, 0>(y, p, x, k, b, h, w, chunks);
 }
+#endif
 
 template<int C, bool Local, bool Full>
 __device__ void residual_norm(half2* residual, half2* normalized, const half2* a,
@@ -618,6 +625,7 @@ __device__ void residual_norm(half2* residual, half2* normalized, const half2* a
     auto source = [=](int p, int c) {
         int index = p * pairs + c;
         half2 value;
+#if !defined(__HIPCC__)
         if constexpr (Full) {
             if constexpr (Local) {
                 half2 gate = __hmul2(a[index], b[(p / pixels) * pairs + c]);
@@ -626,7 +634,9 @@ __device__ void residual_norm(half2* residual, half2* normalized, const half2* a
                 half2 activation = mish16_pair(a[index]);
                 value = b ? __hfma2(activation, gamma[c], b[index]) : activation;
             }
-        } else {
+        } else
+#endif
+        {
             float2 x = __half22float2(a[index]);
             if constexpr (Local) {
                 float2 gate = __half22float2(b[(p / pixels) * pairs + c]);
@@ -647,8 +657,11 @@ __device__ void residual_norm(half2* residual, half2* normalized, const half2* a
         residual[index] = value;
         return value;
     };
+#if !defined(__HIPCC__)
     if constexpr (Full) normalize16_from<C>(normalized, scale, offset, total_pixels, source);
-    else normalize_from<C>(normalized, scale, offset, total_pixels, source);
+    else
+#endif
+    normalize_from<C>(normalized, scale, offset, total_pixels, source);
 }
 
 #define RESIDUAL_NORM(NAME, C, LOCAL, FULL) \
@@ -657,17 +670,25 @@ extern "C" __global__ void NAME##C(half2* y, half2* z, const half2* a, const hal
                                     const half2* offset, int p, int total) { \
     residual_norm<C, LOCAL, FULL>(y, z, a, b, skip, gamma, scale, offset, p, total); \
 }
+#if defined(__HIPCC__)
+#define FUSED_NORM(C) \
+    RESIDUAL_NORM(local_norm, C, true, false) \
+    RESIDUAL_NORM(global_norm, C, false, false)
+#else
 #define FUSED_NORM(C) \
     RESIDUAL_NORM(local_norm, C, true, false) \
     RESIDUAL_NORM(global_norm, C, false, false) \
     RESIDUAL_NORM(local_norm16_, C, true, true) \
     RESIDUAL_NORM(global_norm16_, C, false, true)
+#endif
 FUSED_NORM(32)
 FUSED_NORM(64)
 FUSED_NORM(128)
 FUSED_NORM(256)
 RESIDUAL_NORM(global_norm, 512, false, false)
+#if !defined(__HIPCC__)
 RESIDUAL_NORM(global_norm16_, 512, false, true)
+#endif
 
 #if !defined(__HIPCC__)
 // One block owns a head. NHWC Q/K/V are transposed into [head_channel, HW].

@@ -11,11 +11,6 @@ __device__ __forceinline__ int grid_index() {
     return blockIdx.x * blockDim.x + threadIdx.x;
 }
 
-extern "C" __global__ void weights_to_half(half* out, const float* in, int total) {
-    const int index = grid_index();
-    if (index < total) out[index] = __float2half_rn(in[index]);
-}
-
 __device__ __forceinline__ float load(const float* p, size_t i) { return p[i]; }
 __device__ __forceinline__ float load(const half* p, size_t i) { return __half2float(p[i]); }
 __device__ __forceinline__ void store(float* p, size_t i, float v) { p[i] = v; }

@@ -80,12 +80,11 @@ enum KernelFn {
     ShuffleConcat = 21,
 }
 
-const KERNEL_NAMES: [&str; 22] = [
+const KERNEL_NAMES: [&str; 21] = [
     "input_conv_f32",
     "input_conv_f16",
     "output_conv_f32",
     "output_conv_f16",
-    "weights_to_half",
     "pixel_norm_0",
     "pixel_norm_1",
     "pixel_norm_2",

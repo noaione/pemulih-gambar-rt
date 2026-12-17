@@ -113,3 +113,11 @@ python scripts/benchmark_esrgan.py span-2x hip-fp16 --native-model output/hip/sp
 python scripts/benchmark_esrgan.py span-2x hip-fp16 --native-model output/hip/span_s_2x.ummodel \
   --gpu-tiled --output output/hip/span-baseline --timing-only --tag final
 ```
+
+## Pass 4 completion update (page tiler, standalone modules)
+
+- Shared page walker now uses lazily loaded standalone tiling module, cached
+  tiling kernel handles and async ring-strip downloads. Interleaved ring-strip
+  page (2000x1404, tile 128, batch 4, overlap 19 centered, uint8): 112.35 ->
+  108.68 ms (24.99 -> 25.84 MPx/s); page peak VRAM 280.6 -> 295.3 MiB from
+  the second tiling HSACO module load; tiled output bit-identical old vs new.

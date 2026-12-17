@@ -152,13 +152,7 @@ __device__ void conv3x3_scalar(half *output, const half *input, const half *weig
     }
 ESRGAN_CONV(1)
 ESRGAN_CONV(2)
-ESRGAN_CONV(3)
 ESRGAN_CONV(4)
-ESRGAN_CONV(5)
-ESRGAN_CONV(6)
-ESRGAN_CONV(7)
-ESRGAN_CONV(8)
 #undef ESRGAN_CONV
 
-#include "../../tiling/kernels.hip"
 #include "fp32.hip"

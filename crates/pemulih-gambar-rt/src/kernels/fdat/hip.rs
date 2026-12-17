@@ -10,24 +10,18 @@ use pemulih_gambar_common::{
     ModelFamily, ModelInfo, ModelPackage, Precision, Shape, TilingConstraints, TilingOptions,
 };
 use pemulih_gambar_cuda::sys::cuda::CUstream;
-use pemulih_gambar_hip::{Device, DeviceBuffer, GraphExec, Kernel, Module, PinnedBuffer, Stream};
+use pemulih_gambar_hip::{Device, DeviceBuffer, GraphExec, Kernel, Module, Stream};
 
 use super::layout::Network;
 use super::{FdatShape, GRAM_SPLITS, RGB_LANES, SUPPORTED_HEADS, UP1_LANES, minimum_size};
 use crate::error::{InferError, Result};
 use crate::kernel::KernelSession;
+use crate::kernels::hip_common::HipArg as Arg;
 use crate::kernels::hip_page::{self, HipTilerSession, PageMemory};
+use crate::kernels::hip_staging::HostStaging;
 use crate::session::{CacheStatus, MemoryInfo, SessionInfo, SessionOptions};
 use crate::tiler::PageBuffers;
 use crate::tiling::plan_page;
-
-fn hip_error(error: pemulih_gambar_hip::Error) -> InferError {
-    if error.is_out_of_memory() {
-        InferError::OutOfMemory(error.to_string())
-    } else {
-        InferError::InvalidArgument(error.to_string())
-    }
-}
 
 fn cdiv(a: usize, b: usize) -> u32 {
     (a.div_ceil(b).max(1)) as u32
@@ -190,20 +184,6 @@ fn arena_layout(net: &Network, shape: FdatShape, fp16: bool, fp32: bool) -> Layo
     }
 }
 
-enum Arg {
-    Address(*mut c_void),
-    Int(i32),
-}
-
-impl Arg {
-    fn as_param(&mut self) -> *mut c_void {
-        match self {
-            Self::Address(value) => ptr::from_mut(value).cast(),
-            Self::Int(value) => ptr::from_mut(value).cast(),
-        }
-    }
-}
-
 struct Op<'m> {
     kernel: Kernel<'m>,
     grid: [u32; 3],
@@ -236,7 +216,7 @@ impl<'m> Launches<'m> {
             kernel
         } else {
             let symbol = CString::new(name).expect("FDAT kernel symbol");
-            let kernel = self.module.kernel(&symbol).map_err(hip_error)?;
+            let kernel = self.module.kernel(&symbol).map_err(InferError::from)?;
             self.kernels.insert(name.into(), kernel);
             kernel
         };
@@ -1593,10 +1573,6 @@ struct HipPlan {
     graph: GraphExec,
     input: DeviceBuffer,
     output: DeviceBuffer,
-    host_input: PinnedBuffer,
-    host_output: PinnedBuffer,
-    #[allow(dead_code)]
-    arena: DeviceBuffer,
     device: Device,
 }
 
@@ -1621,17 +1597,14 @@ impl HipPlan {
         let in_bytes = shape.pixels() * 3 * elem;
         let scale = session.network.spec.scale as usize;
         let out_bytes = in_bytes * scale * scale;
-        let input = DeviceBuffer::new(device, in_bytes.max(1)).map_err(hip_error)?;
-        let output = DeviceBuffer::new(device, out_bytes.max(1)).map_err(hip_error)?;
-        let host_input = PinnedBuffer::new(device, in_bytes.max(1)).map_err(hip_error)?;
-        let host_output = PinnedBuffer::new(device, out_bytes.max(1)).map_err(hip_error)?;
+        let input = DeviceBuffer::new(device, in_bytes.max(1)).map_err(InferError::from)?;
+        let output = DeviceBuffer::new(device, out_bytes.max(1)).map_err(InferError::from)?;
         let layout = arena_layout(&session.network, shape, fp16, session.fp32);
-        let arena = DeviceBuffer::new(device, layout.bytes).map_err(hip_error)?;
-        let network = session.network.clone();
+        let arena = session.arena.as_ref().expect("prepared fdat HIP arena");
         let weights = session.weights.as_ptr();
         let mut launches = build_launches(
             &session.module,
-            &network,
+            &session.network,
             weights,
             &arena,
             &layout,
@@ -1644,32 +1617,36 @@ impl HipPlan {
         let graph = session
             .stream
             .capture(|stream| launches.enqueue(stream))
-            .map_err(hip_error)?;
+            .map_err(InferError::from)?;
         Ok(Self {
             graph,
             input,
             output,
-            host_input,
-            host_output,
-            arena,
             device,
         })
     }
 
-    fn run(&mut self, stream: &Stream, input: &[u8], output: &mut [u8]) -> Result<()> {
-        self.device.select().map_err(hip_error)?;
+    fn run(
+        &mut self,
+        stream: &Stream,
+        input: &[u8],
+        output: &mut [u8],
+        staging: &mut HostStaging,
+    ) -> Result<()> {
+        self.device.select().map_err(InferError::from)?;
         // SAFETY: The graph and copies are on one stream. The caller drained
         // the stream, and the buffers and module outlive the submitted work.
+        let (host_input, host_output) = staging.parts();
         unsafe {
-            self.host_input.write(input);
+            host_input.write(input);
             let status = stream
-                .upload(&mut self.input, &self.host_input)
+                .upload_at(&mut self.input, 0, host_input, 0, input.len())
                 .and_then(|()| self.graph.launch(stream))
-                .and_then(|()| stream.download(&mut self.host_output, &self.output));
+                .and_then(|()| stream.download_at(host_output, 0, &self.output, 0, output.len()));
             let synchronized = stream.synchronize();
-            status.map_err(hip_error)?;
-            synchronized.map_err(hip_error)?;
-            self.host_output.read(output);
+            status.map_err(InferError::from)?;
+            synchronized.map_err(InferError::from)?;
+            host_output.read(output);
         }
         Ok(())
     }
@@ -1679,6 +1656,8 @@ struct FdatHipSession {
     plans: VecDeque<(Shape, FdatShape, HipPlan, [u64; 4])>,
     page_memory: PageMemory,
     stream: Stream,
+    arena: Option<DeviceBuffer>,
+    host: HostStaging,
     weights: DeviceBuffer,
     network: Network,
     module: Module,
@@ -1725,15 +1704,17 @@ pub(in crate::kernels) fn open(
     let fp16 = options.precision == Precision::Fp16;
     let fp32 = options.precision == Precision::Fp32;
     let (network, packed) = Network::pack(spec, package.section(3), !fp32)?;
-    let device = Device::open(options.device_id).map_err(hip_error)?;
-    let module = Module::fdat(device).map_err(hip_error)?;
-    let mut weights = DeviceBuffer::new(device, packed.len().max(1)).map_err(hip_error)?;
-    weights.upload(&packed).map_err(hip_error)?;
-    let stream = Stream::new(device).map_err(hip_error)?;
+    let device = Device::open(options.device_id).map_err(InferError::from)?;
+    let module = Module::fdat(device).map_err(InferError::from)?;
+    let mut weights = DeviceBuffer::new(device, packed.len().max(1)).map_err(InferError::from)?;
+    weights.upload(&packed).map_err(InferError::from)?;
+    let stream = Stream::new(device).map_err(InferError::from)?;
     Ok(Box::new(FdatHipSession {
         plans: VecDeque::new(),
         page_memory: PageMemory::default(),
         stream,
+        arena: None,
+        host: HostStaging::new(),
         weights,
         network,
         module,
@@ -1751,7 +1732,18 @@ impl FdatHipSession {
             self.plans.push_front(entry);
             return Ok(requested);
         }
-        self.stream.synchronize().map_err(hip_error)?;
+        self.stream.synchronize().map_err(InferError::from)?;
+        let layout = arena_layout(&self.network, requested, self.fp16, self.fp32);
+        let needs_arena = self
+            .arena
+            .as_ref()
+            .is_none_or(|arena| arena.capacity() < layout.bytes);
+        if needs_arena {
+            self.plans.clear();
+            self.arena = None;
+            self.arena =
+                Some(DeviceBuffer::new(self.device, layout.bytes).map_err(InferError::from)?);
+        }
         if self.plans.len() == 4 {
             self.plans.pop_back();
         }
@@ -1760,7 +1752,6 @@ impl FdatHipSession {
         let input_bytes = requested.pixels() * 3 * elem;
         let scale = self.network.spec.scale as usize;
         let io = (input_bytes * (1 + scale * scale)) as u64;
-        let layout = arena_layout(&self.network, requested, self.fp16, self.fp32);
         let buffers = [self.network.bytes as u64, layout.bytes as u64, 0, io];
         self.plans.push_front((shape, requested, plan, buffers));
         Ok(requested)
@@ -1778,65 +1769,25 @@ impl HipTilerSession for FdatHipSession {
         self.device
     }
 
-    fn page_stream(&self) -> &Stream {
-        &self.stream
+    fn page_state(&mut self) -> (&Stream, &mut PageMemory) {
+        (&self.stream, &mut self.page_memory)
     }
 
     fn page_prepared(&self, shape: Shape) -> bool {
         self.plans.iter().any(|entry| entry.0 == shape)
     }
-
     fn page_prepare(&mut self, shape: Shape) -> Result<()> {
         self.prepare(shape).map(|_| ())
     }
-
-    fn page_sync(&mut self) -> Result<()> {
-        self.stream.synchronize().map_err(hip_error)
-    }
-
     fn page_model_ptrs(&mut self) -> (*mut c_void, *mut c_void) {
         let plan = &mut self.plans.front_mut().expect("prepared FDAT HIP plan").2;
         (plan.input_ptr(), plan.output_ptr())
     }
-
     fn page_enqueue(&mut self) -> Result<()> {
         let stream = &self.stream;
         let plan = &mut self.plans.front_mut().expect("prepared FDAT HIP plan").2;
         // SAFETY: The plan and its captured allocations remain live on the stream.
-        unsafe { plan.enqueue(stream) }.map_err(hip_error)
-    }
-
-    fn page_launch(
-        &self,
-        name: &std::ffi::CStr,
-        grid: [u32; 3],
-        args: &mut [*mut c_void],
-    ) -> Result<()> {
-        let kernel = self.module.kernel(name).map_err(hip_error)?;
-        // SAFETY: Tiling dispatches match the shared kernel signatures.
-        unsafe { self.stream.launch(kernel, grid, [256, 1, 1], args) }.map_err(hip_error)
-    }
-
-    fn take_page_arena(&mut self, bytes: usize) -> Result<DeviceBuffer> {
-        if let Some(arena) = self.page_memory.arena.take()
-            && arena.capacity() >= bytes
-        {
-            return Ok(arena);
-        }
-        DeviceBuffer::new(self.device, bytes).map_err(hip_error)
-    }
-
-    fn take_page_host(&mut self, bytes: usize) -> Result<PinnedBuffer> {
-        if let Some(host) = self.page_memory.host.take()
-            && host.capacity() >= bytes
-        {
-            return Ok(host);
-        }
-        PinnedBuffer::new(self.device, bytes).map_err(hip_error)
-    }
-
-    fn restore_page_memory(&mut self, memory: PageMemory) {
-        self.page_memory = memory;
+        unsafe { plan.enqueue(stream) }.map_err(InferError::from)
     }
 }
 
@@ -1896,7 +1847,7 @@ impl KernelSession for FdatHipSession {
     fn estimate_memory(&self, shape: Shape) -> Result<MemoryInfo> {
         let requested = FdatShape::from_shape(shape, &self.network.spec)?;
         let layout = arena_layout(&self.network, requested, self.fp16, self.fp32);
-        let (free, total) = self.device.memory().map_err(hip_error)?;
+        let (free, total) = self.device.memory().map_err(InferError::from)?;
         let elem = if self.fp16 { 2 } else { 4 };
         let scale = self.network.spec.scale as usize;
         let io = if self.plans.front().is_some_and(|entry| entry.0 == shape) {
@@ -1921,10 +1872,14 @@ impl KernelSession for FdatHipSession {
         let in_bytes = requested.pixels() * 3 * elem;
         let scale = self.network.spec.scale as usize;
         let out_bytes = in_bytes * scale * scale;
+        self.host.ensure(self.device, in_bytes, out_bytes)?;
         let entry = self.plans.front_mut().expect("prepared FDAT HIP plan");
-        entry
-            .2
-            .run(&self.stream, &input[..in_bytes], &mut output[..out_bytes])
+        entry.2.run(
+            &self.stream,
+            &input[..in_bytes],
+            &mut output[..out_bytes],
+            &mut self.host,
+        )
     }
 
     fn enqueue_device(&mut self, _: Shape, _: u64, _: u64, _: CUstream) -> Result<()> {

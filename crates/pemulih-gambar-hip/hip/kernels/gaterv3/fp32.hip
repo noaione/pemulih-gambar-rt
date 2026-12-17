@@ -1,8 +1,6 @@
 // GateRV3 FP32 reference path kernels (session NHWC FP32 tensors and weights).
 #pragma once
 #include <hip/hip_runtime.h>
-#include "../../common/fp32.hpp"
-
 struct F32Op {
     const float* in[4];
     float* out;

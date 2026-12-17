@@ -1,7 +1,5 @@
 // GFISRv2 FP32 reference path kernels (NHWC FP32 activations, NCHW FP32 RGB I/O).
 #include <hip/hip_runtime.h>
-#include "../../common/fp32.hpp"
-
 namespace {
 
 constexpr int gf_f32_channels = 48;

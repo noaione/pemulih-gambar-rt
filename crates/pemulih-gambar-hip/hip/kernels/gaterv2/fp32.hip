@@ -1,7 +1,5 @@
 // GateRV2 FP32 reference path kernels (NHWC FP32 features, NCHW FP32 RGB I/O).
 #include <hip/hip_runtime.h>
-#include "../../common/fp32.hpp"
-
 namespace {
 
 __device__ __forceinline__ int gv2_f32_index() { return blockIdx.x * blockDim.x + threadIdx.x; }

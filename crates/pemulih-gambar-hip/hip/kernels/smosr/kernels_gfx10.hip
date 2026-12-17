@@ -294,5 +294,4 @@ extern "C" __global__ void __launch_bounds__(128) conv_tail_f32(float *output, c
     conv_tail_scalar(output, body, rgb, weight, bias, h, w, batch);
 }
 
-#include "../../tiling/kernels.hip"
 #include "fp32.hip"

@@ -1,7 +1,7 @@
 //! ESRGAN HIP adapter for the NHWC FP16/mixed path.
 
 use std::collections::VecDeque;
-use std::ffi::{CString, c_void};
+use std::ffi::c_void;
 use std::ptr;
 
 use pemulih_gambar_common::model::{Dtype, IoDesc, TensorDesc};
@@ -9,13 +9,15 @@ use pemulih_gambar_common::{
     ModelInfo, ModelPackage, Precision, Shape, TilingConstraints, TilingOptions,
 };
 use pemulih_gambar_cuda::sys::cuda::CUstream;
-use pemulih_gambar_hip::{Device, DeviceBuffer, GraphExec, Kernel, Module, PinnedBuffer, Stream};
+use pemulih_gambar_hip::{Device, DeviceBuffer, GraphExec, Module, Stream};
 
 use super::network::{Architecture, EsrganShape, Filter, Network, parse_architecture, tail_strips};
 use super::weights::{pack_f32_weights, pack_half_weights};
 use crate::error::{InferError, Result, narrow};
 use crate::kernel::KernelSession;
+use crate::kernels::hip_common::HipLaunches as Launches;
 use crate::kernels::hip_page::{self, HipTilerSession, PageMemory};
+use crate::kernels::hip_staging::HostStaging;
 use crate::session::{CacheStatus, MemoryInfo, SessionInfo, SessionOptions};
 use crate::tiler::PageBuffers;
 use crate::tiling::plan_page;
@@ -28,14 +30,6 @@ fn tail_window(hb: i32) -> i32 {
 
 const fn lanes(count: usize) -> usize {
     (count + 7) & !7
-}
-
-fn hip_error(error: pemulih_gambar_hip::Error) -> InferError {
-    if error.is_out_of_memory() {
-        InferError::OutOfMemory(error.to_string())
-    } else {
-        InferError::InvalidArgument(error.to_string())
-    }
 }
 
 struct Layout {
@@ -118,8 +112,6 @@ struct HipPlan {
     graph: GraphExec,
     input: DeviceBuffer,
     output: DeviceBuffer,
-    host_input: PinnedBuffer,
-    host_output: PinnedBuffer,
     device: Device,
 }
 
@@ -142,10 +134,8 @@ impl HipPlan {
         let scale = session.arch.scale;
         let in_bytes = requested.rgb_in_bytes(session.fp16);
         let out_bytes = requested.rgb_out_bytes(scale, session.fp16);
-        let input = DeviceBuffer::new(device, in_bytes).map_err(hip_error)?;
-        let output = DeviceBuffer::new(device, out_bytes).map_err(hip_error)?;
-        let host_input = PinnedBuffer::new(device, in_bytes).map_err(hip_error)?;
-        let host_output = PinnedBuffer::new(device, out_bytes).map_err(hip_error)?;
+        let input = DeviceBuffer::new(device, in_bytes).map_err(InferError::from)?;
+        let output = DeviceBuffer::new(device, out_bytes).map_err(InferError::from)?;
         let layout = arena_layout(session.arch, requested, session.fp32, session.fast_tail);
         let arena = session.arena.as_ref().expect("prepared ESRGAN HIP arena");
         let rgb_buf = arena.at(layout.rgb);
@@ -200,6 +190,7 @@ impl HipPlan {
                         (pixels as i32).into(),
                     ],
                 )
+                .map_err(InferError::from)
             };
             let push_conv_f32 = |list: &mut Launches,
                                  out: *mut c_void,
@@ -249,6 +240,7 @@ impl HipPlan {
                         activation.into(),
                     ],
                 )
+                .map_err(InferError::from)
             };
             let pack_count = pb_us * arch.in_nc_internal();
             list.push(
@@ -453,13 +445,11 @@ impl HipPlan {
             let graph = session
                 .stream
                 .capture(|stream| list.enqueue(stream))
-                .map_err(hip_error)?;
+                .map_err(InferError::from)?;
             return Ok(Self {
                 graph,
                 input,
                 output,
-                host_input,
-                host_output,
                 device,
             });
         }
@@ -478,9 +468,9 @@ impl HipPlan {
                          epilogue: ConvEpilogue|
          -> Result<()> {
             let out_tiles = filter.cout.div_ceil(16);
-            if out_tiles == 0 || out_tiles > 8 {
+            if !matches!(out_tiles, 1 | 2 | 4) {
                 return Err(InferError::InvalidArgument(
-                    "ESRGAN HIP supports up to 128 output channels per convolution".into(),
+                    "ESRGAN HIP supports 16, 32, or 64 output channels per convolution".into(),
                 ));
             }
             let weight = weights.wrapping_byte_add(filter.weight);
@@ -577,6 +567,7 @@ impl HipPlan {
                 ),
             };
             list.push(&name, grid, threads, args)
+                .map_err(InferError::from)
         };
         let pack = if session.fp16 {
             "pack_unshuffle_nhwc_f16"
@@ -820,6 +811,11 @@ impl HipPlan {
                         sw *= 2;
                     }
                     let hr0_tiles = net.hr_conv0.cout.div_ceil(16);
+                    if !matches!(hr0_tiles, 1 | 2 | 4) {
+                        return Err(InferError::InvalidArgument(
+                            "ESRGAN HIP supports 16, 32, or 64 high-resolution channels".into(),
+                        ));
+                    }
                     let hr0_name = format!("conv3x3_{hr0_tiles}");
                     list.push(
                         &hr0_name,
@@ -974,31 +970,36 @@ impl HipPlan {
         let graph = session
             .stream
             .capture(|stream| list.enqueue(stream))
-            .map_err(hip_error)?;
+            .map_err(InferError::from)?;
         Ok(Self {
             graph,
             input,
             output,
-            host_input,
-            host_output,
             device,
         })
     }
 
-    fn run(&mut self, stream: &Stream, input: &[u8], output: &mut [u8]) -> Result<()> {
-        self.device.select().map_err(hip_error)?;
+    fn run(
+        &mut self,
+        stream: &Stream,
+        input: &[u8],
+        output: &mut [u8],
+        staging: &mut HostStaging,
+    ) -> Result<()> {
+        self.device.select().map_err(InferError::from)?;
         // SAFETY: The graph and copies are on one stream. The caller drained the
         // stream, and the buffers and module outlive the submitted work.
+        let (host_input, host_output) = staging.parts();
         unsafe {
-            self.host_input.write(input);
+            host_input.write(input);
             let status = stream
-                .upload(&mut self.input, &self.host_input)
+                .upload_at(&mut self.input, 0, host_input, 0, input.len())
                 .and_then(|()| self.graph.launch(stream))
-                .and_then(|()| stream.download(&mut self.host_output, &self.output));
+                .and_then(|()| stream.download_at(host_output, 0, &self.output, 0, output.len()));
             let synchronized = stream.synchronize();
-            status.map_err(hip_error)?;
-            synchronized.map_err(hip_error)?;
-            self.host_output.read(output);
+            status.map_err(InferError::from)?;
+            synchronized.map_err(InferError::from)?;
+            host_output.read(output);
         }
         Ok(())
     }
@@ -1011,6 +1012,7 @@ struct EsrganHipSession {
     arena: Option<DeviceBuffer>,
     page_memory: PageMemory,
     stream: Stream,
+    host: HostStaging,
     net: Network,
     weights: DeviceBuffer,
     module: Module,
@@ -1094,8 +1096,8 @@ pub(in crate::kernels) fn open(
         ));
     }
     let fp32 = options.precision == Precision::Fp32;
-    let device = Device::open(options.device_id).map_err(hip_error)?;
-    let module = Module::esrgan(device).map_err(hip_error)?;
+    let device = Device::open(options.device_id).map_err(InferError::from)?;
+    let module = Module::esrgan(device).map_err(InferError::from)?;
     let fast_tail = !fp32 && arch.nf() == 64 && !module.no_matmul();
     let (net, packed) = if fp32 {
         let net = source.clone();
@@ -1106,14 +1108,15 @@ pub(in crate::kernels) fn open(
         let packed = pack_half_weights(&source, &net, data)?;
         (net, packed)
     };
-    let mut weights = DeviceBuffer::new(device, packed.len()).map_err(hip_error)?;
-    weights.upload(&packed).map_err(hip_error)?;
-    let stream = Stream::new(device).map_err(hip_error)?;
+    let mut weights = DeviceBuffer::new(device, packed.len()).map_err(InferError::from)?;
+    weights.upload(&packed).map_err(InferError::from)?;
+    let stream = Stream::new(device).map_err(InferError::from)?;
     Ok(Box::new(EsrganHipSession {
         plans: VecDeque::new(),
         arena: None,
         page_memory: PageMemory::default(),
         stream,
+        host: HostStaging::new(),
         net,
         weights,
         module,
@@ -1133,7 +1136,7 @@ impl EsrganHipSession {
             self.plans.push_front(entry);
             return Ok(requested);
         }
-        self.stream.synchronize().map_err(hip_error)?;
+        self.stream.synchronize().map_err(InferError::from)?;
         let layout = arena_layout(self.arch, requested, self.fp32, self.fast_tail);
         if self
             .arena
@@ -1143,7 +1146,8 @@ impl EsrganHipSession {
             // Captured graphs bind the arena address.
             self.plans.clear();
             self.arena = None;
-            self.arena = Some(DeviceBuffer::new(self.device, layout.bytes).map_err(hip_error)?);
+            self.arena =
+                Some(DeviceBuffer::new(self.device, layout.bytes).map_err(InferError::from)?);
         }
         if self.plans.len() == 4 {
             self.plans.pop_back();
@@ -1169,66 +1173,25 @@ impl HipTilerSession for EsrganHipSession {
         self.device
     }
 
-    fn page_stream(&self) -> &Stream {
-        &self.stream
+    fn page_state(&mut self) -> (&Stream, &mut PageMemory) {
+        (&self.stream, &mut self.page_memory)
     }
 
     fn page_prepared(&self, shape: Shape) -> bool {
         self.plans.iter().any(|entry| entry.0 == shape)
     }
-
     fn page_prepare(&mut self, shape: Shape) -> Result<()> {
         self.prepare(shape).map(|_| ())
     }
-
-    fn page_sync(&mut self) -> Result<()> {
-        self.stream.synchronize().map_err(hip_error)
-    }
-
     fn page_model_ptrs(&mut self) -> (*mut c_void, *mut c_void) {
         let plan = &mut self.plans.front_mut().expect("prepared ESRGAN HIP plan").2;
         (plan.input_ptr(), plan.output_ptr())
     }
-
     fn page_enqueue(&mut self) -> Result<()> {
         let stream = &self.stream;
         let plan = &mut self.plans.front_mut().expect("prepared ESRGAN HIP plan").2;
         // SAFETY: The plan and its captured allocations remain live on the session stream.
-        unsafe { plan.enqueue(stream) }.map_err(hip_error)
-    }
-
-    fn page_launch(
-        &self,
-        name: &std::ffi::CStr,
-        grid: [u32; 3],
-        args: &mut [*mut c_void],
-    ) -> Result<()> {
-        let kernel = self.module.kernel(name).map_err(hip_error)?;
-        // SAFETY: Tiling dispatches match the shared kernel signatures and buffers
-        // remain live until the stream drains.
-        unsafe { self.stream.launch(kernel, grid, [256, 1, 1], args) }.map_err(hip_error)
-    }
-
-    fn take_page_arena(&mut self, bytes: usize) -> Result<DeviceBuffer> {
-        if let Some(arena) = self.page_memory.arena.take()
-            && arena.capacity() >= bytes
-        {
-            return Ok(arena);
-        }
-        DeviceBuffer::new(self.device, bytes).map_err(hip_error)
-    }
-
-    fn take_page_host(&mut self, bytes: usize) -> Result<PinnedBuffer> {
-        if let Some(host) = self.page_memory.host.take()
-            && host.capacity() >= bytes
-        {
-            return Ok(host);
-        }
-        PinnedBuffer::new(self.device, bytes).map_err(hip_error)
-    }
-
-    fn restore_page_memory(&mut self, memory: PageMemory) {
-        self.page_memory = memory;
+        unsafe { plan.enqueue(stream) }.map_err(InferError::from)
     }
 }
 
@@ -1291,7 +1254,7 @@ impl KernelSession for EsrganHipSession {
     fn estimate_memory(&self, shape: Shape) -> Result<MemoryInfo> {
         let input = checked_shape(self.arch, shape)?;
         let layout = arena_layout(self.arch, input, self.fp32, self.fast_tail);
-        let (free, total) = self.device.memory().map_err(hip_error)?;
+        let (free, total) = self.device.memory().map_err(InferError::from)?;
         let io = if self.plans.front().is_some_and(|entry| entry.0 == shape) {
             (input.rgb_in_bytes(self.fp16) + input.rgb_out_bytes(self.arch.scale, self.fp16)) as u64
         } else {
@@ -1312,10 +1275,14 @@ impl KernelSession for EsrganHipSession {
         let requested = self.prepare(shape)?;
         let in_bytes = requested.rgb_in_bytes(self.fp16);
         let out_bytes = requested.rgb_out_bytes(self.arch.scale, self.fp16);
+        self.host.ensure(self.device, in_bytes, out_bytes)?;
         let entry = self.plans.front_mut().expect("prepared ESRGAN HIP plan");
-        entry
-            .2
-            .run(&self.stream, &input[..in_bytes], &mut output[..out_bytes])
+        entry.2.run(
+            &self.stream,
+            &input[..in_bytes],
+            &mut output[..out_bytes],
+            &mut self.host,
+        )
     }
 
     fn enqueue_device(&mut self, _: Shape, _: u64, _: u64, _: CUstream) -> Result<()> {
@@ -1361,104 +1328,5 @@ impl KernelSession for EsrganHipSession {
             variable,
         )?;
         hip_page::run(self, page, &plan)
-    }
-}
-
-enum Arg {
-    Address(*mut c_void),
-    Int(i32),
-    Float(f32),
-}
-
-impl From<*mut c_void> for Arg {
-    fn from(value: *mut c_void) -> Self {
-        Self::Address(value)
-    }
-}
-
-impl From<i32> for Arg {
-    fn from(value: i32) -> Self {
-        Self::Int(value)
-    }
-}
-
-impl From<f32> for Arg {
-    fn from(value: f32) -> Self {
-        Self::Float(value)
-    }
-}
-
-impl Arg {
-    fn as_param(&mut self) -> *mut c_void {
-        match self {
-            Self::Address(value) => ptr::from_mut(value).cast(),
-            Self::Int(value) => ptr::from_mut(value).cast(),
-            Self::Float(value) => ptr::from_mut(value).cast(),
-        }
-    }
-}
-
-struct Launch<'module> {
-    kernel: Kernel<'module>,
-    grid: [u32; 3],
-    threads: u32,
-    args: Vec<Arg>,
-}
-
-struct Launches<'module> {
-    module: &'module Module,
-    kernels: std::collections::HashMap<String, Kernel<'module>>,
-    dispatches: Vec<Launch<'module>>,
-}
-
-impl<'module> Launches<'module> {
-    fn new(module: &'module Module) -> Self {
-        Self {
-            module,
-            kernels: std::collections::HashMap::new(),
-            dispatches: Vec::new(),
-        }
-    }
-
-    fn push(&mut self, name: &str, grid: [u32; 3], threads: u32, args: Vec<Arg>) -> Result<()> {
-        if grid.iter().any(|v| *v == 0) {
-            return Err(InferError::InvalidArgument(
-                "zero ESRGAN launch grid".into(),
-            ));
-        }
-        let kernel = if let Some(&kernel) = self.kernels.get(name) {
-            kernel
-        } else {
-            let symbol = CString::new(name).expect("ESRGAN kernel symbol");
-            let kernel = self.module.kernel(&symbol).map_err(hip_error)?;
-            self.kernels.insert(name.into(), kernel);
-            kernel
-        };
-        self.dispatches.push(Launch {
-            kernel,
-            grid,
-            threads,
-            args,
-        });
-        Ok(())
-    }
-
-    fn enqueue(&mut self, stream: &Stream) -> pemulih_gambar_hip::Result<()> {
-        let mut params = Vec::new();
-        for launch in &mut self.dispatches {
-            params.clear();
-            params.extend(launch.args.iter_mut().map(Arg::as_param));
-            // SAFETY: Every launch matches its declared kernel signature and the
-            // captured allocations stay live for the lifetime of the graph.
-            unsafe {
-                stream.launch(
-                    launch.kernel,
-                    launch.grid,
-                    [launch.threads, 1, 1],
-                    &mut params,
-                )
-            }?;
-        }
-        Ok(())
     }
 }

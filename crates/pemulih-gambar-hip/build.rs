@@ -21,6 +21,12 @@ const FAMILIES: [(&str, &str); 11] = [
     ("gfisrv2", "GFISRV2_IMAGES"),
 ];
 
+/// Shared tiling and common FP32 kernels compiled once per architecture.
+const SHARED_MODULES: [(&str, &str); 2] = [
+    ("tiling", "TILING_IMAGES"),
+    ("fp32_common", "FP32_COMMON_IMAGES"),
+];
+
 #[cfg(windows)]
 const HIPCC_REL: &str = "bin/hipcc.exe";
 #[cfg(not(windows))]
@@ -111,7 +117,7 @@ fn safe_file_name(arch: &str) -> String {
 
 fn emit_stub(out_file: &Path) {
     let mut stub = String::new();
-    for (_, static_name) in FAMILIES {
+    for (_, static_name) in FAMILIES.iter().chain(&SHARED_MODULES) {
         stub.push_str(&format!(
             "pub(crate) static {static_name}: &[KernelImage] = &[];\n"
         ));
@@ -134,7 +140,7 @@ fn watch_tree(path: &Path) {
 
 fn compile(compiler: &Path, source: &Path, dest: &Path, arch: &str) -> Result<Vec<String>, String> {
     let output = Command::new(compiler)
-        .args(["-std=c++17", "-O3", "--genco"])
+        .args(["-std=c++17", "-O3", "--genco", "--offload-compress"])
         .arg(source)
         .arg("-o")
         .arg(dest)
@@ -238,6 +244,27 @@ fn main() {
             });
         }
     }
+    for (module, static_name) in SHARED_MODULES {
+        let source = if module == "tiling" {
+            manifest_dir.join("hip/tiling/kernels.hip")
+        } else {
+            manifest_dir.join("hip/fp32_common/kernels.hip")
+        };
+        for (index, arch) in arches.iter().enumerate() {
+            let file_name = format!("{module}-{index}-{}.hsaco", safe_file_name(arch));
+            let dest = kernel_out.join(&file_name);
+            jobs.push(Job {
+                family: module,
+                static_name,
+                index,
+                arch: arch.clone(),
+                no_matmul: false,
+                source: source.clone(),
+                dest,
+                file_name,
+            });
+        }
+    }
     let workers = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1)
@@ -278,19 +305,16 @@ fn main() {
     }
 
     let mut generated = String::new();
-    let mut cursor = 0usize;
-    for (_, static_name) in FAMILIES {
+    for (_, static_name) in FAMILIES.iter().chain(&SHARED_MODULES) {
         generated.push_str(&format!(
             "pub(crate) static {static_name}: &[KernelImage] = &[\n"
         ));
-        for _ in 0..arches.len() {
-            let job = &jobs[cursor];
-            cursor += 1;
+        for job in jobs.iter().filter(|job| job.static_name == *static_name) {
             generated.push_str(&format!(
                 "    KernelImage {{ arch: {:?}, no_matmul: {}, data: include_bytes!(concat!(env!(\"OUT_DIR\"), \"/hip/{}\")) }},\n",
                 job.arch, job.no_matmul, job.file_name
             ));
-            let _ = (job.family, job.static_name, job.index);
+            let _ = (job.family, job.index);
         }
         generated.push_str("];\n");
     }
