@@ -1022,8 +1022,9 @@ __device__ __forceinline__ void project_gram(__half* smem, float* gram, int stri
                 const int col = c * 8 + (lane & 3) * 2;
                 if (col >= 30) continue;
                 const float2 v = acc[c].pair(r);
-                sums[row * 30 + col] += v.x;
-                sums[row * 30 + col + 1] += v.y;
+                float2* dst = reinterpret_cast<float2*>(sums + row * 30 + col);
+                const float2 old = *dst;
+                *dst = make_float2(old.x + v.x, old.y + v.y);
             }
         }
     }
@@ -1203,7 +1204,7 @@ __device__ __forceinline__ void fc2_gram_impl(R* x, __half* out, __half* norm, c
     // Six heads leave no shared memory for the sums, which then go to `partial` after every window.
     constexpr bool SHARED = (Lin<H>::A + Lin<H>::B) * sizeof(__half) + H * 960 * sizeof(float) <= 49152;
     __shared__ __align__(16) __half smem[Lin<H>::A + Lin<H>::B];
-    __shared__ float sums[SHARED ? H * 960 : 1];
+    __shared__ __align__(16) float sums[SHARED ? H * 960 : 1];
     float* base = partial + (size_t(blockIdx.y) * H * CA_SPLITS + blockIdx.x) * 960;
     auto total = [&](int idx) -> float& { return base[idx / 960 * CA_SPLITS * 960 + idx % 960]; };
     for (int idx = threadIdx.x; idx < H * 960; idx += Lin<H>::THREADS) {

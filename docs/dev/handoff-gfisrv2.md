@@ -668,3 +668,23 @@ the mean of individual batch-1 tile calls.
 The SSIMULACRA2 means are unchanged within 0.1 points. On 256×256 crops of
 `samples/4x-test`, cooperative-matrix mixed scores 0.05–0.08 dB higher PSNR than the old GEMM
 mixed path for MoSR, MoSR-T and SMoSR.
+
+## FP32 spectral shared-memory padding (2026-12-17)
+
+`crates/pemulih-gambar-cuda/cuda/kernels/gfisrv2/kernels.cu`: padded the
+transposed FP32 `spectral_proj_gelu_unpack_f32` `w/a` buffers and the FP32
+`spectral_dw_res_nhwc` tile from 64 to 68 floats (16-byte aligned `float4`
+loads, transposed writes go from 32-way to 4-way bank conflicts). Guarded by
+`__CUDA_ARCH__ >= 800`: Turing (`sm_75`, 64 KB shared/SM) keeps the original
+64-float layout and shared sizes (30,720 B and 28,160 B); `sm_86`/`sm_89`/`sm_120`
+use 32,640 B and 29,760 B and keep 3 blocks/SM (verified on RTX 4090 occupancy
+API; ptxas sm_75 confirms old sizes). Outputs are bit-identical because FMA
+order is unchanged.
+
+RTX 4090 isolated timings (`nvcc -arch=sm_89`): `spectral_proj_gelu_unpack_f32`
+improved from 0.0082 to 0.0076 ms (1x bins 1024), 0.0084 to 0.0079 (1x bins
+4096), 0.0090 to 0.0086 (2x 4096), and 0.0299 to 0.0227 ms (2x bins 16384,
+-24%); `spectral_dw_res_nhwc_f32` improved from 0.0108 to 0.0098 ms (1x 128),
+0.0335 to 0.0301 (1x 256), 0.0554 to 0.0494 (2x 256, -11%). A cuDNN host is
+still needed to confirm full-model parity. See
+[CUDA Ada/Blackwell tuning](cuda-sm89-blackwell-tuning.md).

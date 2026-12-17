@@ -343,4 +343,32 @@ Done, see [the results](#results-4-fdat-m).
 
 Done, see [the results](#results-4-fdat-xl).
 
+`crates/pemulih-gambar-rt/src/kernels/fdat/forward.rs` and `cuda/kernels/fdat/kernels.cu` (also see [CUDA Ada/Blackwell tuning](cuda-sm89-blackwell-tuning.md)).
+
+## Vectorized Gram partial updates (2026-12-17)
+
+`project_gram` now adds the adjacent Gram/norm floats with one aligned `float2`
+load/store (`__align__(16)` on the shared `sums` array keeps the H=4 shared path
+safe; H=6's global `partial` stride is 960 floats = 3840 bytes, 8-byte aligned).
+
+On an RTX 4090 (`sm_89`, CUDA 13.3), isolated `fc2_gram_h*_fp16` fixtures were
+bit-identical to the previous kernel on deterministic inputs:
+
+| Fixture | Before | After | Change |
+| --- | ---: | ---: | ---: |
+| H=4, fh=128 | 0.0431 ms | 0.0431 ms | unchanged (shared path) |
+| H=4, fh=192 | 0.1015 ms | 0.1009 ms | noise |
+| H=6, fh=128 | 0.0734 ms | 0.0697 ms | -5.0% |
+| H=6, fh=192 | 0.1788 ms | 0.1720 ms | -3.8% |
+
+The same tuning pass measured 128 vs 256 `CA_SPLITS` on the 4090 (128 blocks =
+one block/SM on 128 SMs, although the kernel is built for 2 blocks/SM):
+H=4 `fc2_gram_h4_fp16` + `channel_softmax_h4_fp16` total (gram + softmax) fell
+from 0.0487 to 0.0434 ms at fh=128 and 0.1071 to 0.0849 ms at fh=192; H=6 fell
+from 0.0793 to 0.0674 ms and 0.1847 to 0.1436 ms. That change is not landed yet
+because it needs an SM-count-adaptive runtime split count, larger arena layout
+and a 128-split path kept for 16-SM GPUs/Vulkan/HIP; see
+[cuda-sm89-blackwell-tuning.md](cuda-sm89-blackwell-tuning.md) for details and
+the other Ada/Blackwell findings.
+
 Vulkan is done too (2026-12-17): [Vulkan port](vulkan-esrgan-span-fdat-dat2.md).

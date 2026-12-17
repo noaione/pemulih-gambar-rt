@@ -1,5 +1,14 @@
 #include <cuda_fp16.h>
 
+// On sm_80+ the SM has at least 100 KB shared memory, so padding the 64-float rows to 68
+// (16-byte aligned) keeps three blocks resident while cutting transposed-write bank conflicts
+// from 32-way to 4-way. Turing (sm_75, 64 KB shared/SM) keeps the compact layout.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+constexpr int spectral_f32_stride = 68;
+#else
+constexpr int spectral_f32_stride = 64;
+#endif
+
 // NCHW operations with explicit FP16 storage and FP32 arithmetic.
 __device__ int index_1d() { return blockIdx.x * blockDim.x + threadIdx.x; }
 
@@ -835,7 +844,7 @@ __device__ void spectral_dw_res_nhwc_impl(T* out, const T* in, const float* weig
             *reinterpret_cast<uint4*>(dst + 8) = o1;
         }
     } else {
-        __shared__ __align__(16) float tile_in[10 * 10 * 64];
+        __shared__ __align__(16) float tile_in[10 * 10 * spectral_f32_stride];
         __shared__ __align__(16) float w_smem[9][64];
         __shared__ __align__(16) float b_smem[64];
         const int tid = threadIdx.x;
@@ -852,7 +861,7 @@ __device__ void spectral_dw_res_nhwc_impl(T* out, const T* in, const float* weig
         for (int idx = tid; idx < 100 * 16; idx += 256) {
             const int p = idx >> 4, chunk = idx & 15;
             const int py = y0 - 1 + p / 10, px = x0 - 1 + p % 10;
-            float4* dst = reinterpret_cast<float4*>(tile_in + idx * 4);
+            float4* dst = reinterpret_cast<float4*>(tile_in + p * spectral_f32_stride + chunk * 4);
             if (unsigned(py) < unsigned(h) && unsigned(px) < unsigned(w)) {
                 *dst = *reinterpret_cast<const float4*>(in + ((size_t(image) * h + py) * w + px) * 64 + chunk * 4);
             } else {
@@ -880,7 +889,7 @@ __device__ void spectral_dw_res_nhwc_impl(T* out, const T* in, const float* weig
 #pragma unroll
             for (int kx = 0; kx < 3; ++kx) {
                 const int tap = ky * 3 + kx;
-                const float* sp = tile_in + ((ly + ky) * 10 + (lx + kx)) * 64 + c0;
+                const float* sp = tile_in + ((ly + ky) * 10 + (lx + kx)) * spectral_f32_stride + c0;
                 const float* wt = w_smem[tap] + c0;
 #pragma unroll
                 for (int grp = 0; grp < 4; ++grp) {
@@ -893,7 +902,7 @@ __device__ void spectral_dw_res_nhwc_impl(T* out, const T* in, const float* weig
                 }
             }
         }
-        const float* center = tile_in + ((ly + 1) * 10 + (lx + 1)) * 64 + c0;
+        const float* center = tile_in + ((ly + 1) * 10 + (lx + 1)) * spectral_f32_stride + c0;
         float* dst = out + ((size_t(image) * h + y) * w + x) * 64 + c0;
 #pragma unroll
         for (int grp = 0; grp < 4; ++grp) {
@@ -1760,8 +1769,8 @@ __device__ void spectral_proj_gelu_unpack_f32_impl(float2* spectrum, const float
                                                    const float* bias, int bins, int tiles_per_image) {
     __shared__ __align__(16) union {
         struct {
-            float w[60][64]; // transposed [kc][o] for conflict-free float4 loads along o
-            float a[60][64]; // transposed [kc][p] for conflict-free float4 loads along p
+            float w[60][spectral_f32_stride]; // transposed [kc][o]
+            float a[60][spectral_f32_stride]; // transposed [kc][p]
         } gemm;
         float2 out[30][65];
     } smem;

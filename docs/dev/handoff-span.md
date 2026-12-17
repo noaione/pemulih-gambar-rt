@@ -174,7 +174,7 @@ Whole pages against libaji, four interleaved runs, total of three pages. Only ru
 
 Tried and dropped: loading the weights through L1 (`cp.async.ca`), which was no faster.
 
-SMoSR shares `conv48.cuh` but keeps the exact SiLU. Define `CONV48_FAST_SILU` to switch it, after checking its quality.
+SMoSR shares `conv48.cuh`; its FP16 path now also enables `CONV48_FAST_SILU` and fast `tanh` in the gate (matching SPAN; exact SiLU/tanh stay in mixed/FP32). See [CUDA Ada/Blackwell tuning](cuda-sm89-blackwell-tuning.md).
 
 ## Next steps
 

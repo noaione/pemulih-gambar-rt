@@ -1340,3 +1340,23 @@ pemulih-gambar-cli export models/2x_enhancr_da_smosr_v1.safetensors -o output/na
 & C:/Python314/python.exe scripts/benchmark_architectures.py smosr native-fp16 --native-model output/native/smosr_2x.ummodel --tag fused
 cargo test --release -p pemulih-gambar-rt tensor_core_paths -- --ignored --nocapture
 ```
+
+## FP16 fast activations (2026-12-17)
+
+`crates/pemulih-gambar-cuda/cuda/kernels/smosr/kernels.cu` now defines
+`CONV48_FAST_SILU` and uses `tanh_fast` in `conv_gate_impl` when `HalfAcc` is
+true (FP16 mode or `fp16_accumulation=1`). `mixed` and FP32 sessions keep exact
+SiLU/`tanhf`. On the RTX 4090 (`sm_89`, CUDA 13.3):
+
+- Isolated `conv48` fixture: `conv_gate_f16` 16x256x256 0.508 -> 0.320 ms
+  (-37%), `conv_silu_f16` 0.232 -> 0.223 ms (-4%).
+- End-to-end `2x_enhancr_da_smosr_v1.safetensors` median: 1x256x256 `fp16`
+  1.136 -> 0.974 ms (-14%) and repeat 1.318 -> 1.102 ms (-16%);
+  16x128x128 `fp16` 3.614 -> 3.523 ms (-2.5%); `mixed` output bit-identical.
+- FP16 output vs the previous build was 59.01 dB raw PSNR (max 0.00879) on a
+  random 256x256 input; against the `mixed` proxy PSNR was 59.06 dB before and
+  59.07 dB after (max 0.01024 -> 0.00915), within the FP16 rounding floor.
+  `tanh.approx.f32` works from `sm_75+`, so `sm_75`/`sm_86`/`sm_89`/`sm_120`
+  all compile with the faster path (matching SPAN's existing FP16 tradeoff).
+  Full page SSIMULACRA2 still needs a cuDNN-enabled host run. See
+  [CUDA Ada/Blackwell tuning](cuda-sm89-blackwell-tuning.md).

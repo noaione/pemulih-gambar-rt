@@ -663,7 +663,8 @@ extern "C" __global__ void channel_map(float* cmap, const float* sums, const flo
             v = b2[tid];
             for (int o = 0; o < 22; ++o) v += w2[tid * 22 + o] * hidden[o];
         }
-        cmap[batch * 192 + tid] = v;
+        // Store the sigmoid once per batch item; every token reuses it.
+        cmap[batch * 192 + tid] = sigmoid(v);
     }
 }
 
@@ -722,7 +723,7 @@ __device__ __forceinline__ void interaction_impl(T* out, const T* att, const T* 
             a = reinterpret_cast<const float*>(att)[size_t(token) * 192 + slot];
             c = reinterpret_cast<const float*>(cv)[size_t(token) * 192 + slot];
         }
-        const float cmv = sigmoid(cm[slot]);
+        const float cmv = cm[slot];
         float result;
         if constexpr (SpatialMode) result = a * cmv + c * sp;
         else result = a * sp + c * cmv;
@@ -1351,7 +1352,7 @@ __device__ __forceinline__ void stage_interaction(__half* asmem, __half* scratch
         const float* cm = cmap + (token / area) * 192;
 #pragma unroll
         for (int k = 0; k < 6; ++k) {
-            const float ch = valid ? sigmoid(cm[k * 32 + lane]) : 0.0f;
+            const float ch = valid ? cm[k * 32 + lane] : 0.0f;
             a_slot(asmem, row, k, lane) = __float2half_rn(SpatialMode ? a[k] * ch + c[k] * sp : a[k] * sp + c[k] * ch);
         }
     }

@@ -1,4 +1,5 @@
 #include <cuda_fp16.h>
+#define CONV48_FAST_SILU true
 #include "../../common/conv48.cuh"
 
 // mixed and fp16 sessions keep FP16 NHWC features and run every 3x3 convolution on Tensor Cores,
@@ -55,7 +56,12 @@ __device__ __forceinline__ void conv_gate_impl(half* output, const half* input, 
             const float2 value = add(add(acc[r][g].pair(half_row), b), load_pair(shortcut + pixel + c));
             const float2 gate = add(acc[r][g + features / 8].pair(half_row),
                                     *reinterpret_cast<const float2*>(bias + features + c));
-            float2 v = make_float2(value.x * tanhf(gate.x), value.y * tanhf(gate.y));
+            float2 gated;
+            if constexpr (HalfAcc)
+                gated = make_float2(tanh_fast(gate.x), tanh_fast(gate.y));
+            else
+                gated = make_float2(tanhf(gate.x), tanhf(gate.y));
+            float2 v = make_float2(value.x * gated.x, value.y * gated.y);
             if (middle != nullptr) v = add(v, load_pair(middle + pixel + c));
             store_pair(output + pixel + c, v);
         }

@@ -306,3 +306,18 @@ cargo test --release -p pemulih-gambar-rt dat2 -- --ignored --nocapture --test-t
 ```
 
 `scripts/benchmark.py` puts `src/` first on `sys.path`, so the benchmarks use `src/pemulih_gambar/_native.pyd`, not the installed wheel. Rebuild that file before measuring.
+
+## Channel map precomputed sigmoid (2026-12-17)
+
+`crates/pemulih-gambar-cuda/cuda/kernels/dat2/kernels.cu`: `channel_map` now
+stores `sigmoid(v)` per batch item, and the FP32 `interaction_impl` and both
+half-mode `stage_interaction` paths consume the stored value instead of running
+`sigmoid` per token and channel (65,536 tokens x 192 values per 256x256 tile
+against only `n * 192` stored values). The same `sigmoid` is applied once to the
+same FP32 value, so output is bit-identical; FDAT's channel map already stored
+the sigmoid this way. This host did not have cuDNN 9 installed, so DAT2 model
+timing/fidelity remains to be measured on a cuDNN host; isolated-kernel and
+full-model checks from the handoff above still apply. See
+[CUDA Ada/Blackwell tuning](cuda-sm89-blackwell-tuning.md) for the related
+wide-GPU `channel_gram` split observation (192 blocks = 1.5 blocks/SM on a
+128-SM RTX 4090) and other findings.
