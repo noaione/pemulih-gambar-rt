@@ -416,48 +416,177 @@ extern "C" __global__ void gfisrv2_pack_rms_fft_f32(float *out, const float2 *sp
 
 template <class T>
 __device__ void spectral_dw_res_impl(T *out, const T *in, const float *weight, const float *bias, int h, int w,
-                                     int batch) {
-    const int total = batch * h * w * 64;
-    const int tid = blockIdx.x * blockDim.x + threadIdx.x;
-    if (tid >= total)
-        return;
-    const int c = tid & 63;
-    const int pixel = tid >> 6;
-    T *dst = out + static_cast<long long>(pixel) * 64 + c;
-    if (c >= 60) {
-        gfisrv2::write_value(dst, 0.0f);
-        return;
+                                     int tiles_x, int tiles_y) {
+    __shared__ __align__(16) float w_smem[9][64];
+    __shared__ __align__(16) float b_smem[64];
+    const int tid = threadIdx.x;
+    const int tile = blockIdx.x;
+    const int tx = tile % tiles_x, ty = tile / tiles_x % tiles_y, image = tile / (tiles_x * tiles_y);
+    const int x0 = tx * 8, y0 = ty * 8;
+    for (int idx = tid; idx < 9 * 64; idx += 256) {
+        const int tap = idx >> 6, c = idx & 63;
+        w_smem[tap][c] = c < 60 ? weight[c * 9 + tap] : 0.f;
     }
-    const int image = pixel / (h * w), rem = pixel % (h * w);
-    const int y = rem / w, x = rem % w;
-    float acc = bias[c];
+    if (tid < 64)
+        b_smem[tid] = tid < 60 ? bias[tid] : 0.f;
+
+    if constexpr (sizeof(T) == 2) {
+        __shared__ __align__(16) half tile_in[10 * 10 * 64];
+        const half *in_h = reinterpret_cast<const half *>(in);
+        half *out_h = reinterpret_cast<half *>(out);
+        for (int idx = tid; idx < 100 * 8; idx += 256) {
+            const int p = idx >> 3, chunk = idx & 7;
+            const int py = y0 - 1 + p / 10, px = x0 - 1 + p % 10;
+            uint4 value{};
+            if (unsigned(py) < unsigned(h) && unsigned(px) < unsigned(w)) {
+                const half *src = in_h + ((size_t(image) * h + py) * w + px) * 64 + chunk * 8;
+                value = *reinterpret_cast<const uint4 *>(src);
+            }
+            *reinterpret_cast<uint4 *>(tile_in + idx * 8) = value;
+        }
+        __syncthreads();
+        const int pix_local = tid >> 2, q = tid & 3;
+        const int ly = pix_local >> 3, lx = pix_local & 7;
+        const int y = y0 + ly, x = x0 + lx;
+        if (y >= h || x >= w)
+            return;
+        const int c0 = q * 16;
+        float acc[16];
 #pragma unroll
-    for (int ky = 0; ky < 3; ++ky) {
-        const int yy = y + ky - 1;
-        if (yy < 0 || yy >= h)
-            continue;
+        for (int grp = 0; grp < 4; ++grp) {
+            const float4 bv = *reinterpret_cast<const float4 *>(b_smem + c0 + grp * 4);
+            acc[grp * 4 + 0] = bv.x;
+            acc[grp * 4 + 1] = bv.y;
+            acc[grp * 4 + 2] = bv.z;
+            acc[grp * 4 + 3] = bv.w;
+        }
 #pragma unroll
-        for (int kx = 0; kx < 3; ++kx) {
-            const int xx = x + kx - 1;
-            if (xx < 0 || xx >= w)
-                continue;
-            const int tap = ky * 3 + kx;
-            const T *sp = in + (static_cast<long long>((image * h + yy) * w + xx)) * 64 + c;
-            acc = fmaf(weight[c * 9 + tap], gfisrv2::read_value(sp), acc);
+        for (int ky = 0; ky < 3; ++ky) {
+#pragma unroll
+            for (int kx = 0; kx < 3; ++kx) {
+                const int tap = ky * 3 + kx;
+                const half *sp = tile_in + ((ly + ky) * 10 + (lx + kx)) * 64 + c0;
+                const uint4 u0 = *reinterpret_cast<const uint4 *>(sp);
+                const uint4 u1 = *reinterpret_cast<const uint4 *>(sp + 8);
+                const half2 *p0 = reinterpret_cast<const half2 *>(&u0);
+                const half2 *p1 = reinterpret_cast<const half2 *>(&u1);
+                const float2 f0 = __half22float2(p0[0]), f1 = __half22float2(p0[1]);
+                const float2 f2 = __half22float2(p0[2]), f3 = __half22float2(p0[3]);
+                const float2 f4 = __half22float2(p1[0]), f5 = __half22float2(p1[1]);
+                const float2 f6 = __half22float2(p1[2]), f7 = __half22float2(p1[3]);
+                const float *wt = w_smem[tap] + c0;
+                const float4 w0 = *reinterpret_cast<const float4 *>(wt);
+                const float4 w1 = *reinterpret_cast<const float4 *>(wt + 4);
+                const float4 w2 = *reinterpret_cast<const float4 *>(wt + 8);
+                const float4 w3 = *reinterpret_cast<const float4 *>(wt + 12);
+                acc[0] = fmaf(w0.x, f0.x, acc[0]); acc[1] = fmaf(w0.y, f0.y, acc[1]);
+                acc[2] = fmaf(w0.z, f1.x, acc[2]); acc[3] = fmaf(w0.w, f1.y, acc[3]);
+                acc[4] = fmaf(w1.x, f2.x, acc[4]); acc[5] = fmaf(w1.y, f2.y, acc[5]);
+                acc[6] = fmaf(w1.z, f3.x, acc[6]); acc[7] = fmaf(w1.w, f3.y, acc[7]);
+                acc[8] = fmaf(w2.x, f4.x, acc[8]); acc[9] = fmaf(w2.y, f4.y, acc[9]);
+                acc[10] = fmaf(w2.z, f5.x, acc[10]); acc[11] = fmaf(w2.w, f5.y, acc[11]);
+                acc[12] = fmaf(w3.x, f6.x, acc[12]); acc[13] = fmaf(w3.y, f6.y, acc[13]);
+                acc[14] = fmaf(w3.z, f7.x, acc[14]); acc[15] = fmaf(w3.w, f7.y, acc[15]);
+            }
+        }
+        const half *center = tile_in + ((ly + 1) * 10 + (lx + 1)) * 64 + c0;
+        const uint4 u0 = *reinterpret_cast<const uint4 *>(center);
+        const uint4 u1 = *reinterpret_cast<const uint4 *>(center + 8);
+        const half2 *p0 = reinterpret_cast<const half2 *>(&u0);
+        const half2 *p1 = reinterpret_cast<const half2 *>(&u1);
+        uint4 o0, o1;
+        half2 *h0 = reinterpret_cast<half2 *>(&o0);
+        half2 *h1 = reinterpret_cast<half2 *>(&o1);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float2 cf = __half22float2(p0[j]);
+            h0[j] = __floats2half2_rn(acc[2 * j] + cf.x, acc[2 * j + 1] + cf.y);
+        }
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float2 cf = __half22float2(p1[j]);
+            if (c0 + 8 + 2 * j < 60)
+                h1[j] = __floats2half2_rn(acc[8 + 2 * j] + cf.x, acc[8 + 2 * j + 1] + cf.y);
+            else
+                h1[j] = __floats2half2_rn(0.f, 0.f);
+        }
+        half *dst = out_h + ((size_t(image) * h + y) * w + x) * 64 + c0;
+        *reinterpret_cast<uint4 *>(dst) = o0;
+        *reinterpret_cast<uint4 *>(dst + 8) = o1;
+    } else {
+        __shared__ __align__(16) float tile_in[10 * 10 * 64];
+        for (int idx = tid; idx < 100 * 16; idx += 256) {
+            const int p = idx >> 4, chunk = idx & 15;
+            const int py = y0 - 1 + p / 10, px = x0 - 1 + p % 10;
+            float4 *dst = reinterpret_cast<float4 *>(tile_in + idx * 4);
+            if (unsigned(py) < unsigned(h) && unsigned(px) < unsigned(w)) {
+                *dst = *reinterpret_cast<const float4 *>(in +
+                                                          ((size_t(image) * h + py) * w + px) * 64 +
+                                                          chunk * 4);
+            } else {
+                *dst = make_float4(0.f, 0.f, 0.f, 0.f);
+            }
+        }
+        __syncthreads();
+        const int pix_local = tid >> 2, q = tid & 3;
+        const int ly = pix_local >> 3, lx = pix_local & 7;
+        const int y = y0 + ly, x = x0 + lx;
+        if (y >= h || x >= w)
+            return;
+        const int c0 = q * 16;
+        float acc[16];
+#pragma unroll
+        for (int grp = 0; grp < 4; ++grp) {
+            const float4 bv = *reinterpret_cast<const float4 *>(b_smem + c0 + grp * 4);
+            acc[grp * 4 + 0] = bv.x; acc[grp * 4 + 1] = bv.y;
+            acc[grp * 4 + 2] = bv.z; acc[grp * 4 + 3] = bv.w;
+        }
+#pragma unroll
+        for (int ky = 0; ky < 3; ++ky) {
+#pragma unroll
+            for (int kx = 0; kx < 3; ++kx) {
+                const int tap = ky * 3 + kx;
+                const float *sp = tile_in + ((ly + ky) * 10 + (lx + kx)) * 64 + c0;
+                const float *wt = w_smem[tap] + c0;
+#pragma unroll
+                for (int grp = 0; grp < 4; ++grp) {
+                    const float4 s = *reinterpret_cast<const float4 *>(sp + grp * 4);
+                    const float4 wv = *reinterpret_cast<const float4 *>(wt + grp * 4);
+                    acc[grp * 4 + 0] = fmaf(wv.x, s.x, acc[grp * 4 + 0]);
+                    acc[grp * 4 + 1] = fmaf(wv.y, s.y, acc[grp * 4 + 1]);
+                    acc[grp * 4 + 2] = fmaf(wv.z, s.z, acc[grp * 4 + 2]);
+                    acc[grp * 4 + 3] = fmaf(wv.w, s.w, acc[grp * 4 + 3]);
+                }
+            }
+        }
+        const float *center = tile_in + ((ly + 1) * 10 + (lx + 1)) * 64 + c0;
+        float *dst = out + ((size_t(image) * h + y) * w + x) * 64 + c0;
+#pragma unroll
+        for (int grp = 0; grp < 4; ++grp) {
+            if (c0 + grp * 4 < 60) {
+                const float4 cf = *reinterpret_cast<const float4 *>(center + grp * 4);
+                *reinterpret_cast<float4 *>(dst + grp * 4) =
+                    make_float4(acc[grp * 4 + 0] + cf.x, acc[grp * 4 + 1] + cf.y,
+                                acc[grp * 4 + 2] + cf.z, acc[grp * 4 + 3] + cf.w);
+            } else {
+                *reinterpret_cast<float4 *>(dst + grp * 4) = make_float4(0.f, 0.f, 0.f, 0.f);
+            }
         }
     }
-    const T *center = in + (static_cast<long long>(image * h + y) * w + x) * 64 + c;
-    gfisrv2::write_value(dst, acc + gfisrv2::read_value(center));
 }
 
-extern "C" __global__ void gfisrv2_spectral_dw_f16(half *out, const half *in, const float *weight,
-                                                    const float *bias, int h, int w, int batch) {
-    spectral_dw_res_impl(out, in, weight, bias, h, w, batch);
+extern "C" __global__ void __launch_bounds__(256) gfisrv2_spectral_dw_f16(half *out, const half *in,
+                                                                           const float *weight,
+                                                                           const float *bias, int h, int w,
+                                                                           int tiles_x, int tiles_y) {
+    spectral_dw_res_impl(out, in, weight, bias, h, w, tiles_x, tiles_y);
 }
 
-extern "C" __global__ void gfisrv2_spectral_dw_f32(float *out, const float *in, const float *weight,
-                                                    const float *bias, int h, int w, int batch) {
-    spectral_dw_res_impl(out, in, weight, bias, h, w, batch);
+extern "C" __global__ void __launch_bounds__(256) gfisrv2_spectral_dw_f32(float *out, const float *in,
+                                                                           const float *weight,
+                                                                           const float *bias, int h, int w,
+                                                                           int tiles_x, int tiles_y) {
+    spectral_dw_res_impl(out, in, weight, bias, h, w, tiles_x, tiles_y);
 }
 
 __device__ void spectral_proj_f32_body(float2 *spectrum, const float *in, const float *weight, const float *bias,

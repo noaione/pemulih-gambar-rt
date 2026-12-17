@@ -30,7 +30,8 @@ development and parity probes used `PGRT_HIP_ARCHES=gfx1200`.
   Fourier packing (`pack_rms_fft`) and post-gating (`scale_post_rms_gate`) use
   32-pixel shared tiles and width-8 shuffles for the 60/30-channel RMSNorm with
   the CUDA factors `1/sqrt(60)` and `1/sqrt(30)`. The spectral depthwise 3×3
-  takes `[N,H,W/2+1,64]` FP32 or FP16 with zeroed lanes 60..63. The mixed
+  takes `[N,H,W/2+1,64]` FP32 or FP16 with zeroed lanes 60..63, using 8×8
+  spatial tiles with a 10×10 LDS halo and 9×64 staged weights (256 threads). The mixed
   spectral 1×1 projection is the CUDA-style 128-thread tiled FP32 FMA kernel
   with GELU and pair unpack. Input/residual RMSNorm, tail bias/SiLU/add, and
   pixel-shuffle RGB are fused vectorized kernels; inactive tail threads do not
@@ -90,6 +91,8 @@ device-wide from AMDGPU sysfs.
 | HIP FP16 repeat (`--timing-only`) | 25.62 | 2.041 | 1.7856 | 679.3 | — | — | 471.9 (414.6) |
 | HIP mixed final | 32.06 | 2.463 | 1.4796 | 822.2 | 65.555 | 86.611 / 85.698 | 580.4 (523.1) |
 | HIP mixed repeat (`--timing-only`) | 32.10 | 2.464 | 1.4792 | 821.8 | — | — | 551.9 (494.7) |
+| HIP FP16 tiled spectral-dw | **24.57** | **1.962** | **1.8583** | **653.2** | **63.439** | **86.517 / 85.655** | **492.4 (435.2)** |
+| HIP mixed tiled spectral-dw | **31.53** | **2.421** | **1.5052** | **808.3** | **65.555** | **86.611 / 85.698** | **580.5 (523.3)** |
 
 Per-page final FP16 raw PSNR / SSIMULACRA2: page-003 `66.991 / 87.201`,
 page-004 `62.512 / 86.695`, page-005 `62.231 / 85.655`; mixed: `70.485 / 87.389`,
@@ -116,6 +119,7 @@ batch-1 FP16 call (`output/hip/gfisrv2-profile-*`).
 | 2 | Stage per-tap weights in 12 KiB shared panels for expand/project fused convs (unpadded rows) | Expand 15.67 → 10.19 ms, but project regressed 9.02 → 14.50 ms due to 16-way LDS bank conflicts on 128-half rows; total 36.44 → 36.24 ms | expand kept, project layout superseded by pass 3 |
 | 3 | Pad shared weight rows to 56 halves (expand) and 136 halves (project) | Project 14.50 → 5.57 ms, expand stays ~10.4 ms; kernel sum 27.89 ms (−23%); probe wall 35.2 ms; parity unchanged | kept |
 | 4 | Remove `projected` from the WMMA arena, reuse `norm`/`gated` through first conv and tail, guard inactive elementwise threads | Peak VRAM 586 → 492 MiB FP16 and 674 → 580 MiB mixed; fixed an inactive-thread race that corrupted shapes with >4096 pixels not divisible by 32 (e.g. 63×66, 8×513, 65×79) | kept |
+| 5 | 8×8 LDS-tiled 60-channel spectral 3×3 depthwise + bias + residual (10×10 half/float halo, 256 threads, 16 channel registers/thread, `__launch_bounds__(256)`) | FP16 25.47 → **24.57 ms/tile** (-3.6%), mixed 32.06 → **31.53 ms/tile** (-1.7%); PSNR/SSIM2 bit-identical (63.439/86.517, 65.555/86.611); VRAM unchanged; stress set unchanged. Rejected variants: 16×16/4-row FP16 tile (44 KiB LDS, 64 accum registers) regressed to 27.2–28.0 ms; LDS-staged spectral projection regressed FP16 25.47 → 25.84 ms; 8×8 2D-halo expand/project kernels (40–53 KiB LDS, 1 block/CU) regressed to 38.9 ms. `output/hip/gfisrv2-baseline/gfisrv2/batch-2/hip-{fp16,mixed}-p1-dw8/` | kept (8×8 depthwise) |
 
 Ignored/reverted: unpadded shared weight rows for the projection kernel
 (pass 2 regression above); no other tuning pass was reverted. Further candidates

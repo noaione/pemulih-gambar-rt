@@ -774,9 +774,11 @@ fn build_launches_fp32<'m>(
                 fft_scale.into(),
             ],
         )?;
+        let dw_tx = (w_freq as usize).div_ceil(8);
+        let dw_ty = (h as usize).div_ceil(8);
         list.push_kernel(
             "gfisrv2_spectral_dw_f32",
-            grid_x(batch * bins as usize * FREQ_LANES, 256),
+            [(batch * dw_tx * dw_ty) as u32, 1, 1],
             256,
             vec![
                 freq_b.into(),
@@ -785,7 +787,8 @@ fn build_launches_fp32<'m>(
                 wptr(block.position_b).into(),
                 h.into(),
                 w_freq.into(),
-                shape.n.into(),
+                (dw_tx as i32).into(),
+                (dw_ty as i32).into(),
             ],
         )?;
         list.push_kernel(
@@ -1098,13 +1101,15 @@ fn build_launches<'m>(
                 fft_scale.into(),
             ],
         )?;
+        let dw_tx = (w_freq as usize).div_ceil(8);
+        let dw_ty = (h as usize).div_ceil(8);
         list.push_kernel(
             if fp16 {
                 "gfisrv2_spectral_dw_f16"
             } else {
                 "gfisrv2_spectral_dw_f32"
             },
-            grid_x(batch * bins as usize * FREQ_LANES, 256),
+            [(batch * dw_tx * dw_ty) as u32, 1, 1],
             256,
             vec![
                 freq_b.into(),
@@ -1113,7 +1118,8 @@ fn build_launches<'m>(
                 wptr(block.position_b).into(),
                 h.into(),
                 w_freq.into(),
-                n.into(),
+                (dw_tx as i32).into(),
+                (dw_ty as i32).into(),
             ],
         )?;
         if fp16 {
