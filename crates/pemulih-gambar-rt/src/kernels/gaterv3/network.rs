@@ -582,7 +582,7 @@ impl ModelFile {
     }
 
     pub(super) fn resolve(&self, shape: GateShape) -> Result<ResolvedModel> {
-        self.resolve_with(shape, 2, true)
+        self.resolve_with(shape, 2, true, true)
     }
 
     pub(super) fn channels(&self, tensor: i32) -> i32 {
@@ -590,12 +590,14 @@ impl ModelFile {
     }
 
     /// Lays out the activation arena with `element_bytes` per value. `fuse` enables the
-    /// CUDA concat→1×1 and in-place Inception aliasing; other backends pass `false`.
+    /// concat→1×1 fusion; `inplace` additionally aliases Inception outputs over their
+    /// inputs (CUDA only; other backends pass `false` for it).
     pub(super) fn resolve_with(
         &self,
         shape: GateShape,
         element_bytes: usize,
         fuse: bool,
+        inplace: bool,
     ) -> Result<ResolvedModel> {
         let mut tensors = self.tensor_shapes(shape)?;
         let num_tensors = tensors.len();
@@ -651,7 +653,7 @@ impl ModelFile {
             }
         }
 
-        for i in 0..fusion_ops {
+        for i in 0..if inplace { fusion_ops } else { 0 } {
             let op = self.ops[i];
             if op.kind != OpKind::Inception
                 || op.input[1] >= 0

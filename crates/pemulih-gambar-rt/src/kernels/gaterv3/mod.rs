@@ -192,7 +192,7 @@ impl Gaterv3Session {
     /// Arena layout: FP32 sessions store 4-byte values and skip the FP16-path aliasing.
     fn resolve(&self, padded: GateShape) -> Result<network::ResolvedModel> {
         if self.shared.features.fp32 {
-            self.shared.model.resolve_with(padded, 4, false)
+            self.shared.model.resolve_with(padded, 4, false, false)
         } else {
             self.shared.model.resolve(padded)
         }

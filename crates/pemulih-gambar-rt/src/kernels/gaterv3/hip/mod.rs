@@ -262,6 +262,7 @@ impl HipSession {
             let resolved = self.model.resolve_with(
                 self.model.padded(dims),
                 if self.fp32 { 4 } else { 2 },
+                !self.fp32,
                 false,
             )?;
             let buffers = self.buffers(dims, &resolved);
@@ -344,6 +345,7 @@ impl KernelSession for HipSession {
         let resolved = self.model.resolve_with(
             self.model.padded(dims),
             if self.fp32 { 4 } else { 2 },
+            !self.fp32,
             false,
         )?;
         let (free, total) = self.device.memory().map_err(hip_error)?;

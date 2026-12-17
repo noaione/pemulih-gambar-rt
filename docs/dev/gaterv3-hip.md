@@ -229,6 +229,38 @@ The GPU path was 1.8% faster than the host page path while retaining the
 before opening the session was 57.1 MiB. The reports are
 `output/hip/page-host-shared.json` and `output/hip/page-gpu-shared.json`.
 
+## Optimization log pass 1 (WMMA fusion and dynamic halo)
+
+- Enabled concat->1x1 fusion in HIP fp16 via a new `concat_conv1x1_32_32`-style
+  WMMA kernel (`concat_conv1x1_32`) and `resolve_with(..., fuse = true,
+  inplace = false)`: fused concat outputs are no longer allocated and concat
+  launches are folded into their following 1x1 projection. In-place Inception
+  aliasing remains CUDA-only for now because the HIP Inception kernels are not
+  in-place safe; the new resolve flag allows testing them independently.
+- Generalized the 32x2 spatial-tile halo convolution to arbitrary `(h, w)` and
+  wired non-128x128 32->32 3x3 convolutions to it (static 128x128 halo retained
+  for the page tiles). The dynamic fusion variants use a corrected tile-count
+  grid; the initial grid omitted tiles in the fused Silu/Span variants.
+- Measured with `scripts/benchmark_hip.py hip` on the three 1404x2000 pages
+  (batch 16, 128x128 tiles, 176 tiles/page), against the FP32 reference npy:
+  - original GateRV3: batch-16 total **1,012.1 ms** (median image 337.3 ms),
+    **8.323 MPx/s**, batch-1 **3.967 ms/tile**, peak device VRAM **446.7 MiB
+    (468.3 MB)**, raw PSNR **85.771 dB**, SSIMULACRA2 92.314 / 91.064. Baseline
+    from `output/hip/hip/report.json` was 1,153.7 ms total, 7.302 MPx/s,
+    4.788 ms/tile, 498.2 MB peak VRAM, 85.771 dB oriented quality.
+  - IDC (`output/hip/idc.ummodel`): batch-16 total **801.1 ms** (median
+    268.3 ms), **10.515 MPx/s**, batch-1 **2.503 ms/tile**, peak VRAM
+    **384.5 MiB (403.1 MB)**, raw PSNR 71.823 dB, SSIMULACRA2 92.036 / 90.914;
+    baseline `output/hip/idc/hip/report.json` was 831.4 ms, 10.133 MPx/s,
+    2.561 ms/tile, 411.3 MB. Outputs match the previous HIP path bit-for-bit
+    on pages, and random tensor checks against Vulkan are 71-82 dB for the
+    tested shapes. Reports: `output/hip/gaterv3-p1-orig/report.json`,
+    `output/hip/gaterv3-p1-idc/report.json`; also copied as
+    `output/hip/hip/report.json`-compatible entries where needed.
+  - Deferred: in-place Inception aliasing (saves a further ~64-88 MiB at batch
+    16) needs an in-place-safe Inception kernel; the WMMA `inception_bands`
+    and legacy attention paths were left unchanged in this pass.
+
 ## IDC variant check
 
 `models/1x_umzi_idc_gaterv3.safetensors` (SHA-256

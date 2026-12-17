@@ -280,6 +280,96 @@ __device__ void inception_bands(half2 *out, const half2 *in, const half2 *weight
     out[pixel * hidden + c] = __floats2half2_rn(mish(g.x) * value.x, mish(g.y) * value.y);
 }
 
+template <Epilogue Post>
+__device__ void convolve_halo_dynamic_32(half *output, const half *input, const half *weight,
+                                         const half *bias, int h, int w, int stride, const half *skip) {
+    constexpr int channels = 32, tile_w = 32, tile_h = 2;
+    constexpr int halo_w = tile_w + 2, halo_h = tile_h + 2;
+    __shared__ uint4 halo[halo_h][2][halo_w][2];
+    const int tiles_x = (w + tile_w - 1) / tile_w;
+    const int tiles_y = (h + tile_h - 1) / tile_h;
+    const int tile = blockIdx.x;
+    const int tx = tile % tiles_x, ty = (tile / tiles_x) % tiles_y;
+    const int image = tile / (tiles_x * tiles_y);
+    const int base_x = tx * tile_w, base_y = ty * tile_h;
+    const int t = threadIdx.x, lane = t % wave, warp = t / wave;
+    const int p = lane % 16, k_start = pgrt_wmma::operand_start(lane);
+    const int wx = warp % 2 * 16 + p, wy = warp / 2;
+    for (int i = t; i < halo_w * halo_h * 4; i += 128) {
+        const int c8 = i % 4, hx = i / 4 % halo_w, hy = i / (4 * halo_w);
+        const int x = base_x + hx - 1, y = base_y + hy - 1;
+        uint4 value{};
+        if (x >= 0 && x < w && y >= 0 && y < h) {
+            const long long pixel = (static_cast<long long>(image) * h + y) * w + x;
+            value = *reinterpret_cast<const uint4 *>(input + pixel * stride + c8 * 8);
+        }
+        halo[hy][c8 / 2][hx][c8 % 2] = value;
+    }
+    __syncthreads();
+    Float8 accum[2]{};
+#pragma unroll
+    for (int dy = 0; dy < 3; ++dy) {
+#pragma unroll
+        for (int dx = 0; dx < 3; ++dx) {
+            const int tap = dy * 3 + dx;
+#pragma unroll
+            for (int part = 0; part < 2; ++part) {
+                const half *src = reinterpret_cast<const half *>(halo[wy + dy][part][wx + dx]);
+                const Operand b = pgrt_wmma::load(src + k_start, 16 - k_start);
+#pragma unroll
+                for (int oi = 0; oi < 2; ++oi) {
+                    const int oc = oi * 16 + p;
+                    const half *wt = weight + (oc * 9 + tap) * channels + part * 16;
+                    accum[oi] = pgrt_wmma::mma(pgrt_wmma::load(wt + k_start, 16 - k_start), b, accum[oi]);
+                }
+            }
+        }
+    }
+    const int x = base_x + wx, y = base_y + wy;
+    const bool valid = x < w && y < h;
+    const int pixel = valid ? (image * h + y) * w + x : 0;
+#pragma unroll
+    for (int oi = 0; oi < 2; ++oi) {
+        const int oc = oi * 16 + lane / 16 * 8;
+        accum[oi] = pgrt_wmma::contiguous_rows(accum[oi], lane);
+        if (valid)
+            store_conv<Post>(output, bias, skip, pixel, channels, oc, accum[oi]);
+    }
+}
+
+__device__ void concat_conv1x1_32_impl(half *output, const half *x0, const half *x1, const half *x2,
+                                       const half *x3, const half *weight, const half *bias, int pixels) {
+    const int lane = threadIdx.x % wave, warp = threadIdx.x / wave;
+    const int p = lane % 16, k_start = pgrt_wmma::operand_start(lane);
+    const int pixel = (blockIdx.x * 8 + warp) * 16 + p;
+    const half *inputs[4] = {x0, x1, x2, x3};
+    Float8 accum[2]{};
+#pragma unroll
+    for (int k16 = 0; k16 < 8; ++k16) {
+        const int source = k16 >> 1, sub = k16 & 1;
+        const Operand b =
+            pixel < pixels
+                ? pgrt_wmma::load(inputs[source] + static_cast<long long>(pixel) * 32 + sub * 16 + k_start,
+                                  16 - k_start)
+                : Operand{};
+#pragma unroll
+        for (int oi = 0; oi < 2; ++oi) {
+            const int oc = oi * 16 + p;
+            const Operand a = pgrt_wmma::load(weight + static_cast<long long>(oc) * 128 + k16 * 16 + k_start,
+                                              16 - k_start);
+            accum[oi] = pgrt_wmma::mma(a, b, accum[oi]);
+        }
+    }
+    if (pixel >= pixels)
+        return;
+#pragma unroll
+    for (int oi = 0; oi < 2; ++oi) {
+        const int oc = oi * 16 + lane / 16 * 8;
+        accum[oi] = pgrt_wmma::contiguous_rows(accum[oi], lane);
+        store_conv<Epilogue::None>(output, bias, nullptr, pixel, 32, oc, accum[oi]);
+    }
+}
+
 } // namespace
 
 // Four waves share a weight panel while processing consecutive pixel tiles.
@@ -337,6 +427,23 @@ extern "C" __global__ void __launch_bounds__(128) mean_project_batch1(half *out,
 }
 
 // Stable names for lookup through hipModuleGetFunction.
+#define HALO_DYNAMIC(NAME, POST)                                                                          \
+    extern "C" __global__ void __launch_bounds__(128) NAME(half *y, const half *x, const half *weights,      \
+                                                            const half *bias, int h, int w, int stride, int,   \
+                                                            int, int, const half *skip) {                      \
+        convolve_halo_dynamic_32<Epilogue::POST>(y, x, weights, bias, h, w, stride, skip);                  \
+    }
+HALO_DYNAMIC(conv3x3_32_32_halo_dynamic, None)
+HALO_DYNAMIC(conv3x3_32_32_halo_silu_dynamic, Silu)
+HALO_DYNAMIC(conv3x3_32_32_halo_span_dynamic, Span)
+#undef HALO_DYNAMIC
+
+extern "C" __global__ void __launch_bounds__(256) concat_conv1x1_32(
+    half *y, const half *x0, const half *x1, const half *x2, const half *x3, const half *weight,
+    const half *bias, int pixels) {
+    concat_conv1x1_32_impl(y, x0, x1, x2, x3, weight, bias, pixels);
+}
+
 #define CONV(NAME, FILTER, TILES, CIN, POST)                                                                 \
     extern "C" __global__ void __launch_bounds__(128) NAME(half *y, const half *x, const half *weights, const half *bias, int h,    \
                                     int w, int stride, int cin, int cout, int batch, const half *skip) {     \

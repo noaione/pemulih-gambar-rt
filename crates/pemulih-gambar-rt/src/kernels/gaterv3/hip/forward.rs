@@ -379,6 +379,11 @@ impl Plan {
 
         let mut i = 0;
         while let Some(op) = ops.get(i) {
+            let op_index = i;
+            if resolved.fused_concat[op_index] {
+                i += 1;
+                continue;
+            }
             let o = tensors[op.out as usize];
             let source = tensors[op.input[0] as usize];
             let pixels = o.pixels();
@@ -395,6 +400,27 @@ impl Plan {
             match op.kind {
                 OpKind::Pack => launch!("pack", groups(total, THREADS), y, rgb_in, pixels, total),
                 OpKind::Conv => {
+                    if op_index > 0 && resolved.fused_concat[op_index - 1] {
+                        let cat = ops[op_index - 1];
+                        let x0 = act(cat.input[0]);
+                        let x1 = act(cat.input[1]);
+                        let x2 = act(cat.input[2]);
+                        let x3 = act(cat.input[3]);
+                        let px = sites as i32;
+                        launch!(
+                            "concat_conv1x1_32",
+                            groups(px, 128),
+                            y,
+                            x0,
+                            x1,
+                            x2,
+                            x3,
+                            w0,
+                            w1,
+                            px
+                        );
+                        continue;
+                    }
                     let spatial = op.x == 3;
                     let stride = source.c;
                     let cin = stride - op.y;
@@ -429,6 +455,12 @@ impl Plan {
                                     "conv3x3_32_32_halo",
                                     "conv3x3_32_32_halo_silu",
                                     "conv3x3_32_32_halo_span",
+                                )
+                            } else if !session.module.no_matmul() {
+                                (
+                                    "conv3x3_32_32_halo_dynamic",
+                                    "conv3x3_32_32_halo_silu_dynamic",
+                                    "conv3x3_32_32_halo_span_dynamic",
                                 )
                             } else {
                                 ("conv3x3_32_32", "conv3x3_32_32_silu", "conv3x3_32_32_span")
@@ -487,6 +519,11 @@ impl Plan {
                     let a = a.wrapping_byte_add(op.y as usize * 2);
                     let (grid_blocks, threads) = if name.starts_with("winograd") {
                         (tiles.div_ceil(CONV_THREADS / 32), CONV_THREADS)
+                    } else if name.contains("halo_") && name.ends_with("_dynamic") {
+                        (
+                            batch as u32 * ((o.w + 31) / 32) as u32 * ((o.h + 1) / 2) as u32,
+                            CONV_THREADS,
+                        )
                     } else if session.module.no_matmul() {
                         (groups(sites, 128), 256)
                     } else {
