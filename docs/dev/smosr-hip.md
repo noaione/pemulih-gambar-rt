@@ -16,7 +16,8 @@ once as the reference; subsequent runs used `--timing-only`.
 
 - `hip/kernels/smosr/kernels.hip`: WMMA path for gfx11/gfx12. Blocks cover
   16x16 padded pixels with 512 threads (16 waves, one 16-pixel row per wave).
-  Input halo and per-tap weight panels are staged in LDS; the 3x3 body
+  Input halo and double-buffered per-tap weight panels are staged in LDS (one
+  barrier per tap); the 3x3 body
   convolutions fuse SiLU in `conv_rgb_silu`/`conv_silu`/`conv`, the 48->96
   projection fuses `(value + shortcut) * tanh(gate) [+ middle]` in `conv_gate`,
   and the 64-input tail kernel reads body + RGB shortcut and writes the 2x
@@ -41,6 +42,7 @@ VRAM is device-wide sysfs usage; background before setup was 57.2 MiB.
 | HIP scalar baseline (`--timing-only`) | 9.725 / 9.778 / 9.693 | 2.355 | 5.83 | — | — | 273.7 (216.4) |
 | HIP WMMA first run | 3.000 / 3.230 / 2.989 | 0.743 | 18.47 | 72.962 | 89.034 / 87.995 | 273.8 (216.6) |
 | HIP WMMA + fast stem (`--timing-only`) | 2.906 / 2.980 / 2.881 | 0.707 | 19.42 | — | — | 273.7 (216.5) |
+| HIP WMMA double-buffered weights | **2.788 / 2.811 / 2.762** | **0.677** | **20.27** | **72.962** | **89.034 / 87.995** | **273.9 (216.6)** |
 
 GPU-tiled `run_tiled` timed pages (batch 1, tile 256, overlap 0, Even, uint8
 output, 5 timed calls per page after warmup): 172.96 / 173.94 / 185.78 ms,
@@ -56,6 +58,7 @@ Report: `output/hip/smosr-page.json`.
 | Fast stem: LDS weights, vectorised 16-byte stores | 2.92 ms/tile, stem 332 -> 22 us | kept |
 | FP16-accumulating WMMA | not used (slower and -11 dB on SPAN) | ignored |
 | Splitting gate into two 48->48 passes + pointwise | estimated ~5% at best, needs extra arena buffer | deferred |
+| Double-buffer per-tap weights in LDS (1 barrier/tap instead of 2) across all WMMA conv/gate/tail kernels | Official `smosr` 2.920 -> **2.786 ms/tile** (-4.6%), batch 0.706 -> 0.677 s, MPx/s 19.42 -> 20.27, PSNR/SSIM2 unchanged (72.962 / 89.034 / 87.995), VRAM unchanged 273.9 MiB. Rejected: 256-thread/2-row-per-wave variants (SPAN 2.38 -> 2.74 ms, SMoSR 2.92 -> 3.34 ms); SPAN 512-thread weight double-buffer regressed 2.375 -> 2.424 ms | kept |
 
 Tried and dropped: none beyond the SPAN-inherited experiments (smaller tiles,
 FP16 accumulation). The remaining profile (`output/hip/smosr-profile-stem/`)

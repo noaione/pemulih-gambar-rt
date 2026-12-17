@@ -61,7 +61,7 @@ __device__ void convolve_wmma(half *output, const half *input, const half *weigh
     constexpr int chunks = StaticCin / 8;
     constexpr int row_stride = (chunks | 1) * 8;
     __shared__ __align__(16) half in_shared[(tile_h + 2) * (tile_w + 2) * in_stride];
-    __shared__ __align__(16) half w_shared[OutTiles * 16 * row_stride];
+    __shared__ __align__(16) half w_shared[2][OutTiles * 16 * row_stride];
     const int lane = threadIdx.x % wave;
     const int wy = threadIdx.x / wave;
     const int p = lane % 16;
@@ -80,17 +80,21 @@ __device__ void convolve_wmma(half *output, const half *input, const half *weigh
         *reinterpret_cast<uint4 *>(in_shared + pixel * in_stride + chunk * 8) = value;
     }
 
+    auto load_weights = [&](int tap, int buf) {
+        for (int i = threadIdx.x; i < cout * chunks; i += blockDim.x) {
+            const int oc = i / chunks, chunk = i % chunks;
+            *reinterpret_cast<uint4 *>(w_shared[buf] + oc * row_stride + chunk * 8) =
+                *reinterpret_cast<const uint4 *>(weight + (oc * tap_count + tap) * StaticCin + chunk * 8);
+        }
+    };
+    load_weights(0, 0);
+    __syncthreads();
     Float8 accum[OutTiles]{};
 #pragma unroll
     for (int tap = 0; tap < tap_count; ++tap) {
         const int dy = tap / 3 - 1;
         const int dx = tap % 3 - 1;
-        for (int i = threadIdx.x; i < cout * chunks; i += blockDim.x) {
-            const int oc = i / chunks, chunk = i % chunks;
-            *reinterpret_cast<uint4 *>(w_shared + oc * row_stride + chunk * 8) =
-                *reinterpret_cast<const uint4 *>(weight + (oc * tap_count + tap) * StaticCin + chunk * 8);
-        }
-        __syncthreads();
+        const int buf = tap & 1;
         const half *src = in_shared + ((wy + 1 + dy) * (tile_w + 2) + (p + 1 + dx)) * in_stride;
 #pragma unroll
         for (int k0 = 0; k0 < StaticCin; k0 += 16) {
@@ -101,12 +105,15 @@ __device__ void convolve_wmma(half *output, const half *input, const half *weigh
             for (int oi = 0; oi < OutTiles; ++oi) {
                 const int oc = oi * 16 + p;
                 const Operand a = oc < cout && remaining > 0
-                                      ? pgrt_wmma::load(w_shared + oc * row_stride + k, remaining)
+                                      ? pgrt_wmma::load(w_shared[buf] + oc * row_stride + k, remaining)
                                       : Operand{};
                 accum[oi] = pgrt_wmma::mma(a, b, accum[oi]);
             }
         }
-        __syncthreads();
+        if (tap + 1 < tap_count) {
+            load_weights(tap + 1, buf ^ 1);
+            __syncthreads();
+        }
     }
     const int x = base_x + p, y = base_y + wy;
     if (x >= w || y >= h)
@@ -132,7 +139,7 @@ __device__ void conv_gate_wmma(half *output, const half *input, const half *weig
     constexpr int chunks = cin / 8;
     constexpr int row_stride = (chunks | 1) * 8;
     __shared__ __align__(16) half in_shared[(tile_h + 2) * (tile_w + 2) * in_stride];
-    __shared__ __align__(16) half w_shared[96 * row_stride];
+    __shared__ __align__(16) half w_shared[2][96 * row_stride];
     const int lane = threadIdx.x % wave;
     const int wy = threadIdx.x / wave;
     const int p = lane % 16;
@@ -151,17 +158,21 @@ __device__ void conv_gate_wmma(half *output, const half *input, const half *weig
         *reinterpret_cast<uint4 *>(in_shared + pixel * in_stride + chunk * 8) = value;
     }
 
+    auto load_weights = [&](int tap, int buf) {
+        for (int i = threadIdx.x; i < cout * chunks; i += blockDim.x) {
+            const int oc = i / chunks, chunk = i % chunks;
+            *reinterpret_cast<uint4 *>(w_shared[buf] + oc * row_stride + chunk * 8) =
+                *reinterpret_cast<const uint4 *>(weight + (oc * tap_count + tap) * cin + chunk * 8);
+        }
+    };
+    load_weights(0, 0);
+    __syncthreads();
     Float8 accum[6]{};
 #pragma unroll
     for (int tap = 0; tap < tap_count; ++tap) {
         const int dy = tap / 3 - 1;
         const int dx = tap % 3 - 1;
-        for (int i = threadIdx.x; i < cout * chunks; i += blockDim.x) {
-            const int oc = i / chunks, chunk = i % chunks;
-            *reinterpret_cast<uint4 *>(w_shared + oc * row_stride + chunk * 8) =
-                *reinterpret_cast<const uint4 *>(weight + (oc * tap_count + tap) * cin + chunk * 8);
-        }
-        __syncthreads();
+        const int buf = tap & 1;
         const half *src = in_shared + ((wy + 1 + dy) * (tile_w + 2) + (p + 1 + dx)) * in_stride;
 #pragma unroll
         for (int k0 = 0; k0 < cin; k0 += 16) {
@@ -171,12 +182,15 @@ __device__ void conv_gate_wmma(half *output, const half *input, const half *weig
 #pragma unroll
             for (int oi = 0; oi < 6; ++oi) {
                 const int oc = oi * 16 + p;
-                const Operand a = remaining > 0 ? pgrt_wmma::load(w_shared + oc * row_stride + k, remaining)
+                const Operand a = remaining > 0 ? pgrt_wmma::load(w_shared[buf] + oc * row_stride + k, remaining)
                                                 : Operand{};
                 accum[oi] = pgrt_wmma::mma(a, b, accum[oi]);
             }
         }
-        __syncthreads();
+        if (tap + 1 < tap_count) {
+            load_weights(tap + 1, buf ^ 1);
+            __syncthreads();
+        }
     }
     const int x = base_x + p, y = base_y + wy;
     if (x >= w || y >= h)
@@ -212,7 +226,7 @@ __device__ void conv_tail_wmma(T *output, const half *body, const half *rgb, con
     constexpr int chunks = channels / 8;
     constexpr int row_stride = (chunks | 1) * 8;
     __shared__ __align__(16) half in_shared[(tile_h + 2) * (tile_w + 2) * in_stride];
-    __shared__ __align__(16) half w_shared[16 * row_stride];
+    __shared__ __align__(16) half w_shared[2][16 * row_stride];
     const int lane = threadIdx.x % wave;
     const int wy = threadIdx.x / wave;
     const int p = lane % 16;
@@ -235,17 +249,21 @@ __device__ void conv_tail_wmma(T *output, const half *body, const half *rgb, con
         *reinterpret_cast<uint4 *>(in_shared + pixel * in_stride + chunk * 8) = value;
     }
 
+    auto load_weights = [&](int tap, int buf) {
+        for (int i = threadIdx.x; i < 16 * chunks; i += blockDim.x) {
+            const int oc = i / chunks, chunk = i % chunks;
+            *reinterpret_cast<uint4 *>(w_shared[buf] + oc * row_stride + chunk * 8) =
+                *reinterpret_cast<const uint4 *>(weight + (oc * tap_count + tap) * channels + chunk * 8);
+        }
+    };
+    load_weights(0, 0);
+    __syncthreads();
     Float8 accum{};
 #pragma unroll
     for (int tap = 0; tap < tap_count; ++tap) {
         const int dy = tap / 3 - 1;
         const int dx = tap % 3 - 1;
-        for (int i = threadIdx.x; i < 16 * chunks; i += blockDim.x) {
-            const int oc = i / chunks, chunk = i % chunks;
-            *reinterpret_cast<uint4 *>(w_shared + oc * row_stride + chunk * 8) =
-                *reinterpret_cast<const uint4 *>(weight + (oc * tap_count + tap) * channels + chunk * 8);
-        }
-        __syncthreads();
+        const int buf = tap & 1;
         const half *src = in_shared + ((wy + 1 + dy) * (tile_w + 2) + (p + 1 + dx)) * in_stride;
 #pragma unroll
         for (int k0 = 0; k0 < channels; k0 += 16) {
@@ -253,10 +271,13 @@ __device__ void conv_tail_wmma(T *output, const half *body, const half *rgb, con
             const int remaining = channels - k;
             const Operand b = remaining > 0 ? pgrt_wmma::load(src + k, remaining) : Operand{};
             const Operand a =
-                remaining > 0 ? pgrt_wmma::load(w_shared + p * row_stride + k, remaining) : Operand{};
+                remaining > 0 ? pgrt_wmma::load(w_shared[buf] + p * row_stride + k, remaining) : Operand{};
             accum = pgrt_wmma::mma(a, b, accum);
         }
-        __syncthreads();
+        if (tap + 1 < tap_count) {
+            load_weights(tap + 1, buf ^ 1);
+            __syncthreads();
+        }
     }
     const int x = base_x + p, y = base_y + wy;
     if (x < context || x >= w + context || y < context || y >= h + context)
