@@ -6,7 +6,7 @@
 - **GPU:** NVIDIA GPU with compute capability 7.5 or newer (Turing / RTX 20 series and later)
 - **Runtime libraries:** CUDA 13-compatible NVIDIA driver, cuBLASLt 13, and cuDNN 9 (plus cuFFT 12 for **GFISRv2** and **FiGSR**)
 
-The [Vulkan backend](vulkan.md) needs none of the CUDA libraries below, only a Vulkan 1.2 GPU driver. It does not cover ESRGAN, DAT2, SPAN and FDAT.
+The [Vulkan backend](vulkan.md) needs none of the CUDA libraries below, only a Vulkan 1.2 GPU driver.
 
 ## Install
 

@@ -1,6 +1,6 @@
 # SPAN handoff
 
-Status: export, CUDA `fp32`, `mixed` and `fp16`, Python bindings (`SpanModel`) and the benchmarks are done (2026-12-16). CUDA only; Vulkan comes later. Target: **SPAN-S**, to support IllustrationJaNai.
+Status: export, CUDA `fp32`, `mixed` and `fp16`, Python bindings (`SpanModel`) and the benchmarks are done (2026-12-16). Vulkan is done too (2026-12-17): [Vulkan port](vulkan-esrgan-span-fdat-dat2.md). Target: **SPAN-S**, to support IllustrationJaNai.
 
 - `fp16` takes 4.28 ms per 256×256 tile, against 6.68 ms for TensorRT-RTX FP16 and 24.3 ms for Torch FP32.
 - On whole pages `fp16` is about 3% faster than libaji (0.951 s against 0.979 s for three pages), after the [second speed pass](#second-speed-pass-2026-12-16). The tile latency table predates that pass.
@@ -178,9 +178,7 @@ SMoSR shares `conv48.cuh` but keeps the exact SiLU. Define `CONV48_FAST_SILU` to
 
 ## Next steps
 
-1. **GPU tiler.** The Vulkan tiler (`tiling.comp`) has none of the changes above.
-2. **Small kernels.** `conv_gate_f16` takes about 25 us longer than `conv_silu_f16`, and `conv_rgb` and `conv_tail` take 77-88 us for a third of the arithmetic.
-3. Vulkan. `nhwc.rs` already has fused convolution kernels, and the same package will work.
+1. **Small kernels.** `conv_gate_f16` takes about 25 us longer than `conv_silu_f16`, and `conv_rgb` and `conv_tail` take 77-88 us for a third of the arithmetic.
 
 ## Reproducing
 

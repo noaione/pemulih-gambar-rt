@@ -1,11 +1,9 @@
 # Vulkan backend
 
-GateRV3, GateRV2, MoESR, MoSR, GFISRv2, SMoSR and FiGSR also run on Vulkan, in `"fp32"`,
-`"mixed"` and `"fp16"`. ESRGAN, DAT2, SPAN and FDAT have no Vulkan kernels yet:
-`backend="vulkan"` raises an error for them, and `"auto"` reports the CUDA error instead of falling
-back. Vulkan needs no CUDA libraries, so it
-covers GPUs and systems that CUDA does not: AMD, Intel, NVIDIA without the CUDA libraries, and
-macOS through MoltenVK. On NVIDIA GPUs with the CUDA libraries, the CUDA backend is usually faster.
+Every model family also runs on Vulkan, in `"fp32"`, `"mixed"` and `"fp16"`. Vulkan needs no CUDA
+libraries, so it covers GPUs and systems that CUDA does not: AMD, Intel, NVIDIA without the CUDA
+libraries, and macOS through MoltenVK. On NVIDIA GPUs with the CUDA libraries, the CUDA backend is
+usually faster.
 
 ## Requirements
 
@@ -15,6 +13,10 @@ macOS through MoltenVK. On NVIDIA GPUs with the CUDA libraries, the CUDA backend
   [LunarG Vulkan SDK](https://vulkan.lunarg.com/sdk/home) is optional.
 - GPUs with `VK_KHR_cooperative_matrix` (for example NVIDIA RTX and recent AMD and Intel drivers)
   run the convolutions on matrix cores; others use a portable path.
+- The fused kernels of the newer families need more shared memory than usual
+  (`maxComputeSharedMemorySize`): 48 KiB for DAT2 and FDAT-XL, 46 KiB for FDAT-M and ESRGAN, and
+  36 KiB for SPAN. GPUs with less take the portable path, which is about 5 times slower for DAT2 on
+  an RTX 3050.
 - The backend is the `vulkan` Cargo feature, on by default in the wheels and `pemulih-gambar-cli`. A build
   with `--no-default-features` leaves it out: `backend="vulkan"` then raises an error and
   `vulkan_devices()` returns an empty list.

@@ -1,6 +1,6 @@
 # DAT2 handoff
 
-Status: export, the CUDA runtime in `fp32`, `mixed` and `fp16`, Python bindings (`Dat2Model`), parity checks, and the benchmarks are done. DAT2 is CUDA only; Vulkan support comes later.
+Status: export, the CUDA runtime in `fp32`, `mixed` and `fp16`, Python bindings (`Dat2Model`), parity checks, and the benchmarks are done. Vulkan is done too (2026-12-17): [Vulkan port](vulkan-esrgan-span-fdat-dat2.md).
 
 Where things stand:
 
@@ -294,7 +294,7 @@ Estimates are unmeasured unless stated. White padding in the fixed grid is expec
 3. **Fuse the gate into `fc2_ln_qkv_*`.** Saves about 6–7 ms per tile in `fp16`. It needs 8×8 token tiles for the 3×3 halo, and x2 must move to a plane of its own (+24 MiB), because the kernel would overwrite the plane its neighbours still read.
 4. **Lower priority: batching or multi-tile schedules.** The kernels are bound by DRAM and latency, so larger batches should gain little.
 
-DAT2 has no Vulkan kernel; `backend="auto"` stays on CUDA for DAT2 packages.
+DAT2 also runs on Vulkan: [Vulkan port](vulkan-esrgan-span-fdat-dat2.md).
 
 ### Profiling and parity tests
 

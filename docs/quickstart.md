@@ -325,7 +325,6 @@ More detail: [MoSR measurements](dev/handoff-mosr.md).
 
 - **Scale & precisions:** 1×–8×, read from the checkpoint (2× and 4× tested) · `"fp32"`, `"mixed"`, `"fp16"`
 - **Input constraints:** Any positive spatial dimensions (`H >= 1`, `W >= 1`)
-- **Backend:** CUDA only
 - **Tiling:** Tiles get no extra context, so pass an `overlap`. The benchmarks use 32 px for 2× and 48 px for 4× models with 256 px tiles. Larger tiles are faster, and on 2× models they also reproduce dense screentones more consistently. A 4× model at `tile_size=768` runs 1.4× faster than at 256 and uses about 430 MiB.
 
 The fused kernels below cover the usual 64-filter, 32-growth-channel checkpoints in `"mixed"` and `"fp16"`. Other sizes and `"fp32"` run on cuDNN and ignore these options.
@@ -363,7 +362,6 @@ More detail: [ESRGAN measurements](dev/handoff-esrgan.md).
 
 - **Scale & precisions:** 4× · `"fp32"`, `"mixed"`, `"fp16"`
 - **Input constraints:** Any positive spatial dimensions (`H >= 1`, `W >= 1`); attention pads internally to 32-pixel windows
-- **Backend:** CUDA only
 
 | Option | Default | Values | Precision scope | What it does |
 | --- | ---: | --- | --- | --- |
@@ -377,7 +375,6 @@ More detail: [DAT2 measurements](dev/handoff-dat2.md).
 
 - **Scale & precisions:** 2× · `"fp32"`, `"mixed"`, `"fp16"`
 - **Input constraints:** Any positive spatial dimensions (`H >= 1`, `W >= 1`)
-- **Backend:** CUDA only
 
 SPAN has no kernel options and does not use `cache_dir`. Each output pixel depends on at most 21 input pixels in every direction, so `overlap=32` is enough to hide tile edges at any tile size.
 
@@ -387,7 +384,6 @@ More detail: [SPAN measurements](dev/handoff-span.md).
 
 - **Scale & precisions:** 2× (pixel-unshuffle models) and 4× · `"fp32"`, `"mixed"`, `"fp16"`
 - **Input constraints:** Any positive spatial dimensions; 2× models need at least 2×2 pixels
-- **Backend:** CUDA only
 - **Models:** FDAT-M (120 channels) and FDAT-XL (180 channels)
 
 | Option | Default | Description |

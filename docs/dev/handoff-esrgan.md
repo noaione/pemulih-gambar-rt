@@ -1,6 +1,6 @@
 # ESRGAN (RRDBNet) handoff
 
-Status: export, the CUDA runtime in `fp32`, `mixed` and `fp16`, Python bindings (`EsrganModel`), and the benchmarks are done. ESRGAN is CUDA only; Vulkan support comes later.
+Status: export, the CUDA runtime in `fp32`, `mixed` and `fp16`, Python bindings (`EsrganModel`), and the benchmarks are done. Vulkan is done too (2026-12-17): [Vulkan port](vulkan-esrgan-span-fdat-dat2.md).
 
 Where things stand:
 

@@ -343,4 +343,4 @@ Done, see [the results](#results-4-fdat-m).
 
 Done, see [the results](#results-4-fdat-xl).
 
-Vulkan comes after all three, if wanted.
+Vulkan is done too (2026-12-17): [Vulkan port](vulkan-esrgan-span-fdat-dat2.md).
