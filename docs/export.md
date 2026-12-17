@@ -95,16 +95,16 @@ print(info.family_name, info.supported, info.problems)
 
 ## Run a quick CLI inference test
 
-`pemulih-gambar-cli run` reads one PNG, runs direct single-image inference, and saves the result as PNG. It converts the input to RGB, normalizes pixels to `[0, 1]`, and discards alpha. By default it performs two warm-up runs, then prints each timed run and a summary. Timings include synchronous inference and host transfers; model loading and shape preparation are shown separately, while warm-up and PNG decoding/encoding stay outside timed runs.
+`pemulih-gambar-cli run` reads one PNG, runs inference, and saves the result as PNG. It converts the input to RGB, normalizes pixels to `[0, 1]`, and discards alpha. By default it performs two warm-up runs, then prints each timed run and a summary. Timings include synchronous inference and host transfers; model loading and shape preparation are shown separately, while warm-up and PNG decoding/encoding stay outside timed runs. In tiled mode, the first pass prepares tile shapes and plans; with `--warmup 0`, that setup is included in the first timed pass.
 
 ```powershell
 pemulih-gambar-cli run --model output/native/moesr.ummodel --input input.png --output output.png --precision mixed --warmup 2 --runs 5 --cache-dir output/cache
 ```
 
-Repeat `--backend` and `--precision` to benchmark their cross product. Each pair gets its own session, cache status, warm-up, and timed runs; every timed line names its backend and precision. The summary reports timings for every successful pair and calls out the fastest and slowest using median latency. For example:
+Repeat `--backend` and `--precision` to benchmark their cross product. Each pair gets its own session, cache status, warm-up, and timed runs; every timed line names its backend and precision. The summary reports timings for every successful pair and calls out the fastest and slowest using median latency. Add `--tile-size` to enable GPU page tiling; `--batch-size` sets the maximum tiles per GPU batch (default `1`), and `--overlap` sets shared source pixels (default `0`). `--tiling` selects `fixed` (default), `variable`, `even`, or `fewest-even`; `--overlap-method` selects `centered` (default) or `linear` blending. These options require `--tile-size`. Without `--tile-size`, the command keeps direct single-shape inference. For example:
 
 ```powershell
-pemulih-gambar-cli run --model output/native/moesr.ummodel --input input.png --output output.png --backend cuda --backend vulkan --precision mixed --precision fp16 --warmup 2 --runs 5
+pemulih-gambar-cli run --model output/native/moesr.ummodel --input input.png --output output.png --backend cuda --backend vulkan --precision mixed --precision fp16 --tile-size 256 --batch-size 2 --overlap 0 --tiling fixed --overlap-method centered --warmup 2 --runs 5
 ```
 
 Pass repeatable `--kernel-option NAME=VALUE` arguments to customize kernel behavior; an unscoped option is sent to every selected pair. Since CUDA and Vulkan accept different options, prefix backend-specific ones with `cuda:`, `vulkan:`, or `hip:`. For example, a GateRV3 matrix can set `fp16_qkv` only for CUDA and `fp16_accumulation` only for Vulkan:
@@ -115,7 +115,7 @@ pemulih-gambar-cli run --model output/native/gaterv3.ummodel --input input.png -
 
 Backend-scoped options require an explicit `--backend`; `--backend auto` cannot select between different backend option sets. See [model-specific kernel options](quickstart.md#4-model-specific-kernel_options) and [Vulkan options](vulkan.md#options) for supported names and values. The older `--option` spelling remains an alias.
 
-Use `--warmup 0` to skip warm-up or `--runs N` to choose the number of measured passes. The report includes cache status, setup time, each warm-up and timed run, median, range, and input megapixels per second. Fastest and slowest are based on median latency. Every successful pair writes the result to `--output`, so the final PNG is from the last successful pair. This command runs the PNG dimensions as one inference shape; use the Python page tiler for larger images that exceed a model's supported shape.
+Use `--warmup 0` to skip warm-up or `--runs N` to choose the number of measured passes. The report includes cache status, model load time, plan tuning time (the runtime's `plans` stage, included in shape setup total), each warm-up and timed run, median, range, and input megapixels per second. A backend without a separately measured plan-tuning stage reports `0 ms`. Fastest and slowest are based on median latency. Every successful pair writes the result to `--output`, so the final PNG is from the last successful pair.
 
 The same `CUDA_HOME` and `CUDNN_HOME`/`CUDNN_ROOT` variables are used by `run`. Alternatively, repeat `--dll-dir` with exact folders containing DLLs.
 

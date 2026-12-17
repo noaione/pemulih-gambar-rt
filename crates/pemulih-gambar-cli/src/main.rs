@@ -6,8 +6,8 @@ use std::time::Instant;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use half::f16;
-use pemulih_gambar_common::Shape;
 use pemulih_gambar_common::model::Dtype;
+use pemulih_gambar_common::{OverlapMethod, Shape, TileLayout, TilingOptions};
 use pemulih_gambar_rt::{
     Backend, CacheStatus, InferenceSession, Precision, SessionOptions, available_providers,
     get_providers, preload_dll_libraries,
@@ -59,6 +59,21 @@ enum Command {
         /// Backend to test; repeat to test several backends
         #[arg(long, value_enum, default_value = "cuda", action = clap::ArgAction::Append)]
         backend: Vec<BackendArg>,
+        /// Enable GPU page tiling with this tile edge in source pixels
+        #[arg(long, value_name = "PIXELS")]
+        tile_size: Option<u32>,
+        /// Maximum tiles per GPU batch; requires --tile-size
+        #[arg(long, value_name = "COUNT")]
+        batch_size: Option<u32>,
+        /// Shared tile edge in source pixels; requires --tile-size
+        #[arg(long, value_name = "PIXELS")]
+        overlap: Option<u32>,
+        /// Tile layout: fixed, variable, even, or fewest-even
+        #[arg(long, value_enum, requires = "tile_size")]
+        tiling: Option<TilingMethodArg>,
+        /// How overlapping tiles are blended
+        #[arg(long, value_enum, requires = "tile_size")]
+        overlap_method: Option<OverlapMethodArg>,
         #[arg(long, default_value_t = 0)]
         device: i32,
         /// Directory containing CUDA DLLs; repeat when libraries live in separate locations
@@ -91,6 +106,46 @@ enum BackendArg {
     Vulkan,
     Hip,
     Auto,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum TilingMethodArg {
+    #[value(name = "fixed")]
+    Fixed,
+    #[value(name = "variable")]
+    Variable,
+    #[value(name = "even")]
+    Even,
+    #[value(name = "fewest-even")]
+    FewestEven,
+}
+
+impl TilingMethodArg {
+    fn layout(self) -> (TileLayout, bool) {
+        match self {
+            Self::Fixed => (TileLayout::Default, false),
+            Self::Variable => (TileLayout::Default, true),
+            Self::Even => (TileLayout::Even, false),
+            Self::FewestEven => (TileLayout::FewestEven, false),
+        }
+    }
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum OverlapMethodArg {
+    #[value(name = "centered")]
+    Centered,
+    #[value(name = "linear")]
+    Linear,
+}
+
+impl From<OverlapMethodArg> for OverlapMethod {
+    fn from(value: OverlapMethodArg) -> Self {
+        match value {
+            OverlapMethodArg::Centered => Self::Centered,
+            OverlapMethodArg::Linear => Self::Linear,
+        }
+    }
 }
 
 impl From<BackendArg> for Backend {
@@ -300,6 +355,25 @@ fn precision_name(precision: Precision) -> &'static str {
     }
 }
 
+fn tiling_method_name(options: TilingOptions, variable: bool) -> &'static str {
+    if variable {
+        "variable"
+    } else {
+        match options.layout {
+            TileLayout::Default => "fixed",
+            TileLayout::Even => "even",
+            TileLayout::FewestEven => "fewest-even",
+        }
+    }
+}
+
+fn overlap_method_name(method: OverlapMethod) -> &'static str {
+    match method {
+        OverlapMethod::Centered => "centered",
+        OverlapMethod::Linear => "linear",
+    }
+}
+
 fn benchmark_name(summary: &BenchSummary) -> String {
     if summary.requested_backend == summary.backend {
         format!(
@@ -324,6 +398,8 @@ fn benchmark_configuration(
     shape: Shape,
     width: u32,
     height: u32,
+    tiling_options: Option<TilingOptions>,
+    variable_tiling: bool,
     warmup: u32,
     runs: u32,
     requested_backend: Backend,
@@ -375,25 +451,58 @@ fn benchmark_configuration(
         },
     )?;
     let backend = session.backend();
-    let io = session.describe(shape)?;
-    let input_tensor = rgb_to_tensor(pixels, io.input.dtype)?;
-    if input_tensor.len() as u64 != io.input.bytes {
-        return Err(format!(
-            "Input tensor has {} bytes; expected {}",
-            input_tensor.len(),
-            io.input.bytes
-        )
-        .into());
-    }
-    let mut out_bytes = vec![0u8; usize::try_from(io.output.bytes)?];
-    println!(
-        "  Preparing   {} × {} shape; first use may tune kernel plans",
-        width, height
-    );
-    std::io::stdout().flush()?;
-    session.prepare(shape)?;
-    let setup = session.session_info();
     let model_info = session.model_info();
+    let (input_tensor, mut out_bytes, direct_output, tiled_output) =
+        if let Some(options) = tiling_options {
+            let output_width = width
+                .checked_mul(model_info.scale)
+                .ok_or("Tiled output width overflow")?;
+            let output_height = height
+                .checked_mul(model_info.scale)
+                .ok_or("Tiled output height overflow")?;
+            let output_bytes = usize::try_from(output_width)?
+                .checked_mul(usize::try_from(output_height)?)
+                .and_then(|pixels| pixels.checked_mul(3))
+                .ok_or("Tiled output image is too large")?;
+            println!(
+                "  Preparing   GPU tiles · {} · {} px · batch {} · overlap {} px ({})",
+                tiling_method_name(options, variable_tiling),
+                options.tile_size,
+                options.batch_size,
+                options.overlap,
+                overlap_method_name(options.overlap_method)
+            );
+            std::io::stdout().flush()?;
+            (
+                Vec::new(),
+                vec![0u8; output_bytes],
+                None,
+                Some((output_width, output_height)),
+            )
+        } else {
+            let io = session.describe(shape)?;
+            let input_tensor = rgb_to_tensor(pixels, io.input.dtype)?;
+            if input_tensor.len() as u64 != io.input.bytes {
+                return Err(format!(
+                    "Input tensor has {} bytes; expected {}",
+                    input_tensor.len(),
+                    io.input.bytes
+                )
+                .into());
+            }
+            println!(
+                "  Preparing   {} × {} shape; first use may tune kernel plans",
+                width, height
+            );
+            std::io::stdout().flush()?;
+            session.prepare(shape)?;
+            (
+                input_tensor,
+                vec![0u8; usize::try_from(io.output.bytes)?],
+                Some((io.output.shape, io.output.dtype)),
+                None,
+            )
+        };
     let label = if requested_backend == backend {
         format!("{} / {}", backend_name(backend), precision_name(precision))
     } else {
@@ -404,33 +513,37 @@ fn benchmark_configuration(
             precision_name(precision)
         )
     };
-    let cache_color = match setup.cache_status {
-        CacheStatus::Hit => "32;1",
-        CacheStatus::Miss | CacheStatus::Rebuilt => "33;1",
-        CacheStatus::Unavailable => "31;1",
-        CacheStatus::Disabled => "2",
-    };
-
     println!("  Session     {}", paint(&label, "1;36", color));
     println!(
         "  Engine      {}  ·  device {}",
         model_info.kernel,
         session.device_id()
     );
-    println!(
-        "  Cache       {}{}",
-        paint(format!("{:?}", setup.cache_status), cache_color, color),
-        cache_dir.map_or(String::new(), |path| format!("  ·  {}", path.display()))
-    );
-    println!(
-        "  Setup       load {:.2} ms  ·  shape {:.2} ms",
-        setup.model_load_ms,
-        setup.shape_setup_ms.iter().sum::<f64>()
-    );
+    if let Some(options) = tiling_options {
+        println!(
+            "  Tiling      {} · tile {} px · batch {} · overlap {} px · {} blending",
+            tiling_method_name(options, variable_tiling),
+            options.tile_size,
+            options.batch_size,
+            options.overlap,
+            overlap_method_name(options.overlap_method)
+        );
+    }
 
     for index in 0..warmup {
         let started = Instant::now();
-        session.run(shape, &input_tensor, &mut out_bytes)?;
+        if let Some(options) = tiling_options {
+            session.run_tiled(
+                height,
+                width,
+                options,
+                pixels,
+                &mut out_bytes,
+                variable_tiling,
+            )?;
+        } else {
+            session.run(shape, &input_tensor, &mut out_bytes)?;
+        }
         println!(
             "  Warm-up {:02} · {:>9.3} ms",
             index + 1,
@@ -441,7 +554,18 @@ fn benchmark_configuration(
     let mut run_times = Vec::with_capacity(usize::try_from(runs)?);
     for index in 0..runs {
         let started = Instant::now();
-        session.run(shape, &input_tensor, &mut out_bytes)?;
+        if let Some(options) = tiling_options {
+            session.run_tiled(
+                height,
+                width,
+                options,
+                pixels,
+                &mut out_bytes,
+                variable_tiling,
+            )?;
+        } else {
+            session.run(shape, &input_tensor, &mut out_bytes)?;
+        }
         let elapsed = started.elapsed().as_secs_f64() * 1000.0;
         run_times.push(elapsed);
         let megapixels_per_second = f64::from(width) * f64::from(height) / (elapsed * 1000.0);
@@ -454,9 +578,31 @@ fn benchmark_configuration(
         );
     }
 
-    let (output_width, output_height, output_rgb) =
-        tensor_to_rgb(&out_bytes, io.output.shape, io.output.dtype)?;
+    let (output_width, output_height, output_rgb) = if let Some((width, height)) = tiled_output {
+        (width, height, out_bytes)
+    } else {
+        let (shape, dtype) = direct_output.expect("direct inference has an output tensor");
+        tensor_to_rgb(&out_bytes, shape, dtype)?
+    };
     write_png(output, output_width, output_height, &output_rgb)?;
+    let setup = session.session_info();
+    let cache_color = match setup.cache_status {
+        CacheStatus::Hit => "32;1",
+        CacheStatus::Miss | CacheStatus::Rebuilt => "33;1",
+        CacheStatus::Unavailable => "31;1",
+        CacheStatus::Disabled => "2",
+    };
+    println!(
+        "  Cache       {}{}",
+        paint(format!("{:?}", setup.cache_status), cache_color, color),
+        cache_dir.map_or(String::new(), |path| format!("  ·  {}", path.display()))
+    );
+    println!(
+        "  Setup       load {:.2} ms  ·  plan tuning {:.2} ms  ·  shape total {:.2} ms",
+        setup.model_load_ms,
+        setup.shape_setup_ms[1],
+        setup.shape_setup_ms.iter().sum::<f64>()
+    );
     if !session.cache_message().is_empty() {
         println!("  Cache note  {}", session.cache_message());
     }
@@ -579,6 +725,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             runs,
             precision,
             backend,
+            tile_size,
+            batch_size,
+            overlap,
+            tiling,
+            overlap_method,
             device,
             dll_dirs,
             cache_dir,
@@ -615,6 +766,34 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             if runs == 0 {
                 return Err("--runs must be at least 1".into());
             }
+            let (tiling_options, variable_tiling) = match tile_size {
+                Some(tile_size) => {
+                    let (layout, variable) = tiling.unwrap_or(TilingMethodArg::Fixed).layout();
+                    let options = TilingOptions {
+                        tile_size,
+                        batch_size: batch_size.unwrap_or(1),
+                        overlap: overlap.unwrap_or(0),
+                        overlap_method: overlap_method.unwrap_or(OverlapMethodArg::Centered).into(),
+                        layout,
+                        ..Default::default()
+                    };
+                    if options.tile_size == 0 || options.batch_size == 0 {
+                        return Err("--tile-size and --batch-size must be at least 1".into());
+                    }
+                    (Some(options), variable)
+                }
+                None if batch_size.is_some()
+                    || overlap.is_some()
+                    || tiling.is_some()
+                    || overlap_method.is_some() =>
+                {
+                    return Err(
+                        "--batch-size, --overlap, --tiling, and --overlap-method require --tile-size"
+                            .into(),
+                    );
+                }
+                None => (None, false),
+            };
             let (width, height, pixels) = read_png(&input)?;
             let shape = Shape::nchw(1, 3, height, width);
             let color = std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none();
@@ -654,6 +833,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         shape,
                         width,
                         height,
+                        tiling_options,
+                        variable_tiling,
                         warmup,
                         runs,
                         requested_backend,
