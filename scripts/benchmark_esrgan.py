@@ -22,6 +22,7 @@ from benchmark_architectures import (
     BACKENDS,
     NATIVE_BACKENDS,
     RTX_BACKENDS,
+    VULKAN_BACKENDS,
     comparison,
     digest,
     read_image,
@@ -34,7 +35,7 @@ from reference.nvml import Nvml, NvmlSampler
 from torch import Tensor
 from torch.nn import functional
 
-from pemulih_gambar import InferenceSession, SessionOptions, peek_model
+from pemulih_gambar import InferenceSession, SessionOptions, peek_model, vulkan_devices
 
 SHAPE_BUCKET = 16
 
@@ -293,6 +294,23 @@ def png_psnr_metrics(fp32_dir: Path, stem: str, candidate_png: Path) -> dict[str
         raw = np.clip(np.load(ref_npy, mmap_mode="r"), 0.0, 1.0)
         metrics["psnr_vs_fp32_npy_db"] = comparison(cand, raw)["psnr_db"]
     return metrics
+
+
+def session_options(args: argparse.Namespace, kernel_options: dict[str, int]) -> SessionOptions:
+    vulkan = args.backend in VULKAN_BACKENDS
+    device_id = 0
+    if vulkan:
+        adapter = next((d for d in vulkan_devices() if d["vendor_id"] == 0x10DE), None)
+        if adapter is None:
+            raise RuntimeError("The CUDA reference benchmark requires an NVIDIA Vulkan device")
+        device_id = adapter["index"]
+    return SessionOptions(
+        backend="vulkan" if vulkan else "cuda",
+        device_id=device_id,
+        precision=args.backend.split("-", 1)[1],
+        cache_dir=args.native_cache_dir,
+        kernel_options=kernel_options,
+    )
 
 
 @torch.inference_mode()
@@ -556,14 +574,7 @@ def main() -> None:
                 or getattr(packaged.payload, "checkpoint", None) != signature["checkpoint_sha256"]
             ):
                 raise ValueError("Native package does not match checkpoint")
-            _, precision = args.backend.split("-", 1)
-            opts = SessionOptions(
-                backend="cuda",
-                device_id=0,
-                precision=precision,
-                cache_dir=args.native_cache_dir,
-                kernel_options=kernel_options,
-            )
+            opts = session_options(args, kernel_options)
             sess = stack.enter_context(InferenceSession(args.native_model, opts))
             with Image.open(paths[0]) as im0:
                 rgb0 = np.ascontiguousarray(im0.convert("RGB"), dtype=np.uint8)
@@ -648,18 +659,11 @@ def main() -> None:
                 or getattr(packaged.payload, "checkpoint", None) != signature["checkpoint_sha256"]
             ):
                 raise ValueError("Native package does not match checkpoint")
-            _, precision = args.backend.split("-", 1)
             from benchmark_architectures import NativeRunner
 
             for th, tw in sorted(even_shapes):
                 for count in sorted({1, batch}):
-                    opts = SessionOptions(
-                        backend="cuda",
-                        device_id=0,
-                        precision=precision,
-                        cache_dir=args.native_cache_dir,
-                        kernel_options=kernel_options,
-                    )
+                    opts = session_options(args, kernel_options)
                     sess = stack.enter_context(InferenceSession(args.native_model, opts))
                     sess.prepare((count, 3, th, tw))
                     runner = NativeRunner(sess)
