@@ -19,12 +19,20 @@ fn read_f32(slice: &[u8], idx: usize) -> f32 {
     f32::from_le_bytes(std::array::from_fn(|i| slice[off + i]))
 }
 
+#[allow(
+    dead_code,
+    reason = "used by HIP backend mostly, and can be unused if HIP disabled"
+)]
 fn write_f32(slice: &mut [u8], idx: usize, val: f32) {
     let off = idx * 4;
     slice[off..off + 4].copy_from_slice(&val.to_le_bytes());
 }
 
 /// Pack package FP32 conv weights from OIHW to OHWI in place at the same offsets.
+#[allow(
+    dead_code,
+    reason = "used by HIP backend mostly, and can be unused if HIP disabled"
+)]
 pub(super) fn pack_f32_weights(src: &Network, raw: &[u8]) -> Vec<u8> {
     let mut out = raw.to_vec();
     for entry in &src.entries {

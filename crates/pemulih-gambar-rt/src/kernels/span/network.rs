@@ -121,6 +121,10 @@ impl Network {
     }
 
     /// FP16 OHWI weights and FP32 biases for the HIP scalar kernels.
+    #[allow(
+        dead_code,
+        reason = "used by HIP backend mostly, and can be unused if HIP disabled"
+    )]
     pub(super) fn hip_weights(&self, source: &Network, data: &[u8]) -> Result<Vec<u8>> {
         let mut result = vec![0u8; self.bytes];
         for (index, (from, to)) in source.filters.into_iter().zip(self.filters).enumerate() {

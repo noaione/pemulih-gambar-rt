@@ -35,6 +35,10 @@ impl Network {
     }
 
     /// FP16 OHWI weights and FP32 biases for the HIP scalar/WMMA kernels.
+    #[allow(
+        dead_code,
+        reason = "used by HIP backend mostly, and can be unused if HIP disabled"
+    )]
     pub(super) fn hip_weights(
         &self,
         source: &Network,

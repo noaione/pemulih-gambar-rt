@@ -123,6 +123,10 @@ fn pack_fused_fc2(dst_w: &mut [u8], src_w: &[u8], dim: usize, hidden: usize) -> 
 
 /// Pack package FP32 dense conv weights from OIHW to OHWI at the same offsets.
 /// Depthwise weights are already `[channel][tap]` in the package layout.
+#[allow(
+    dead_code,
+    reason = "used by HIP backend mostly, and can be unused if HIP disabled"
+)]
 pub(super) fn pack_f32_weights(src: &Network, raw: &[u8]) -> Vec<u8> {
     let mut out = raw.to_vec();
     for entry in &src.entries {
