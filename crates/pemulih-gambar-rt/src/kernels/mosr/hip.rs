@@ -704,7 +704,7 @@ impl HipPlan {
                             (arch.d() as u32).div_ceil(16),
                             n as u32,
                         ],
-                        512,
+                        256,
                     )
                 };
                 list.push(

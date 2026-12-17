@@ -24,10 +24,13 @@ ROCm FP32 was measured once; the repeat run used `--timing-only`.
 - `hip/kernels/mosr/common.hpp`: pack RGB to 8 NHWC lanes; fused bias+LayerNorm
   and Mish-residual+LayerNorm warp kernels; plain gate (vec8/generic);
   coalesced depthwise gate kernels (`dw_gate_k7_group32`: 32-channel blocks,
-  16x8 tiles, transposed FP32 weights in LDS; `dw_gate_k17_group16`: 16-channel
-  blocks, 16x16 tiles, half input+bias and half transposed weights in LDS) plus
-  generic depthwise fallback; Mish inplace/add bias; body/shortcut combine; GPS
-  shuffle; DySample; NCHW unpack.
+  16x8 tiles, half input+bias and transposed FP32 weights in LDS, ~26 KiB
+  shared; `dw_gate_k17_group16`: 16-channel blocks, 16x16 tiles, 256 threads,
+  two vertically adjacent output pixels/thread with sliding `cur`/`nxt`
+  registers and packed half2 `__hfma2` accumulation over half input+bias and
+  half transposed weights in LDS) plus generic depthwise fallback; Mish
+  inplace/add bias; body/shortcut combine; GPS shuffle; half2-vectorized
+  DySample; NCHW unpack.
 - `rt/mosr/hip.rs`: reuses `Network::build` source/destination descriptors and
   `pack_half_weights` (fused_gate=false, fold_gps=false), mirrors the CUDA arena
   aliasing (state/norm/projected/gated/rgb; tail upsample or DySample region
@@ -53,6 +56,20 @@ All three checkpoints were benchmarked after the depthwise/conv pass
 | `mosr-l` (4x, k17) | 220.22 | **158.73** | 3.810 | 1.276 | 66.842 | 86.940 / 85.858 | 507.9 |
 | `mosr-t` (2x, DySample) | 28.60 | **25.52** | 0.613 | 7.934 | 68.731 | 89.716 / 89.153 | 411.8 |
 
+After the depthwise half-storage/half2 pass (`--tag dwopt-full` for
+`mosr`/`mosr-t`, `--tag dwopt-full` for `mosr-l`):
+
+| Checkpoint | HIP dw-opt ms/tile | Total s | MPx/s | PSNR dB | SSIM2 mean / min | Peak VRAM MiB (above bg) |
+| --- | ---: | ---: | ---: | ---: | --- | ---: |
+| `mosr` (4x, k7) | **104.23** | 2.523 | 1.926 | 67.672 | 87.368 / 86.195 | 506.0 (448.8) |
+| `mosr-l` (4x, k17) | **134.65** | 3.383 | 1.437 | 67.123 | 86.940 / 85.935 | 508.0 (450.8) |
+| `mosr-t` (2x, DySample) | **21.51** | 0.532 | 9.130 | 69.121 | 89.792 / 89.179 | 411.9 (354.7) |
+
+Reports: `output/hip/mosr-baseline/mosr/batch-1/hip-fp16-dwopt2-full/report.json`,
+`output/hip/mosr-l-baseline/mosr-l/batch-1/hip-fp16-dwopt-full/report.json`,
+`output/hip/mosr-t-baseline/mosr-t/batch-1/hip-fp16-dwopt2-full/report.json`;
+timing-only sweeps `hip-fp16-dwopt` agree within noise.
+
 ## Optimization log
 
 | Pass | Result | Decision |
@@ -62,6 +79,7 @@ All three checkpoints were benchmarked after the depthwise/conv pass
 | Coalesced depthwise gate kernels | `k7` 32-channel/16x8 tiles with transposed FP32 weights in LDS: 3.67 -> 1.53 ms/call; `k17` 16-channel/16x16 tiles with half input+bias and half transposed weights in LDS: 5.86 -> ~2.96 ms/call (microbench); removes sparse 16-byte-strided global traffic; `mosr` 171 -> 120 ms, `mosr-l` 220 -> 159 ms | kept |
 | 32x16 wide conv tile + register-prefetched double-buffered weights | 5-14% faster on cin 96/128 conv shapes; `mosr-t` 28.6 -> 25.5 ms | kept |
 | Fused-gate cuDNN/TC path, fold_gps option | not ported; generic non-fused path is already 2.4-3.2x Torch FP32 and works for all three checkpoints | deferred |
+| Depthwise gates half-storage + half2 sliding pass | `k7` stores half input+bias in ~26 KiB LDS (was ~45.7 KiB FP32 float4 pair), `__launch_bounds__(256)`, no scratch; `k17` uses 256 threads, two vertically adjacent pixels/thread with sliding `cur`/`nxt` registers and packed half2 `__hfma2` accumulation, `__launch_bounds__(256)`, 42 KiB LDS, no scratch; dysample channel loop vectorized to half2. Full runs: `mosr` 120.44 → **104.23 ms/tile** (-13.5%), PSNR 67.672 (was 67.735), SSIM2 87.368/86.195, VRAM unchanged; `mosr-l` 158.73 → **134.65 ms/tile** (-15.2%), PSNR 67.123 (was 66.842), SSIM2 86.940/85.935, VRAM 507.9→508.0; `mosr-t` 25.52 → **21.51 ms/tile** (-15.7%), PSNR 69.121 (was 68.731), SSIM2 89.792/89.179, VRAM 411.8→411.9. Timing-only `dwopt` sweeps: 104.6 / 134.6 / 21.8 ms. Outputs remain finite on all stress inputs | kept |
 
 Profile detail (`output/hip/mosr-l-profile-512/`, `output/hip/mosr-profile-512/`):
 before this pass, `mosr` was dominated by `dw_gate_nhwc_8ch_k7` (88.4 ms

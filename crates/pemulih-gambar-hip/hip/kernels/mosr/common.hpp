@@ -230,8 +230,7 @@ __device__ void dw_gate_k7_group32(half *gated, const half *projected, const flo
     constexpr int halo_pix = halo_w * halo_h;
     constexpr int taps = FixedK * FixedK;
     constexpr int group_ch = 32, group_chunks = 4;
-    __shared__ __align__(16) float4 smem_lo[halo_pix * group_chunks];
-    __shared__ __align__(16) float4 smem_hi[halo_pix * group_chunks];
+    __shared__ __align__(16) half smem[halo_pix * group_ch];
     __shared__ __align__(16) float ws[taps * group_ch];
     const int tile_idx = blockIdx.x;
     const int tx_tile = tile_idx % tiles_x;
@@ -256,30 +255,27 @@ __device__ void dw_gate_k7_group32(half *gated, const half *projected, const flo
             v = dw_weight[size_t(ch) * taps + tap];
         ws[i] = v;
     }
-    float b[8];
-#pragma unroll
-    for (int j = 0; j < 8; ++j) {
-        const int c = ch_group + chunk * 8 + j;
-        b[j] = (chunk < chunks_here && c < dim) ? fc1_bias[in_ch0 + chunk * 8 + j] : 0.f;
-    }
     for (int i = tid; i < halo_pix * group_chunks; i += 256) {
         const int pix = i >> 2, chk = i & 3;
         const int sy = pix / halo_w, sx = pix - sy * halo_w;
         const int gy = y0 + sy, gx = x0 + sx;
-        float4 lo = make_float4(0.f, 0.f, 0.f, 0.f), hi = make_float4(0.f, 0.f, 0.f, 0.f);
+        uint4 value{};
         if (chk < chunks_here && unsigned(gy) < unsigned(h) && unsigned(gx) < unsigned(w)) {
             const size_t gpix = (size_t(image) * h + gy) * w + gx;
-            const uint4 raw =
-                *reinterpret_cast<const uint4 *>(projected + gpix * fc1_stride + in_ch0 + chk * 8);
+            const uint4 raw = *reinterpret_cast<const uint4 *>(
+                projected + gpix * fc1_stride + in_ch0 + chk * 8);
             const half2 *hp = reinterpret_cast<const half2 *>(&raw);
-            const float2 f0 = __half22float2(hp[0]), f1 = __half22float2(hp[1]);
-            const float2 f2 = __half22float2(hp[2]), f3 = __half22float2(hp[3]);
+            uint4 biased;
+            half2 *bh = reinterpret_cast<half2 *>(&biased);
             const float *bc = fc1_bias + in_ch0 + chk * 8;
-            lo = make_float4(f0.x + bc[0], f0.y + bc[1], f1.x + bc[2], f1.y + bc[3]);
-            hi = make_float4(f2.x + bc[4], f2.y + bc[5], f3.x + bc[6], f3.y + bc[7]);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float2 f = __half22float2(hp[j]);
+                bh[j] = __floats2half2_rn(f.x + bc[2 * j], f.y + bc[2 * j + 1]);
+            }
+            value = biased;
         }
-        smem_lo[i] = lo;
-        smem_hi[i] = hi;
+        *reinterpret_cast<uint4 *>(smem + pix * group_ch + chk * 8) = value;
     }
     __syncthreads();
     if (chunk >= chunks_here)
@@ -295,19 +291,21 @@ __device__ void dw_gate_k7_group32(half *gated, const half *projected, const flo
 #pragma unroll 1
             for (int kx = 0; kx < FixedK; ++kx) {
                 const int pix = (ly + ky) * halo_w + (lx + kx);
-                const float4 lo = smem_lo[pix * 4 + chunk];
-                const float4 hi = smem_hi[pix * 4 + chunk];
+                const uint4 raw = *reinterpret_cast<const uint4 *>(smem + pix * group_ch + chunk * 8);
+                const half2 *hp = reinterpret_cast<const half2 *>(&raw);
+                const float2 f0 = __half22float2(hp[0]), f1 = __half22float2(hp[1]);
+                const float2 f2 = __half22float2(hp[2]), f3 = __half22float2(hp[3]);
                 const int tap = ky * FixedK + kx;
                 const float4 *w4 = reinterpret_cast<const float4 *>(ws + tap * group_ch + chunk * 8);
                 const float4 w0 = w4[0], w1 = w4[1];
-                acc[0] = fmaf(w0.x, lo.x, acc[0]);
-                acc[1] = fmaf(w0.y, lo.y, acc[1]);
-                acc[2] = fmaf(w0.z, lo.z, acc[2]);
-                acc[3] = fmaf(w0.w, lo.w, acc[3]);
-                acc[4] = fmaf(w1.x, hi.x, acc[4]);
-                acc[5] = fmaf(w1.y, hi.y, acc[5]);
-                acc[6] = fmaf(w1.z, hi.z, acc[6]);
-                acc[7] = fmaf(w1.w, hi.w, acc[7]);
+                acc[0] = fmaf(w0.x, f0.x, acc[0]);
+                acc[1] = fmaf(w0.y, f0.y, acc[1]);
+                acc[2] = fmaf(w0.z, f1.x, acc[2]);
+                acc[3] = fmaf(w0.w, f1.y, acc[3]);
+                acc[4] = fmaf(w1.x, f2.x, acc[4]);
+                acc[5] = fmaf(w1.y, f2.y, acc[5]);
+                acc[6] = fmaf(w1.z, f3.x, acc[6]);
+                acc[7] = fmaf(w1.w, f3.y, acc[7]);
             }
         }
         if (y >= h || x >= w)
@@ -355,17 +353,18 @@ __device__ void dw_gate_k17_group16(half *gated, const half *projected, const fl
     const int tid = threadIdx.x;
     const int chunk = tid & 1;
     const int lp = tid >> 1;
-    const int ly = lp >> 4, lx = lp & 15;
+    const int lx = lp & 15;
+    const int ly_pair = lp >> 4;
     const int y0 = ty_tile * 16 - radius, x0 = tx_tile * 16 - radius;
     const int in_ch0 = 2 * hidden - dim + ch_group;
     const int g_ch0 = (hidden - dim) + ch_group;
-    for (int i = tid; i < taps * group_ch; i += 512) {
+    for (int i = tid; i < taps * group_ch; i += 256) {
         const int tap = i / group_ch, c = i - tap * group_ch;
         const int ch = ch_group + c;
         const float v = (c < chunks_here * 8 && ch < dim) ? dw_weight[size_t(ch) * taps + tap] : 0.f;
         ws[i] = __float2half_rn(v);
     }
-    for (int i = tid; i < halo_pix * group_chunks; i += 512) {
+    for (int i = tid; i < halo_pix * group_chunks; i += 256) {
         const int pix = i >> 1, chk = i & 1;
         const int sy = pix / smem_w, sx = pix - sy * smem_w;
         const int gy = y0 + sy, gx = x0 + sx;
@@ -390,48 +389,81 @@ __device__ void dw_gate_k17_group16(half *gated, const half *projected, const fl
     __syncthreads();
     if (chunk >= chunks_here)
         return;
-    const int y = ty_tile * 16 + ly, x = tx_tile * 16 + lx;
-    if (y >= h || x >= w)
+    const int x = tx_tile * 16 + lx;
+    const int out_y0 = ty_tile * 16 + ly_pair * 2;
+    if (x >= w || out_y0 >= h)
         return;
-    float acc[8] = {};
-    for (int ky = 0; ky < FixedK; ++ky) {
-#pragma unroll 4
-        for (int kx = 0; kx < FixedK; ++kx) {
-            const int pix = (ly + ky) * smem_w + lx + kx;
-            const uint4 raw = *reinterpret_cast<const uint4 *>(in_s + pix * group_ch + chunk * 8);
-            const half2 *hp = reinterpret_cast<const half2 *>(&raw);
-            const float2 f0 = __half22float2(hp[0]), f1 = __half22float2(hp[1]);
-            const float2 f2 = __half22float2(hp[2]), f3 = __half22float2(hp[3]);
-            const int tap = ky * FixedK + kx;
-            const uint4 wr = *reinterpret_cast<const uint4 *>(ws + tap * group_ch + chunk * 8);
-            const half2 *wh = reinterpret_cast<const half2 *>(&wr);
-            const float2 w0 = __half22float2(wh[0]), w1 = __half22float2(wh[1]);
-            const float2 w2 = __half22float2(wh[2]), w3 = __half22float2(wh[3]);
-            acc[0] = fmaf(w0.x, f0.x, acc[0]);
-            acc[1] = fmaf(w0.y, f0.y, acc[1]);
-            acc[2] = fmaf(w1.x, f1.x, acc[2]);
-            acc[3] = fmaf(w1.y, f1.y, acc[3]);
-            acc[4] = fmaf(w2.x, f2.x, acc[4]);
-            acc[5] = fmaf(w2.y, f2.y, acc[5]);
-            acc[6] = fmaf(w3.x, f3.x, acc[6]);
-            acc[7] = fmaf(w3.y, f3.y, acc[7]);
-        }
-    }
-    const size_t gpix = (size_t(image) * h + y) * w + x;
-    const uint4 graw = *reinterpret_cast<const uint4 *>(projected + gpix * fc1_stride + g_ch0 + chunk * 8);
-    const half2 *gh = reinterpret_cast<const half2 *>(&graw);
-    uint4 out_u;
-    half2 *oh = reinterpret_cast<half2 *>(&out_u);
-    const int cbase = ch_group + chunk * 8;
-    const float *gb = fc1_bias + g_ch0 + chunk * 8;
+    half2 h_acc0[4], h_acc1[4];
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
-        const float2 gf = __half22float2(gh[j]);
-        const int c0 = 2 * j, c1 = 2 * j + 1;
-        oh[j] = __floats2half2_rn(fast_mish(gf.x + gb[c0]) * (acc[c0] + dw_bias[cbase + c0]),
-                                  fast_mish(gf.y + gb[c1]) * (acc[c1] + dw_bias[cbase + c1]));
+        h_acc0[j] = __floats2half2_rn(0.f, 0.f);
+        h_acc1[j] = __floats2half2_rn(0.f, 0.f);
     }
-    *reinterpret_cast<uint4 *>(gated + gpix * gated_stride + g_ch0 + chunk * 8) = out_u;
+    const half *col_base = in_s + (ly_pair * 2) * smem_w * group_ch + chunk * 8;
+    for (int kx = 0; kx < FixedK; ++kx) {
+        const half *col = col_base + (lx + kx) * group_ch;
+        uint4 cur = *reinterpret_cast<const uint4 *>(col);
+#pragma unroll 1
+        for (int ky = 0; ky < FixedK; ++ky) {
+            const uint4 nxt = *reinterpret_cast<const uint4 *>(col + (ky + 1) * smem_w * group_ch);
+            const uint4 wu =
+                *reinterpret_cast<const uint4 *>(ws + (ky * FixedK + kx) * group_ch + chunk * 8);
+            const half2 *c_h = reinterpret_cast<const half2 *>(&cur);
+            const half2 *n_h = reinterpret_cast<const half2 *>(&nxt);
+            const half2 *w_h = reinterpret_cast<const half2 *>(&wu);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                h_acc0[j] = __hfma2(w_h[j], c_h[j], h_acc0[j]);
+                h_acc1[j] = __hfma2(w_h[j], n_h[j], h_acc1[j]);
+            }
+            cur = nxt;
+        }
+    }
+    float acc0[8], acc1[8];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const float2 f0 = __half22float2(h_acc0[j]);
+        const float2 f1 = __half22float2(h_acc1[j]);
+        acc0[2 * j] = f0.x;
+        acc0[2 * j + 1] = f0.y;
+        acc1[2 * j] = f1.x;
+        acc1[2 * j + 1] = f1.y;
+    }
+    const int cbase = ch_group + chunk * 8;
+    const float *gb = fc1_bias + g_ch0 + chunk * 8;
+    {
+        const size_t gpix = (size_t(image) * h + out_y0) * w + x;
+        const uint4 graw =
+            *reinterpret_cast<const uint4 *>(projected + gpix * fc1_stride + g_ch0 + chunk * 8);
+        const half2 *gh = reinterpret_cast<const half2 *>(&graw);
+        uint4 out_u;
+        half2 *oh = reinterpret_cast<half2 *>(&out_u);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float2 gf = __half22float2(gh[j]);
+            const int c0 = 2 * j, c1 = 2 * j + 1;
+            oh[j] = __floats2half2_rn(fast_mish(gf.x + gb[c0]) * (acc0[c0] + dw_bias[cbase + c0]),
+                                      fast_mish(gf.y + gb[c1]) * (acc0[c1] + dw_bias[cbase + c1]));
+        }
+        *reinterpret_cast<uint4 *>(gated + gpix * gated_stride + g_ch0 + chunk * 8) = out_u;
+    }
+    const int out_y1 = out_y0 + 1;
+    if (out_y1 < h) {
+        const size_t gpix = (size_t(image) * h + out_y1) * w + x;
+        const uint4 graw =
+            *reinterpret_cast<const uint4 *>(projected + gpix * fc1_stride + g_ch0 + chunk * 8);
+        const half2 *gh = reinterpret_cast<const half2 *>(&graw);
+        uint4 out_u;
+        half2 *oh = reinterpret_cast<half2 *>(&out_u);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float2 gf = __half22float2(gh[j]);
+            const int c0 = 2 * j, c1 = 2 * j + 1;
+            oh[j] = __floats2half2_rn(fast_mish(gf.x + gb[c0]) * (acc1[c0] + dw_bias[cbase + c0]),
+                                      fast_mish(gf.y + gb[c1]) * (acc1[c1] + dw_bias[cbase + c1]));
+        }
+        *reinterpret_cast<uint4 *>(gated + gpix * gated_stride + g_ch0 + chunk * 8) = out_u;
+    }
 }
 
 __device__ void mish_bias_residual(half *state, const half *fc2_out, const float *fc2_bias, int dim, int pairs) {
@@ -625,10 +657,24 @@ __device__ void dysample_impl(half *sampled, const half *state, const half *offs
     const half *p10 = state + (base + size_t(y1) * w + x0) * dim + g * group_ch;
     const half *p11 = state + (base + size_t(y1) * w + x1) * dim + g * group_ch;
     half *dst = sampled + size_t(out_pix) * dim + g * group_ch;
-    for (int k = 0; k < group_ch; ++k) {
-        const float val = w00 * __half2float(p00[k]) + w01 * __half2float(p01[k]) + w10 * __half2float(p10[k]) +
-                          w11 * __half2float(p11[k]);
-        dst[k] = __float2half_rn(val);
+    if ((group_ch & 1) == 0) {
+        for (int k = 0; k < group_ch; k += 2) {
+            const float2 a00 = __half22float2(*reinterpret_cast<const half2 *>(p00 + k));
+            const float2 a01 = __half22float2(*reinterpret_cast<const half2 *>(p01 + k));
+            const float2 a10 = __half22float2(*reinterpret_cast<const half2 *>(p10 + k));
+            const float2 a11 = __half22float2(*reinterpret_cast<const half2 *>(p11 + k));
+            const float2 val = {
+                w00 * a00.x + w01 * a01.x + w10 * a10.x + w11 * a11.x,
+                w00 * a00.y + w01 * a01.y + w10 * a10.y + w11 * a11.y,
+            };
+            *reinterpret_cast<half2 *>(dst + k) = __floats2half2_rn(val.x, val.y);
+        }
+    } else {
+        for (int k = 0; k < group_ch; ++k) {
+            const float val = w00 * __half2float(p00[k]) + w01 * __half2float(p01[k]) +
+                              w10 * __half2float(p10[k]) + w11 * __half2float(p11[k]);
+            dst[k] = __float2half_rn(val);
+        }
     }
 }
 
@@ -660,17 +706,20 @@ extern "C" __global__ void plain_gate_nhwc(half *gated, const half *projected, c
                                            int hidden, int fs, int gs, int total) {
     plain_gate_generic(gated, projected, bias, dim, hidden, fs, gs, total);
 }
-extern "C" __global__ void dw_gate_nhwc_8ch_k7(half *gated, const half *projected, const float *fc1_bias,
+extern "C" __global__ void __launch_bounds__(256) dw_gate_nhwc_8ch_k7(half *gated, const half *projected,
+                                                                    const float *fc1_bias,
                                                const float *dw_weight, const float *dw_bias, int dim, int hidden,
                                                int fs, int gs, int h, int w, int tiles_x) {
     dw_gate_k7_group32(gated, projected, fc1_bias, dw_weight, dw_bias, dim, hidden, fs, gs, h, w, tiles_x);
 }
-extern "C" __global__ void dw_gate_nhwc_8ch_k17(half *gated, const half *projected, const float *fc1_bias,
+extern "C" __global__ void __launch_bounds__(256) dw_gate_nhwc_8ch_k17(half *gated, const half *projected,
+                                                                     const float *fc1_bias,
                                                 const float *dw_weight, const float *dw_bias, int dim, int hidden,
                                                 int fs, int gs, int h, int w, int tiles_x) {
     dw_gate_k17_group16(gated, projected, fc1_bias, dw_weight, dw_bias, dim, hidden, fs, gs, h, w, tiles_x);
 }
-extern "C" __global__ void dw_gate_nhwc(half *gated, const half *projected, const float *fc1_bias,
+extern "C" __global__ void __launch_bounds__(256) dw_gate_nhwc(half *gated, const half *projected,
+                                                             const float *fc1_bias,
                                         const float *dw_weight, const float *dw_bias, int dim, int hidden, int fs,
                                         int gs, int ksize, int h, int w, int tiles_x) {
     dw_gate_generic(gated, projected, fc1_bias, dw_weight, dw_bias, dim, hidden, fs, gs, ksize, h, w, tiles_x);
