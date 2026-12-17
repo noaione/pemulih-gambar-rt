@@ -18,11 +18,14 @@ measured once; repeat runs use `--timing-only`.
 - `hip/kernels/moesr/kernels.hip`: generic runtime 3x3 WMMA convolution
   (16x16 spatial tile, 512 threads, 32-channel K chunks, FP32 accumulation).
   Output channels are split into <=128-channel launches (`moesr_conv_1..8`),
-  which gives 8 output tiles for full-width chunks. `moesr_expand_conv_1..8`
-  adds the fused plain-gate epilogue: the expand convolution rounds its FP32
-  accumulators to FP16 as before, applies expand bias + Mish * value to the
-  plain groups, writes them directly to `gated`, and writes only the 48
-  depthwise-branch channels to the smaller `projected` buffer.
+  which gives 8 output tiles for full-width chunks. `moesr_expand_fused_wmma`
+  loops over all 64-wide output chunks in one launch with a resident 64-channel
+  spatial halo and double-buffered K=32 weight stages, applying the fused
+  plain-gate epilogue (rounding FP32 accumulators to FP16 before bias/data
+  math) and writing the 48 branch channels to `projected`.
+  `moesr_project_fused_{norm,res}` fuse the 176/96->64 projection, bias + Mish,
+  gamma residual, next LayerNorm, and state update; LayerNorm reduces the 32
+  channels owned by each lane pair with one `shfl_xor(16)`.
 - `hip/kernels/moesr/kernels_gfx10.hip`: scalar `amd_mixed_dot` fallback for
   gfx10 and `PGRT_HIP_VARIANT=no-matmul`. It runs the original non-fused path
   with standard convolutions and full `gate_full/reduced` kernels.
@@ -54,8 +57,9 @@ synchronized batch-1 call.
 | HIP FP16 initial | 64.98 | 4.708 | 0.774 | 1,570.7 | 67.295 | 87.216 / 87.030 | 621.9 (564.7) |
 | HIP FP16 final | 49.37 | 3.655 | 0.997 | 1,219.8 | 67.295 | 87.216 / 87.030 | 515.2 (458.0) |
 | HIP FP16 repeat (`--timing-only`) | 49.54 | 3.669 | 0.993 | 1,223.2 | — | — | 513.0 (455.8) |
+| HIP FP16 WMMA fusion pass | **46.76** | **3.404** | **1.071** | **1,135.1** | **67.294** | **87.187 / 87.038** | **515.3 (458.1)** |
 
-Final HIP is 4.03x faster per tile than Torch FP32 (49.37 ms vs 198.87 ms) and
+Final HIP is 4.25x faster per tile than Torch FP32 (46.76 ms vs 198.87 ms) and
 uses 665 MiB less peak device memory on the page benchmark.
 
 ## Optimization log
@@ -66,7 +70,9 @@ uses 665 MiB less peak device memory on the page benchmark.
 | Raise WMMA output chunk 64 -> 128 (`moesr_conv_5..8`) | `rocprofv3` 256 tile: 66.5 -> 64.6 ms GPU; conv time ~45.6 -> 42.0 ms; no spills (VGPR 96, scratch 0) | kept |
 | Gate thread split (24 depthwise channels per pixel, one channel/thread) and 64 -> 256 gate blocks | No measurable end-to-end gain; full gate stayed ~0.47 ms/call in profile (batch2 124.6 vs 124.7 ms), reduced gate only 1.28 -> 1.19 ms | ignored; kept simpler direct CUDA port |
 | Fuse plain Mish gate into WMMA expand epilogue (`moesr_expand_conv_*`) and add branch-only gate; shrink `projected` 344 -> 64 channels on WMMA | 64.98 -> 49.37 ms/tile (-24%), page 1.57 -> 1.22 s, VRAM 621.9 -> 515.2 MiB; PSNR/SSIM unchanged | kept |
+| WMMA fusion pass: resident-halo multi-chunk expand, LDS-tiled branch gate, fused projection + Mish + residual + LayerNorm | `moesr` 49.37 -> **46.76 ms/tile** (-5.3%), batch 3.655 -> 3.404 s, PSNR 67.294 -> 67.294 dB, SSIM2 87.216/87.030 -> 87.187/87.038, VRAM 515.2 -> 515.3 MiB. Expand kernel loops all 344/192 output chunks in one CTA with 64-ch halo resident in 46.7 KiB LDS + 2x5 KiB weight stages, one barrier/tap; branch tiled kernel uses 13 KiB float LDS and 256 threads; fused project removes 24 project launches + 24 norm/residual launches per tile and the `projected` round-trip. Stress set finite, parity 67.29 dB | kept |
 | Debug pass: fused epilogue pad condition | Initial fused run scored 38.8 dB because reduced group 22 matched `off + 8 == stride` and overwrote group 23 with zeros; fixed by checking the last global group (`goc + 8 == total_channels`) | kept fix |
+| Debug pass: tiled branch gate reads | First tiled implementation read 16 channels through one `uint4` (8 halves), producing 23 dB; fixed with two `uint4` loads per type, restoring exact old PSNR | kept fix |
 
 After the fused pass, `rocprofv3` on one 256 tile reports roughly: expand convs
 27.7 ms (8-tile, 6-tile and 4-tile chunks), standard convs 17.5 ms (mostly

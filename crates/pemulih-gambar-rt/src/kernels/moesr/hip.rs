@@ -598,40 +598,32 @@ impl HipPlan {
                                 ch: i32,
                                 cw: i32|
          -> Result<()> {
-            let taps = 9usize;
             let bias = weights.wrapping_byte_add(filter.bias);
-            let mut offset = 0usize;
-            while offset < cout {
-                let local = (cout - offset).min(128);
-                let out_tiles = (local + 15) / 16;
-                let name = format!("moesr_expand_conv_{out_tiles}");
-                let weight = weights.wrapping_byte_add(filter.weight + offset * taps * cin * 2);
-                list.push(
-                    &name,
-                    [(cw as u32).div_ceil(16), (ch as u32).div_ceil(16), n as u32],
-                    512,
-                    vec![
-                        branch_out.into(),
-                        from.into(),
-                        weight.into(),
-                        bias.into(),
-                        gated_out.into(),
-                        ch.into(),
-                        cw.into(),
-                        n.into(),
-                        (cin as i32).into(),
-                        (cin as i32).into(),
-                        (local as i32).into(),
-                        (BRANCH_CHANNELS as i32).into(),
-                        (offset as i32).into(),
-                        3i32.into(),
-                        (gated_stride as i32).into(),
-                        (BRANCH_CHANNELS as i32).into(),
-                        (cout as i32).into(),
-                    ],
-                )?;
-                offset += local;
-            }
+            let weight = weights.wrapping_byte_add(filter.weight);
+            list.push(
+                "moesr_expand_fused_wmma",
+                [(cw as u32).div_ceil(16), (ch as u32).div_ceil(16), n as u32],
+                512,
+                vec![
+                    branch_out.into(),
+                    from.into(),
+                    weight.into(),
+                    bias.into(),
+                    gated_out.into(),
+                    ch.into(),
+                    cw.into(),
+                    n.into(),
+                    (cin as i32).into(),
+                    (cin as i32).into(),
+                    (cout as i32).into(),
+                    (BRANCH_CHANNELS as i32).into(),
+                    0i32.into(),
+                    3i32.into(),
+                    (gated_stride as i32).into(),
+                    (BRANCH_CHANNELS as i32).into(),
+                    (cout as i32).into(),
+                ],
+            )?;
             Ok(())
         };
         let push_gate_branch = |list: &mut Launches,
@@ -643,11 +635,18 @@ impl HipPlan {
                                 cw: i32,
                                 pixels: i32|
          -> Result<()> {
-            let total = (pixels as usize) * 6;
+            let tiled = name.starts_with("gate_branch_tiled");
+            let blocks = if tiled {
+                (cw as usize).div_ceil(16) * (ch as usize).div_ceil(16) * (n as usize)
+            } else {
+                (pixels as usize) * 6
+            };
+            let threads = if tiled { 256 } else { 64 };
+            let blocks = if tiled { blocks } else { blocks.div_ceil(64) };
             list.push(
                 name,
-                grid_for(total, 64),
-                64,
+                [blocks.max(1) as u32, 1, 1],
+                threads,
                 vec![
                     gated_out.into(),
                     branch_in.into(),
@@ -749,7 +748,7 @@ impl HipPlan {
                     )?;
                     push_gate_branch(
                         &mut list,
-                        "gate_branch_full_nhwc",
+                        "gate_branch_tiled_full",
                         gated,
                         projected,
                         *blk,
@@ -758,44 +757,86 @@ impl HipPlan {
                         px,
                     )?;
                 }
-                push_conv(
-                    &mut list,
-                    projected,
-                    gated,
-                    blk.project,
-                    FULL_GATED,
-                    CHANNELS,
-                    h,
-                    w,
-                )?;
-                if let Some(next) = group.full.get(i + 1) {
+                if no_matmul {
+                    push_conv(
+                        &mut list,
+                        projected,
+                        gated,
+                        blk.project,
+                        FULL_GATED,
+                        CHANNELS,
+                        h,
+                        w,
+                    )?;
+                    if let Some(next) = group.full.get(i + 1) {
+                        list.push(
+                            "residual_norm_nhwc",
+                            norm_grid(px),
+                            256,
+                            vec![
+                                state.into(),
+                                normalized.into(),
+                                projected.into(),
+                                weights.wrapping_byte_add(blk.project.bias).into(),
+                                weights.wrapping_byte_add(blk.gamma).into(),
+                                weights.wrapping_byte_add(next.norm_weight).into(),
+                                weights.wrapping_byte_add(next.norm_bias).into(),
+                                px.into(),
+                            ],
+                        )?;
+                    } else {
+                        let pairs = (px as usize) * (CHANNELS / 2);
+                        list.push(
+                            "gated_residual_nhwc",
+                            grid_for(pairs, 256),
+                            256,
+                            vec![
+                                state.into(),
+                                projected.into(),
+                                weights.wrapping_byte_add(blk.project.bias).into(),
+                                weights.wrapping_byte_add(blk.gamma).into(),
+                                (pairs as i32).into(),
+                            ],
+                        )?;
+                    }
+                } else if let Some(next) = group.full.get(i + 1) {
                     list.push(
-                        "residual_norm_nhwc",
-                        norm_grid(px),
-                        256,
+                        "moesr_project_fused_norm",
+                        [(w as u32).div_ceil(16), (h as u32).div_ceil(16), n as u32],
+                        512,
                         vec![
                             state.into(),
                             normalized.into(),
-                            projected.into(),
+                            gated.into(),
+                            weights.wrapping_byte_add(blk.project.weight).into(),
                             weights.wrapping_byte_add(blk.project.bias).into(),
                             weights.wrapping_byte_add(blk.gamma).into(),
                             weights.wrapping_byte_add(next.norm_weight).into(),
                             weights.wrapping_byte_add(next.norm_bias).into(),
-                            px.into(),
+                            h.into(),
+                            w.into(),
+                            n.into(),
+                            (FULL_GATED as i32).into(),
                         ],
                     )?;
                 } else {
-                    let pairs = (px as usize) * (CHANNELS / 2);
                     list.push(
-                        "gated_residual_nhwc",
-                        grid_for(pairs, 256),
-                        256,
+                        "moesr_project_fused_res",
+                        [(w as u32).div_ceil(16), (h as u32).div_ceil(16), n as u32],
+                        512,
                         vec![
                             state.into(),
-                            projected.into(),
+                            normalized.into(),
+                            gated.into(),
+                            weights.wrapping_byte_add(blk.project.weight).into(),
                             weights.wrapping_byte_add(blk.project.bias).into(),
                             weights.wrapping_byte_add(blk.gamma).into(),
-                            (pairs as i32).into(),
+                            weights.wrapping_byte_add(blk.gamma).into(),
+                            weights.wrapping_byte_add(blk.gamma).into(),
+                            h.into(),
+                            w.into(),
+                            n.into(),
+                            (FULL_GATED as i32).into(),
                         ],
                     )?;
                 }
@@ -878,7 +919,7 @@ impl HipPlan {
                     )?;
                     push_gate_branch(
                         &mut list,
-                        "gate_branch_reduced_nhwc",
+                        "gate_branch_tiled_reduced",
                         gated,
                         projected,
                         *blk,
@@ -887,44 +928,86 @@ impl HipPlan {
                         red_px,
                     )?;
                 }
-                push_conv(
-                    &mut list,
-                    projected,
-                    gated,
-                    blk.project,
-                    REDUCED_GATED,
-                    CHANNELS,
-                    hh,
-                    ww,
-                )?;
-                if let Some(next) = group.reduced.get(i + 1) {
+                if no_matmul {
+                    push_conv(
+                        &mut list,
+                        projected,
+                        gated,
+                        blk.project,
+                        REDUCED_GATED,
+                        CHANNELS,
+                        hh,
+                        ww,
+                    )?;
+                    if let Some(next) = group.reduced.get(i + 1) {
+                        list.push(
+                            "residual_norm_nhwc",
+                            norm_grid(red_px),
+                            256,
+                            vec![
+                                reduced.into(),
+                                normalized.into(),
+                                projected.into(),
+                                weights.wrapping_byte_add(blk.project.bias).into(),
+                                weights.wrapping_byte_add(blk.gamma).into(),
+                                weights.wrapping_byte_add(next.norm_weight).into(),
+                                weights.wrapping_byte_add(next.norm_bias).into(),
+                                red_px.into(),
+                            ],
+                        )?;
+                    } else {
+                        let pairs = (red_px as usize) * (CHANNELS / 2);
+                        list.push(
+                            "gated_residual_nhwc",
+                            grid_for(pairs, 256),
+                            256,
+                            vec![
+                                reduced.into(),
+                                projected.into(),
+                                weights.wrapping_byte_add(blk.project.bias).into(),
+                                weights.wrapping_byte_add(blk.gamma).into(),
+                                (pairs as i32).into(),
+                            ],
+                        )?;
+                    }
+                } else if let Some(next) = group.reduced.get(i + 1) {
                     list.push(
-                        "residual_norm_nhwc",
-                        norm_grid(red_px),
-                        256,
+                        "moesr_project_fused_norm",
+                        [(ww as u32).div_ceil(16), (hh as u32).div_ceil(16), n as u32],
+                        512,
                         vec![
                             reduced.into(),
                             normalized.into(),
-                            projected.into(),
+                            gated.into(),
+                            weights.wrapping_byte_add(blk.project.weight).into(),
                             weights.wrapping_byte_add(blk.project.bias).into(),
                             weights.wrapping_byte_add(blk.gamma).into(),
                             weights.wrapping_byte_add(next.norm_weight).into(),
                             weights.wrapping_byte_add(next.norm_bias).into(),
-                            red_px.into(),
+                            hh.into(),
+                            ww.into(),
+                            n.into(),
+                            (REDUCED_GATED as i32).into(),
                         ],
                     )?;
                 } else {
-                    let pairs = (red_px as usize) * (CHANNELS / 2);
                     list.push(
-                        "gated_residual_nhwc",
-                        grid_for(pairs, 256),
-                        256,
+                        "moesr_project_fused_res",
+                        [(ww as u32).div_ceil(16), (hh as u32).div_ceil(16), n as u32],
+                        512,
                         vec![
                             reduced.into(),
-                            projected.into(),
+                            normalized.into(),
+                            gated.into(),
+                            weights.wrapping_byte_add(blk.project.weight).into(),
                             weights.wrapping_byte_add(blk.project.bias).into(),
                             weights.wrapping_byte_add(blk.gamma).into(),
-                            (pairs as i32).into(),
+                            weights.wrapping_byte_add(blk.gamma).into(),
+                            weights.wrapping_byte_add(blk.gamma).into(),
+                            hh.into(),
+                            ww.into(),
+                            n.into(),
+                            (REDUCED_GATED as i32).into(),
                         ],
                     )?;
                 }

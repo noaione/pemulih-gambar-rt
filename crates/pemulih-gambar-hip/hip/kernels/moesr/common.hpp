@@ -305,6 +305,155 @@ __device__ void gate_branch_impl(half *out, const half *in, const float *bias, c
     *reinterpret_cast<uint2 *>(target) = result;
 }
 
+// Fused 16x16-tiled depthwise branch + Mish gate for the WMMA fused-gate layout.
+// The branch input has 48 interleaved channels per pixel: for each of the
+// square/row/column types, [gate0..3, value0..3, gate4..7, value4..7].
+template <int OutStride>
+__device__ void gate_branch_tiled_impl(half *gated, const half *branch_out, const float *expand_bias,
+                                       const float *square, const float *square_bias, const float *row,
+                                       const float *row_bias, const float *column, const float *column_bias,
+                                       int h, int w, int pixels) {
+    __shared__ __align__(16) float tile_val[26 * 16 * 8];
+    const int tid = threadIdx.x, lx = tid & 15, ly = tid >> 4;
+    const int tiles_x = (w + 15) >> 4, tiles_y = (h + 15) >> 4;
+    const int tile = blockIdx.x;
+    const int tx = tile % tiles_x, ty = tile / tiles_x % tiles_y, image = tile / (tiles_x * tiles_y);
+    const int x0 = tx * 16, y0 = ty * 16;
+    const int y = y0 + ly, x = x0 + lx;
+    const bool valid_out = (y < h && x < w);
+    const size_t pix = (size_t(image) * h + (valid_out ? y : 0)) * w + (valid_out ? x : 0);
+
+    auto load_plane_float = [&](int type, int rx, int ry) {
+        const int sw = 16 + 2 * rx, sh = 16 + 2 * ry, total = sw * sh;
+        const int base = 16 * type;
+        const float vb0 = expand_bias[base + 4], vb1 = expand_bias[base + 5];
+        const float vb2 = expand_bias[base + 6], vb3 = expand_bias[base + 7];
+        const float vb4 = expand_bias[base + 12], vb5 = expand_bias[base + 13];
+        const float vb6 = expand_bias[base + 14], vb7 = expand_bias[base + 15];
+        for (int idx = tid; idx < total; idx += 256) {
+            const int sy = idx / sw, sx = idx % sw;
+            const int py = y0 - ry + sy, px = x0 - rx + sx;
+            float *dst = tile_val + idx * 8;
+            if (unsigned(py) < unsigned(h) && unsigned(px) < unsigned(w)) {
+                const size_t sp = (size_t(image) * h + py) * w + px;
+                const uint4 raw0 = *reinterpret_cast<const uint4 *>(branch_out + sp * 48 + base);
+                const uint4 raw1 = *reinterpret_cast<const uint4 *>(branch_out + sp * 48 + base + 8);
+                const half2 *p0 = reinterpret_cast<const half2 *>(&raw0);
+                const half2 *p1 = reinterpret_cast<const half2 *>(&raw1);
+                const float2 f2 = __half22float2(p0[2]), f3 = __half22float2(p0[3]);
+                const float2 f6 = __half22float2(p1[2]), f7 = __half22float2(p1[3]);
+                *reinterpret_cast<float4 *>(dst) =
+                    make_float4(f2.x + vb0, f2.y + vb1, f3.x + vb2, f3.y + vb3);
+                *reinterpret_cast<float4 *>(dst + 4) =
+                    make_float4(f6.x + vb4, f6.y + vb5, f7.x + vb6, f7.y + vb7);
+            } else {
+                *reinterpret_cast<float4 *>(dst) = make_float4(0.f, 0.f, 0.f, 0.f);
+                *reinterpret_cast<float4 *>(dst + 4) = make_float4(0.f, 0.f, 0.f, 0.f);
+            }
+        }
+        __syncthreads();
+    };
+
+    auto finish_type = [&](int type, const float (&accum)[8], const float *dw_bias) -> uint4 {
+        const int base = 16 * type;
+        const float *eb = expand_bias + base;
+        const float gb[8] = {eb[0], eb[1], eb[2], eb[3], eb[8], eb[9], eb[10], eb[11]};
+        const uint4 g_raw0 = *reinterpret_cast<const uint4 *>(branch_out + pix * 48 + base);
+        const uint4 g_raw1 = *reinterpret_cast<const uint4 *>(branch_out + pix * 48 + base + 8);
+        const half2 *gp0 = reinterpret_cast<const half2 *>(&g_raw0);
+        const half2 *gp1 = reinterpret_cast<const half2 *>(&g_raw1);
+        uint4 res;
+        half2 *out_p = reinterpret_cast<half2 *>(&res);
+        const float2 gf0 = __half22float2(gp0[0]), gf1 = __half22float2(gp0[1]);
+        const float2 gf4 = __half22float2(gp1[0]), gf5 = __half22float2(gp1[1]);
+        out_p[0] = __floats2half2_rn(
+            fast_mish(gf0.x + gb[0]) * (accum[0] + dw_bias[0]),
+            fast_mish(gf0.y + gb[1]) * (accum[1] + dw_bias[1]));
+        out_p[1] = __floats2half2_rn(
+            fast_mish(gf1.x + gb[2]) * (accum[2] + dw_bias[2]),
+            fast_mish(gf1.y + gb[3]) * (accum[3] + dw_bias[3]));
+        out_p[2] = __floats2half2_rn(
+            fast_mish(gf4.x + gb[4]) * (accum[4] + dw_bias[4]),
+            fast_mish(gf4.y + gb[5]) * (accum[5] + dw_bias[5]));
+        out_p[3] = __floats2half2_rn(
+            fast_mish(gf5.x + gb[6]) * (accum[6] + dw_bias[6]),
+            fast_mish(gf5.y + gb[7]) * (accum[7] + dw_bias[7]));
+        return res;
+    };
+
+    uint4 r0, r1, r2;
+
+    load_plane_float(0, 1, 1);
+    if (valid_out) {
+        float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+        for (int ky = 0; ky < 3; ++ky) {
+#pragma unroll
+            for (int kx = 0; kx < 3; ++kx) {
+                const float *sp = tile_val + ((ly + ky) * 18 + (lx + kx)) * 8;
+                const float4 v0 = *reinterpret_cast<const float4 *>(sp);
+                const float4 v1 = *reinterpret_cast<const float4 *>(sp + 4);
+                const int tap = ky * 3 + kx;
+                acc[0] = fmaf(square[0 * 9 + tap], v0.x, acc[0]);
+                acc[1] = fmaf(square[1 * 9 + tap], v0.y, acc[1]);
+                acc[2] = fmaf(square[2 * 9 + tap], v0.z, acc[2]);
+                acc[3] = fmaf(square[3 * 9 + tap], v0.w, acc[3]);
+                acc[4] = fmaf(square[4 * 9 + tap], v1.x, acc[4]);
+                acc[5] = fmaf(square[5 * 9 + tap], v1.y, acc[5]);
+                acc[6] = fmaf(square[6 * 9 + tap], v1.z, acc[6]);
+                acc[7] = fmaf(square[7 * 9 + tap], v1.w, acc[7]);
+            }
+        }
+        r0 = finish_type(0, acc, square_bias);
+    }
+    __syncthreads();
+
+    load_plane_float(1, 5, 0);
+    if (valid_out) {
+        float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+        for (int kx = 0; kx < 11; ++kx) {
+            const float *sp = tile_val + (ly * 26 + (lx + kx)) * 8;
+            const float4 v0 = *reinterpret_cast<const float4 *>(sp);
+            const float4 v1 = *reinterpret_cast<const float4 *>(sp + 4);
+            acc[0] = fmaf(row[0 * 11 + kx], v0.x, acc[0]);
+            acc[1] = fmaf(row[1 * 11 + kx], v0.y, acc[1]);
+            acc[2] = fmaf(row[2 * 11 + kx], v0.z, acc[2]);
+            acc[3] = fmaf(row[3 * 11 + kx], v0.w, acc[3]);
+            acc[4] = fmaf(row[4 * 11 + kx], v1.x, acc[4]);
+            acc[5] = fmaf(row[5 * 11 + kx], v1.y, acc[5]);
+            acc[6] = fmaf(row[6 * 11 + kx], v1.z, acc[6]);
+            acc[7] = fmaf(row[7 * 11 + kx], v1.w, acc[7]);
+        }
+        r1 = finish_type(1, acc, row_bias);
+    }
+    __syncthreads();
+
+    load_plane_float(2, 0, 5);
+    if (valid_out) {
+        float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+        for (int ky = 0; ky < 11; ++ky) {
+            const float *sp = tile_val + ((ly + ky) * 16 + lx) * 8;
+            const float4 v0 = *reinterpret_cast<const float4 *>(sp);
+            const float4 v1 = *reinterpret_cast<const float4 *>(sp + 4);
+            acc[0] = fmaf(column[0 * 11 + ky], v0.x, acc[0]);
+            acc[1] = fmaf(column[1 * 11 + ky], v0.y, acc[1]);
+            acc[2] = fmaf(column[2 * 11 + ky], v0.z, acc[2]);
+            acc[3] = fmaf(column[3 * 11 + ky], v0.w, acc[3]);
+            acc[4] = fmaf(column[4 * 11 + ky], v1.x, acc[4]);
+            acc[5] = fmaf(column[5 * 11 + ky], v1.y, acc[5]);
+            acc[6] = fmaf(column[6 * 11 + ky], v1.z, acc[6]);
+            acc[7] = fmaf(column[7 * 11 + ky], v1.w, acc[7]);
+        }
+        r2 = finish_type(2, acc, column_bias);
+        half *dst = gated + pix * OutStride;
+        *reinterpret_cast<uint4 *>(dst) = r0;
+        *reinterpret_cast<uint4 *>(dst + 8) = r1;
+        *reinterpret_cast<uint4 *>(dst + 16) = r2;
+    }
+}
+
 template <class Rgb>
 __device__ void output_nhwc_impl(Rgb *out, const half *in, const float *bias, int h, int w, int ph, int pw,
                                  int total) {
@@ -382,6 +531,22 @@ extern "C" __global__ void gate_branch_reduced_nhwc(half *out, const half *in, c
                                                     int w, int pixels) {
     gate_branch_impl<96>(out, in, bias, square, square_bias, row, row_bias, column, column_bias, h, w,
                          pixels);
+}
+extern "C" __global__ void gate_branch_tiled_full(half *out, const half *in, const float *bias,
+                                                    const float *square, const float *square_bias,
+                                                    const float *row, const float *row_bias,
+                                                    const float *column, const float *column_bias, int h,
+                                                    int w, int pixels) {
+    gate_branch_tiled_impl<176>(out, in, bias, square, square_bias, row, row_bias, column, column_bias, h,
+                                w, pixels);
+}
+extern "C" __global__ void gate_branch_tiled_reduced(half *out, const half *in, const float *bias,
+                                                      const float *square, const float *square_bias,
+                                                      const float *row, const float *row_bias,
+                                                      const float *column, const float *column_bias, int h,
+                                                      int w, int pixels) {
+    gate_branch_tiled_impl<96>(out, in, bias, square, square_bias, row, row_bias, column, column_bias, h,
+                               w, pixels);
 }
 extern "C" __global__ void output_nhwc_f32(float *out, const half *in, const float *bias, int h, int w, int ph,
                                             int pw, int total) {
