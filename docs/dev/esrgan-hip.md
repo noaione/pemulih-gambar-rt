@@ -28,6 +28,17 @@ overlap (`2x-1300`: tile 256 overlap 32 on `samples/mscale`; `4x-1300`: tile
   the same runtime shape parameters and fused epilogue modes.
 - `hip/kernels/esrgan/common.hpp`: pack/unshuffle (reflection into NHWC),
   vectorised copy/nearest2x/unpack kernels.
+- `hip/kernels/esrgan/kernels.hip` tail kernels: `upconv_nearest2x_leaky_f16`
+  computes the CUDA-folded four-quadrant 2x2 LR upconvolutions (pre-swizzled
+  `tail_kind=1` weights, 8x8 input tiles with a 10x10 LDS halo, double-buffered
+  weight stages), and `hr_conv1_unpack_f16/f32` fuses Conv3x3(64->3) + bias +
+  planar NCHW output (4x16 tiles, LDS input halo and all 36 swizzled weight
+  panels). `rt/esrgan/hip.rs` reuses `esrgan/network.rs::tail_strips` to run the
+  tail in body-row strips of at most 32 rows, shrinking the tail feature
+  buffers from full output resolution to one strip. The CUDA `fast_tail`
+  weight layouts (`tail_kind=1` upconvs, `tail_kind=2` hr_conv1) are reused
+  unchanged from `pack_half_weights`; the gfx10/no-matmul fallback keeps the
+  original unfused tail path.
 - `rt/esrgan/hip.rs`: reuses the existing source/destination `Network` builders
   and `pack_half_weights` to produce FP16 OHWI weights + FP32 biases, captures
   the complete RRDB trunk, upsample stages and HR tail into one HIP graph, and
@@ -47,13 +58,16 @@ Device-wide VRAM; background before setup was 57.2 MiB.
 | `2x-1300` | HIP FP16 repeat | 21.53 | — | 2.351 | — | — | 358.1 (300.9) |
 | `2x-1300` | HIP FP16 opt1 full | **17.47** | **1.258** | **2.898** | 66.679 | 90.075 / 89.638 | 360.2 (302.9) |
 | `2x-1300` | HIP FP16 opt1 repeat | 17.39 | 1.252 | 2.911 | — | — | 360.2 (302.9) |
+| `2x-1300` | HIP FP16 fast-tail | 17.58 | 1.266 | 2.879 | 67.159 | 90.085 / 89.714 | 312.2 (255.0) |
 | `4x-1300` | Torch FP32 | 172.94 | 18.159 | 0.201 | reference | — | 911.9 (854.7) |
 | `4x-1300` | HIP FP16 full run | 63.54 | 6.672 | 0.546 | 59.418 | 87.116 / 86.707 | 542.1 (484.9) |
 | `4x-1300` | HIP FP16 opt1 full | **54.88** | **5.762** | **0.633** | 59.590 | 87.167 / 86.876 | 548.1 (490.9) |
 | `4x-1300` | HIP FP16 opt1 repeat | 54.99 | 5.774 | 0.631 | — | — | 548.1 (490.9) |
+| `4x-1300` | HIP FP16 fast-tail | 55.26 | 5.802 | 0.628 | 59.561 | 87.144 / 86.800 | 366.3 (309.0) |
 | `2x-2048` | Torch FP32 | 47.45 | 3.322 | 0.965 | reference | — | 541.3 (484.1) |
 | `2x-2048` | HIP FP16 full run | 21.29 | 1.490 | 2.152 | 67.593 | 88.891 / 88.891 | 358.1 (300.9) |
 | `2x-2048` | HIP FP16 opt1 full | **16.95** | **1.186** | **2.703** | 67.710 | 88.995 / 88.995 | 360.1 (302.9) |
+| `2x-2048` | HIP FP16 fast-tail timing | 17.11 | 1.198 | 2.678 | — | — | 312.2 (255.0) |
 
 GPU-tiled `run_tiled` on `2x-1300` (batch 1, tile 256, overlap 32, Even, uint8
 output): baseline 0.499 / 0.500 / 0.497 s per page, 2.435 MPx/s, peak device
@@ -73,7 +87,7 @@ VRAM 390.1 MiB; opt1 0.400 / 0.417 / 0.414 s per page, 1.230 s total,
 | Fuse `conv5` residual and last-RDB update into WMMA epilogue; ping-pong `cat` buffers; fuse `conv_body` shortcut | removed 69 `rdb_residual`, 23 `rrdb_residual`, 1 `add_nhwc` and `conv5_buf`; official 2x 21.8 → 17.47 ms, 4x 63.54 → 54.88 ms, 2x-2048 21.29 → 16.95 ms | kept |
 | Stage all 9 taps of weights in LDS at once (K step16, no padding) | slower (24.3 ms probe vs 22.4 baseline): extra LDS footprint lowered occupancy and removed bank-conflict padding | reverted |
 | 256-thread 16x16 two-row/wave variant (before wide tile) | 2x probe 20.7 ms (improved), 4x unchanged; superseded by 32x16 wide tile with weight prefetch | replaced |
-| Tail nearest2x/upconv folding and strip tail | CUDA `tail_kind` layouts/custom kernels not ported yet; tail is ~6–8% of runtime | deferred |
+| Tail nearest2x/upconv folding and strip tail | Ported CUDA `tail_kind=1` quadrant-folded upconv (8x8 tiles, 10x10 LDS halo, double-buffered swizzled stages), fused `hr_conv1_unpack_f16/f32` (4x16 tiles, LDS halo + 36 weight panels) and `tail_strips` (window ≤32 body rows). 2x-1300: 17.58 ms/tile, PSNR 67.159 dB, SSIM2 90.085/89.714, peak VRAM 312.2 (255.0 above bg) instead of 360.2 (302.9); 4x-1300: 55.26 ms/tile, PSNR 59.561 dB, SSIM2 87.144/86.800, peak VRAM 366.3 (309.0 above bg) instead of 548.1 (490.9); 2x-2048 timing 17.11 ms/tile, 312.2 (255.0) MiB. Outputs match the previous tail at the tested shapes; latency is unchanged within noise because the tail is only 6–8% of runtime, while tail feature VRAM falls by ~48 MiB (2x) / ~182 MiB (4x) above background. Reports under `output/hip/esrgan-baseline/*/batch-1/hip-fp16-fast-tail/` | kept |
 
 The current GPU profile (`output/hip/esrgan-profile-{2x,4x}-w2/`) is 17.9 ms
 (`2x`) and 58.9 ms (`4x`, profiler adds overhead vs 53 ms probe) with the RDB

@@ -11,7 +11,7 @@ use pemulih_gambar_common::{
 use pemulih_gambar_cuda::sys::cuda::CUstream;
 use pemulih_gambar_hip::{Device, DeviceBuffer, GraphExec, Kernel, Module, PinnedBuffer, Stream};
 
-use super::network::{Architecture, EsrganShape, Filter, Network, parse_architecture};
+use super::network::{Architecture, EsrganShape, Filter, Network, parse_architecture, tail_strips};
 use super::weights::{pack_f32_weights, pack_half_weights};
 use crate::error::{InferError, Result, narrow};
 use crate::kernel::KernelSession;
@@ -21,6 +21,10 @@ use crate::tiler::PageBuffers;
 use crate::tiling::plan_page;
 
 const RGB_OUT_LANES: i32 = 8;
+
+fn tail_window(hb: i32) -> i32 {
+    hb.min(32)
+}
 
 const fn lanes(count: usize) -> usize {
     (count + 7) & !7
@@ -61,7 +65,7 @@ enum ConvEpilogue {
     },
 }
 
-fn arena_layout(arch: Architecture, shape: EsrganShape, fp32: bool) -> Layout {
+fn arena_layout(arch: Architecture, shape: EsrganShape, fp32: bool, fast_tail: bool) -> Layout {
     let mut bytes = 0usize;
     let mut take = |size: usize| {
         let offset = bytes.next_multiple_of(256);
@@ -84,12 +88,18 @@ fn arena_layout(arch: Architecture, shape: EsrganShape, fp32: bool) -> Layout {
     let rrdb = take(pb * nf * elem);
     let cat = take(pb * s_cat * elem);
     let cat_alt = take(pb * s_cat * elem);
-    let tail_ch = if fp32 {
+    let tail_ch = if fast_tail || fp32 {
         nf
     } else {
         nf.max(RGB_OUT_LANES as usize)
     };
-    let tail_size = po * tail_ch * elem;
+    let tail_pixels = if fast_tail {
+        let window = tail_window(shape.hb) as usize;
+        window * iscale * shape.wb as usize * iscale
+    } else {
+        po
+    };
+    let tail_size = tail_pixels * tail_ch * elem;
     let tail_a = take(tail_size);
     let tail_b = take(tail_size);
     Layout {
@@ -136,7 +146,7 @@ impl HipPlan {
         let output = DeviceBuffer::new(device, out_bytes).map_err(hip_error)?;
         let host_input = PinnedBuffer::new(device, in_bytes).map_err(hip_error)?;
         let host_output = PinnedBuffer::new(device, out_bytes).map_err(hip_error)?;
-        let layout = arena_layout(session.arch, requested, session.fp32);
+        let layout = arena_layout(session.arch, requested, session.fp32, session.fast_tail);
         let arena = session.arena.as_ref().expect("prepared ESRGAN HIP arena");
         let rgb_buf = arena.at(layout.rgb);
         let fea_buf = arena.at(layout.fea);
@@ -768,93 +778,198 @@ impl HipPlan {
                 scale: 1.0,
             },
         )?;
-        let mut cur_h = hb;
-        let mut cur_w = wb;
-        for (stage, up) in net.upconvs.iter().enumerate() {
-            let src = if stage == 0 { fea_buf } else { tail_a };
-            let count = n as usize * cur_h as usize * cur_w as usize * (arch.nf() / 8);
-            list.push(
-                "nearest2x_nhwc",
-                [(count.div_ceil(256)).max(1) as u32, 1, 1],
-                256,
-                vec![
-                    tail_b.into(),
-                    src.into(),
-                    n.into(),
-                    cur_h.into(),
-                    cur_w.into(),
-                    nf.into(),
-                ],
-            )?;
-            cur_h *= 2;
-            cur_w *= 2;
+        if session.fast_tail {
+            let window = tail_window(hb);
+            let iscale = arch.internal_scale();
+            let out_h = requested.h * scale;
+            let out_w = requested.w * scale;
+            let elem_out = if session.fp16 { 2usize } else { 4 };
+            let body_row_bytes = wb as usize * nf as usize * 2;
+            let feature_elems = arch.nf();
+            for batch in 0..n {
+                for strip in tail_strips(hb, window) {
+                    let source_offset =
+                        (batch as usize * hb as usize + strip.start as usize) * body_row_bytes;
+                    let mut src = fea_buf.wrapping_byte_add(source_offset);
+                    let mut dst = tail_a;
+                    let mut spare = tail_b;
+                    let mut sh = window;
+                    let mut sw = wb;
+                    for up in &net.upconvs {
+                        let gx = (sw as u32).div_ceil(8).max(1);
+                        let gy = (sh as u32).div_ceil(8).max(1);
+                        list.push(
+                            "upconv_nearest2x_leaky_f16",
+                            [gx, gy, 1],
+                            128,
+                            vec![
+                                dst.into(),
+                                src.into(),
+                                weights.wrapping_byte_add(up.tail_weight).into(),
+                                weights.wrapping_byte_add(up.bias).into(),
+                                1i32.into(),
+                                sh.into(),
+                                sw.into(),
+                            ],
+                        )?;
+                        let old_dst = dst;
+                        src = dst;
+                        dst = spare;
+                        spare = old_dst;
+                        sh *= 2;
+                        sw *= 2;
+                    }
+                    let hr0_tiles = net.hr_conv0.cout.div_ceil(16);
+                    let hr0_name = format!("conv3x3_{hr0_tiles}");
+                    list.push(
+                        &hr0_name,
+                        [
+                            (sw as u32).div_ceil(32).max(1),
+                            (sh as u32).div_ceil(16).max(1),
+                            1,
+                        ],
+                        512,
+                        vec![
+                            dst.into(),
+                            src.into(),
+                            weights.wrapping_byte_add(net.hr_conv0.weight).into(),
+                            weights.wrapping_byte_add(net.hr_conv0.bias).into(),
+                            sh.into(),
+                            sw.into(),
+                            1i32.into(),
+                            (feature_elems as i32).into(),
+                            (net.hr_conv0.cin as i32).into(),
+                            (net.hr_conv0.cout as i32).into(),
+                            (feature_elems as i32).into(),
+                            0i32.into(),
+                            1i32.into(),
+                        ],
+                    )?;
+                    let from = strip.from * iscale;
+                    let rows = (strip.to * iscale).min(out_h) - from;
+                    if rows > 0 {
+                        let hw = out_h as usize * out_w as usize;
+                        let first =
+                            (batch as usize * 3 * hw + from as usize * out_w as usize) * elem_out;
+                        let out_ptr = output.as_ptr().wrapping_byte_add(first);
+                        let unpack = if session.fp16 {
+                            "hr_conv1_unpack_f16"
+                        } else {
+                            "hr_conv1_unpack_f32"
+                        };
+                        list.push(
+                            unpack,
+                            [
+                                (out_w as u32).div_ceil(16).max(1),
+                                (rows as u32).div_ceil(4).max(1),
+                                1,
+                            ],
+                            128,
+                            vec![
+                                out_ptr.into(),
+                                dst.into(),
+                                weights.wrapping_byte_add(net.hr_conv1.tail_weight).into(),
+                                weights.wrapping_byte_add(net.hr_conv1.bias).into(),
+                                ((strip.from - strip.start) * iscale).into(),
+                                rows.into(),
+                                out_h.into(),
+                                out_w.into(),
+                                sh.into(),
+                                sw.into(),
+                            ],
+                        )?;
+                    }
+                }
+            }
+        } else {
+            let mut cur_h = hb;
+            let mut cur_w = wb;
+            for (stage, up) in net.upconvs.iter().enumerate() {
+                let src = if stage == 0 { fea_buf } else { tail_a };
+                let count = n as usize * cur_h as usize * cur_w as usize * (arch.nf() / 8);
+                list.push(
+                    "nearest2x_nhwc",
+                    [(count.div_ceil(256)).max(1) as u32, 1, 1],
+                    256,
+                    vec![
+                        tail_b.into(),
+                        src.into(),
+                        n.into(),
+                        cur_h.into(),
+                        cur_w.into(),
+                        nf.into(),
+                    ],
+                )?;
+                cur_h *= 2;
+                cur_w *= 2;
+                push_conv(
+                    &mut list,
+                    tail_a,
+                    nf,
+                    0,
+                    tail_b,
+                    nf,
+                    *up,
+                    cur_h,
+                    cur_w,
+                    1,
+                    true,
+                    ConvEpilogue::None,
+                )?;
+            }
             push_conv(
                 &mut list,
-                tail_a,
-                nf,
-                0,
                 tail_b,
                 nf,
-                *up,
+                0,
+                tail_a,
+                nf,
+                net.hr_conv0,
                 cur_h,
                 cur_w,
                 1,
                 true,
                 ConvEpilogue::None,
             )?;
+            push_conv(
+                &mut list,
+                tail_a,
+                RGB_OUT_LANES,
+                0,
+                tail_b,
+                nf,
+                net.hr_conv1,
+                cur_h,
+                cur_w,
+                0,
+                false,
+                ConvEpilogue::None,
+            )?;
+            let out_h = requested.h * scale;
+            let out_w = requested.w * scale;
+            let unpack = if session.fp16 {
+                "unpack_rgb_nhwc_f16"
+            } else {
+                "unpack_rgb_nhwc_f32"
+            };
+            let out_count = requested.n as usize * out_h as usize * out_w as usize;
+            list.push(
+                unpack,
+                [(out_count.div_ceil(256)).max(1) as u32, 1, 1],
+                256,
+                vec![
+                    output.as_ptr().into(),
+                    tail_a.into(),
+                    weights.wrapping_byte_add(net.hr_conv1.bias).into(),
+                    n.into(),
+                    out_h.into(),
+                    out_w.into(),
+                    cur_h.into(),
+                    cur_w.into(),
+                    RGB_OUT_LANES.into(),
+                ],
+            )?;
         }
-        push_conv(
-            &mut list,
-            tail_b,
-            nf,
-            0,
-            tail_a,
-            nf,
-            net.hr_conv0,
-            cur_h,
-            cur_w,
-            1,
-            true,
-            ConvEpilogue::None,
-        )?;
-        push_conv(
-            &mut list,
-            tail_a,
-            RGB_OUT_LANES,
-            0,
-            tail_b,
-            nf,
-            net.hr_conv1,
-            cur_h,
-            cur_w,
-            0,
-            false,
-            ConvEpilogue::None,
-        )?;
-        let out_h = requested.h * scale;
-        let out_w = requested.w * scale;
-        let unpack = if session.fp16 {
-            "unpack_rgb_nhwc_f16"
-        } else {
-            "unpack_rgb_nhwc_f32"
-        };
-        let out_count = requested.n as usize * out_h as usize * out_w as usize;
-        list.push(
-            unpack,
-            [(out_count.div_ceil(256)).max(1) as u32, 1, 1],
-            256,
-            vec![
-                output.as_ptr().into(),
-                tail_a.into(),
-                weights.wrapping_byte_add(net.hr_conv1.bias).into(),
-                n.into(),
-                out_h.into(),
-                out_w.into(),
-                cur_h.into(),
-                cur_w.into(),
-                RGB_OUT_LANES.into(),
-            ],
-        )?;
 
         let graph = session
             .stream
@@ -903,6 +1018,7 @@ struct EsrganHipSession {
     arch: Architecture,
     fp16: bool,
     fp32: bool,
+    fast_tail: bool,
 }
 
 fn checked_shape(arch: Architecture, request: Shape) -> Result<EsrganShape> {
@@ -978,17 +1094,18 @@ pub(in crate::kernels) fn open(
         ));
     }
     let fp32 = options.precision == Precision::Fp32;
+    let device = Device::open(options.device_id).map_err(hip_error)?;
+    let module = Module::esrgan(device).map_err(hip_error)?;
+    let fast_tail = !fp32 && arch.nf() == 64 && !module.no_matmul();
     let (net, packed) = if fp32 {
         let net = source.clone();
         let packed = pack_f32_weights(&source, data);
         (net, packed)
     } else {
-        let net = Network::build(arch, true, false, false, false, false);
+        let net = Network::build(arch, true, false, false, false, fast_tail);
         let packed = pack_half_weights(&source, &net, data)?;
         (net, packed)
     };
-    let device = Device::open(options.device_id).map_err(hip_error)?;
-    let module = Module::esrgan(device).map_err(hip_error)?;
     let mut weights = DeviceBuffer::new(device, packed.len()).map_err(hip_error)?;
     weights.upload(&packed).map_err(hip_error)?;
     let stream = Stream::new(device).map_err(hip_error)?;
@@ -1004,6 +1121,7 @@ pub(in crate::kernels) fn open(
         arch,
         fp16: options.precision == Precision::Fp16,
         fp32,
+        fast_tail,
     }))
 }
 
@@ -1016,7 +1134,7 @@ impl EsrganHipSession {
             return Ok(requested);
         }
         self.stream.synchronize().map_err(hip_error)?;
-        let layout = arena_layout(self.arch, requested, self.fp32);
+        let layout = arena_layout(self.arch, requested, self.fp32, self.fast_tail);
         if self
             .arena
             .as_ref()
@@ -1172,7 +1290,7 @@ impl KernelSession for EsrganHipSession {
 
     fn estimate_memory(&self, shape: Shape) -> Result<MemoryInfo> {
         let input = checked_shape(self.arch, shape)?;
-        let layout = arena_layout(self.arch, input, self.fp32);
+        let layout = arena_layout(self.arch, input, self.fp32, self.fast_tail);
         let (free, total) = self.device.memory().map_err(hip_error)?;
         let io = if self.plans.front().is_some_and(|entry| entry.0 == shape) {
             (input.rgb_in_bytes(self.fp16) + input.rgb_out_bytes(self.arch.scale, self.fp16)) as u64
