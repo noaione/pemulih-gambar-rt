@@ -543,57 +543,56 @@ impl Plan {
                             if session.module.no_matmul() { 8 } else { 16 },
                         ),
                     };
-                    if !spatial && !session.module.no_matmul() && uses[op.out as usize] == 1 {
-                        if let Some(next) = ops.get(i) {
-                            let target = tensors[next.out as usize];
-                            if cin == 512
-                                && o.c == 512
-                                && op.weight[1] < 0
-                                && next.kind == OpKind::Gate
-                                && next.input[1] == op.out
-                                && matches!(name, "conv1x1_64x64_lds" | "conv1x1_32_lds")
-                                && !overlaps(source, target)
-                                && !overlaps(tensors[next.input[0] as usize], target)
-                            {
-                                out = act(next.out);
-                                extra = Some((
-                                    act(next.input[0]),
-                                    tensors[next.input[0] as usize].c,
-                                ));
-                                name = if name == "conv1x1_64x64_lds" {
-                                    "conv1x1_64x64_lds_gate"
-                                } else {
-                                    "conv1x1_32_lds_gate"
-                                };
-                                i += 1;
-                            } else if next.kind == OpKind::GlobalSkip
-                                && next.input[0] == op.out
-                                && !ops
-                                    .get(i + 1)
-                                    .is_some_and(|n| n.kind == OpKind::Rms && n.input[1] >= 0)
-                                && !overlaps(source, target)
-                                && (next.input[1] < 0
-                                    || !overlaps(tensors[next.input[1] as usize], target))
-                                && matches!(
-                                    name,
-                                    "conv1x1_64x128_lds"
-                                        | "conv1x1_64x64_lds"
-                                        | "conv1x1_32_lds"
-                                        | "conv1x1_48_32_lds"
-                                )
-                            {
-                                out = act(next.out);
-                                skip = act(next.input[1]);
-                                extra = Some((wt(next.weight[0]), 0));
-                                name = match name {
-                                    "conv1x1_64x128_lds" => "conv1x1_64x128_lds_gskip",
-                                    "conv1x1_64x64_lds" => "conv1x1_64x64_lds_gskip",
-                                    "conv1x1_32_lds" => "conv1x1_32_lds_gskip",
-                                    "conv1x1_48_32_lds" => "conv1x1_48_32_lds_gskip",
-                                    _ => unreachable!(),
-                                };
-                                i += 1;
-                            }
+                    if !spatial
+                        && !session.module.no_matmul()
+                        && uses[op.out as usize] == 1
+                        && let Some(next) = ops.get(i)
+                    {
+                        let target = tensors[next.out as usize];
+                        if cin == 512
+                            && o.c == 512
+                            && op.weight[1] < 0
+                            && next.kind == OpKind::Gate
+                            && next.input[1] == op.out
+                            && matches!(name, "conv1x1_64x64_lds" | "conv1x1_32_lds")
+                            && !overlaps(source, target)
+                            && !overlaps(tensors[next.input[0] as usize], target)
+                        {
+                            out = act(next.out);
+                            extra = Some((act(next.input[0]), tensors[next.input[0] as usize].c));
+                            name = if name == "conv1x1_64x64_lds" {
+                                "conv1x1_64x64_lds_gate"
+                            } else {
+                                "conv1x1_32_lds_gate"
+                            };
+                            i += 1;
+                        } else if next.kind == OpKind::GlobalSkip
+                            && next.input[0] == op.out
+                            && !ops
+                                .get(i + 1)
+                                .is_some_and(|n| n.kind == OpKind::Rms && n.input[1] >= 0)
+                            && !overlaps(source, target)
+                            && (next.input[1] < 0
+                                || !overlaps(tensors[next.input[1] as usize], target))
+                            && matches!(
+                                name,
+                                "conv1x1_64x128_lds"
+                                    | "conv1x1_64x64_lds"
+                                    | "conv1x1_32_lds"
+                                    | "conv1x1_48_32_lds"
+                            )
+                        {
+                            out = act(next.out);
+                            skip = act(next.input[1]);
+                            extra = Some((wt(next.weight[0]), 0));
+                            name = match name {
+                                "conv1x1_64x128_lds" => "conv1x1_64x128_lds_gskip",
+                                "conv1x1_64x64_lds" => "conv1x1_64x64_lds_gskip",
+                                "conv1x1_32_lds" => "conv1x1_32_lds_gskip",
+                                "conv1x1_48_32_lds" => "conv1x1_48_32_lds_gskip",
+                                _ => unreachable!(),
+                            };
+                            i += 1;
                         }
                     }
                     if spatial
