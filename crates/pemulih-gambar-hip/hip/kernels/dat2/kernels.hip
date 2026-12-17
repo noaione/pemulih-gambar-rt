@@ -228,15 +228,149 @@ extern "C" __global__ void __launch_bounds__(128) dat2_gemm_f32(float *out, cons
     gemm_wmma<6, float, false, false>(out, in, weight, bias, rows, in_stride, cin, cout, out_stride, accumulate, 0);
 }
 
+// Fused FC1 (two 192-channel halves) with GELU and the SGFN LayerNorm folded
+// into the x2 half, avoiding a second kernel launch and extra norm reads.
+extern "C" __global__ void __launch_bounds__(128) dat2_fc1(half *hidden, const half *norm, const half *weight,
+                                                            const float *bias, const float *gamma,
+                                                            const float *beta, int rows) {
+    constexpr int panel = 64, filters = 192, out_tiles = 12;
+    __shared__ uint4 stage[panel / 16][filters * 2];
+    const int t = threadIdx.x;
+    const int lane = t % 32;
+    const int p = lane % 16;
+    const int hpart = lane / 16;
+    const int k_half = pgrt_wmma::operand_start(lane);
+    const int tile = blockIdx.x * (blockDim.x / 32) + t / 32;
+    const int pixel = tile * 16 + p;
+    Float8 accum[out_tiles]{};
+    for (int part = 0; part < 2; ++part) {
+        const half *part_weight = weight + (long long)part * filters * 192;
+        const float *part_bias = bias + part * filters;
+#pragma unroll
+        for (int oi = 0; oi < out_tiles; ++oi)
+            accum[oi] = Float8{};
+#pragma unroll 1
+        for (int k = 0; k < 192; k += panel) {
+            const int parts = (min(panel, 192 - k) + 15) / 16;
+            for (int i = t; i < filters * parts; i += blockDim.x) {
+                const int oc_local = i % filters;
+                const int sub = i / filters;
+                const int global_k = k + sub * 16;
+                uint4 lo{}, hi{};
+                if (global_k < 192) {
+                    const half *row = part_weight + (long long)oc_local * 192 + global_k;
+                    lo = *reinterpret_cast<const uint4 *>(row);
+                    if (global_k + 8 < 192)
+                        hi = *reinterpret_cast<const uint4 *>(row + 8);
+                }
+                pgrt_wmma::panel_store(stage[sub], oc_local, 0, lo);
+                pgrt_wmma::panel_store(stage[sub], oc_local, 1, hi);
+            }
+            __syncthreads();
+            for (int sub = 0; sub < parts; ++sub) {
+                const int channel = k + sub * 16 + k_half;
+                const int remaining = 192 - channel;
+                const Operand b = pixel < rows && remaining > 0
+                                      ? pgrt_wmma::load(norm + (long long)pixel * 192 + channel,
+                                                        min(16, remaining))
+                                      : Operand{};
+#pragma unroll
+                for (int oi = 0; oi < out_tiles; ++oi) {
+                    accum[oi] = pgrt_wmma::mma(
+                        pgrt_wmma::panel_load(stage[sub], oi * 16 + p, k_half / 8), b, accum[oi]);
+                }
+            }
+            __syncthreads();
+        }
+#pragma unroll
+        for (int oi = 0; oi < out_tiles; ++oi)
+            accum[oi] = pgrt_wmma::contiguous_rows(accum[oi], lane);
+        if (part == 0) {
+            if (pixel < rows) {
+#pragma unroll
+                for (int oi = 0; oi < out_tiles; ++oi) {
+                    const int oc = oi * 16 + hpart * 8;
+                    Float8 values = accum[oi];
+#pragma unroll
+                    for (int j = 0; j < 8; ++j)
+                        values[j] = gelu_half(values[j] + part_bias[oc + j]);
+                    pgrt_wmma::store8(hidden + (long long)pixel * 192 + oc, values);
+                }
+            }
+        } else {
+            Float8 values[out_tiles];
+#pragma unroll
+            for (int oi = 0; oi < out_tiles; ++oi) {
+                const int oc = oi * 16 + hpart * 8;
+                Float8 v = accum[oi];
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const int slot = oc + j;
+                    const float e = gelu_half(v[j] + part_bias[slot]);
+                    v[j] = __half2float(__float2half_rn(e));
+                }
+                values[oi] = v;
+            }
+            float sum = 0.0f;
+#pragma unroll
+            for (int oi = 0; oi < out_tiles; ++oi) {
+                const int oc = oi * 16 + hpart * 8;
+#pragma unroll
+                for (int j = 0; j < 8; ++j)
+                    if (((oc + j) & 31) < 30)
+                        sum += values[oi][j];
+            }
+            sum += __shfl_xor(sum, 16, 32);
+            const float mean = sum / 180.0f;
+            float sq = 0.0f;
+#pragma unroll
+            for (int oi = 0; oi < out_tiles; ++oi) {
+                const int oc = oi * 16 + hpart * 8;
+#pragma unroll
+                for (int j = 0; j < 8; ++j)
+                    if (((oc + j) & 31) < 30) {
+                        const float d = values[oi][j] - mean;
+                        sq += d * d;
+                    }
+            }
+            sq += __shfl_xor(sq, 16, 32);
+            if (pixel < rows) {
+                const float inv = rsqrtf(sq / 180.0f + 1e-5f);
+                half *dst = hidden + (long long)(rows + pixel) * 192;
+#pragma unroll
+                for (int oi = 0; oi < out_tiles; ++oi) {
+                    const int oc = oi * 16 + hpart * 8;
+                    Float8 out = values[oi];
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) {
+                        const int slot = oc + j;
+                        out[j] = (slot & 31) < 30
+                                     ? (values[oi][j] - mean) * inv * gamma[slot] + beta[slot]
+                                     : 0.0f;
+                    }
+                    pgrt_wmma::store8(dst + oc, out);
+                }
+            }
+        }
+    }
+}
+
 extern "C" __global__ void __launch_bounds__(128) dat2_qkv(half *out, const half *in, const half *weight, const float *bias, int rows,
                                     int cin) {
     gemm_wmma<6, half, false, true>(out, in, weight, bias, rows, cin, cin, 576, 192, 0, rows * 192);
 }
 
-extern "C" __global__ void __launch_bounds__(128) dat2_conv3(half *out, const half *in, const half *weight, int h, int w, int batch,
-                                      int in_stride, int cin, int cout, int out_stride) {
-    conv3_wmma<4>(out, in, weight, h, w, batch, in_stride, cin, cout, out_stride);
-}
+#define DAT2_CONV3(NAME, N)                                                                                \
+    extern "C" __global__ void __launch_bounds__(128) NAME(half *out, const half *in, const half *weight,   \
+                                                            int h, int w, int batch, int in_stride,       \
+                                                            int cin, int cout, int out_stride) {          \
+        conv3_wmma<N>(out, in, weight, h, w, batch, in_stride, cin, cout, out_stride);                    \
+    }
+DAT2_CONV3(dat2_conv3_1, 1)
+DAT2_CONV3(dat2_conv3, 4)
+DAT2_CONV3(dat2_conv3_6, 6)
+DAT2_CONV3(dat2_conv3_8, 8)
+#undef DAT2_CONV3
 
 // Q^T K Gram partial sums for one head over one token split.
 extern "C" __global__ void __launch_bounds__(128) dat2_channel_gram(float *partial, const half *qkv, int n, int area) {
@@ -265,17 +399,26 @@ extern "C" __global__ void __launch_bounds__(128) dat2_channel_gram(float *parti
     float qn = 0.0f, kn = 0.0f;
     for (int pos = start; pos < end; pos += STEP) {
         const int count = min(STEP, end - pos);
-        for (int idx = tid; idx < STEP * 32; idx += 128) {
-            const int ch = idx & 31;
-            const int tok = idx >> 5;
-            half qv = __float2half_rn(0.0f), kv = __float2half_rn(0.0f);
-            if (tok < count && ch < 30) {
-                const long long at = (long long)(pos + tok) * 192 + ch;
-                qv = qbase[at];
-                kv = kbase[at];
+        for (int idx = tid; idx < STEP * 4; idx += 128) {
+            const int tok = idx >> 2;
+            const int c8 = idx & 3;
+            uint4 qraw{}, kraw{};
+            if (tok < count) {
+                const long long at = (long long)(pos + tok) * 192 + c8 * 8;
+                qraw = *reinterpret_cast<const uint4 *>(qbase + at);
+                kraw = *reinterpret_cast<const uint4 *>(kbase + at);
+                if (c8 == 3) {
+                    qraw.w = 0u;
+                    kraw.w = 0u;
+                }
             }
-            qt[ch * STRIDE + tok] = qv;
-            kt[ch * STRIDE + tok] = kv;
+            const half *qh = reinterpret_cast<const half *>(&qraw);
+            const half *kh = reinterpret_cast<const half *>(&kraw);
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                qt[(c8 * 8 + j) * STRIDE + tok] = qh[j];
+                kt[(c8 * 8 + j) * STRIDE + tok] = kh[j];
+            }
         }
         __syncthreads();
         if (tid < 30) {
@@ -319,7 +462,7 @@ extern "C" __global__ void __launch_bounds__(128) dat2_channel_gram(float *parti
 
 extern "C" __global__ void __launch_bounds__(128) dat2_channel_apply(half *out, const half *qkv, const float *attn, float *sums, int n,
                                               int area) {
-    __shared__ __align__(16) half am[32 * 32];
+    __shared__ __align__(16) half am[32 * 36];
     __shared__ float red[4 * 32];
     const int t = threadIdx.x;
     const int lane = t % 32;
@@ -338,10 +481,11 @@ extern "C" __global__ void __launch_bounds__(128) dat2_channel_apply(half *out, 
         half val = __float2half_rn(0.0f);
         if (i < 30 && j < 30)
             val = __float2half_rn(am_src[i * 30 + j]);
-        am[idx] = val;
+        am[(idx >> 5) * 36 + (idx & 31)] = val;
     }
     red[t] = 0.0f;
     __syncthreads();
+    float local[2][8] = {};
 #pragma unroll 1
     for (int seg = 0; seg < 4; ++seg) {
         const int base = blockIdx.x * 256 + seg * 64;
@@ -356,7 +500,7 @@ extern "C" __global__ void __launch_bounds__(128) dat2_channel_apply(half *out, 
 #pragma unroll
             for (int nt = 0; nt < 2; ++nt) {
                 const int orow = nt * 16 + p;
-                const Operand aop = pgrt_wmma::load(&am[orow * 32 + channel], 16 - k_half);
+                const Operand aop = pgrt_wmma::load(&am[orow * 36 + channel], 16 - k_half);
                 accum[nt] = pgrt_wmma::mma(aop, bop, accum[nt]);
             }
         }
@@ -365,13 +509,11 @@ extern "C" __global__ void __launch_bounds__(128) dat2_channel_apply(half *out, 
         for (int nt = 0; nt < 2; ++nt) {
             values[nt] = pgrt_wmma::contiguous_rows(accum[nt], lane);
             const int col = nt * 16 + (lane / 16) * 8;
-            if (valid) {
 #pragma unroll
-                for (int j = 0; j < 8; ++j) {
-                    const int c = col + j;
-                    dst[(long long)row * 192 + c] = __float2half_rn(c < 30 ? values[nt][j] : 0.0f);
-                }
-            }
+            for (int j = 0; j < 8; ++j)
+                values[nt][j] = col + j < 30 ? values[nt][j] : 0.0f;
+            if (valid)
+                pgrt_wmma::store8(dst + (long long)row * 192 + col, values[nt]);
         }
 #pragma unroll
         for (int nt = 0; nt < 2; ++nt) {
@@ -384,8 +526,18 @@ extern "C" __global__ void __launch_bounds__(128) dat2_channel_apply(half *out, 
                 s += __shfl_xor(s, 4, 32);
                 s += __shfl_xor(s, 8, 32);
                 if ((lane & 15) == 0 && col + j < 30)
-                    red[warp * 32 + col + j] += s;
+                    local[nt][j] += s;
             }
+        }
+    }
+    if ((lane & 15) == 0) {
+#pragma unroll
+        for (int nt = 0; nt < 2; ++nt) {
+            const int col = nt * 16 + (lane / 16) * 8;
+#pragma unroll
+            for (int j = 0; j < 8; ++j)
+                if (col + j < 30)
+                    red[warp * 32 + col + j] = local[nt][j];
         }
     }
     __syncthreads();
@@ -477,7 +629,7 @@ namespace {
 template <bool Shifted>
 __device__ void spatial_attn_wmma(half *out, const half *qkv, const float *table, int n, int h, int w, int h_sp,
                                   int w_sp, int shift_y, int shift_x, int padded_h, int padded_w, int head_base) {
-    __shared__ __align__(16) half ksh[256 * 32];
+    __shared__ __align__(16) half ksh[256 * 36];
     __shared__ __align__(16) half vt[32 * 264];
     __shared__ float bsh[945];
     __shared__ unsigned char regs[256];
@@ -513,9 +665,9 @@ __device__ void spatial_attn_wmma(half *out, const half *qkv, const float *table
                 attn_region(y_roll, padded_h, h_sp, shift_y) * 3 + attn_region(x_roll, padded_w, w_sp, shift_x));
         }
     }
-    for (int idx = tid; idx < 256 * 32; idx += 512) {
-        const int t = idx >> 5;
-        const int c = idx & 31;
+    for (int idx = tid; idx < 256 * 4; idx += 512) {
+        const int t = idx >> 2;
+        const int c8 = idx & 3;
         const int ty = t >> log_wsp;
         const int tx = t & (w_sp - 1);
         int py = y0 + ty, px = x0 + tx;
@@ -527,10 +679,24 @@ __device__ void spatial_attn_wmma(half *out, const half *qkv, const float *table
             if (px >= padded_w)
                 px -= padded_w;
         }
-        const bool valid = py < h && px < w && c < 30;
+        const bool valid = py < h && px < w;
         const long long pix = (long long)py * w + px;
-        ksh[t * 32 + c] = valid ? kbase[pix * 192 + head_slot + c] : __float2half_rn(0.0f);
-        vt[c * 264 + t] = valid ? vbase[pix * 192 + head_slot + c] : __float2half_rn(0.0f);
+        uint4 kraw{}, vraw{};
+        if (valid) {
+            kraw = *reinterpret_cast<const uint4 *>(kbase + pix * 192 + head_slot + c8 * 8);
+            vraw = *reinterpret_cast<const uint4 *>(vbase + pix * 192 + head_slot + c8 * 8);
+            if (c8 == 3) {
+                kraw.w = 0u;
+                vraw.w = 0u;
+            }
+        }
+        const half *kh = reinterpret_cast<const half *>(&kraw);
+        const half *vh = reinterpret_cast<const half *>(&vraw);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            ksh[t * 36 + c8 * 8 + j] = kh[j];
+            vt[(c8 * 8 + j) * 264 + t] = vh[j];
+        }
     }
     __syncthreads();
 
@@ -560,12 +726,13 @@ __device__ void spatial_attn_wmma(half *out, const half *qkv, const float *table
     const unsigned char regq = Shifted ? regs[q_tok] : 0;
     float m = -inf_f();
     float l = 0.0f;
+    const float log2e = 1.4426950408889634f;
     Float8 oacc[2]{};
 #pragma unroll 1
     for (int kt = 0; kt < 16; ++kt) {
         const int key_row = kt * 16 + p;
-        const Operand kfrag0 = pgrt_wmma::load(&ksh[key_row * 32 + k_half], 16 - k_half);
-        const Operand kfrag1 = pgrt_wmma::load(&ksh[key_row * 32 + 16 + k_half], 16 - k_half);
+        const Operand kfrag0 = pgrt_wmma::load(&ksh[key_row * 36 + k_half], 16 - k_half);
+        const Operand kfrag1 = pgrt_wmma::load(&ksh[key_row * 36 + 16 + k_half], 16 - k_half);
         Float8 sacc{};
         sacc = pgrt_wmma::mma(kfrag0, qfrag[0], sacc);
         sacc = pgrt_wmma::mma(kfrag1, qfrag[1], sacc);
@@ -579,22 +746,22 @@ __device__ void spatial_attn_wmma(half *out, const half *qkv, const float *table
             const int ky = key_tok >> log_wsp;
             const int kx = key_tok & (w_sp - 1);
             const int idx = base_q - (ky * tw + kx);
-            float s = sc[j] * DAT2_ATTN_SCALE + bsh[idx];
+            float s = (sc[j] * DAT2_ATTN_SCALE + bsh[idx]) * log2e;
             if constexpr (Shifted) {
                 if (regq != regs[key_tok])
-                    s -= 100.0f;
+                    s -= 100.0f * log2e;
             }
             vals[j] = s;
             local_max = fmaxf(local_max, s);
         }
         const float tile_max = fmaxf(local_max, __shfl_xor(local_max, 16, 32));
         const float m_new = fmaxf(m, tile_max);
-        const float alpha = m == -inf_f() ? 0.0f : __expf(m - m_new);
+        const float alpha = m == -inf_f() ? 0.0f : exp2f(m - m_new);
         l *= alpha;
         float local_sum = 0.0f;
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
-            vals[j] = __expf(vals[j] - m_new);
+            vals[j] = exp2f(vals[j] - m_new);
             local_sum += vals[j];
         }
         l += local_sum + __shfl_xor(local_sum, 16, 32);
@@ -626,13 +793,12 @@ __device__ void spatial_attn_wmma(half *out, const half *qkv, const float *table
         const int key_base = kt * 16;
 #pragma unroll
         for (int nt = 0; nt < 2; ++nt) {
-            Float8 contrib{};
-            const Operand vfrag = pgrt_wmma::load(&vt[(nt * 16 + p) * 264 + key_base + k_half], 16 - k_half);
-            contrib = pgrt_wmma::mma(vfrag, prob_op, contrib);
-            const Float8 cvals = pgrt_wmma::contiguous_rows(contrib, lane);
+            const Operand vfrag =
+                pgrt_wmma::load(&vt[(nt * 16 + p) * 264 + key_base + k_half], 16 - k_half);
 #pragma unroll
             for (int j = 0; j < 8; ++j)
-                oacc[nt][j] = oacc[nt][j] * alpha + cvals[j];
+                oacc[nt][j] *= alpha;
+            oacc[nt] = pgrt_wmma::mma(vfrag, prob_op, oacc[nt]);
         }
     }
     if (!qvalid)
@@ -642,12 +808,13 @@ __device__ void spatial_attn_wmma(half *out, const half *qkv, const float *table
 #pragma unroll
     for (int nt = 0; nt < 2; ++nt) {
         const int col = nt * 16 + hpart * 8;
+        Float8 values = pgrt_wmma::contiguous_rows(oacc[nt], lane);
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
             const int c = col + j;
-            const float value = c < 30 ? oacc[nt][j] * inv : 0.0f;
-            out[pix * 192 + head_slot + c] = __float2half_rn(value);
+            values[j] = c < 30 ? values[j] * inv : 0.0f;
         }
+        pgrt_wmma::store8(out + pix * 192 + head_slot + col, values);
     }
 }
 } // namespace

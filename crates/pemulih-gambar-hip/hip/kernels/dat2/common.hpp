@@ -30,10 +30,12 @@ __device__ __forceinline__ float inf_f() { return __int_as_float(0x7f800000); }
 __device__ __forceinline__ float gelu_half(float x) {
     const float x2 = fminf(x * x, 100.0f);
     const float arg = x * (0.797704294f + x2 * (0.0368194288f - 0.000320606758f * x2));
-    return 0.5f * x * (1.0f + tanhf(arg));
+    const float e = __expf(-2.0f * fabsf(arg));
+    const float t = copysignf(1.0f - 2.0f * e / (1.0f + e), arg);
+    return 0.5f * x * (1.0f + t);
 }
 
-__device__ __forceinline__ float sigmoid(float x) { return 1.0f / (1.0f + expf(-x)); }
+__device__ __forceinline__ float sigmoid(float x) { return 1.0f / (1.0f + __expf(-x)); }
 
 __device__ __forceinline__ float load_res(const void *p, long long i, int res_half) {
     return res_half ? 64.0f * __half2float(static_cast<const half *>(p)[i])
@@ -329,7 +331,7 @@ extern "C" __global__ void dat2_shuffle(half *out, const half *raw, const float 
 extern "C" __global__ void dat2_depthwise(half *out, const half *in, const float *weight, const float *bias,
                                           float *sums, int batch, int h, int w, int do_sums, int gate,
                                           const half *gate_in) {
-    constexpr int TH = 8, TW = 16;
+    constexpr int TH = 16, TW = 16;
     constexpr int SH_H = TH + 2, SH_W = TW + 2;
     constexpr int HALO = SH_H * SH_W;
     __shared__ __align__(16) half sh[HALO * 64];
@@ -456,6 +458,7 @@ extern "C" __global__ void dat2_channel_map(float *cmap, const float *sums, cons
             v = b2[tid];
             for (int o = 0; o < 22; ++o)
                 v += w2[tid * 22 + o] * hidden[o];
+            v = sigmoid(v);
         }
         cmap[(long long)batch * 192 + tid] = v;
     }
@@ -505,7 +508,7 @@ extern "C" __global__ void dat2_interaction(half *out, const half *att, const ha
         const int slot = k * 32 + lane;
         float result = 0.0f;
         if (real) {
-            const float ch = sigmoid(cm[slot]);
+            const float ch = cm[slot];
             result = spatial ? a[k] * ch + c[k] * sp : a[k] * sp + c[k] * ch;
         }
         out[at] = __float2half_rn(result);

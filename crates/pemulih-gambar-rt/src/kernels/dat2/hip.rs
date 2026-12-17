@@ -43,9 +43,21 @@ fn i32_arg(label: &str, value: usize) -> Result<i32> {
     })
 }
 
-fn conv3_grid(h: i32, w: i32, batch: i32, cout: i32) -> [u32; 3] {
+fn conv3_grid(h: i32, w: i32, batch: i32, cout: i32, filters: usize) -> [u32; 3] {
     let sites = (batch as usize) * (h as usize) * (w as usize);
-    [cdiv(sites, 64), cdiv(cout as usize, 64), 1]
+    [cdiv(sites, 64), cdiv(cout as usize, filters), 1]
+}
+
+fn conv3_kernel(no_matmul: bool, cout: usize) -> (&'static str, usize) {
+    if no_matmul {
+        return ("dat2_conv3", 64);
+    }
+    match cout {
+        192 => ("dat2_conv3_6", 96),
+        256 => ("dat2_conv3_8", 128),
+        8 => ("dat2_conv3_1", 16),
+        _ => ("dat2_conv3", 64),
+    }
 }
 
 struct Layout {
@@ -253,6 +265,40 @@ impl<'m> Launches<'m> {
         }
         Ok(())
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_conv3<'m>(
+    list: &mut Launches<'m>,
+    out: *mut c_void,
+    input: *mut c_void,
+    weight: *mut c_void,
+    h: i32,
+    w: i32,
+    batch: i32,
+    in_stride: i32,
+    cin: i32,
+    cout: i32,
+    out_stride: i32,
+) -> Result<()> {
+    let (name, filters) = conv3_kernel(list.no_matmul, cout as usize);
+    list.push(
+        name,
+        conv3_grid(h, w, batch, cout, filters),
+        128,
+        vec![
+            Arg::Address(out),
+            Arg::Address(input),
+            Arg::Address(weight),
+            Arg::Int(h),
+            Arg::Int(w),
+            Arg::Int(batch),
+            Arg::Int(in_stride),
+            Arg::Int(cin),
+            Arg::Int(cout),
+            Arg::Int(out_stride),
+        ],
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -515,7 +561,7 @@ fn build_launches_fp32<'m>(
                 )?;
                 list.push(
                     "dat2_f32_depthwise",
-                    [3, cdiv(w_us, 8), (n_us * h_us.div_ceil(8)) as u32],
+                    [3, cdiv(w_us, 8), (n_us * h_us.div_ceil(16)) as u32],
                     256,
                     vec![
                         Arg::Address(cv),
@@ -606,7 +652,7 @@ fn build_launches_fp32<'m>(
                 )?;
                 list.push(
                     "dat2_f32_depthwise",
-                    [3, cdiv(w_us, 8), (n_us * h_us.div_ceil(8)) as u32],
+                    [3, cdiv(w_us, 8), (n_us * h_us.div_ceil(16)) as u32],
                     256,
                     vec![
                         Arg::Address(cv),
@@ -991,22 +1037,18 @@ fn build_launches<'m>(
             Arg::Int(io_half),
         ],
     )?;
-    list.push(
-        "dat2_conv3",
-        conv3_grid(h, w, n, PAD as i32),
-        128,
-        vec![
-            Arg::Address(fea),
-            Arg::Address(in_packed),
-            Arg::Address(wptr(net.conv_first_w)),
-            Arg::Int(h),
-            Arg::Int(w),
-            Arg::Int(n),
-            Arg::Int(8),
-            Arg::Int(8),
-            Arg::Int(PAD as i32),
-            Arg::Int(PAD as i32),
-        ],
+    push_conv3(
+        &mut list,
+        fea,
+        in_packed,
+        wptr(net.conv_first_w),
+        h,
+        w,
+        n,
+        8,
+        8,
+        PAD as i32,
+        PAD as i32,
     )?;
     list.push(
         "dat2_ln_init",
@@ -1027,7 +1069,7 @@ fn build_launches<'m>(
         [
             3,
             cdiv(w as usize, 16),
-            (batch as usize * (h as usize).div_ceil(8)) as u32,
+            (batch as usize * (h as usize).div_ceil(16)) as u32,
         ]
     };
     let padded_h = (h + 31) / 32 * 32;
@@ -1343,38 +1385,55 @@ fn build_launches<'m>(
                     Arg::Int(res_half),
                 ],
             )?;
-            for part in 0..2usize {
-                let out_plane = hidden.wrapping_byte_add(part * plane);
-                let weight_off = block.fc1_w + part * PAD * PAD * 2;
-                let bias_off = block.fc1_b + part * PAD * 4;
+            if list.no_matmul {
+                for part in 0..2usize {
+                    let out_plane = hidden.wrapping_byte_add(part * plane);
+                    let weight_off = block.fc1_w + part * PAD * PAD * 2;
+                    let bias_off = block.fc1_b + part * PAD * 4;
+                    list.push(
+                        "dat2_gemm_gelu_h",
+                        [cdiv(tokens, 64), 2, 1],
+                        128,
+                        vec![
+                            Arg::Address(out_plane),
+                            Arg::Address(norm),
+                            Arg::Address(wptr(weight_off)),
+                            Arg::Address(wptr(bias_off)),
+                            Arg::Int(tokens_i),
+                            Arg::Int(PAD as i32),
+                            Arg::Int(PAD as i32),
+                            Arg::Int(PAD as i32),
+                            Arg::Int(PAD as i32),
+                        ],
+                    )?;
+                }
                 list.push(
-                    "dat2_gemm_gelu_h",
-                    [cdiv(tokens, 64), 2, 1],
+                    "dat2_sg_norm",
+                    grid_x(tokens, 8),
+                    256,
+                    vec![
+                        Arg::Address(hidden1),
+                        Arg::Address(wptr(block.sg_norm_g)),
+                        Arg::Address(wptr(block.sg_norm_b)),
+                        Arg::Int(tokens_i),
+                    ],
+                )?;
+            } else {
+                list.push(
+                    "dat2_fc1",
+                    [cdiv(tokens, 64), 1, 1],
                     128,
                     vec![
-                        Arg::Address(out_plane),
+                        Arg::Address(hidden),
                         Arg::Address(norm),
-                        Arg::Address(wptr(weight_off)),
-                        Arg::Address(wptr(bias_off)),
+                        Arg::Address(wptr(block.fc1_w)),
+                        Arg::Address(wptr(block.fc1_b)),
+                        Arg::Address(wptr(block.sg_norm_g)),
+                        Arg::Address(wptr(block.sg_norm_b)),
                         Arg::Int(tokens_i),
-                        Arg::Int(PAD as i32),
-                        Arg::Int(PAD as i32),
-                        Arg::Int(PAD as i32),
-                        Arg::Int(PAD as i32),
                     ],
                 )?;
             }
-            list.push(
-                "dat2_sg_norm",
-                grid_x(tokens, 8),
-                256,
-                vec![
-                    Arg::Address(hidden1),
-                    Arg::Address(wptr(block.sg_norm_g)),
-                    Arg::Address(wptr(block.sg_norm_b)),
-                    Arg::Int(tokens_i),
-                ],
-            )?;
             list.push(
                 "dat2_depthwise",
                 dw_grid(h, w, n),
@@ -1451,22 +1510,18 @@ fn build_launches<'m>(
                         Arg::Int(1),
                     ],
                 )?;
-                list.push(
-                    "dat2_conv3",
-                    conv3_grid(h, w, n, PAD as i32),
-                    128,
-                    vec![
-                        Arg::Address(conv_out),
-                        Arg::Address(conv_in),
-                        Arg::Address(wptr(group.conv_w)),
-                        Arg::Int(h),
-                        Arg::Int(w),
-                        Arg::Int(n),
-                        Arg::Int(PAD as i32),
-                        Arg::Int(PAD as i32),
-                        Arg::Int(PAD as i32),
-                        Arg::Int(PAD as i32),
-                    ],
+                push_conv3(
+                    &mut list,
+                    conv_out,
+                    conv_in,
+                    wptr(group.conv_w),
+                    h,
+                    w,
+                    n,
+                    PAD as i32,
+                    PAD as i32,
+                    PAD as i32,
+                    PAD as i32,
                 )?;
             }
         }
@@ -1503,39 +1558,31 @@ fn build_launches<'m>(
             Arg::Int(res_half),
         ],
     )?;
-    list.push(
-        "dat2_conv3",
-        conv3_grid(h, w, n, PAD as i32),
-        128,
-        vec![
-            Arg::Address(conv_out),
-            Arg::Address(conv_in),
-            Arg::Address(wptr(net.conv_after_w)),
-            Arg::Int(h),
-            Arg::Int(w),
-            Arg::Int(n),
-            Arg::Int(PAD as i32),
-            Arg::Int(PAD as i32),
-            Arg::Int(PAD as i32),
-            Arg::Int(PAD as i32),
-        ],
+    push_conv3(
+        &mut list,
+        conv_out,
+        conv_in,
+        wptr(net.conv_after_w),
+        h,
+        w,
+        n,
+        PAD as i32,
+        PAD as i32,
+        PAD as i32,
+        PAD as i32,
     )?;
-    list.push(
-        "dat2_conv3",
-        conv3_grid(h, w, n, PAD as i32),
-        128,
-        vec![
-            Arg::Address(fea),
-            Arg::Address(in_packed),
-            Arg::Address(wptr(net.conv_first_w)),
-            Arg::Int(h),
-            Arg::Int(w),
-            Arg::Int(n),
-            Arg::Int(8),
-            Arg::Int(8),
-            Arg::Int(PAD as i32),
-            Arg::Int(PAD as i32),
-        ],
+    push_conv3(
+        &mut list,
+        fea,
+        in_packed,
+        wptr(net.conv_first_w),
+        h,
+        w,
+        n,
+        8,
+        8,
+        PAD as i32,
+        PAD as i32,
     )?;
     list.push(
         "dat2_body_output",
@@ -1550,22 +1597,18 @@ fn build_launches<'m>(
             Arg::Int(tokens192_i),
         ],
     )?;
-    list.push(
-        "dat2_conv3",
-        conv3_grid(h, w, n, 64),
-        128,
-        vec![
-            Arg::Address(conv_out),
-            Arg::Address(conv_in),
-            Arg::Address(wptr(net.before_up_w)),
-            Arg::Int(h),
-            Arg::Int(w),
-            Arg::Int(n),
-            Arg::Int(PAD as i32),
-            Arg::Int(PAD as i32),
-            Arg::Int(64),
-            Arg::Int(64),
-        ],
+    push_conv3(
+        &mut list,
+        conv_out,
+        conv_in,
+        wptr(net.before_up_w),
+        h,
+        w,
+        n,
+        PAD as i32,
+        PAD as i32,
+        64,
+        64,
     )?;
     list.push(
         "dat2_bias_leaky",
@@ -1577,22 +1620,18 @@ fn build_launches<'m>(
             Arg::Int(tokens64_i),
         ],
     )?;
-    list.push(
-        "dat2_conv3",
-        conv3_grid(h, w, n, 256),
-        128,
-        vec![
-            Arg::Address(up0_out),
-            Arg::Address(conv_out),
-            Arg::Address(wptr(net.up0_w)),
-            Arg::Int(h),
-            Arg::Int(w),
-            Arg::Int(n),
-            Arg::Int(64),
-            Arg::Int(64),
-            Arg::Int(256),
-            Arg::Int(256),
-        ],
+    push_conv3(
+        &mut list,
+        up0_out,
+        conv_out,
+        wptr(net.up0_w),
+        h,
+        w,
+        n,
+        64,
+        64,
+        256,
+        256,
     )?;
     list.push(
         "dat2_shuffle",
@@ -1622,22 +1661,18 @@ fn build_launches<'m>(
             let in_off = (item * rows2 + top) * cols2 * 64 * 2;
             let up_in_ptr = up_in.wrapping_byte_add(in_off);
             let strip_sites = height * cols2;
-            list.push(
-                "dat2_conv3",
-                [cdiv(strip_sites, 64), 4, 1],
-                128,
-                vec![
-                    Arg::Address(up_big),
-                    Arg::Address(up_in_ptr),
-                    Arg::Address(wptr(net.up1_w)),
-                    Arg::Int(height as i32),
-                    Arg::Int(cols2 as i32),
-                    Arg::Int(1),
-                    Arg::Int(64),
-                    Arg::Int(64),
-                    Arg::Int(256),
-                    Arg::Int(256),
-                ],
+            push_conv3(
+                &mut list,
+                up_big,
+                up_in_ptr,
+                wptr(net.up1_w),
+                height as i32,
+                cols2 as i32,
+                1,
+                64,
+                64,
+                256,
+                256,
             )?;
             list.push(
                 "dat2_shuffle",
@@ -1654,22 +1689,18 @@ fn build_launches<'m>(
             )?;
             let h2 = 2 * height;
             let w2 = 2 * cols2;
-            list.push(
-                "dat2_conv3",
-                [cdiv(h2 * w2, 64), 1, 1],
-                128,
-                vec![
-                    Arg::Address(up_last),
-                    Arg::Address(up_out),
-                    Arg::Address(wptr(net.last_w)),
-                    Arg::Int(h2 as i32),
-                    Arg::Int(w2 as i32),
-                    Arg::Int(1),
-                    Arg::Int(64),
-                    Arg::Int(64),
-                    Arg::Int(8),
-                    Arg::Int(8),
-                ],
+            push_conv3(
+                &mut list,
+                up_last,
+                up_out,
+                wptr(net.last_w),
+                h2 as i32,
+                w2 as i32,
+                1,
+                64,
+                64,
+                8,
+                8,
             )?;
             let count = 4 * (last - first) * cols2;
             let written = item * 3 * plane_out + 4 * first * cols2;
