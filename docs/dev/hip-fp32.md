@@ -151,6 +151,30 @@ Key observations across the full benchmark suite:
 - **Spectral sensitivity on flat tiles**: GFISRv2 achieves `127.70 dB` (`lb-page-003`) and `122.89 dB` (`lb-page-004`) and `112.9–122.5 dB` on textured stress tiles, but `lb-page-005` drops to `67.89 dB` (`max_abs = 0.011189`, matching the `white` stress tile's `60.29 dB` / `0.011189`), pulling the pooled PSNR to `72.66 dB` (`SSIM2 88.02 / 86.80`). FiGSR similarly scores `111.60` / `114.88 dB` on the first two pages and `93.20 dB` (`max_abs = 0.008802`) on `9798855444216.jpg`. Constant/flat tiles have near-zero energy in AC FFT bins, where tiny FP32 FFT/FMA rounding differences are amplified by spectral RMSNorm (`eps = 1e-6`).
 - **Speed and memory**: Peak device VRAM is lower than Torch ROCm FP32 on every single model (e.g. DAT2 `1,154` vs `2,044 MiB`, MoSR `1,122` vs `1,771 MiB`, GateRV3 `653` vs `1,357 MiB`). Despite using unoptimized scalar FP32 conv/GEMM kernels, HIP FP32 beats Torch FP32 in batch-1 tile latency on GateRV3 (`15.08` vs `33.38 ms/tile`, IDC `9.64` vs `16.56`), GateRV2 (`9.55` vs `30.10 ms/tile`), and DAT2 4x (`973.13` vs `1,494.70 ms/tile`, `1.54×` faster overall).
 
+## Pass 3 optimization (shared FP32 sweep)
+
+- Reworked `pgrt_f32_gemm` and `pgrt_f32_conv_nhwc` shared-memory loads to be
+  coalesced (`ki = v & 15, mi/ni = v >> 4` so 16 consecutive threads read 16
+  contiguous channels), switched thread accumulation to a conflict-free striped
+  mapping (`m = tm + i*16`, `n = tn + j*16`), and kept the 64x32 block tile with
+  4x2 register accumulators. Depthwise conv now processes four contiguous
+  channels per thread with `float4` input/output when alignment permits,
+  removing repeated coordinate arithmetic and scalar channel stores.
+- FiGSR FP32 grouped `fpe` (groups == cin == cout == 16) now dispatches to the
+  shared depthwise kernel instead of `pgrt_f32_conv_nhwc` (previously 1/512
+  lane utilization).
+- Measured on RX 9060 XT (sequential runs, same pages):
+  - SPAN 2x FP32: 32.44 → **24.82 ms/tile** (-23.5%), batch-1 total 9.343 →
+    7.149 s, peak VRAM unchanged 264.5 MiB above background.
+  - ESRGAN 2x-1300 FP32: 287.33 → **195.69 ms/tile** (-31.9%), batch total
+    20.688 → 14.089 s, peak VRAM unchanged 417.1 MiB above background.
+  - Reports: `output/hip/span-baseline/span-2x/batch-1/hip-fp32-p3-fp32/report.json`,
+    `output/hip/esrgan-baseline/2x-1300/batch-1/hip-fp32-p3-fp32/report.json`.
+    Small-input FP32 probes for GateRV3, MoSR, GFISRv2 and FiGSR (including the
+    fpe depthwise path) are finite and match previous value ranges.
+- Still deferred to Phase 4 (not required for correctness): FP32 arena aliasing
+  in FDAT/DAT2/MoSR/SMoSR, MoSR/MoESR gate split, and per-pixel FP32 norms.
+
 ## Notes and limitations
 
 - The FP32 path is a reference-quality mode, not an optimized production path.

@@ -44,12 +44,11 @@ extern "C" __global__ void pgrt_f32_gemm(float *out, const float *in, const floa
     if (m_base >= rows || n_base >= cout)
         return;
     const int tm = t & 15, tn = t >> 4;
-    const int m0 = tm * 4, n0 = tn * 2;
     float acc[4][2] = {};
 
     for (int k0 = 0; k0 < cin; k0 += k_tile) {
         for (int v = t; v < tile_m * k_tile; v += 256) {
-            const int mi = v & (tile_m - 1), ki = v >> 6;
+            const int ki = v & (k_tile - 1), mi = v >> 4;
             const int row = m_base + mi, col = k0 + ki;
             float value = 0.0f;
             if (row < rows && col < cin)
@@ -57,7 +56,7 @@ extern "C" __global__ void pgrt_f32_gemm(float *out, const float *in, const floa
             as[ki][mi] = value;
         }
         for (int v = t; v < tile_n * k_tile; v += 256) {
-            const int ni = v & (tile_n - 1), ki = v >> 5;
+            const int ki = v & (k_tile - 1), ni = v >> 4;
             const int oc = n_base + ni, col = k0 + ki;
             float value = 0.0f;
             if (oc < cout && col < cin)
@@ -70,10 +69,10 @@ extern "C" __global__ void pgrt_f32_gemm(float *out, const float *in, const floa
             float a[4], b[2];
 #pragma unroll
             for (int i = 0; i < 4; ++i)
-                a[i] = as[kk][m0 + i];
+                a[i] = as[kk][tm + i * 16];
 #pragma unroll
             for (int j = 0; j < 2; ++j)
-                b[j] = bs[kk][n0 + j];
+                b[j] = bs[kk][tn + j * 16];
 #pragma unroll
             for (int i = 0; i < 4; ++i)
 #pragma unroll
@@ -85,12 +84,12 @@ extern "C" __global__ void pgrt_f32_gemm(float *out, const float *in, const floa
 
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
-        const int row = m_base + m0 + i;
+        const int row = m_base + tm + i * 16;
         if (row >= rows)
             continue;
 #pragma unroll
         for (int j = 0; j < 2; ++j) {
-            const int oc = n_base + n0 + j;
+            const int oc = n_base + tn + j * 16;
             if (oc >= cout)
                 continue;
             const long long at = static_cast<long long>(row) * out_stride + out_offset + oc;
@@ -146,14 +145,13 @@ extern "C" __global__ void pgrt_f32_conv_nhwc(float *out, const float *in, const
     }
     __syncthreads();
     const int tm = t & 15, tn = t >> 4;
-    const int m0 = tm * 4, n0 = tn * 2;
     float acc[4][2] = {};
 
     for (int tap = 0; tap < taps; ++tap) {
         const int dy = tap / kw - ry, dx = tap % kw - rx;
         for (int k0 = 0; k0 < cin_g; k0 += k_tile) {
             for (int v = t; v < tile_m * k_tile; v += 256) {
-                const int mi = v & (tile_m - 1), ki = v >> 6;
+                const int ki = v & (k_tile - 1), mi = v >> 4;
                 const int ci = k0 + ki;
                 float value = 0.0f;
                 if (coord_base[mi] >= 0 && ci < cin_g) {
@@ -166,7 +164,7 @@ extern "C" __global__ void pgrt_f32_conv_nhwc(float *out, const float *in, const
                 as[ki][mi] = value;
             }
             for (int v = t; v < tile_n * k_tile; v += 256) {
-                const int ni = v & (tile_n - 1), ki = v >> 5;
+                const int ki = v & (k_tile - 1), ni = v >> 4;
                 const int oc = oc_start + ni, ci = k0 + ki;
                 float value = 0.0f;
                 if (oc < oc_end && ci < cin_g) {
@@ -181,10 +179,10 @@ extern "C" __global__ void pgrt_f32_conv_nhwc(float *out, const float *in, const
                 float a[4], b[2];
 #pragma unroll
                 for (int i = 0; i < 4; ++i)
-                    a[i] = as[kk][m0 + i];
+                    a[i] = as[kk][tm + i * 16];
 #pragma unroll
                 for (int j = 0; j < 2; ++j)
-                    b[j] = bs[kk][n0 + j];
+                    b[j] = bs[kk][tn + j * 16];
 #pragma unroll
                 for (int i = 0; i < 4; ++i)
 #pragma unroll
@@ -197,12 +195,12 @@ extern "C" __global__ void pgrt_f32_conv_nhwc(float *out, const float *in, const
 
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
-        const int pixel = m_base + m0 + i;
+        const int pixel = m_base + tm + i * 16;
         if (pixel >= sites)
             continue;
 #pragma unroll
         for (int j = 0; j < 2; ++j) {
-            const int oc = oc_start + n0 + j;
+            const int oc = oc_start + tn + j * 16;
             if (oc >= oc_end)
                 continue;
             float value = acc[i][j];
@@ -215,33 +213,61 @@ extern "C" __global__ void pgrt_f32_conv_nhwc(float *out, const float *in, const
 }
 
 // Depthwise NHWC FP32 convolution with same padding, stride 1.
-// Weights are `[channels][kh*kw]`.
-extern "C" __global__ void pgrt_f32_depthwise(float *out, const float *in, const float *weight, const float *bias,
-                                              int batch, int h, int w, int channels, int kh, int kw, int in_stride,
-                                              int in_offset, int out_stride, int out_offset, int activation) {
+// Weights are `[channels][kh*kw]`; each thread handles four channels when
+// alignment permits, reducing coordinate work and using float4 I/O.
+extern "C" __global__ void __launch_bounds__(256) pgrt_f32_depthwise(
+    float *out, const float *in, const float *weight, const float *bias, int batch, int h, int w,
+    int channels, int kh, int kw, int in_stride, int in_offset, int out_stride, int out_offset,
+    int activation) {
+    const int vec_count = (channels + 3) / 4;
     const long long idx = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
     const int sites = batch * h * w;
-    const long long total = static_cast<long long>(sites) * channels;
+    const long long total = static_cast<long long>(sites) * vec_count;
     if (idx >= total)
         return;
-    const int channel = idx % channels;
-    const int pixel = idx / channels;
+    const int vc = static_cast<int>(idx % vec_count);
+    const int pixel = static_cast<int>(idx / vec_count);
+    const int c0 = vc * 4;
     const int area = h * w;
     const int n = pixel / area, rem = pixel - n * area;
     const int y = rem / w, x = rem - y * w;
     const int ry = kh / 2, rx = kw / 2;
-    float acc = bias ? bias[channel] : 0.0f;
-    const float *kwgt = weight + static_cast<long long>(channel) * kh * kw;
+    const int count = min(4, channels - c0);
+    float acc[4] = {};
+    if (bias) {
+        for (int j = 0; j < count; ++j)
+            acc[j] = bias[c0 + j];
+    }
+    const float *w0 = weight + static_cast<long long>(c0) * kh * kw;
+    const bool vec_in = count == 4 && (in_stride & 3) == 0 && (in_offset & 3) == 0;
+    const bool vec_out = count == 4 && (out_stride & 3) == 0 && (out_offset & 3) == 0;
     for (int tap = 0; tap < kh * kw; ++tap) {
         const int dy = tap / kw - ry, dx = tap % kw - rx;
         const int gy = y + dy, gx = x + dx;
-        if (gy >= 0 && gy < h && gx >= 0 && gx < w) {
-            const long long src = (static_cast<long long>(n * area) + gy * w + gx) * in_stride + in_offset + channel;
-            acc = fmaf(in[src], kwgt[tap], acc);
+        if (gy < 0 || gy >= h || gx < 0 || gx >= w)
+            continue;
+        const long long src_pix = static_cast<long long>(n * area) + gy * w + gx;
+        const float *inp = in + src_pix * in_stride + in_offset + c0;
+        if (vec_in) {
+            const float4 v = *reinterpret_cast<const float4 *>(inp);
+            acc[0] = fmaf(v.x, w0[0 * kh * kw + tap], acc[0]);
+            acc[1] = fmaf(v.y, w0[1 * kh * kw + tap], acc[1]);
+            acc[2] = fmaf(v.z, w0[2 * kh * kw + tap], acc[2]);
+            acc[3] = fmaf(v.w, w0[3 * kh * kw + tap], acc[3]);
+        } else {
+            for (int j = 0; j < count; ++j)
+                acc[j] = fmaf(inp[j], w0[j * kh * kw + tap], acc[j]);
         }
     }
-    acc = activate(acc, activation);
-    out[static_cast<long long>(pixel) * out_stride + out_offset + channel] = acc;
+    for (int j = 0; j < count; ++j)
+        acc[j] = activate(acc[j], activation);
+    float *dst = out + static_cast<long long>(pixel) * out_stride + out_offset + c0;
+    if (vec_out) {
+        *reinterpret_cast<float4 *>(dst) = make_float4(acc[0], acc[1], acc[2], acc[3]);
+    } else {
+        for (int j = 0; j < count; ++j)
+            dst[j] = acc[j];
+    }
 }
 
 } // namespace pgrt_fp32

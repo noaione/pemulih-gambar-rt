@@ -360,32 +360,59 @@ impl<'a, 'm> Forward<'a, 'm> {
         let weight = self.weight(filter.weight);
         let bias = self.weight(filter.bias);
         let sites = grid_shape.pixels();
-        let cout_g = filter.cout / filter.groups;
-        let gy = filter.groups * ((cout_g + 31) / 32).max(1);
-        self.push(
-            "pgrt_f32_conv_nhwc",
-            [sites.div_ceil(64).max(1) as u32, gy as u32, 1],
-            256,
-            vec![
-                out.into(),
-                input.into(),
-                weight.into(),
-                bias.into(),
-                grid_shape.n.into(),
-                grid_shape.h.into(),
-                grid_shape.w.into(),
-                filter.cin.into(),
-                filter.cout.into(),
-                filter.kh.into(),
-                filter.kw.into(),
-                filter.groups.into(),
-                filter.cin.into(),
-                0i32.into(),
-                filter.cout.into(),
-                0i32.into(),
-                0i32.into(),
-            ],
-        )
+        if filter.groups == filter.cin && filter.cin == filter.cout {
+            let vec_count = (filter.cout as usize).div_ceil(4);
+            let total = sites * vec_count;
+            self.push(
+                "pgrt_f32_depthwise",
+                [total.div_ceil(256).max(1) as u32, 1, 1],
+                256,
+                vec![
+                    out.into(),
+                    input.into(),
+                    weight.into(),
+                    bias.into(),
+                    grid_shape.n.into(),
+                    grid_shape.h.into(),
+                    grid_shape.w.into(),
+                    filter.cout.into(),
+                    filter.kh.into(),
+                    filter.kw.into(),
+                    filter.cin.into(),
+                    0i32.into(),
+                    filter.cout.into(),
+                    0i32.into(),
+                    0i32.into(),
+                ],
+            )
+        } else {
+            let cout_g = filter.cout / filter.groups;
+            let gy = filter.groups * ((cout_g + 31) / 32).max(1);
+            self.push(
+                "pgrt_f32_conv_nhwc",
+                [sites.div_ceil(64).max(1) as u32, gy as u32, 1],
+                256,
+                vec![
+                    out.into(),
+                    input.into(),
+                    weight.into(),
+                    bias.into(),
+                    grid_shape.n.into(),
+                    grid_shape.h.into(),
+                    grid_shape.w.into(),
+                    filter.cin.into(),
+                    filter.cout.into(),
+                    filter.kh.into(),
+                    filter.kw.into(),
+                    filter.groups.into(),
+                    filter.cin.into(),
+                    0i32.into(),
+                    filter.cout.into(),
+                    0i32.into(),
+                    0i32.into(),
+                ],
+            )
+        }
     }
 
     fn forward_fp32(&mut self) -> Result<()> {
