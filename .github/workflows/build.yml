@@ -71,6 +71,19 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/master' }}
+
+      # build.rs checks every entry against its sources, so an older cache only misses the changed kernels.
+      - name: Cache CUDA kernels
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .kernel-cache
+          key: kernels-${{ runner.os }}-${{ hashFiles('crates/pemulih-gambar-cuda/cuda/**', 'crates/pemulih-gambar-cuda/build.rs') }}
+          restore-keys: kernels-${{ runner.os }}-
+
       - name: Check Python formatting and lint
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
@@ -93,6 +106,7 @@ jobs:
           $cuda = Join-Path $env:RUNNER_TEMP 'cuda'
           python -m pip install --no-deps --target $cuda "nvidia-cuda-runtime>=13.4,<13.5" "nvidia-cuda-nvrtc>=13.0.88,<13.1" "nvidia-cuda-crt>=13.4,<13.5" "nvidia-cuda-cccl>=13.3,<14"
           $env:PGRT_CUDA_ROOT = Join-Path $cuda 'nvidia/cu13'
+          $env:PGRT_KERNEL_CACHE = Join-Path $env:GITHUB_WORKSPACE '.kernel-cache'
           python -m pip wheel --no-deps --wheel-dir dist .
           cargo build --release -p pemulih-gambar-cli
 
@@ -172,6 +186,19 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/master' }}
+
+      # build.rs checks every entry against its sources, so an older cache only misses the changed kernels.
+      - name: Cache CUDA kernels
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .kernel-cache
+          key: kernels-${{ runner.os }}-${{ hashFiles('crates/pemulih-gambar-cuda/cuda/**', 'crates/pemulih-gambar-cuda/build.rs') }}
+          restore-keys: kernels-${{ runner.os }}-
+
       - name: Apply pre-release wheel version
         if: needs.prepare.outputs.is_rc_dispatch == 'true'
         env:
@@ -188,6 +215,7 @@ jobs:
           PYTHON=/opt/python/cp312-cp312/bin/python
           "$PYTHON" -m pip install --no-deps --target "$RUNNER_TEMP/cuda" "nvidia-cuda-runtime>=13.4,<13.5" "nvidia-cuda-nvrtc>=13.0.88,<13.1" "nvidia-cuda-crt>=13.4,<13.5" "nvidia-cuda-cccl>=13.3,<14"
           export PGRT_CUDA_ROOT="$RUNNER_TEMP/cuda/nvidia/cu13"
+          export PGRT_KERNEL_CACHE="$GITHUB_WORKSPACE/.kernel-cache"
           "$PYTHON" -m pip wheel --no-deps --wheel-dir dist .
           cargo build --release -p pemulih-gambar-cli
 
@@ -282,6 +310,11 @@ jobs:
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/master' }}
 
       - name: Apply pre-release wheel version
         if: needs.prepare.outputs.is_rc_dispatch == 'true'
