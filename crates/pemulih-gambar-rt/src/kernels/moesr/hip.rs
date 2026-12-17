@@ -537,6 +537,36 @@ impl HipPlan {
                          cw: i32|
          -> Result<()> {
             let taps = 9usize;
+            if no_matmul {
+                let tx = (cw as u32).div_ceil(16);
+                let ty = (ch as u32).div_ceil(8);
+                let use_w64 = cout > 32;
+                let (name, blocks) = if use_w64 {
+                    ("moesr_conv_w_1", (cout as u32).div_ceil(64))
+                } else {
+                    ("moesr_conv_1", (cout as u32).div_ceil(32))
+                };
+                list.push(
+                    name,
+                    [tx * ty, blocks, n as u32],
+                    256,
+                    vec![
+                        out.into(),
+                        from.into(),
+                        weights.wrapping_byte_add(filter.weight).into(),
+                        ch.into(),
+                        cw.into(),
+                        n.into(),
+                        (cin as i32).into(),
+                        (cin as i32).into(),
+                        (cout as i32).into(),
+                        (cout as i32).into(),
+                        0i32.into(),
+                        3i32.into(),
+                    ],
+                )?;
+                return Ok(());
+            }
             let mut offset = 0usize;
             while offset < cout {
                 let local = (cout - offset).min(128);

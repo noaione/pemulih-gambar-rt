@@ -195,45 +195,45 @@ __device__ void conv_mix_impl(half *output, const half *input, const half *weigh
 
 } // namespace
 
-extern "C" __global__ void pack_f16(half *output, const half *image, int area, int count) {
+extern "C" __global__ void __launch_bounds__(256) pack_f16(half *output, const half *image, int area, int count) {
     pack_impl(output, image, area, count);
 }
 
-extern "C" __global__ void pack_f32(half *output, const float *image, int area, int count) {
+extern "C" __global__ void __launch_bounds__(256) pack_f32(half *output, const float *image, int area, int count) {
     pack_impl(output, image, area, count);
 }
 
-extern "C" __global__ void conv_rgb(half *output, const half *input, const half *weight,
+extern "C" __global__ void __launch_bounds__(128) conv_rgb(half *output, const half *input, const half *weight,
                                     const float *bias, int h, int w, int batch) {
     pgrt_non_matmul::convolute<3, pgrt_non_matmul::Epilogue::None, 128, 4, 4, float>(
         output, input, weight, bias, h, w, 16, 16, 48, batch, nullptr);
 }
 
-extern "C" __global__ void conv_silu(half *output, const half *input, const half *weight,
+extern "C" __global__ void __launch_bounds__(128) conv_silu(half *output, const half *input, const half *weight,
                                      const float *bias, int h, int w, int batch) {
     pgrt_non_matmul::convolute<3, pgrt_non_matmul::Epilogue::Silu, 128, 4, 4, float>(
         output, input, weight, bias, h, w, 48, 48, 48, batch, nullptr);
 }
 
-extern "C" __global__ void conv_gate(half *output, const half *input, const half *weight,
+extern "C" __global__ void __launch_bounds__(128) conv_gate(half *output, const half *input, const half *weight,
                                      const float *bias, const half *shortcut, int h, int w,
                                      int batch) {
     pgrt_non_matmul::convolute<3, pgrt_non_matmul::Epilogue::SpanGate, 128, 4, 4, float>(
         output, input, weight, bias, h, w, 48, 48, 48, batch, shortcut);
 }
 
-extern "C" __global__ void conv_mix(half *output, const half *input, const half *weight,
+extern "C" __global__ void __launch_bounds__(128) conv_mix(half *output, const half *input, const half *weight,
                                     const float *bias, const half *second, const half *third,
                                     const half *fourth, int h, int w, int batch) {
     conv_mix_impl(output, input, weight, bias, second, third, fourth, h, w, batch);
 }
 
-extern "C" __global__ void conv_tail_f16(half *output, const half *input, const half *weight,
+extern "C" __global__ void __launch_bounds__(256) conv_tail_f16(half *output, const half *input, const half *weight,
                                          const float *bias, int h, int w, int batch) {
     conv_tail_impl(output, input, weight, bias, h, w, batch);
 }
 
-extern "C" __global__ void conv_tail_f32(float *output, const half *input, const half *weight,
+extern "C" __global__ void __launch_bounds__(256) conv_tail_f32(float *output, const half *input, const half *weight,
                                          const float *bias, int h, int w, int batch) {
     conv_tail_impl(output, input, weight, bias, h, w, batch);
 }

@@ -5,7 +5,7 @@
 #include "../../common/non_matmul.hpp"
 
 #define MOSR_CONV(N)                                                                                    \
-    extern "C" __global__ void mosr_conv_##N(half *output, const half *input, const half *weight,       \
+    extern "C" __global__ void __launch_bounds__(256) mosr_conv_##N(half *output, const half *input, const half *weight,       \
                                              int h, int w, int batch, int in_stride, int cin, int cout, \
                                              int out_stride, int out_offset, int ksize) {               \
         pgrt_non_matmul::convolve_halo(output, input, weight, h, w, batch, in_stride, cin, cout,         \
@@ -18,7 +18,7 @@ MOSR_CONV(4)
 #undef MOSR_CONV
 
 #define MOSR_CONV_W(N)                                                                                  \
-    extern "C" __global__ void mosr_conv_w_##N(half *output, const half *input, const half *weight,     \
+    extern "C" __global__ void __launch_bounds__(256) mosr_conv_w_##N(half *output, const half *input, const half *weight,     \
                                                int h, int w, int batch, int in_stride, int cin, int cout, \
                                                int out_stride, int out_offset, int ksize) {             \
         pgrt_non_matmul::convolve_halo_w64(output, input, weight, h, w, batch, in_stride, cin, cout,     \

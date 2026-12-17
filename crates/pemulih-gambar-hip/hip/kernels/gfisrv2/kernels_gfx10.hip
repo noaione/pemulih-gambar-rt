@@ -4,22 +4,22 @@
 #include "common.hpp"
 #include "../../common/non_matmul.hpp"
 
-extern "C" __global__ void gfisrv2_conv3(half *output, const half *input, const half *weight, int h, int w,
+extern "C" __global__ void __launch_bounds__(256) gfisrv2_conv3(half *output, const half *input, const half *weight, int h, int w,
                                           int cin, int cout, int batch) {
     pgrt_non_matmul::convolve_halo(output, input, weight, h, w, batch, cin, cin, cout, cout, 0, 3, 3);
 }
 
-extern "C" __global__ void gfisrv2_conv3_w(half *output, const half *input, const half *weight, int h, int w,
+extern "C" __global__ void __launch_bounds__(256) gfisrv2_conv3_w(half *output, const half *input, const half *weight, int h, int w,
                                             int cin, int cout, int batch) {
     pgrt_non_matmul::convolve_halo_w64(output, input, weight, h, w, batch, cin, cin, cout, cout, 0, 3, 3);
 }
 
-extern "C" __global__ void gfisrv2_conv3_n16(half *output, const half *input, const half *weight, int h, int w,
+extern "C" __global__ void __launch_bounds__(256) gfisrv2_conv3_n16(half *output, const half *input, const half *weight, int h, int w,
                                               int cin, int cout, int batch) {
     pgrt_non_matmul::convolve_halo_n16(output, input, weight, h, w, batch, cin, cin, cout, cout, 0, 3, 3);
 }
 
-extern "C" __global__ void gfisrv2_spectral_proj_unpack_f16(float2 *spectrum, const half *in, const half *weight,
+extern "C" __global__ void __launch_bounds__(256) gfisrv2_spectral_proj_unpack_f16(float2 *spectrum, const half *in, const half *weight,
                                                              const float *bias, int bins, int tiles_per_image,
                                                              int batch) {
     (void)tiles_per_image;

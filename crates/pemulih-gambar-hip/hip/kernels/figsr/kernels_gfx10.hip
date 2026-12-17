@@ -109,19 +109,19 @@ for (int kk = 0; kk < pairs; ++kk) {
     }
 }
 
-extern "C" __global__ void figsr_conv_h(half *output, const half *input, const half *weight, int h, int w, int kh,
+extern "C" __global__ void __launch_bounds__(256) figsr_conv_h(half *output, const half *input, const half *weight, int h, int w, int kh,
                                         int kw, int stride, int cin, int cout, int batch) {
     pgrt_non_matmul::convolve_halo(output, input, weight, h, w, batch, stride, cin, cout, cout, 0, kh, kw);
 }
 
-extern "C" __global__ void figsr_conv_h_w64(half *output, const half *input, const half *weight, int h, int w,
+extern "C" __global__ void __launch_bounds__(256) figsr_conv_h_w64(half *output, const half *input, const half *weight, int h, int w,
                                             int stride, int cin, int local_cout, int full_cout, int out_offset,
                                             int batch) {
     pgrt_non_matmul::convolve_halo_w64(output, input, weight, h, w, batch, stride, cin, local_cout, full_cout,
                                        out_offset, 3, 3);
 }
 
-extern "C" __global__ void figsr_conv_h_off(half *output, const half *input, const half *weight, int h, int w,
+extern "C" __global__ void __launch_bounds__(256) figsr_conv_h_off(half *output, const half *input, const half *weight, int h, int w,
                                             int stride, int cin, int local_cout, int full_cout, int out_offset,
                                             int batch) {
     pgrt_non_matmul::convolve_halo(output, input, weight, h, w, batch, stride, cin, local_cout, full_cout,
@@ -130,7 +130,7 @@ extern "C" __global__ void figsr_conv_h_off(half *output, const half *input, con
 
 // FiGSR spatial convolutions (8 channels, 13x13 / 1x17 / 17x1): the 32x16 halo
 // lives in LDS and the small filter weights stream through the read-only cache.
-extern "C" __global__ void figsr_conv_spatial(half *output, const half *input, const half *weight, int h, int w,
+extern "C" __global__ void __launch_bounds__(256) figsr_conv_spatial(half *output, const half *input, const half *weight, int h, int w,
                                               int kh, int kw, int stride, int cin, int cout, int batch) {
     constexpr int tile_w = 32, tile_h = 16;
     constexpr int max_halo_pix = 44 * 28;
@@ -219,7 +219,7 @@ extern "C" __global__ void figsr_conv_spatial(half *output, const half *input, c
 // Fused split + spatial convolution + gate for the scalar path: reads the
 // expanded channels directly, computes the spatial convolution, then applies
 // bias+gate into the values buffer without intermediate spectral buffers.
-extern "C" __global__ void figsr_conv_spatial_fused(half *dst, const half *expanded, const half *weight,
+extern "C" __global__ void __launch_bounds__(256) figsr_conv_spatial_fused(half *dst, const half *expanded, const half *weight,
                                                     const float *filter_bias, const float *expanded_bias, int h,
                                                     int w, int kh, int kw, int offset, int fp16, int batch) {
     constexpr int tile_w = 32, tile_h = 16;

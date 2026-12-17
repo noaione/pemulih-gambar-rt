@@ -21,6 +21,24 @@ __device__ __forceinline__ half2 half2_from_bits(unsigned int bits) {
     return __builtin_bit_cast(half2, bits);
 }
 
+__device__ __forceinline__ void store_half4(half *output, size_t base, int out_offset, int oc, int cout,
+                                            const float *values) {
+    const size_t at = base + out_offset + oc;
+    if (oc + 3 < cout && ((static_cast<size_t>(at) & 3u) == 0)) {
+        uint2 packed;
+        half2 *pairs = reinterpret_cast<half2 *>(&packed);
+        pairs[0] = __floats2half2_rn(values[0], values[1]);
+        pairs[1] = __floats2half2_rn(values[2], values[3]);
+        *reinterpret_cast<uint2 *>(output + at) = packed;
+    } else {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            if (oc + j < cout)
+                output[at + j] = __float2half_rn(values[j]);
+        }
+    }
+}
+
 __device__ __forceinline__ float bias_value(const half *bias, int index) {
     return __half2float(bias[index]);
 }
@@ -461,13 +479,9 @@ __device__ void convolve_halo(half *output, const half *input, const half *weigh
         if (x >= w || y >= h)
             continue;
         const size_t pixel = (size_t(image) * h + y) * w + x;
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const int oc = oc_start + tn * 4 + j;
-            if (oc >= cout)
-                continue;
-            output[pixel * out_stride + out_offset + oc] = __float2half_rn(acc[i][j]);
-        }
+        const int oc = oc_start + tn * 4;
+        if (oc < cout)
+            store_half4(output, pixel * out_stride, out_offset, oc, cout, acc[i]);
     }
     (void)batch;
 }
@@ -601,13 +615,12 @@ __device__ void convolve_halo_w64(half *output, const half *input, const half *w
         if (x >= w || y >= h)
             continue;
         const size_t pixel = (size_t(image) * h + y) * w + x;
-#pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            const int oc = oc_start + (j < 4 ? tn * 4 + j : 32 + tn * 4 + (j - 4));
-            if (oc >= cout)
-                continue;
-            output[pixel * out_stride + out_offset + oc] = __float2half_rn(acc[i][j]);
-        }
+        const int oc0 = oc_start + tn * 4;
+        const int oc1 = oc_start + 32 + tn * 4;
+        if (oc0 < cout)
+            store_half4(output, pixel * out_stride, out_offset, oc0, cout, acc[i]);
+        if (oc1 < cout)
+            store_half4(output, pixel * out_stride, out_offset, oc1, cout, acc[i] + 4);
     }
     (void)batch;
 }
@@ -734,13 +747,9 @@ __device__ void convolve_halo_n16(half *output, const half *input, const half *w
         if (x >= w || y >= h)
             continue;
         const size_t pixel = (size_t(image) * h + y) * w + x;
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const int oc = oc_start + tn * 4 + j;
-            if (oc >= cout)
-                continue;
-            output[pixel * out_stride + out_offset + oc] = __float2half_rn(acc[i][j]);
-        }
+        const int oc = oc_start + tn * 4;
+        if (oc < cout)
+            store_half4(output, pixel * out_stride, out_offset, oc, cout, acc[i]);
     }
     (void)batch;
 }

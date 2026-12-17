@@ -15,18 +15,28 @@ values are the saved `vk-nocm-acc16` and `vk-nocm-acc32` reports from
 | GateRV3 IDC | **3.34** | 3.68 | 3.69 | yes | yes |
 | GateRV2 | **4.53** | 5.61 | 5.67 | yes | yes |
 | MoESR | **137.75** | 155.34 | 162.94 | yes | yes |
-| MoSR | **232.81** | 237.53 | 248.65 | yes | yes |
-| MoSR-L | **270.49** | 260.25 | 272.95 | yes | no (10.2 ms gap) |
+| MoSR | **214.92** | 237.53 | 248.65 | yes | yes |
+| MoSR-L | **242.86** | 260.25 | 272.95 | yes | yes (10/10) |
 | MoSR-T | **46.55** | 57.51 | 58.62 | yes | yes |
 | SMoSR | **9.63** | 12.00 | 11.33 | yes | yes |
-| FiGSR | **33.48** | 37.63 | 35.94 | yes | yes |
-| GFISRv2 | **64.07** | 65.57 | 68.19 | yes | yes |
+| FiGSR | **32.94** | 37.63 | 35.94 | yes | yes |
+| GFISRv2 | **62.19** | 65.57 | 68.19 | yes | yes |
+
+Pass 2 measurements on the same RX 9060 XT host with the scalar variant:
+MoESR 137.75 → **136.35 ms/tile** (PSNR 67.289 unchanged),
+MoSR 232.81 → **214.92** (67.689 dB vs 67.728 baseline, SSIM2 87.322/86.134),
+MoSR-L 270.49 → **242.86** (67.127 dB vs 66.841 baseline, SSIM2 87.037/85.945;
+now 17.4 ms faster than vk-nocm-acc16 and 30.1 ms faster than
+vk-nocm-acc32, closing the beta gap to 10/10), MoSR-T unchanged 46.55,
+FiGSR 33.48 → **32.94** (65.732 dB and 88.428/87.386 identical),
+GFISRv2 64.07 → **62.19** (62.842 dB and 86.505/85.518 identical),
+SMoSR 9.63 (launch-bounds only, no functional change). Reports are
+`output/hip/{moesr,mosr,mosr-l,mosr-t,figsr,gfisrv2}-baseline/*/batch-*/hip-fp16-p2-nomm*/report.json`.
 
 "acc32" is `cooperative_matrix=0, fp16_accumulation=0` (the "no coop + no fp16
 accum" target); "acc16" is `cooperative_matrix=0, fp16_accumulation=1`.
-Required target is met on all 10 rows; beta target is met on 9/10 (only
-MoSR-L is 10.2 ms over; its Scalar conv/depthwise profile is recorded in
-`docs/dev/mosr-hip.md`).
+Required and beta targets are now met on all 10/10 rows after the pass 2
+scalar sweep (MoSR-L closed its 10.2 ms gap; see the pass 2 table above).
 
 Scalar full-run quality vs Torch FP32 (batch/tile matching each family):
 
@@ -45,6 +55,18 @@ Reports are under `output/hip/<family>-baseline/<family>/batch-*/hip-fp16-nomm-f
 
 ## Kept changes
 
+- Shared non-matmul pass 2:
+  - Vectorized epilogue stores in `convolve_halo`, `convolve_halo_w64`, and
+    `convolve_halo_n16` (`store_half4` packs four contiguous FP16 outputs into
+    `uint2` when alignment permits, scalar fallback otherwise).
+  - Added `__launch_bounds__(256)` to all `convolve_halo*` wrappers in MoSR,
+    MoESR, FiGSR, GFISRv2, and `__launch_bounds__(128/256)` to the SPAN/SMoSR
+    gfx10 kernels, eliminating default-1024 VGPR spill pressure.
+  - Removed host-side channel chunking for no-matmul MoSR/MoESR: one
+    `convolve_halo_w64` (or `convolve_halo` for <=32 channels) launch handles
+    all output channels via `gridDim.y`, replacing 3–6 launches per layer.
+  - `gaterv3` keeps concat fusion disabled on the no-matmul module (the
+    WMMA-only `concat_conv1x1_32` kernel is not part of `kernels_gfx10.hip`).
 - Shared `pgrt_non_matmul::convolve_halo` (32-channel output blocks, 16x8
   tiles, halo in LDS, double-buffered bank-swizzled weight panels prefetched
   into registers, unrolled K) and `convolve_halo_w64` (64-channel output
