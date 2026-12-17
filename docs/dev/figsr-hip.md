@@ -40,6 +40,11 @@ repeats used `--timing-only`.
   - `figsr_conv8_halo_h`: shared-memory input halo for the 8→8 spatial branches
     (13×13, 1×17, 17×1), 16×64 tile with 512 threads and four row accumulators
     per wave.
+  - `figsr_conv8_fused_h`: fuses split-spatial bias+rounding, two-tap K=16 packed
+    WMMA convolution (two 8-channel taps per MMA, halving WMMA instructions), the
+    filter bias, and the expanded-bias sigmoid gate into one launch for all three
+    spatial branches, eliminating six intermediate launches per block and the
+    `spectral`/`fourier_buf` spatial round-trip.
 - `hip/kernels/figsr/kernels_gfx10.hip`: scalar `amd_mixed_dot` dense
   convolution (`figsr_conv_h`, runtime `kh/kw/cin/cout`) for gfx10 and
   `PGRT_HIP_VARIANT=no-matmul`; shared pointwise kernels and `depthwise_fpe`
@@ -60,8 +65,9 @@ Device-wide VRAM; background before setup was 57.2 MiB.
 | HIP FP16 initial | 30.58 | 7.401 | 1.854 | 2,362.8 | 65.704 | 88.394 / 87.371 | 360.1 (302.9) |
 | HIP FP16 final | 23.92 | 5.789 | 2.371 | 1,842.7 | 65.704 | 88.394 / 87.371 | 360.1 (302.9) |
 | HIP FP16 repeat (`--timing-only`) | 23.70 | 5.735 | 2.393 | 1,836.0 | — | — | 337.5 (280.3) |
+| HIP FP16 fused spatial branches | **21.20** | **5.131** | **2.674** | **1,635.3** | **65.707** | **88.337 / 87.248** | **360.1 (302.9)** |
 
-Final HIP is 2.38x faster per batch-1 tile than Torch FP32 and uses 279 MiB
+Final HIP is 2.68x faster per batch-1 tile than Torch FP32 and uses 279 MiB
 less peak device memory. The checkerboard stress raw PSNR is 24.974 dB,
 matching the CUDA handoff's 24.98 dB.
 
@@ -74,6 +80,7 @@ matching the CUDA handoff's 24.98 dB.
 | Replace linear `conv3_lds` with 16×16 spatial-tile/512-thread version feeding shared weight panel to 16 waves | Probe 26.3 -> 24.5 ms (-6.7%); profile expand 4.83 -> 3.60 ms, project/end 4.07 -> 3.34 ms | kept |
 | Taller 16×64 halo tile with four row accumulators per wave for `figsr_conv8_halo_h` | Probe 24.5 -> 24.2 ms (-1.4%); parity unchanged | kept |
 | Spatial conv3 debug fix | Initial spatial conv3 launch used 128 threads instead of 512, leaving rows 4-15 unwritten (NaN); fixed launch to 512 | kept fix |
+| Fused two-tap spatial branch kernel | `figsr_conv8_fused_h` replaces split_spatial + conv8_halo + gate_spatial for 13×13, 1×17 and 17×1 branches; official `figsr` 23.92 → **21.20 ms/tile** (-11.4%), batch 5.789 → 5.131 s, MPx/s 2.371 → 2.674, PSNR 65.704 → 65.707 dB, SSIM2 88.394/87.371 → 88.337/87.248, VRAM unchanged 360.1 MiB. Removes 6 launches/block (~216 launches/tile on 256 tiles) and pairs consecutive taps into K=16 WMMA; stress set finite and matches handoff checkerboard 24.97 dB | kept |
 
 No optimization pass was reverted. Deferred: CUDA fused gate/row-conv options,
 fusing pointwise spectral/attention stages, and optimizing the scalar gfx10

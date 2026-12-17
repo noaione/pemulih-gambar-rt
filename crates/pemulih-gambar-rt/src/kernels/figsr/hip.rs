@@ -824,34 +824,61 @@ impl<'a, 'm> Forward<'a, 'm> {
                     offset += FOURIER;
                     continue;
                 }
-                self.elementwise(
-                    "split_spatial",
-                    fourier_count,
-                    vec![
-                        spectral.into(),
-                        expanded.into(),
-                        expand_bias.into(),
-                        offset.into(),
-                        (fourier_count as i32).into(),
-                        fp16.into(),
-                    ],
-                )?;
-                self.conv(fourier_buf, spectral, filter, spatial)?;
-                self.push(
-                    "gate_spatial",
-                    [(fourier_count / 4).div_ceil(256).max(1) as u32, 1, 1],
-                    256,
-                    vec![
-                        values.into(),
-                        fourier_buf.into(),
-                        self.weight(filter.bias).into(),
-                        expanded.into(),
-                        expand_bias.into(),
-                        offset.into(),
-                        (fourier_count as i32).into(),
-                        fp16.into(),
-                    ],
-                )?;
+                if !self.list.no_matmul && fits_spatial && filter.cin == 8 && filter.cout == 8 {
+                    let grid = [
+                        (spatial.w as usize).div_ceil(16).max(1) as u32,
+                        (spatial.h as usize).div_ceil(64).max(1) as u32,
+                        spatial.n as u32,
+                    ];
+                    self.push(
+                        "figsr_conv8_fused_h",
+                        grid,
+                        512,
+                        vec![
+                            values.into(),
+                            expanded.into(),
+                            self.weight(filter.weight).into(),
+                            self.weight(filter.bias).into(),
+                            expand_bias.into(),
+                            offset.into(),
+                            spatial.h.into(),
+                            spatial.w.into(),
+                            filter.kh.into(),
+                            filter.kw.into(),
+                            spatial.n.into(),
+                            fp16.into(),
+                        ],
+                    )?;
+                } else {
+                    self.elementwise(
+                        "split_spatial",
+                        fourier_count,
+                        vec![
+                            spectral.into(),
+                            expanded.into(),
+                            expand_bias.into(),
+                            offset.into(),
+                            (fourier_count as i32).into(),
+                            fp16.into(),
+                        ],
+                    )?;
+                    self.conv(fourier_buf, spectral, filter, spatial)?;
+                    self.push(
+                        "gate_spatial",
+                        [(fourier_count / 4).div_ceil(256).max(1) as u32, 1, 1],
+                        256,
+                        vec![
+                            values.into(),
+                            fourier_buf.into(),
+                            self.weight(filter.bias).into(),
+                            expanded.into(),
+                            expand_bias.into(),
+                            offset.into(),
+                            (fourier_count as i32).into(),
+                            fp16.into(),
+                        ],
+                    )?;
+                }
                 offset += FOURIER;
             }
 

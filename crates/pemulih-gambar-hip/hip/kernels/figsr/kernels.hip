@@ -239,6 +239,125 @@ __device__ void conv8_halo_impl(half *output, const half *input, const half *wei
     }
 }
 
+__device__ void conv8_fused_impl(half *values, const half *expanded, const half *weight,
+                                 const float *filter_bias, const float *expand_bias, int value_offset,
+                                 int h, int w, int kh, int kw, int batch, int fp16) {
+    constexpr int tile_h = 64, tile_w = 16, rows_per_wave = 4, max_halo_h = 80, max_halo_w = 32;
+    constexpr int feats = hidden, exp_stride = expansion, cin = 8;
+    __shared__ __align__(16) half in_shared[max_halo_h * max_halo_w * cin];
+    const int tid = threadIdx.x, lane = tid % 32, wy = tid / 32, p = lane % 16;
+    const int half_wave = lane / 16;
+    const int base_x = blockIdx.x * tile_w, base_y = blockIdx.y * tile_h, n = blockIdx.z;
+    const int hw = tile_w + kw - 1, hh = tile_h + kh - 1;
+    const int radius_x = kw / 2, radius_y = kh / 2;
+    const int value_channel = hidden + value_offset;
+    for (int i = tid; i < hw * hh; i += blockDim.x) {
+        const int hx = i % hw, hy = i / hw;
+        const int gx = base_x + hx - radius_x, gy = base_y + hy - radius_y;
+        uint4 value{};
+        if (gx >= 0 && gx < w && gy >= 0 && gy < h) {
+            const size_t source = (size_t(n) * h + gy) * w + gx;
+            const uint4 raw = *reinterpret_cast<const uint4 *>(expanded + source * exp_stride + value_channel);
+            const half *src = reinterpret_cast<const half *>(&raw);
+            Half8 converted;
+#pragma unroll
+            for (int c = 0; c < 8; ++c)
+                converted[c] = __float2half_rn(biased_half(src[c], expand_bias[value_channel + c], fp16));
+            value = __builtin_bit_cast(uint4, converted);
+        }
+        *reinterpret_cast<uint4 *>(in_shared + i * cin) = value;
+    }
+    __syncthreads();
+    const int taps = kh * kw;
+    Float8 accum[rows_per_wave]{};
+    int tap = 0, cur_y = 0, cur_x = 0;
+    while (tap < taps) {
+        int next_x = cur_x + 1, next_y = cur_y;
+        if (next_x >= kw) {
+            next_x = 0;
+            ++next_y;
+        }
+        const bool has_next = tap + 1 < taps;
+        const int oc = p;
+        const bool weight_valid = oc < cin;
+        Operand a{};
+        if (weight_valid) {
+            const half *w_lo = weight + (size_t(oc) * taps + tap) * cin;
+            const half *w_hi = w_lo + cin;
+#if defined(__GFX11__)
+            const Half8 lo = pgrt_wmma::load_vector(w_lo);
+            Half8 hi{};
+            if (has_next)
+                hi = pgrt_wmma::load_vector(w_hi);
+#pragma unroll
+            for (int c = 0; c < 8; ++c) {
+                a[c] = lo[c];
+                a[8 + c] = hi[c];
+            }
+#else
+            if (half_wave == 0)
+                a = pgrt_wmma::load_vector(w_lo);
+            else if (has_next)
+                a = pgrt_wmma::load_vector(w_hi);
+#endif
+        }
+#pragma unroll
+        for (int r = 0; r < rows_per_wave; ++r) {
+            const int row = wy * rows_per_wave + r;
+            const half *src_lo = in_shared + ((row + cur_y) * hw + (p + cur_x)) * cin;
+            const half *src_hi = in_shared + ((row + next_y) * hw + (p + next_x)) * cin;
+            Operand b{};
+#if defined(__GFX11__)
+            const Half8 lo = pgrt_wmma::load_vector(src_lo);
+            Half8 hi{};
+            if (has_next)
+                hi = pgrt_wmma::load_vector(src_hi);
+#pragma unroll
+            for (int c = 0; c < 8; ++c) {
+                b[c] = lo[c];
+                b[8 + c] = hi[c];
+            }
+#else
+            if (half_wave == 0)
+                b = pgrt_wmma::load_vector(src_lo);
+            else if (has_next)
+                b = pgrt_wmma::load_vector(src_hi);
+#endif
+            accum[r] = pgrt_wmma::mma(a, b, accum[r]);
+        }
+        tap += 2;
+        cur_y = next_y;
+        cur_x = next_x + 1;
+        if (cur_x >= kw) {
+            cur_x = 0;
+            ++cur_y;
+        }
+    }
+    const int x = base_x + p;
+#pragma unroll
+    for (int r = 0; r < rows_per_wave; ++r) {
+        const int y = base_y + wy * rows_per_wave + r;
+        accum[r] = pgrt_wmma::contiguous_rows(accum[r], lane);
+        if (half_wave != 0 || x >= w || y >= h)
+            continue;
+        const int pixel = (n * h + y) * w + x;
+        const Half8 raw = __builtin_convertvector(accum[r], Half8);
+        Half8 result;
+        const uint4 expanded_raw =
+            *reinterpret_cast<const uint4 *>(expanded + size_t(pixel) * exp_stride + value_offset);
+        const half *gate_src = reinterpret_cast<const half *>(&expanded_raw);
+#pragma unroll
+        for (int c = 0; c < 8; ++c) {
+            const float value = biased_half(raw[c], filter_bias[c], fp16);
+            const float g = biased_half(gate_src[c], expand_bias[value_offset + c], fp16);
+            const float gate = round_half(g / (1.f + expf(-g)), fp16);
+            result[c] = __float2half_rn(value * gate);
+        }
+        *reinterpret_cast<uint4 *>(values + size_t(pixel) * feats + value_offset) =
+            __builtin_bit_cast(uint4, result);
+    }
+}
+
 } // namespace
 
 #define FIGSR_PROJ(N)                                                                                     \
@@ -289,6 +408,13 @@ extern "C" __global__ void __launch_bounds__(512) figsr_conv8_halo_h(half *out, 
 #undef FIGSR_PROJ
 #undef FIGSR_CONV3
 #undef FIGSR_DIRECT
+
+extern "C" __global__ void __launch_bounds__(512) figsr_conv8_fused_h(
+    half *values, const half *expanded, const half *weight, const float *filter_bias,
+    const float *expand_bias, int value_offset, int h, int w, int kh, int kw, int batch, int fp16) {
+    conv8_fused_impl(values, expanded, weight, filter_bias, expand_bias, value_offset, h, w, kh, kw,
+                     batch, fp16);
+}
 
 #include "../../tiling/kernels.hip"
 #include "fp32.hip"
