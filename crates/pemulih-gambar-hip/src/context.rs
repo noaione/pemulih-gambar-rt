@@ -183,6 +183,34 @@ pub fn device_count() -> Result<usize> {
     }
 }
 
+/// Checks whether a HIP device can load the embedded kernels, preserving the current device.
+pub fn has_supported_device() -> Result<bool> {
+    let count = device_count()?;
+    if count == 0 || GATERV3_IMAGES.is_empty() {
+        return Ok(false);
+    }
+    let api = HipRuntime::runtime()?;
+    let mut current = 0;
+    // SAFETY: current is writable and the runtime reports a device count above zero.
+    check_status(
+        api,
+        unsafe { (api.hip_get_device)(&mut current) },
+        "hipGetDevice",
+    )?;
+    let supported = (0..count).any(|ordinal| {
+        Device::open(ordinal as i32)
+            .and_then(Module::gaterv3)
+            .is_ok()
+    });
+    // SAFETY: current is the device ordinal returned by HIP on this thread.
+    check_status(
+        api,
+        unsafe { (api.hip_set_device)(current) },
+        "hipSetDevice",
+    )?;
+    Ok(supported)
+}
+
 /// Enumerate all HIP devices in device_id order, preserving the current device.
 pub fn enumerate_devices() -> Result<Vec<DeviceInfo>> {
     let api = HipRuntime::runtime()?;

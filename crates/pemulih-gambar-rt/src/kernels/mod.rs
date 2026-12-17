@@ -28,6 +28,7 @@ use pemulih_gambar_cuda::{
 
 use crate::error::{InferError, Result};
 use crate::kernel::KernelSession;
+use crate::providers::BACKENDS;
 use crate::session::{Backend, SessionOptions};
 
 pub fn open_kernel(
@@ -52,14 +53,6 @@ pub fn open_kernel(
 pub(crate) fn open_auto<T>(
     mut open: impl FnMut(Backend) -> Result<T>,
 ) -> Result<(T, Option<String>)> {
-    const BACKENDS: &[(Backend, &str)] = &[
-        #[cfg(not(target_os = "macos"))]
-        (Backend::Cuda, "CUDA"),
-        #[cfg(all(feature = "hip", not(target_os = "macos")))]
-        (Backend::Hip, "HIP"),
-        #[cfg(feature = "vulkan")]
-        (Backend::Vulkan, "Vulkan"),
-    ];
     if let [(backend, _)] = BACKENDS {
         return open(*backend).map(|kernel| (kernel, None));
     }

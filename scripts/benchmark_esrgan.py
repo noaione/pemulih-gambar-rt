@@ -308,9 +308,15 @@ def session_options(args: argparse.Namespace, kernel_options: dict[str, int]) ->
     vulkan = args.backend in VULKAN_BACKENDS
     device_id = 0
     if vulkan:
-        adapter = next((d for d in vulkan_devices() if d["vendor_id"] == 0x10DE), None)
-        if adapter is None:
-            raise RuntimeError("The CUDA reference benchmark requires an NVIDIA Vulkan device")
+        devices = vulkan_devices()
+        if args.vulkan_device is not None:
+            adapter = next((d for d in devices if d["index"] == args.vulkan_device), None)
+            if adapter is None:
+                raise RuntimeError(f"Unavailable Vulkan device index {args.vulkan_device}")
+        else:
+            adapter = next((d for d in devices if d["vendor_id"] == 0x10DE), None)
+            if adapter is None:
+                raise RuntimeError("The CUDA reference benchmark requires an NVIDIA Vulkan device")
         device_id = adapter["index"]
     backend = "vulkan" if vulkan else "hip" if args.backend in HIP_BACKENDS else "cuda"
     return SessionOptions(
@@ -344,6 +350,11 @@ def main() -> None:
         "--timing-only",
         action="store_true",
         help="Record speed and VRAM only: no images, SSIMULACRA2 or PSNR. Use for every round after the first.",
+    )
+    parser.add_argument(
+        "--vulkan-device",
+        type=int,
+        help="Override the Vulkan device index (default picks the NVIDIA adapter)",
     )
     parser.add_argument(
         "--kernel-option",

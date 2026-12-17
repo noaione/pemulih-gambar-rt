@@ -7,7 +7,10 @@ use clap::{Parser, Subcommand, ValueEnum};
 use half::f16;
 use pemulih_gambar_common::Shape;
 use pemulih_gambar_common::model::Dtype;
-use pemulih_gambar_rt::{Backend, CacheStatus, InferenceSession, Precision, SessionOptions};
+use pemulih_gambar_rt::{
+    Backend, CacheStatus, InferenceSession, Precision, SessionOptions, available_providers,
+    get_providers, preload_dll_libraries,
+};
 
 #[derive(Parser)]
 #[command(name = "pemulih-gambar-cli", about = "pemulih-gambar inference CLI")]
@@ -20,6 +23,12 @@ struct Cli {
 enum Command {
     /// Inspect an .ummodel package without initializing CUDA
     Read { model: PathBuf },
+    /// Show which inference backends are compiled and currently available
+    Backends {
+        /// Directory containing backend runtime DLLs; repeat for separate library locations
+        #[arg(long = "dll-dir", value_name = "DIR")]
+        dll_dirs: Vec<PathBuf>,
+    },
     /// Convert a .safetensors, .pth, .pt or .ckpt checkpoint into an .ummodel package
     Export {
         checkpoint: PathBuf,
@@ -49,6 +58,9 @@ enum Command {
         backend: BackendArg,
         #[arg(long, default_value_t = 0)]
         device: i32,
+        /// Directory containing CUDA DLLs; repeat when libraries live in separate locations
+        #[arg(long = "dll-dir", value_name = "DIR")]
+        dll_dirs: Vec<PathBuf>,
         #[arg(long)]
         cache_dir: Option<PathBuf>,
         #[arg(long)]
@@ -263,6 +275,68 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 pkg.sections().count()
             );
         }
+        Command::Backends { dll_dirs } => {
+            let dll_paths: Vec<&Path> = dll_dirs.iter().map(PathBuf::as_path).collect();
+            let _preload_results = preload_dll_libraries(&dll_paths)?;
+            let compiled = get_providers();
+            let available = available_providers();
+            let color = std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none();
+            println!("\n  {}", paint("pemulih-gambar · backends", "1;36", color));
+            println!(
+                "  {}",
+                paint("──────────────────────────────────────", "2", color)
+            );
+            println!(
+                "  {}  {}  {}",
+                paint(format!("{:<9}", "Backend"), "1;37", color),
+                paint(format!("{:<10}", "Compiled"), "1;37", color),
+                paint("Available", "1;37", color)
+            );
+            for (name, backend) in [
+                ("CUDA", Backend::Cuda),
+                ("HIP", Backend::Hip),
+                ("Vulkan", Backend::Vulkan),
+            ] {
+                let is_compiled = compiled.contains(&backend);
+                let is_available = available.contains(&backend);
+                let compiled_text = if is_compiled { "yes" } else { "no" };
+                let available_text = if !is_compiled {
+                    "—"
+                } else if is_available {
+                    "yes"
+                } else {
+                    "no"
+                };
+                println!(
+                    "  {}  {}  {}",
+                    paint(format!("{name:<9}"), "1;37", color),
+                    paint(
+                        format!("{compiled_text:<10}"),
+                        if is_compiled { "32" } else { "2" },
+                        color
+                    ),
+                    paint(
+                        available_text,
+                        if is_available {
+                            "32;1"
+                        } else if is_compiled {
+                            "33"
+                        } else {
+                            "2"
+                        },
+                        color
+                    )
+                );
+            }
+            println!(
+                "\n  {}",
+                paint(
+                    "Available means a runtime and usable device were found; model-specific libraries may still be needed.",
+                    "2",
+                    color
+                )
+            );
+        }
         Command::Export {
             checkpoint,
             output,
@@ -280,6 +354,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             precision,
             backend,
             device,
+            dll_dirs,
             cache_dir,
             direct,
             options,
@@ -289,6 +364,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 backend: backend.into(),
                 precision: precision.into(),
                 enable_cuda_graph: !direct,
+                dll_dirs,
                 cache_dir: cache_dir.clone(),
                 ..Default::default()
             };
@@ -424,18 +500,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     );
                 }
             }
-            println!(
-                "\n  {} {:>10}  {:>12}",
-                label("Timed runs"),
-                paint("time", "1;37", color),
-                paint("input MPx/s", "1;37", color)
-            );
+            println!("\n  {}", paint("Per-run inference timings", "1;37", color));
             for (index, elapsed) in run_times.iter().enumerate() {
                 let megapixels_per_second =
                     f64::from(width) * f64::from(height) / (elapsed * 1000.0);
                 println!(
-                    "  {}  {:>9.3} ms  {:>10.2}",
-                    paint(format!("{:>10}", index + 1), "36", color),
+                    "  {}  {:>9.3} ms  ·  {:>8.2} MPx/s",
+                    paint(format!("Run {:02}", index + 1), "36", color),
                     elapsed,
                     megapixels_per_second
                 );

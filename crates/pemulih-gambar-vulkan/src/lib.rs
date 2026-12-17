@@ -3,6 +3,7 @@
 
 use std::ffi::{CStr, c_char};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 pub use ash;
 use ash::vk;
@@ -44,6 +45,40 @@ impl<T> Check<T> for std::result::Result<T, vk::Result> {
 
 pub const NVIDIA_VENDOR: u32 = 0x10de;
 const PORTABILITY_SUBSET: &CStr = c"VK_KHR_portability_subset";
+
+#[cfg(windows)]
+pub const LOADER_LIB: &str = "vulkan-1.dll";
+#[cfg(target_os = "macos")]
+pub const LOADER_LIB: &str = "libvulkan.dylib";
+#[cfg(all(unix, not(target_os = "macos")))]
+pub const LOADER_LIB: &str = "libvulkan.so.1";
+
+static PRELOADED_ENTRY: OnceLock<ash::Entry> = OnceLock::new();
+
+fn load_entry(directories: &[&Path]) -> Result<ash::Entry> {
+    if let Some(entry) = PRELOADED_ENTRY.get() {
+        return Ok(entry.clone());
+    }
+    let path = directories
+        .iter()
+        .map(|dir| dir.join(LOADER_LIB))
+        .find(|path| path.is_file());
+    // SAFETY: Load the named Vulkan loader and use its entry points per the spec.
+    unsafe {
+        match path {
+            Some(path) => ash::Entry::load_from(path),
+            None => ash::Entry::load(),
+        }
+    }
+    .map_err(|error| VulkanError::Loader(error.to_string()))
+}
+
+/// Loads and retains the Vulkan loader for subsequent contexts.
+pub fn preload_loader(directories: &[&Path]) -> Result<()> {
+    let entry = load_entry(directories)?;
+    PRELOADED_ENTRY.get_or_init(|| entry);
+    Ok(())
+}
 
 /// What GateRV3 needs to know about one compute-capable GPU.
 #[derive(Debug, Clone)]
@@ -128,9 +163,7 @@ pub enum PipelineCacheLoad {
 
 impl Context {
     pub fn open_instance() -> Result<Self> {
-        // SAFETY: loading the system Vulkan loader; its entry points are used per the spec.
-        let entry =
-            unsafe { ash::Entry::load() }.map_err(|e| VulkanError::Loader(e.to_string()))?;
+        let entry = load_entry(&[])?;
         let loader = unsafe { entry.try_enumerate_instance_version() }
             .check("Read Vulkan loader version")?
             .unwrap_or(vk::API_VERSION_1_0);

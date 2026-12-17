@@ -6,6 +6,8 @@
 
 - **AMD HIP backend on Windows and Linux x64.** Wheels and standalone CLIs include HIP kernels for all 11 model families. CI builds with ROCm 10.2 for `gfx11-generic`, `gfx12-generic`, `gfx10-1-generic`, and `gfx10-3-generic`. See [setup](docs/setup.md) for runtime dependencies.
 - **`load_hip_libraries()`** in Python and Rust preloads the HIP runtime and optionally hipFFT from supplied directories.
+- **`get_providers()`, `available_providers()`, and `preload_dll_libraries()`** list compiled backends, probe usable backends, and preload inference libraries across backends.
+- CUDA runtime library discovery searches `CUDA_PATH`, `CUDA_HOME`, and `CUDA_ROOT` before the OS loader's default locations.
 - **ESRGAN, DAT2, SPAN and FDAT on Vulkan** in `fp32`, `mixed` and `fp16`, so every model family now runs on both backends. Existing `.ummodel` files work as they are.
   - On an RTX 3050 Laptop, whole pages take between 2% less and 22% more time than on CUDA at equal accumulation precision (`fp16` with `fp16_accumulation=1`). They need more VRAM than on CUDA, most for 4× ESRGAN. AMD, Intel and MoltenVK are untested for these four families.
   - The fast kernels need cooperative matrices and 36–48 KiB of shared memory. Other GPUs use a slower portable path; see [Vulkan requirements](docs/vulkan.md#requirements).

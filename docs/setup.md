@@ -28,7 +28,14 @@ Standalone CLI downloads are available for Windows x64, Linux x64, and macOS arm
 
 ## CUDA library loading
 
-The runtime is built into the `pemulih_gambar._native` extension. It does not search system CUDA folders or modify `PATH` / `LD_LIBRARY_PATH`. Before opening an `InferenceSession`, cuBLASLt 13 and cuDNN 9 (and cuFFT 12 for GFISRv2 and FiGSR) must be loaded into the process using either method below.
+CUDA sessions reuse libraries already loaded into the process. CUDA libraries use `CUDA_PATH`,
+`CUDA_HOME`, and `CUDA_ROOT`, in that order. cuDNN is searched independently using `CUDNN_HOME` and
+`CUDNN_ROOT` first, then the CUDA roots. CUDA roots use `bin/x64`, `bin/x86_64`, and `bin` on
+Windows, or `lib64` and `lib` on Linux; cuDNN roots use `bin`, `bin/x64`, and `bin/x86_64` on
+Windows, or `lib` and `lib64` on Linux. Finally, both use the OS loader's search path.
+`preload_dll_libraries(paths=...)` gives supplied library directories priority. If you keep cuDNN
+or cuFFT in separate installations, you can also use either of the following methods.
+
 ### Option 1: Import PyTorch first
 
 If you have CUDA-enabled PyTorch installed (built for CUDA 13 / cuDNN 9), importing it before opening a session loads the bundled libraries from `torch/lib`:
@@ -112,6 +119,7 @@ The older `UMZI_*` names still work; a `PGRT_*` variable wins when both are set.
 | `PGRT_HIP_ARCHES` | Space- or comma-separated HIP offload targets for the opt-in `hip` feature (for example `gfx11-generic,gfx12-generic`, `gfx1200`, or `none` to embed no images). Defaults to `gfx11-generic gfx12-generic gfx10-generic`; `gfx10-generic` expands to `gfx10-1-generic gfx10-3-generic`. |
 | `PGRT_HIP_ARCH` | Legacy single-target HIP alias used when `PGRT_HIP_ARCHES` is unset. |
 | `PGRT_HIP_ROOT` | ROCm tree to build HIP kernels with, checked before `ROCM_PATH`, `HIP_PATH`, and `ROCM_HOME`; `HIPCXX` overrides the `hipcc` path directly. |
+| `HIP_DEVICE_LIB_PATH` | ROCm device bitcode directory. For the ROCm 10.2 Windows SDK, use `lib/llvm/amdgcn/bitcode` under the SDK root. |
 | `PGRT_HIP_VARIANT` | `auto` (default) selects the no-matrix-core variant for `gfx10-*` targets; `no-matmul` forces that variant on other targets for testing. |
 | `PGRT_SKIP_HIP` | Set to `1` to build the `hip` feature without embedding HIP code images. |
 | `PGRT_HIP_LIBRARY` | Full path to the HIP runtime library. |
@@ -133,3 +141,17 @@ pg.load_hip_libraries("C:/path/to/rocm/bin", include_hipfft=True)
 ```
 
 Rust callers can use `pemulih_gambar_rt::load_hip_libraries(&directories, include_hipfft)`.
+
+### Provider discovery and preloading
+
+```python
+import pemulih_gambar as pg
+
+built = pg.get_providers()
+libraries = pg.preload_dll_libraries(paths=["C:/path/to/rocm/bin"])
+usable = pg.available_providers()
+```
+
+- `get_providers()` returns the backends enabled in the installed build in automatic selection order. The names are the same ones accepted by `SessionOptions(backend=...)`.
+- `preload_dll_libraries(paths=None)` attempts to load CUDA, HIP, and Vulkan inference libraries for the enabled backends, including cuFFT and hipFFT. Supply a list of library directories to search before the default locations, or omit it to use the normal loaders. The returned dictionary maps library filenames to `None` on success or an error message on failure. One missing library does not stop the other backends from loading.
+- `available_providers()` checks the runtime and at least one device without opening a model. A listed backend can still have model-specific requirements such as FFT libraries, a particular precision, or sufficient GPU memory.

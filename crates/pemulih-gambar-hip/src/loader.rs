@@ -142,6 +142,13 @@ fn library_candidates(override_var: &str, names: &[&str]) -> Vec<PathBuf> {
     candidates
 }
 
+fn directory_candidates(directories: &[&Path], names: &[&str]) -> Vec<PathBuf> {
+    directories
+        .iter()
+        .flat_map(|dir| names.iter().map(|name| dir.join(name)))
+        .collect()
+}
+
 fn find_library<T>(
     candidates: impl IntoIterator<Item = PathBuf>,
     name: &str,
@@ -206,19 +213,25 @@ pub fn load_hip_libraries(directories: &[&Path], include_hipfft: bool) -> Result
     let _guard = LOAD_LOCK
         .lock()
         .map_err(|_| Error::Load("HIP loader lock poisoned".into()))?;
-    let candidates = |names: &[&str]| {
-        directories
-            .iter()
-            .flat_map(|dir| names.iter().map(|name| dir.join(name)))
-            .collect::<Vec<_>>()
-    };
     let runtime = RUNTIME_API
         .get()
         .is_none()
-        .then(|| find_library(candidates(RUNTIME_NAMES), "HIP runtime", load_runtime))
+        .then(|| {
+            find_library(
+                directory_candidates(directories, RUNTIME_NAMES),
+                "HIP runtime",
+                load_runtime,
+            )
+        })
         .transpose()?;
     let hipfft = (include_hipfft && HIPFFT_API.get().is_none())
-        .then(|| find_library(candidates(HIPFFT_NAMES), "hipFFT", load_hipfft))
+        .then(|| {
+            find_library(
+                directory_candidates(directories, HIPFFT_NAMES),
+                "hipFFT",
+                load_hipfft,
+            )
+        })
         .transpose()?;
 
     // Publish the tables after every requested library has loaded successfully.
@@ -239,17 +252,38 @@ pub fn load_hip_libraries(directories: &[&Path], include_hipfft: bool) -> Result
 pub struct HipRuntime;
 
 impl HipRuntime {
+    /// Attempts to load HIP and hipFFT and reports each result.
+    pub fn preload(directories: &[&Path]) -> [(&'static str, Result<()>); 2] {
+        [
+            (
+                RUNTIME_NAMES[0],
+                Self::runtime_from(directories).map(|_| ()),
+            ),
+            (HIPFFT_NAMES[0], Self::hipfft_from(directories).map(|_| ())),
+        ]
+    }
+
     pub fn runtime() -> Result<&'static HipApi> {
+        Self::runtime_from(&[])
+    }
+
+    fn runtime_from(directories: &[&Path]) -> Result<&'static HipApi> {
         load_cached(&RUNTIME_API, || {
-            let candidates = library_candidates("PGRT_HIP_LIBRARY", RUNTIME_NAMES);
+            let mut candidates = directory_candidates(directories, RUNTIME_NAMES);
+            candidates.extend(library_candidates("PGRT_HIP_LIBRARY", RUNTIME_NAMES));
             find_library(candidates, "HIP runtime", load_runtime)
         })
     }
 
     pub fn hipfft() -> Result<&'static HipfftApi> {
-        Self::runtime()?;
+        Self::hipfft_from(&[])
+    }
+
+    fn hipfft_from(directories: &[&Path]) -> Result<&'static HipfftApi> {
+        Self::runtime_from(directories)?;
         load_cached(&HIPFFT_API, || {
-            let candidates = library_candidates("PGRT_HIPFFT_LIBRARY", HIPFFT_NAMES);
+            let mut candidates = directory_candidates(directories, HIPFFT_NAMES);
+            candidates.extend(library_candidates("PGRT_HIPFFT_LIBRARY", HIPFFT_NAMES));
             find_library(candidates, "hipFFT", load_hipfft)
         })
     }

@@ -81,6 +81,7 @@ pub struct CudaDriverApi {
     pub cu_init: unsafe extern "system" fn(c_uint) -> CUresult,
     pub cu_driver_get_version: unsafe extern "system" fn(*mut c_int) -> CUresult,
     pub cu_get_error_string: unsafe extern "system" fn(CUresult, *mut *const c_char) -> CUresult,
+    pub cu_device_get_count: unsafe extern "system" fn(*mut c_int) -> CUresult,
     pub cu_device_get: unsafe extern "system" fn(*mut CUdevice, c_int) -> CUresult,
     pub cu_device_get_attribute: unsafe extern "system" fn(*mut c_int, c_int, CUdevice) -> CUresult,
     pub cu_device_get_uuid: unsafe extern "system" fn(*mut CUuuid, CUdevice) -> CUresult,

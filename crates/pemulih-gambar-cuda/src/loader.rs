@@ -1,3 +1,4 @@
+use std::env;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
@@ -35,11 +36,21 @@ pub const NVML_LIB: &str = "nvml.dll";
 #[cfg(not(windows))]
 pub const NVML_LIB: &str = "libnvidia-ml.so.1";
 
+#[cfg(windows)]
+const CUDA_LIB_DIRS: &[&str] = &["bin/x64", "bin/x86_64", "bin"];
+#[cfg(not(windows))]
+const CUDA_LIB_DIRS: &[&str] = &["lib64", "lib"];
+#[cfg(windows)]
+const CUDNN_LIB_DIRS: &[&str] = &["bin", "bin/x64", "bin/x86_64"];
+#[cfg(not(windows))]
+const CUDNN_LIB_DIRS: &[&str] = &["lib", "lib64"];
+
 static PRELOADED: Mutex<Vec<Library>> = Mutex::new(Vec::new());
-static DRIVER_API: OnceLock<(Library, CudaDriverApi)> = OnceLock::new();
-static CUBLASLT_API: OnceLock<(Library, CublasLtApi)> = OnceLock::new();
-static CUDNN_API: OnceLock<(Library, CudnnApi)> = OnceLock::new();
-static CUFFT_API: OnceLock<(Library, CufftApi)> = OnceLock::new();
+type Loaded<T> = (Library, T, Vec<Library>);
+static DRIVER_API: OnceLock<Loaded<CudaDriverApi>> = OnceLock::new();
+static CUBLASLT_API: OnceLock<Loaded<CublasLtApi>> = OnceLock::new();
+static CUDNN_API: OnceLock<Loaded<CudnnApi>> = OnceLock::new();
+static CUFFT_API: OnceLock<Loaded<CufftApi>> = OnceLock::new();
 static NVML_API: OnceLock<Option<(Library, NvmlApi)>> = OnceLock::new();
 
 unsafe fn sym<T: Copy>(lib: &Library, name: &[u8]) -> Result<T> {
@@ -61,6 +72,12 @@ fn open_library_path(path: &Path) -> Result<Library> {
     #[cfg(windows)]
     let loaded = {
         const LOAD_WITH_ALTERED_SEARCH_PATH: u32 = 0x0000_0008;
+        let path = std::path::absolute(path).map_err(|error| {
+            CudaError::Load(format!(
+                "Could not resolve CUDA dependency {}: {error}",
+                path.display()
+            ))
+        })?;
         unsafe {
             libloading::os::windows::Library::load_with_flags(
                 path.as_os_str(),
@@ -107,11 +124,93 @@ fn try_open_already_loaded(name: &str) -> Option<Library> {
     }
 }
 
-fn load_named_or_preloaded(name: &str) -> Result<Library> {
-    if let Some(lib) = try_open_already_loaded(name) {
-        return Ok(lib);
+fn companion_paths(path: &Path, name: &str) -> Vec<PathBuf> {
+    let predicate: fn(&Path) -> bool = match name {
+        CUBLASLT_LIB => is_optional_cuda_component,
+        CUDNN_LIB => is_cudnn_component,
+        _ => return Vec::new(),
+    };
+    let Some(entries) = path.parent().and_then(|dir| std::fs::read_dir(dir).ok()) else {
+        return Vec::new();
+    };
+    let mut paths: Vec<_> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.is_file() && predicate(path))
+        .collect();
+    paths.sort();
+    if name == CUDNN_LIB {
+        // cuDNN engine libraries import the graph library.
+        paths.sort_by_key(|path| {
+            !path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.contains("graph"))
+        });
     }
-    open_library(name)
+    paths
+}
+
+fn load_with_companions(path: &Path, name: &str) -> Result<(Library, Vec<Library>)> {
+    let companions = companion_paths(path, name)
+        .iter()
+        .map(|path| open_library_path(path))
+        .collect::<Result<Vec<_>>>()?;
+    let library = open_library_path(path)?;
+    Ok((library, companions))
+}
+
+fn load_from_search_path(name: &str, directories: &[&Path]) -> Result<(Library, Vec<Library>)> {
+    if let Some(path) = directories
+        .iter()
+        .map(|dir| dir.join(name))
+        .find(|path| path.is_file())
+    {
+        return load_with_companions(&path, name);
+    }
+    if let Some(library) = try_open_already_loaded(name) {
+        return Ok((library, Vec::new()));
+    }
+
+    let mut failures = Vec::new();
+    let (root_names, library_dirs): (&[&str], &[&str]) = if name == CUDNN_LIB {
+        (
+            &[
+                "CUDNN_HOME",
+                "CUDNN_ROOT",
+                "CUDA_PATH",
+                "CUDA_HOME",
+                "CUDA_ROOT",
+            ],
+            CUDNN_LIB_DIRS,
+        )
+    } else {
+        (&["CUDA_PATH", "CUDA_HOME", "CUDA_ROOT"], CUDA_LIB_DIRS)
+    };
+    let roots = root_names
+        .iter()
+        .filter_map(|name| env::var_os(name))
+        .filter(|root| !root.is_empty())
+        .map(PathBuf::from);
+    for root in roots {
+        for dir in library_dirs {
+            let path = root.join(dir).join(name);
+            if path.is_file() {
+                match load_with_companions(&path, name) {
+                    Ok(loaded) => return Ok(loaded),
+                    Err(error) => failures.push(error.to_string()),
+                }
+            }
+        }
+    }
+    match open_library(name) {
+        Ok(library) => Ok((library, Vec::new())),
+        Err(error) if failures.is_empty() => Err(error),
+        Err(error) => {
+            failures.push(error.to_string());
+            Err(CudaError::Load(failures.join("; ")))
+        }
+    }
 }
 
 /// Explicitly preload cuBLASLt 13, cuDNN 9 (plus component engines with graph first), and optionally cuFFT 12
@@ -157,37 +256,9 @@ pub fn load_cuda_libraries(directories: &[&Path], include_cufft: bool) -> Result
         None
     };
 
-    let mut to_load = Vec::new();
-    if let Some(cublas_dir) = cublaslt.parent()
-        && let Ok(entries) = std::fs::read_dir(cublas_dir)
-    {
-        let mut optional: Vec<PathBuf> = entries
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.is_file() && is_optional_cuda_component(p))
-            .collect();
-        optional.sort();
-        to_load.extend(optional);
-    }
+    let mut to_load = companion_paths(&cublaslt, CUBLASLT_LIB);
     to_load.push(cublaslt);
-
-    if let Some(cudnn_dir) = cudnn.parent()
-        && let Ok(entries) = std::fs::read_dir(cudnn_dir)
-    {
-        let mut components: Vec<PathBuf> = entries
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.is_file() && is_cudnn_component(p))
-            .collect();
-        components.sort();
-        // cuDNN's engine libraries import the graph library, so load it first.
-        components.sort_by_key(|p| {
-            !p.file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.contains("graph"))
-        });
-        to_load.extend(components);
-    }
+    to_load.extend(companion_paths(&cudnn, CUDNN_LIB));
     to_load.push(cudnn);
     if let Some(fft) = cufft {
         to_load.push(fft);
@@ -242,16 +313,31 @@ fn is_cudnn_component(path: &Path) -> bool {
 pub struct CudaRuntime;
 
 impl CudaRuntime {
+    /// Attempts each inference dependency independently and reports its name and result.
+    pub fn preload(directories: &[&Path]) -> [(&'static str, Result<()>); 4] {
+        [
+            (DRIVER_LIB, Self::driver_from(directories).map(|_| ())),
+            (CUBLASLT_LIB, Self::cublaslt_from(directories).map(|_| ())),
+            (CUDNN_LIB, Self::cudnn_from(directories).map(|_| ())),
+            (CUFFT_LIB, Self::cufft_from(directories).map(|_| ())),
+        ]
+    }
+
     pub fn driver() -> Result<&'static CudaDriverApi> {
-        if let Some((_, api)) = DRIVER_API.get() {
+        Self::driver_from(&[])
+    }
+
+    fn driver_from(directories: &[&Path]) -> Result<&'static CudaDriverApi> {
+        if let Some((_, api, _)) = DRIVER_API.get() {
             return Ok(api);
         }
-        let lib = load_named_or_preloaded(DRIVER_LIB)?;
+        let (lib, companions) = load_from_search_path(DRIVER_LIB, directories)?;
         let api = unsafe {
             CudaDriverApi {
                 cu_init: sym(&lib, b"cuInit\0")?,
                 cu_driver_get_version: sym(&lib, b"cuDriverGetVersion\0")?,
                 cu_get_error_string: sym(&lib, b"cuGetErrorString\0")?,
+                cu_device_get_count: sym(&lib, b"cuDeviceGetCount\0")?,
                 cu_device_get: sym(&lib, b"cuDeviceGet\0")?,
                 cu_device_get_attribute: sym(&lib, b"cuDeviceGetAttribute\0")?,
                 cu_device_get_uuid: sym(&lib, b"cuDeviceGetUuid_v2\0")
@@ -313,14 +399,18 @@ impl CudaRuntime {
                 cu_graph_destroy: sym(&lib, b"cuGraphDestroy\0")?,
             }
         };
-        Ok(&DRIVER_API.get_or_init(|| (lib, api)).1)
+        Ok(&DRIVER_API.get_or_init(|| (lib, api, companions)).1)
     }
 
     pub fn cublaslt() -> Result<&'static CublasLtApi> {
-        if let Some((_, api)) = CUBLASLT_API.get() {
+        Self::cublaslt_from(&[])
+    }
+
+    fn cublaslt_from(directories: &[&Path]) -> Result<&'static CublasLtApi> {
+        if let Some((_, api, _)) = CUBLASLT_API.get() {
             return Ok(api);
         }
-        let lib = load_named_or_preloaded(CUBLASLT_LIB)?;
+        let (lib, companions) = load_from_search_path(CUBLASLT_LIB, directories)?;
         let api = unsafe {
             CublasLtApi {
                 get_version: sym(&lib, b"cublasLtGetVersion\0")?,
@@ -342,14 +432,18 @@ impl CudaRuntime {
                 matmul: sym(&lib, b"cublasLtMatmul\0")?,
             }
         };
-        Ok(&CUBLASLT_API.get_or_init(|| (lib, api)).1)
+        Ok(&CUBLASLT_API.get_or_init(|| (lib, api, companions)).1)
     }
 
     pub fn cudnn() -> Result<&'static CudnnApi> {
-        if let Some((_, api)) = CUDNN_API.get() {
+        Self::cudnn_from(&[])
+    }
+
+    fn cudnn_from(directories: &[&Path]) -> Result<&'static CudnnApi> {
+        if let Some((_, api, _)) = CUDNN_API.get() {
             return Ok(api);
         }
-        let lib = load_named_or_preloaded(CUDNN_LIB)?;
+        let (lib, companions) = load_from_search_path(CUDNN_LIB, directories)?;
         let api = unsafe {
             CudnnApi {
                 get_version: sym(&lib, b"cudnnGetVersion\0")?,
@@ -384,17 +478,25 @@ impl CudaRuntime {
                 backend_execute: sym(&lib, b"cudnnBackendExecute\0")?,
             }
         };
-        Ok(&CUDNN_API.get_or_init(|| (lib, api)).1)
+        Ok(&CUDNN_API.get_or_init(|| (lib, api, companions)).1)
     }
 
     pub fn cufft() -> Result<&'static CufftApi> {
-        if let Some((_, api)) = CUFFT_API.get() {
+        Self::cufft_from(&[])
+    }
+
+    fn cufft_from(directories: &[&Path]) -> Result<&'static CufftApi> {
+        if let Some((_, api, _)) = CUFFT_API.get() {
             return Ok(api);
         }
-        let lib = load_named_or_preloaded(CUFFT_LIB).map_err(|_| {
-            CudaError::Load(
-                "This model requires cuFFT 12 (cufft64_12.dll or libcufft.so.12) on the library search path".into(),
-            )
+        let (lib, companions) = load_from_search_path(CUFFT_LIB, directories).map_err(|error| {
+            if directories.is_empty() {
+                CudaError::Load(format!(
+                    "This model requires cuFFT 12 (cufft64_12.dll or libcufft.so.12): {error}"
+                ))
+            } else {
+                error
+            }
         })?;
         let api = unsafe {
             CufftApi {
@@ -410,13 +512,13 @@ impl CudaRuntime {
                 exec_c2r: sym(&lib, b"cufftExecC2R\0")?,
             }
         };
-        Ok(&CUFFT_API.get_or_init(|| (lib, api)).1)
+        Ok(&CUFFT_API.get_or_init(|| (lib, api, companions)).1)
     }
 
     pub fn nvml() -> Option<&'static NvmlApi> {
         NVML_API
             .get_or_init(|| {
-                let lib = load_named_or_preloaded(NVML_LIB).ok()?;
+                let (lib, _) = load_from_search_path(NVML_LIB, &[]).ok()?;
                 let api = unsafe {
                     NvmlApi {
                         init_v2: sym(&lib, b"nvmlInit_v2\0").ok()?,

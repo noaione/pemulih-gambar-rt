@@ -1004,6 +1004,42 @@ fn load_cuda_libraries<'py>(
     library_paths_dict(py, paths)
 }
 
+/// Lists the providers built into this package, in automatic selection order.
+#[pyfunction]
+fn get_providers() -> Vec<&'static str> {
+    pemulih_gambar_rt::get_providers()
+        .into_iter()
+        .map(backend_str)
+        .collect()
+}
+
+/// Lists providers whose runtime and at least one device pass a model-independent probe.
+#[pyfunction]
+fn available_providers(py: Python<'_>) -> Vec<&'static str> {
+    py.detach(pemulih_gambar_rt::available_providers)
+        .into_iter()
+        .map(backend_str)
+        .collect()
+}
+
+/// Preloads inference libraries and returns a library-to-error map, with None on success.
+#[pyfunction]
+#[pyo3(signature = (paths = None))]
+fn preload_dll_libraries(
+    py: Python<'_>,
+    paths: Option<Vec<PathBuf>>,
+) -> PyResult<BTreeMap<&'static str, Option<String>>> {
+    py.detach(|| {
+        let paths = paths.unwrap_or_default();
+        let directories: Vec<&Path> = paths.iter().map(PathBuf::as_path).collect();
+        pemulih_gambar_rt::preload_dll_libraries(&directories)
+    })
+    .map_err(|error| match error {
+        InferError::InvalidArgument(message) => PyValueError::new_err(message),
+        error => PyRuntimeError::new_err(error.to_string()),
+    })
+}
+
 /// Preloads the HIP runtime and optionally hipFFT, returning library names and paths.
 #[pyfunction]
 #[pyo3(signature = (*directories, include_hipfft = false))]
@@ -1167,6 +1203,9 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<SpanModel>()?;
     m.add_class::<FdatModel>()?;
     m.add_function(wrap_pyfunction!(load_cuda_libraries, m)?)?;
+    m.add_function(wrap_pyfunction!(preload_dll_libraries, m)?)?;
+    m.add_function(wrap_pyfunction!(get_providers, m)?)?;
+    m.add_function(wrap_pyfunction!(available_providers, m)?)?;
     m.add_function(wrap_pyfunction!(load_hip_libraries, m)?)?;
     m.add_function(wrap_pyfunction!(peek_model, m)?)?;
     m.add_function(wrap_pyfunction!(whole_page_tile, m)?)?;

@@ -110,9 +110,16 @@ jobs:
           if (-not (Test-Path -LiteralPath $compiler -PathType Leaf)) {
             throw "HIP compiler not found at $compiler"
           }
+          $deviceLib = Join-Path $root 'lib/llvm/amdgcn/bitcode'
+          foreach ($library in @('ocml.bc', 'ockl.bc')) {
+            if (-not (Test-Path -LiteralPath (Join-Path $deviceLib $library) -PathType Leaf)) {
+              throw "ROCm device library $library not found in $deviceLib"
+            }
+          }
           "PGRT_HIP_ROOT=$root" >> $env:GITHUB_ENV
           "HIP_PATH=$root" >> $env:GITHUB_ENV
           "ROCM_PATH=$root" >> $env:GITHUB_ENV
+          "HIP_DEVICE_LIB_PATH=$deviceLib" >> $env:GITHUB_ENV
 
       - name: Build platform wheel and standalone CLI
         env:
@@ -160,6 +167,10 @@ jobs:
           assert callable(pemulih_gambar.hip_devices)
           assert callable(pemulih_gambar.hip_device_memory)
           sdk_bin = Path(os.environ["HIP_PATH"]) / "bin"
+          assert pemulih_gambar.get_providers() == ["cuda", "hip", "vulkan"]
+          preloaded = pemulih_gambar.preload_dll_libraries(paths=[sdk_bin])
+          assert preloaded["amdhip64_7.dll"] is None, preloaded
+          assert set(pemulih_gambar.available_providers()) <= set(pemulih_gambar.get_providers())
           loaded = pemulih_gambar.load_hip_libraries(sdk_bin)
           assert loaded == {"amdhip64_7.dll": sdk_bin / "amdhip64_7.dll"}, loaded
           assert not hasattr(pemulih_gambar, "exporter")
@@ -282,13 +293,14 @@ jobs:
 
           install_dir="$RUNNER_TEMP/pemulih-gambar-wheel-smoke"
           "$PYTHON" -m pip install --target "$install_dir" "${wheels[0]}"
-          "$PYTHON" -I - "$install_dir" <<'PY'
+          "$PYTHON" -I - "$install_dir" dist/cli/pemulih-gambar-cli-linux-x64 <<'PY'
           import importlib.metadata
           import os
           import re
           import subprocess
           import sys
           from pathlib import Path
+          from tempfile import TemporaryDirectory
 
           sys.path.insert(0, sys.argv[1])
           import pemulih_gambar
@@ -302,15 +314,26 @@ jobs:
           assert callable(pemulih_gambar.peek_model)
           assert callable(pemulih_gambar.hip_devices)
           assert callable(pemulih_gambar.hip_device_memory)
+          assert pemulih_gambar.get_providers() == ["cuda", "hip", "vulkan"]
           assert not hasattr(pemulih_gambar, "exporter")
           assert pemulih_gambar._native.__file__ is not None
           native_lib = Path(pemulih_gambar._native.__file__)
           assert native_lib.is_file(), f"Missing extension binary: {native_lib}"
-          native_bytes = native_lib.read_bytes()
-          assert b"Could not load HIP runtime" in native_bytes, "Linux wheel is missing the HIP backend"
-          assert b"This build of pemulih-gambar has no HIP backend" not in native_bytes
-          for arch in (b"gfx11-generic", b"gfx12-generic", b"gfx10-1-generic", b"gfx10-3-generic"):
-              assert arch in native_bytes, f"Linux wheel is missing HIP code images for {arch!r}"
+          with TemporaryDirectory() as empty_dir:
+              try:
+                  pemulih_gambar.load_hip_libraries(empty_dir)
+              except RuntimeError as error:
+                  assert "Could not load HIP runtime" in str(error), str(error)
+              else:
+                  raise AssertionError("Expected the HIP loader to fail in an empty directory")
+
+          cli = Path(sys.argv[2])
+          hip_libraries = (b"libamdhip64.so.7", b"libhipfft.so.0")
+          hip_arches = (b"gfx11-generic", b"gfx12-generic", b"gfx10-1-generic", b"gfx10-3-generic")
+          for artifact in (native_lib, cli):
+              binary = artifact.read_bytes()
+              for marker in (*hip_libraries, *hip_arches):
+                  assert marker in binary, f"{artifact.name} is missing HIP support for {marker!r}"
           syms = subprocess.check_output(["readelf", "-sW", "--dyn-syms", str(native_lib)], text=True)
           glibc = [(int(a), int(b)) for a, b in re.findall(r"@GLIBC_(\d+)\.(\d+)", syms)]
           max_glibc = max(glibc, default=(0, 0))
@@ -324,14 +347,6 @@ jobs:
           for cmd in read export run; do
             ./dist/cli/pemulih-gambar-cli-linux-x64 "$cmd" --help >/dev/null
           done
-          if grep -aq "This build of pemulih-gambar has no HIP backend" dist/cli/pemulih-gambar-cli-linux-x64; then
-            echo "Linux CLI is missing the HIP backend" >&2
-            exit 1
-          fi
-          if ! grep -aq "Could not load HIP runtime" dist/cli/pemulih-gambar-cli-linux-x64; then
-            echo "Linux CLI is missing the HIP runtime loader" >&2
-            exit 1
-          fi
 
       - name: Upload Linux wheel
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
@@ -426,6 +441,7 @@ jobs:
           assert callable(pemulih_gambar.InferenceSession)
           assert callable(pemulih_gambar.peek_model)
           assert callable(pemulih_gambar.vulkan_devices)
+          assert pemulih_gambar.get_providers() == ["vulkan"]
           assert not hasattr(pemulih_gambar, "exporter")
           assert pemulih_gambar._native.__file__ is not None
           native_lib = Path(pemulih_gambar._native.__file__)

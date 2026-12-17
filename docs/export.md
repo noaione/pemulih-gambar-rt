@@ -1,6 +1,6 @@
 # Export and inspect `.ummodel` packages
 
-Checkpoints are exported through the standalone `pemulih-gambar-cli` binary (`read`, `export`, and `run`). Both `pemulih-gambar-cli read` and `python -m pemulih_gambar read` inspect `.ummodel` metadata without initializing CUDA, and inference runs through `InferenceSession` as shown in the [quickstart](quickstart.md).
+Checkpoints are exported through the standalone `pemulih-gambar-cli` binary (`read`, `backends`, `export`, and `run`). `pemulih-gambar-cli backends` shows which GPU backends were compiled and which currently have a usable runtime and device. Both `pemulih-gambar-cli read` and `python -m pemulih_gambar read` inspect `.ummodel` metadata without initializing CUDA, and inference runs through `InferenceSession` as shown in the [quickstart](quickstart.md).
 
 ## Get `pemulih-gambar-cli`
 
@@ -18,6 +18,16 @@ pemulih-gambar-cli export CHECKPOINT -o MODEL.ummodel [--kernel FAMILY]
 ```
 
 The exporter detects the architecture automatically on CPU (no PyTorch or CUDA runtime required); passing `--kernel` makes export fail if the detected family does not match. The output path must end in `.ummodel`. Packages are validated before replacing the destination file, embed the source checkpoint's SHA-256 digest, and produce byte-identical output on repeated runs.
+
+## Check available backends
+
+```powershell
+$env:CUDA_HOME = "C:\Python314\Lib\site-packages\nvidia\cu13"
+$env:CUDNN_HOME = "C:\Python314\Lib\site-packages\nvidia\cudnn"
+pemulih-gambar-cli backends
+```
+
+The command probes compiled backends for a working runtime and usable device. CUDA and cuDNN roots are searched separately, so set `CUDA_HOME` and `CUDNN_HOME` (or `CUDNN_ROOT`) when they are installed in different package trees. It does not check optional model-specific libraries such as cuFFT. You can still use repeated `--dll-dir` options to supply exact folders containing DLLs.
 
 ## Supported checkpoints and topologies
 
@@ -92,5 +102,7 @@ pemulih-gambar-cli run --model output/native/moesr.ummodel --input input.png --o
 ```
 
 Use `--warmup 0` to skip warm-up or `--runs N` to choose the number of measured passes. The report includes cache status, setup time, per-run latency, median, range, and input megapixels per second. This command runs the PNG dimensions as one inference shape; use the Python page tiler for larger images that exceed a model's supported shape.
+
+The same `CUDA_HOME` and `CUDNN_HOME`/`CUDNN_ROOT` variables are used by `run`. Alternatively, repeat `--dll-dir` with exact folders containing DLLs.
 
 For the binary `.ummodel` layout and C ABI details, see the [runtime and format spec](dev/runtime-plan.md).

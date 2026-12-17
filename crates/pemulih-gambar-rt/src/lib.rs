@@ -4,6 +4,7 @@ compile_error!("macOS has no CUDA: the `vulkan` feature cannot be disabled there
 pub mod error;
 pub mod kernel;
 pub mod kernels;
+mod providers;
 pub mod session;
 pub mod tiler;
 mod tiling;
@@ -23,6 +24,7 @@ pub use pemulih_gambar_hip::{DeviceInfo as HipAdapter, VramInfo as HipVramInfo};
 pub use pemulih_gambar_vulkan::{
     AdapterInfo as VulkanAdapter, enumerate_adapters as vulkan_adapters,
 };
+pub use providers::{available_providers, get_providers, preload_dll_libraries};
 
 /// Preloads the HIP runtime and optionally hipFFT from the supplied directories.
 pub fn load_hip_libraries(

@@ -176,7 +176,13 @@ fn main() {
         return;
     }
 
-    for var in ["HIPCXX", "ROCM_PATH", "HIP_PATH", "ROCM_HOME"] {
+    for var in [
+        "HIPCXX",
+        "ROCM_PATH",
+        "HIP_PATH",
+        "ROCM_HOME",
+        "HIP_DEVICE_LIB_PATH",
+    ] {
         println!("cargo:rerun-if-env-changed={var}");
     }
     for name in [
