@@ -339,4 +339,410 @@ __device__ void winograd32(half *output, const half *input, const half *weight, 
     }
 }
 
+__device__ __forceinline__ int halo_weight_chunk_index(int row, int col_chunk) {
+    return row * 32 + ((col_chunk ^ ((row >> 2) & 7)) << 2);
+}
+
+__device__ __forceinline__ int halo_weight_elem_index(int row, int col) {
+    return row * 32 + (((col >> 2) ^ ((row >> 2) & 7)) << 2) + (col & 3);
+}
+
+// Halo-tiled scalar 1x1/3x3 convolution with double-buffered, bank-swizzled
+// weight panels. Launch 256 threads with grid:
+// [ceil(w/16)*ceil(h/8), ceil(cout/32), batch].
+__device__ void convolve_halo(half *output, const half *input, const half *weight, int h, int w, int batch,
+                              int in_stride, int cin, int cout, int out_stride, int out_offset, int kh, int kw) {
+    constexpr int tile_w = 16, tile_h = 8;
+    constexpr int halo_w_max = tile_w + 2, halo_h_max = tile_h + 2;
+    constexpr int halo_pix_max = halo_w_max * halo_h_max;
+    constexpr int k_pairs = 32, tile_n = 32;
+    __shared__ __align__(16) half2 a_shared[k_pairs][halo_pix_max + 1];
+    __shared__ __align__(16) half2 b_shared[2][k_pairs * tile_n];
+    const int tiles_x = (w + tile_w - 1) / tile_w;
+    const int tile_idx = blockIdx.x;
+    const int tx_tile = tile_idx % tiles_x, ty_tile = tile_idx / tiles_x;
+    const int image = blockIdx.z, t = threadIdx.x;
+    const int tm = t / 8, tn = t % 8;
+    const int ry = kh >> 1, rx = kw >> 1, taps = kh * kw;
+    const int hw = tile_w + 2 * rx, hh = tile_h + 2 * ry, halo_pix = hw * hh;
+    const int oc_start = static_cast<int>(blockIdx.y) * tile_n;
+    const int px0 = tx_tile * tile_w, py0 = ty_tile * tile_h;
+    const int ly = tm / 4, lx0 = (tm % 4) * 4;
+    float acc[4][4] = {};
+    for (int k0 = 0; k0 < cin; k0 += 64) {
+        const int k_here = min(64, cin - k0);
+        const int chunks = k_here / 8, pairs_here = k_here / 2;
+        for (int i = t; i < halo_pix * chunks; i += 256) {
+            const int pix = i / chunks, chk = i % chunks;
+            const int sy = pix / hw, sx = pix - sy * hw;
+            const int gy = py0 + sy - ry, gx = px0 + sx - rx;
+            uint4 value{};
+            if (unsigned(gy) < unsigned(h) && unsigned(gx) < unsigned(w)) {
+                const size_t gpix = (size_t(image) * h + gy) * w + gx;
+                value = *reinterpret_cast<const uint4 *>(input + gpix * in_stride + k0 + chk * 8);
+            }
+            a_shared[chk * 4][pix] = half2_from_bits(value.x);
+            a_shared[chk * 4 + 1][pix] = half2_from_bits(value.y);
+            a_shared[chk * 4 + 2][pix] = half2_from_bits(value.z);
+            a_shared[chk * 4 + 3][pix] = half2_from_bits(value.w);
+        }
+        const int weight_count = tile_n * chunks;
+        const int wi = t;
+        if (wi < weight_count) {
+            const int ni = wi / chunks, chk = wi % chunks;
+            const int oc = oc_start + ni;
+            uint4 value{};
+            if (oc < cout)
+                value = *reinterpret_cast<const uint4 *>(weight + (static_cast<long long>(oc) * taps) * cin +
+                                                         k0 + chk * 8);
+            b_shared[0][halo_weight_elem_index(chk * 4, ni)] = half2_from_bits(value.x);
+            b_shared[0][halo_weight_elem_index(chk * 4 + 1, ni)] = half2_from_bits(value.y);
+            b_shared[0][halo_weight_elem_index(chk * 4 + 2, ni)] = half2_from_bits(value.z);
+            b_shared[0][halo_weight_elem_index(chk * 4 + 3, ni)] = half2_from_bits(value.w);
+        }
+        __syncthreads();
+        int cur = 0;
+        for (int tap = 0; tap < taps; ++tap) {
+            uint4 next{};
+            int next_ni = 0, next_chk = 0;
+            const bool has_next = tap + 1 < taps && wi < weight_count;
+            if (has_next) {
+                next_ni = wi / chunks;
+                next_chk = wi % chunks;
+                const int oc = oc_start + next_ni;
+                if (oc < cout)
+                    next = *reinterpret_cast<const uint4 *>(
+                        weight + (static_cast<long long>(oc) * taps + tap + 1) * cin + k0 + next_chk * 8);
+            }
+            const int dy = tap / kw - ry, dx = tap % kw - rx;
+            const int base = (ly + ry + dy) * hw + lx0 + rx + dx;
+#pragma unroll 4
+            for (int kk = 0; kk < pairs_here; ++kk) {
+                const half2 *arow = &a_shared[kk][base];
+                const half2 a0 = arow[0], a1 = arow[1], a2 = arow[2], a3 = arow[3];
+                const uint4 bw = *reinterpret_cast<const uint4 *>(
+                    &b_shared[cur][halo_weight_chunk_index(kk, tn)]);
+                const half2 b0 = half2_from_bits(bw.x), b1 = half2_from_bits(bw.y);
+                const half2 b2 = half2_from_bits(bw.z), b3 = half2_from_bits(bw.w);
+                acc[0][0] = dot2(a0, b0, acc[0][0]);
+                acc[0][1] = dot2(a0, b1, acc[0][1]);
+                acc[0][2] = dot2(a0, b2, acc[0][2]);
+                acc[0][3] = dot2(a0, b3, acc[0][3]);
+                acc[1][0] = dot2(a1, b0, acc[1][0]);
+                acc[1][1] = dot2(a1, b1, acc[1][1]);
+                acc[1][2] = dot2(a1, b2, acc[1][2]);
+                acc[1][3] = dot2(a1, b3, acc[1][3]);
+                acc[2][0] = dot2(a2, b0, acc[2][0]);
+                acc[2][1] = dot2(a2, b1, acc[2][1]);
+                acc[2][2] = dot2(a2, b2, acc[2][2]);
+                acc[2][3] = dot2(a2, b3, acc[2][3]);
+                acc[3][0] = dot2(a3, b0, acc[3][0]);
+                acc[3][1] = dot2(a3, b1, acc[3][1]);
+                acc[3][2] = dot2(a3, b2, acc[3][2]);
+                acc[3][3] = dot2(a3, b3, acc[3][3]);
+            }
+            if (tap + 1 < taps) {
+                if (has_next) {
+                    b_shared[cur ^ 1][halo_weight_elem_index(next_chk * 4, next_ni)] = half2_from_bits(next.x);
+                    b_shared[cur ^ 1][halo_weight_elem_index(next_chk * 4 + 1, next_ni)] = half2_from_bits(next.y);
+                    b_shared[cur ^ 1][halo_weight_elem_index(next_chk * 4 + 2, next_ni)] = half2_from_bits(next.z);
+                    b_shared[cur ^ 1][halo_weight_elem_index(next_chk * 4 + 3, next_ni)] = half2_from_bits(next.w);
+                }
+                __syncthreads();
+                cur ^= 1;
+            }
+        }
+        __syncthreads();
+    }
+    const int y = py0 + ly, x0 = px0 + lx0;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int x = x0 + i;
+        if (x >= w || y >= h)
+            continue;
+        const size_t pixel = (size_t(image) * h + y) * w + x;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int oc = oc_start + tn * 4 + j;
+            if (oc >= cout)
+                continue;
+            output[pixel * out_stride + out_offset + oc] = __float2half_rn(acc[i][j]);
+        }
+    }
+    (void)batch;
+}
+
+__device__ __forceinline__ int halo_weight64_chunk_index(int row, int col_chunk) {
+    return row * 64 + ((col_chunk ^ ((row >> 2) & 15)) << 2);
+}
+
+__device__ __forceinline__ int halo_weight64_elem_index(int row, int col) {
+    return row * 64 + (((col >> 2) ^ ((row >> 2) & 15)) << 2) + (col & 3);
+}
+
+// Halo-tiled scalar 1x1/3x3 convolution with 64-channel output blocks and
+// double-buffered, bank-swizzled weight panels. Launch 256 threads with grid:
+// [ceil(w/16)*ceil(h/8), ceil(cout/64), batch].
+__device__ void convolve_halo_w64(half *output, const half *input, const half *weight, int h, int w, int batch,
+                                  int in_stride, int cin, int cout, int out_stride, int out_offset, int kh, int kw) {
+    constexpr int tile_w = 16, tile_h = 8;
+    constexpr int halo_w_max = tile_w + 2, halo_h_max = tile_h + 2;
+    constexpr int halo_pix_max = halo_w_max * halo_h_max;
+    constexpr int k_pairs = 32, tile_n = 64;
+    __shared__ __align__(16) half2 a_shared[k_pairs][halo_pix_max + 1];
+    __shared__ __align__(16) half2 b_shared[2][k_pairs * tile_n];
+    const int tiles_x = (w + tile_w - 1) / tile_w;
+    const int tile_idx = blockIdx.x;
+    const int tx_tile = tile_idx % tiles_x, ty_tile = tile_idx / tiles_x;
+    const int image = blockIdx.z, t = threadIdx.x;
+    const int tm = t / 8, tn = t % 8;
+    const int ry = kh >> 1, rx = kw >> 1, taps = kh * kw;
+    const int hw = tile_w + 2 * rx, hh = tile_h + 2 * ry, halo_pix = hw * hh;
+    const int oc_start = static_cast<int>(blockIdx.y) * tile_n;
+    const int px0 = tx_tile * tile_w, py0 = ty_tile * tile_h;
+    const int ly = tm / 4, lx0 = (tm % 4) * 4;
+    float acc[4][8] = {};
+    for (int k0 = 0; k0 < cin; k0 += 64) {
+        const int k_here = min(64, cin - k0);
+        const int chunks = k_here / 8, pairs_here = k_here / 2;
+        for (int i = t; i < halo_pix * chunks; i += 256) {
+            const int pix = i / chunks, chk = i % chunks;
+            const int sy = pix / hw, sx = pix - sy * hw;
+            const int gy = py0 + sy - ry, gx = px0 + sx - rx;
+            uint4 value{};
+            if (unsigned(gy) < unsigned(h) && unsigned(gx) < unsigned(w)) {
+                const size_t gpix = (size_t(image) * h + gy) * w + gx;
+                value = *reinterpret_cast<const uint4 *>(input + gpix * in_stride + k0 + chk * 8);
+            }
+            a_shared[chk * 4][pix] = half2_from_bits(value.x);
+            a_shared[chk * 4 + 1][pix] = half2_from_bits(value.y);
+            a_shared[chk * 4 + 2][pix] = half2_from_bits(value.z);
+            a_shared[chk * 4 + 3][pix] = half2_from_bits(value.w);
+        }
+        const int weight_count = tile_n * chunks;
+        for (int wi = t; wi < weight_count; wi += 256) {
+            const int ni = wi / chunks, chk = wi % chunks;
+            const int oc = oc_start + ni;
+            uint4 value{};
+            if (oc < cout)
+                value = *reinterpret_cast<const uint4 *>(weight + (static_cast<long long>(oc) * taps) * cin +
+                                                         k0 + chk * 8);
+            b_shared[0][halo_weight64_elem_index(chk * 4, ni)] = half2_from_bits(value.x);
+            b_shared[0][halo_weight64_elem_index(chk * 4 + 1, ni)] = half2_from_bits(value.y);
+            b_shared[0][halo_weight64_elem_index(chk * 4 + 2, ni)] = half2_from_bits(value.z);
+            b_shared[0][halo_weight64_elem_index(chk * 4 + 3, ni)] = half2_from_bits(value.w);
+        }
+        __syncthreads();
+        int cur = 0;
+        for (int tap = 0; tap < taps; ++tap) {
+            uint4 next0{}, next1{};
+            int nni0 = 0, nchk0 = 0, nni1 = 0, nchk1 = 0;
+            const bool has0 = tap + 1 < taps && t < weight_count;
+            const bool has1 = tap + 1 < taps && t + 256 < weight_count;
+            if (has0) {
+                nni0 = t / chunks;
+                nchk0 = t % chunks;
+                const int oc = oc_start + nni0;
+                if (oc < cout)
+                    next0 = *reinterpret_cast<const uint4 *>(
+                        weight + (static_cast<long long>(oc) * taps + tap + 1) * cin + k0 + nchk0 * 8);
+            }
+            if (has1) {
+                nni1 = (t + 256) / chunks;
+                nchk1 = (t + 256) % chunks;
+                const int oc = oc_start + nni1;
+                if (oc < cout)
+                    next1 = *reinterpret_cast<const uint4 *>(
+                        weight + (static_cast<long long>(oc) * taps + tap + 1) * cin + k0 + nchk1 * 8);
+            }
+            const int dy = tap / kw - ry, dx = tap % kw - rx;
+            const int base = (ly + ry + dy) * hw + lx0 + rx + dx;
+#pragma unroll 4
+            for (int kk = 0; kk < pairs_here; ++kk) {
+                const half2 *arow = &a_shared[kk][base];
+                const half2 a0 = arow[0], a1 = arow[1], a2 = arow[2], a3 = arow[3];
+                const uint4 bw0 = *reinterpret_cast<const uint4 *>(
+                    &b_shared[cur][halo_weight64_chunk_index(kk, tn)]);
+                const uint4 bw1 = *reinterpret_cast<const uint4 *>(
+                    &b_shared[cur][halo_weight64_chunk_index(kk, tn + 8)]);
+                const half2 bv[8] = {half2_from_bits(bw0.x), half2_from_bits(bw0.y), half2_from_bits(bw0.z),
+                                     half2_from_bits(bw0.w), half2_from_bits(bw1.x), half2_from_bits(bw1.y),
+                                     half2_from_bits(bw1.z), half2_from_bits(bw1.w)};
+                const half2 av[4] = {a0, a1, a2, a3};
+#pragma unroll
+                for (int i = 0; i < 4; ++i)
+#pragma unroll
+                    for (int j = 0; j < 8; ++j)
+                        acc[i][j] = dot2(av[i], bv[j], acc[i][j]);
+            }
+            if (tap + 1 < taps) {
+                if (has0) {
+                    b_shared[cur ^ 1][halo_weight64_elem_index(nchk0 * 4, nni0)] = half2_from_bits(next0.x);
+                    b_shared[cur ^ 1][halo_weight64_elem_index(nchk0 * 4 + 1, nni0)] = half2_from_bits(next0.y);
+                    b_shared[cur ^ 1][halo_weight64_elem_index(nchk0 * 4 + 2, nni0)] = half2_from_bits(next0.z);
+                    b_shared[cur ^ 1][halo_weight64_elem_index(nchk0 * 4 + 3, nni0)] = half2_from_bits(next0.w);
+                }
+                if (has1) {
+                    b_shared[cur ^ 1][halo_weight64_elem_index(nchk1 * 4, nni1)] = half2_from_bits(next1.x);
+                    b_shared[cur ^ 1][halo_weight64_elem_index(nchk1 * 4 + 1, nni1)] = half2_from_bits(next1.y);
+                    b_shared[cur ^ 1][halo_weight64_elem_index(nchk1 * 4 + 2, nni1)] = half2_from_bits(next1.z);
+                    b_shared[cur ^ 1][halo_weight64_elem_index(nchk1 * 4 + 3, nni1)] = half2_from_bits(next1.w);
+                }
+                __syncthreads();
+                cur ^= 1;
+            }
+        }
+        __syncthreads();
+    }
+    const int y = py0 + ly, x0 = px0 + lx0;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int x = x0 + i;
+        if (x >= w || y >= h)
+            continue;
+        const size_t pixel = (size_t(image) * h + y) * w + x;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int oc = oc_start + (j < 4 ? tn * 4 + j : 32 + tn * 4 + (j - 4));
+            if (oc >= cout)
+                continue;
+            output[pixel * out_stride + out_offset + oc] = __float2half_rn(acc[i][j]);
+        }
+    }
+    (void)batch;
+}
+
+__device__ __forceinline__ int halo_weight16_chunk_index(int row, int col_chunk) {
+    return row * 16 + ((col_chunk ^ ((row >> 2) & 3)) << 2);
+}
+
+__device__ __forceinline__ int halo_weight16_elem_index(int row, int col) {
+    return row * 16 + (((col >> 2) ^ ((row >> 2) & 3)) << 2) + (col & 3);
+}
+
+// 16-channel output block variant for channel counts not divisible by 32.
+__device__ void convolve_halo_n16(half *output, const half *input, const half *weight, int h, int w, int batch,
+                                  int in_stride, int cin, int cout, int out_stride, int out_offset, int kh, int kw) {
+    constexpr int tile_w = 16, tile_h = 16;
+    constexpr int halo_w_max = tile_w + 2, halo_h_max = tile_h + 2;
+    constexpr int halo_pix_max = halo_w_max * halo_h_max;
+    constexpr int k_pairs = 32, tile_n = 16;
+    __shared__ __align__(16) half2 a_shared[k_pairs][halo_pix_max + 1];
+    __shared__ __align__(16) half2 b_shared[2][k_pairs * tile_n];
+    const int tiles_x = (w + tile_w - 1) / tile_w;
+    const int tile_idx = blockIdx.x;
+    const int tx_tile = tile_idx % tiles_x, ty_tile = tile_idx / tiles_x;
+    const int image = blockIdx.z, t = threadIdx.x;
+    const int tn = t & 3, tm = t >> 2;
+    const int ry = kh >> 1, rx = kw >> 1, taps = kh * kw;
+    const int hw = tile_w + 2 * rx, hh = tile_h + 2 * ry, halo_pix = hw * hh;
+    const int oc_start = static_cast<int>(blockIdx.y) * tile_n;
+    const int px0 = tx_tile * tile_w, py0 = ty_tile * tile_h;
+    const int ly = tm / 4, lx0 = (tm % 4) * 4;
+    float acc[4][4] = {};
+    for (int k0 = 0; k0 < cin; k0 += 64) {
+        const int k_here = min(64, cin - k0);
+        const int chunks = k_here / 8, pairs_here = k_here / 2;
+        for (int i = t; i < halo_pix * chunks; i += 256) {
+            const int pix = i / chunks, chk = i % chunks;
+            const int sy = pix / hw, sx = pix - sy * hw;
+            const int gy = py0 + sy - ry, gx = px0 + sx - rx;
+            uint4 value{};
+            if (unsigned(gy) < unsigned(h) && unsigned(gx) < unsigned(w)) {
+                const size_t gpix = (size_t(image) * h + gy) * w + gx;
+                value = *reinterpret_cast<const uint4 *>(input + gpix * in_stride + k0 + chk * 8);
+            }
+            a_shared[chk * 4][pix] = half2_from_bits(value.x);
+            a_shared[chk * 4 + 1][pix] = half2_from_bits(value.y);
+            a_shared[chk * 4 + 2][pix] = half2_from_bits(value.z);
+            a_shared[chk * 4 + 3][pix] = half2_from_bits(value.w);
+        }
+        const int weight_count = tile_n * chunks;
+        if (t < weight_count) {
+            const int ni = t / chunks, chk = t % chunks;
+            const int oc = oc_start + ni;
+            uint4 value{};
+            if (oc < cout)
+                value = *reinterpret_cast<const uint4 *>(weight + (static_cast<long long>(oc) * taps) * cin +
+                                                         k0 + chk * 8);
+            b_shared[0][halo_weight16_elem_index(chk * 4, ni)] = half2_from_bits(value.x);
+            b_shared[0][halo_weight16_elem_index(chk * 4 + 1, ni)] = half2_from_bits(value.y);
+            b_shared[0][halo_weight16_elem_index(chk * 4 + 2, ni)] = half2_from_bits(value.z);
+            b_shared[0][halo_weight16_elem_index(chk * 4 + 3, ni)] = half2_from_bits(value.w);
+        }
+        __syncthreads();
+        int cur = 0;
+        for (int tap = 0; tap < taps; ++tap) {
+            uint4 next{};
+            int next_ni = 0, next_chk = 0;
+            const bool has_next = tap + 1 < taps && t < weight_count;
+            if (has_next) {
+                next_ni = t / chunks;
+                next_chk = t % chunks;
+                const int oc = oc_start + next_ni;
+                if (oc < cout)
+                    next = *reinterpret_cast<const uint4 *>(
+                        weight + (static_cast<long long>(oc) * taps + tap + 1) * cin + k0 + next_chk * 8);
+            }
+            const int dy = tap / kw - ry, dx = tap % kw - rx;
+            const int base = (ly + ry + dy) * hw + lx0 + rx + dx;
+#pragma unroll 4
+            for (int kk = 0; kk < pairs_here; ++kk) {
+                const half2 *arow = &a_shared[kk][base];
+                const half2 a0 = arow[0], a1 = arow[1], a2 = arow[2], a3 = arow[3];
+                const uint4 bw = *reinterpret_cast<const uint4 *>(
+                    &b_shared[cur][halo_weight16_chunk_index(kk, tn)]);
+                const half2 b0 = half2_from_bits(bw.x), b1 = half2_from_bits(bw.y);
+                const half2 b2 = half2_from_bits(bw.z), b3 = half2_from_bits(bw.w);
+                acc[0][0] = dot2(a0, b0, acc[0][0]);
+                acc[0][1] = dot2(a0, b1, acc[0][1]);
+                acc[0][2] = dot2(a0, b2, acc[0][2]);
+                acc[0][3] = dot2(a0, b3, acc[0][3]);
+                acc[1][0] = dot2(a1, b0, acc[1][0]);
+                acc[1][1] = dot2(a1, b1, acc[1][1]);
+                acc[1][2] = dot2(a1, b2, acc[1][2]);
+                acc[1][3] = dot2(a1, b3, acc[1][3]);
+                acc[2][0] = dot2(a2, b0, acc[2][0]);
+                acc[2][1] = dot2(a2, b1, acc[2][1]);
+                acc[2][2] = dot2(a2, b2, acc[2][2]);
+                acc[2][3] = dot2(a2, b3, acc[2][3]);
+                acc[3][0] = dot2(a3, b0, acc[3][0]);
+                acc[3][1] = dot2(a3, b1, acc[3][1]);
+                acc[3][2] = dot2(a3, b2, acc[3][2]);
+                acc[3][3] = dot2(a3, b3, acc[3][3]);
+            }
+            if (tap + 1 < taps) {
+                if (has_next) {
+                    b_shared[cur ^ 1][halo_weight16_elem_index(next_chk * 4, next_ni)] = half2_from_bits(next.x);
+                    b_shared[cur ^ 1][halo_weight16_elem_index(next_chk * 4 + 1, next_ni)] =
+                        half2_from_bits(next.y);
+                    b_shared[cur ^ 1][halo_weight16_elem_index(next_chk * 4 + 2, next_ni)] =
+                        half2_from_bits(next.z);
+                    b_shared[cur ^ 1][halo_weight16_elem_index(next_chk * 4 + 3, next_ni)] =
+                        half2_from_bits(next.w);
+                }
+                __syncthreads();
+                cur ^= 1;
+            }
+        }
+        __syncthreads();
+    }
+    const int y = py0 + ly, x0 = px0 + lx0;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int x = x0 + i;
+        if (x >= w || y >= h)
+            continue;
+        const size_t pixel = (size_t(image) * h + y) * w + x;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int oc = oc_start + tn * 4 + j;
+            if (oc >= cout)
+                continue;
+            output[pixel * out_stride + out_offset + oc] = __float2half_rn(acc[i][j]);
+        }
+    }
+    (void)batch;
+}
+
 } // namespace pgrt_non_matmul

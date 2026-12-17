@@ -125,8 +125,7 @@ impl<'a, 'm> Forward<'a, 'm> {
         let weight = self.weight(filter.weight);
         let sites = grid_shape.pixels();
         if filter.groups == 2 * FOURIER {
-            let total = sites * 16;
-            let blocks = total.div_ceil(256).max(1) as u32;
+            let blocks = sites.div_ceil(256).max(1) as u32;
             return self.push(
                 "depthwise_fpe",
                 [blocks, 1, 1],
@@ -146,15 +145,89 @@ impl<'a, 'm> Forward<'a, 'm> {
         let rows = sites32;
         let tiles = pick_tiles(filter.cout);
         if self.list.no_matmul {
-            let grid = [
-                sites.div_ceil(64).max(1) as u32,
-                ((filter.cout as usize).div_ceil(32)).max(1) as u32,
-                1,
-            ];
+            let ry = filter.kh / 2;
+            let rx = filter.kw / 2;
+            let fits_spatial = filter.cin == 8
+                && filter.cout == 8
+                && filter.groups == 1
+                && (32 + 2 * ry) * (16 + 2 * rx) <= 44 * 28
+                && filter.kh * filter.kw <= 169;
+            let fits_halo = filter.kh <= 3 && filter.kw <= 3;
+            let (name, grid, threads) = if fits_spatial {
+                let tx = (grid_shape.w as usize).div_ceil(32);
+                let ty = (grid_shape.h as usize).div_ceil(16);
+                (
+                    "figsr_conv_spatial",
+                    [(tx * ty).max(1) as u32, 1, grid_shape.n as u32],
+                    256,
+                )
+            } else if fits_halo
+                && filter.kh == 3
+                && filter.kw == 3
+                && filter.cout > 64
+                && filter.cout % 32 == 0
+            {
+                let tx = (grid_shape.w as usize).div_ceil(16);
+                let ty = (grid_shape.h as usize).div_ceil(8);
+                let full = filter.cout as usize;
+                let cin = filter.cin as usize;
+                let tiles = (tx * ty).max(1) as u32;
+                let mut offset = 0usize;
+                while offset < full {
+                    let local = (full - offset).min(64);
+                    let (name, blocks) = if local == 64 {
+                        ("figsr_conv_h_w64", 1u32)
+                    } else {
+                        ("figsr_conv_h_off", (local as u32).div_ceil(32).max(1))
+                    };
+                    self.push(
+                        name,
+                        [tiles, blocks, grid_shape.n as u32],
+                        256,
+                        vec![
+                            out.into(),
+                            input.into(),
+                            weight.wrapping_byte_add(offset * 9 * cin * 2).into(),
+                            grid_shape.h.into(),
+                            grid_shape.w.into(),
+                            filter.cin.into(),
+                            filter.cin.into(),
+                            (local as i32).into(),
+                            (full as i32).into(),
+                            (offset as i32).into(),
+                            grid_shape.n.into(),
+                        ],
+                    )?;
+                    offset += local;
+                }
+                return Ok(());
+            } else if fits_halo {
+                let tx = (grid_shape.w as usize).div_ceil(16);
+                let ty = (grid_shape.h as usize).div_ceil(8);
+                (
+                    "figsr_conv_h",
+                    [
+                        (tx * ty).max(1) as u32,
+                        ((filter.cout as usize).div_ceil(32)).max(1) as u32,
+                        grid_shape.n as u32,
+                    ],
+                    256,
+                )
+            } else {
+                (
+                    "figsr_conv_h_generic",
+                    [
+                        sites.div_ceil(64).max(1) as u32,
+                        ((filter.cout as usize).div_ceil(32)).max(1) as u32,
+                        1,
+                    ],
+                    128,
+                )
+            };
             return self.push(
-                "figsr_conv_h",
+                name,
                 grid,
-                128,
+                threads,
                 vec![
                     out.into(),
                     input.into(),
@@ -372,9 +445,11 @@ impl<'a, 'm> Forward<'a, 'm> {
             let expand_bias = self.weight(block.expand.bias);
             self.conv(expanded, norm, block.expand, spatial)?;
             let plain = spatial.pixels() * HIDDEN4;
-            self.elementwise(
+            let identity_grid = [(spatial.pixels() * 6).div_ceil(256).max(1) as u32, 1, 1];
+            self.push(
                 "gate_identity",
-                plain,
+                identity_grid,
+                256,
                 vec![
                     values.into(),
                     expanded.into(),
@@ -383,9 +458,10 @@ impl<'a, 'm> Forward<'a, 'm> {
                     fp16.into(),
                 ],
             )?;
-            self.elementwise(
+            self.push(
                 "extract_fourier_half",
-                spatial.pixels() * FOURIER as usize,
+                [spatial.pixels().div_ceil(256).max(1) as u32, 1, 1],
+                256,
                 vec![
                     fourier_buf.into(),
                     expanded.into(),
@@ -460,6 +536,38 @@ impl<'a, 'm> Forward<'a, 'm> {
 
             let mut offset = (HIDDEN as usize - 3 * FOURIER as usize) as i32;
             for filter in [block.square, block.row, block.column] {
+                let ry = filter.kh / 2;
+                let rx = filter.kw / 2;
+                let fits_spatial = filter.cin == 8
+                    && filter.cout == 8
+                    && filter.groups == 1
+                    && (32 + 2 * ry) * (16 + 2 * rx) <= 44 * 28
+                    && filter.kh * filter.kw <= 169;
+                if self.list.no_matmul && fits_spatial {
+                    let tx = (spatial.w as usize).div_ceil(32);
+                    let ty = (spatial.h as usize).div_ceil(16);
+                    self.push(
+                        "figsr_conv_spatial_fused",
+                        [(tx * ty).max(1) as u32, 1, spatial.n as u32],
+                        256,
+                        vec![
+                            values.into(),
+                            expanded.into(),
+                            self.weight(filter.weight).into(),
+                            self.weight(filter.bias).into(),
+                            expand_bias.into(),
+                            spatial.h.into(),
+                            spatial.w.into(),
+                            filter.kh.into(),
+                            filter.kw.into(),
+                            offset.into(),
+                            fp16.into(),
+                            spatial.n.into(),
+                        ],
+                    )?;
+                    offset += FOURIER;
+                    continue;
+                }
                 self.elementwise(
                     "split_spatial",
                     fourier_count,
@@ -473,9 +581,10 @@ impl<'a, 'm> Forward<'a, 'm> {
                     ],
                 )?;
                 self.conv(fourier_buf, spectral, filter, spatial)?;
-                self.elementwise(
+                self.push(
                     "gate_spatial",
-                    fourier_count,
+                    [(fourier_count / 4).div_ceil(256).max(1) as u32, 1, 1],
+                    256,
                     vec![
                         values.into(),
                         fourier_buf.into(),

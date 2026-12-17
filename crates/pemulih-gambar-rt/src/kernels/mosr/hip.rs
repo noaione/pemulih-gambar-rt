@@ -172,15 +172,23 @@ impl HipPlan {
             while offset < filter.cout {
                 let local = (filter.cout - offset).min(64);
                 let out_tiles = local.div_ceil(16);
-                let name = format!("mosr_conv_{out_tiles}");
+                let use_w64 = no_matmul && local == 64;
+                let name = if use_w64 {
+                    format!("mosr_conv_w_{out_tiles}")
+                } else {
+                    format!("mosr_conv_{out_tiles}")
+                };
                 let weight =
                     weights.wrapping_byte_add(filter.weight + offset * taps * filter.cin * 2);
                 let (grid, threads) = if no_matmul {
-                    let sites = n as usize * conv_h as usize * conv_w as usize;
-                    (
-                        [sites.div_ceil(64) as u32, (local as u32).div_ceil(32), 1],
-                        128,
-                    )
+                    let tx = (conv_w as u32).div_ceil(16);
+                    let ty = (conv_h as u32).div_ceil(8);
+                    let blocks = if use_w64 {
+                        1
+                    } else {
+                        (local as u32).div_ceil(32)
+                    };
+                    ([tx * ty, blocks, n as u32], 256)
                 } else {
                     (
                         [

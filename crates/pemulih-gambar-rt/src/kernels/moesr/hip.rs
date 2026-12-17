@@ -147,14 +147,22 @@ impl HipPlan {
             while offset < cout {
                 let local = (cout - offset).min(128);
                 let out_tiles = (local + 15) / 16;
-                let name = format!("moesr_conv_{out_tiles}");
+                let use_w64 = no_matmul && local % 64 == 0;
+                let name = if use_w64 {
+                    format!("moesr_conv_w_{out_tiles}")
+                } else {
+                    format!("moesr_conv_{out_tiles}")
+                };
                 let weight = weights.wrapping_byte_add(filter.weight + offset * taps * cin * 2);
                 let (grid, threads) = if no_matmul {
-                    let sites = n as usize * ch as usize * cw as usize;
-                    (
-                        [sites.div_ceil(64) as u32, (local as u32).div_ceil(32), 1],
-                        128,
-                    )
+                    let tx = (cw as u32).div_ceil(16);
+                    let ty = (ch as u32).div_ceil(8);
+                    let blocks = if use_w64 {
+                        (local as u32).div_ceil(64)
+                    } else {
+                        (local as u32).div_ceil(32)
+                    };
+                    ([tx * ty, blocks, n as u32], 256)
                 } else {
                     (
                         [(cw as u32).div_ceil(16), (ch as u32).div_ceil(16), n as u32],

@@ -509,10 +509,28 @@ fn push_conv<'m>(
     let sites = shape.batch() * shape.pixels();
     let weight = weights.wrapping_byte_add(weight_offset);
     if list.no_matmul {
+        let tx = (shape.w as usize).div_ceil(16);
+        let use_w64 = cout % 64 == 0;
+        let use_n16 = !use_w64 && cout % 32 != 0 && cout % 16 == 0;
+        let ty = (shape.h as usize).div_ceil(if use_n16 { 16 } else { 8 });
+        let name = if use_w64 {
+            "gfisrv2_conv3_w"
+        } else if use_n16 {
+            "gfisrv2_conv3_n16"
+        } else {
+            "gfisrv2_conv3"
+        };
+        let blocks = if use_w64 {
+            cdiv(cout as usize, 64)
+        } else if use_n16 {
+            cdiv(cout as usize, 16)
+        } else {
+            cdiv(cout as usize, 32)
+        };
         list.push_kernel(
-            "gfisrv2_conv3",
-            [cdiv(sites, 64), cdiv(cout as usize, 32), 1],
-            128,
+            name,
+            [(tx * ty) as u32, blocks, shape.n as u32],
+            256,
             vec![
                 out.into(),
                 input.into(),

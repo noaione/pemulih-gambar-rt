@@ -107,3 +107,7 @@ different scopes; compare within a column).
   cooperative-matrix configurations. HIP SSIMULACRA2 matches Vulkan (within
   0.3 points) and PSNR remains lower on MoESR/MoSR/MoSR-L/FiGSR/MoSR-T versus
   `vk-nocm-acc32` as noted above; VRAM remains the largest non-latency gap.
+- Overall #5 gfx10 no-matmul: scalar fallback beats the required
+  `vk-nocm-acc32` target on all 10 rows and the beta `vk-nocm-acc16` target on
+  9/10 (only MoSR-L 270.5 vs 260.25 ms). See
+  [gfx10-scalar.md](gfx10-scalar.md).

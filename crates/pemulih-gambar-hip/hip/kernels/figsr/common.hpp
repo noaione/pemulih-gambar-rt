@@ -104,14 +104,17 @@ extern "C" __global__ void copy_channels(half *dst, const half *source, int dst_
 
 extern "C" __global__ void extract_fourier_half(float *dst, const half *expanded, const float *bias, int area,
                                                 int pixels, int fp16) {
-    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= pixels * fourier)
+    const int pixel = blockIdx.x * blockDim.x + threadIdx.x;
+    if (pixel >= pixels)
         return;
-    const int pixel = idx / fourier, lane = idx % fourier;
     constexpr int first = expansion - 4 * fourier;
+    const uint4 raw = *reinterpret_cast<const uint4 *>(expanded + pixel * expansion + first);
+    const half *src = reinterpret_cast<const half *>(&raw);
     const int base = pixel / area * fourier * area + pixel % area;
-    dst[base + lane * area] =
-        round_half(biased_half(expanded[pixel * expansion + first + lane], bias[first + lane], fp16), 1);
+#pragma unroll
+    for (int lane = 0; lane < fourier; ++lane)
+        dst[base + lane * area] =
+            round_half(biased_half(src[lane], bias[first + lane], fp16), 1);
 }
 
 extern "C" __global__ void split_spatial(half *dst, const half *expanded, const float *bias, int offset, int count,
@@ -125,12 +128,26 @@ extern "C" __global__ void split_spatial(half *dst, const half *expanded, const 
 
 extern "C" __global__ void gate_spatial(half *dst, const half *source, const float *bias, const half *expanded,
                                         const float *expanded_bias, int offset, int count, int fp16) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= count)
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int pixels = count / fourier;
+    if (idx >= pixels * 2)
         return;
-    const int p = i / fourier, lane = offset + i % fourier;
-    const float value = biased_half(source[i], bias[i % fourier], fp16);
-    dst[p * hidden + lane] = __float2half_rn(value * gate_value(expanded, expanded_bias, p, lane, fp16));
+    const int p = idx >> 1, c0 = (idx & 1) * 4;
+    const uint2 s_raw = *reinterpret_cast<const uint2 *>(source + p * fourier + c0);
+    const uint2 e_raw = *reinterpret_cast<const uint2 *>(expanded + p * expansion + offset + c0);
+    const half *s_vals = reinterpret_cast<const half *>(&s_raw);
+    const half *e_vals = reinterpret_cast<const half *>(&e_raw);
+    uint2 out;
+    half *dst_h = reinterpret_cast<half *>(&out);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int lane = offset + c0 + j;
+        const float value = biased_half(s_vals[j], bias[c0 + j], fp16);
+        const float g = biased_half(e_vals[j], expanded_bias[lane], fp16);
+        const float gate = round_half(g / (1.f + expf(-g)), fp16);
+        dst_h[j] = __float2half_rn(value * gate);
+    }
+    *reinterpret_cast<uint2 *>(dst + p * hidden + offset + c0) = out;
 }
 
 extern "C" __global__ void spectrum_norm(half *dst, const float2 *source, const float *parameters, int bins,
@@ -182,13 +199,28 @@ extern "C" __global__ void inverse_norm(half *dst, const float *source, const fl
 }
 
 extern "C" __global__ void gate_identity(half *dst, const half *expanded, const float *bias, int count, int fp16) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= count)
-        return;
     constexpr int channels = hidden - 4 * fourier;
-    const int p = i / channels, lane = i % channels;
-    const float value = biased_half(expanded[p * expansion + hidden + lane], bias[hidden + lane], fp16);
-    dst[p * hidden + lane] = __float2half_rn(value * gate_value(expanded, bias, p, lane, fp16));
+    constexpr int chunks = channels / 8;
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int pixels = count / channels;
+    if (idx >= pixels * chunks)
+        return;
+    const int p = idx / chunks, lane = (idx % chunks) * 8;
+    const uint4 g_raw = *reinterpret_cast<const uint4 *>(expanded + p * expansion + lane);
+    const uint4 v_raw = *reinterpret_cast<const uint4 *>(expanded + p * expansion + hidden + lane);
+    const half *g_vals = reinterpret_cast<const half *>(&g_raw);
+    const half *v_vals = reinterpret_cast<const half *>(&v_raw);
+    uint4 out;
+    half *dst_h = reinterpret_cast<half *>(&out);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const int ch = lane + j;
+        const float g = biased_half(g_vals[j], bias[ch], fp16);
+        const float gate = round_half(g / (1.f + expf(-g)), fp16);
+        const float value = biased_half(v_vals[j], bias[hidden + ch], fp16);
+        dst_h[j] = __float2half_rn(value * gate);
+    }
+    *reinterpret_cast<uint4 *>(dst + p * hidden + lane) = out;
 }
 
 extern "C" __global__ void shuffle_rgb(void *dst, const half *source, const float *bias, const float *statistics, int h,
@@ -210,13 +242,19 @@ extern "C" __global__ void shuffle_rgb(void *dst, const half *source, const floa
 }
 
 extern "C" __global__ void depthwise_fpe(half *out, const half *in, const half *weight, int h, int w, int batch) {
-    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    const int total = batch * h * w * 16;
-    if (idx >= total)
+    __shared__ __align__(16) half ws[9][16];
+    const int t = threadIdx.x;
+    for (int i = t; i < 16 * 9; i += 256) {
+        const int c = i / 9, tap = i % 9;
+        ws[tap][c] = weight[c * 9 + tap];
+    }
+    __syncthreads();
+    const int pixel = blockIdx.x * blockDim.x + t;
+    const int total = batch * h * w;
+    if (pixel >= total)
         return;
-    const int c = idx % 16, pixel = idx / 16;
     const int n = pixel / (h * w), rem = pixel % (h * w), y = rem / w, x = rem % w;
-    float acc = 0.f;
+    float acc[16] = {};
     for (int ky = -1; ky <= 1; ++ky) {
         const int yy = y + ky;
         if (yy < 0 || yy >= h)
@@ -226,9 +264,33 @@ extern "C" __global__ void depthwise_fpe(half *out, const half *in, const half *
             if (xx < 0 || xx >= w)
                 continue;
             const int tap = (ky + 1) * 3 + kx + 1;
-            acc = fmaf(__half2float(in[((n * h + yy) * w + xx) * 16 + c]),
-                       __half2float(weight[c * 9 + tap]), acc);
+            const uint4 w_raw = *reinterpret_cast<const uint4 *>(&ws[tap][0]);
+            const uint4 w_hi = *reinterpret_cast<const uint4 *>(&ws[tap][8]);
+            const half *wv = reinterpret_cast<const half *>(&w_raw);
+            const half *wv_hi = reinterpret_cast<const half *>(&w_hi);
+            const uint4 x_raw =
+                *reinterpret_cast<const uint4 *>(in + ((size_t(n) * h + yy) * w + xx) * 16);
+            const uint4 x_hi =
+                *reinterpret_cast<const uint4 *>(in + ((size_t(n) * h + yy) * w + xx) * 16 + 8);
+            const half *xv = reinterpret_cast<const half *>(&x_raw);
+            const half *xv_hi = reinterpret_cast<const half *>(&x_hi);
+#pragma unroll
+            for (int c = 0; c < 16; ++c) {
+                const half xc = c < 8 ? xv[c] : xv_hi[c - 8];
+                const half wc = c < 8 ? wv[c] : wv_hi[c - 8];
+                acc[c] = fmaf(__half2float(xc), __half2float(wc), acc[c]);
+            }
         }
     }
-    out[idx] = __float2half_rn(acc);
+    half *dst = out + size_t(pixel) * 16;
+    uint4 lo, hi;
+    half *p0 = reinterpret_cast<half *>(&lo);
+    half *p1 = reinterpret_cast<half *>(&hi);
+#pragma unroll
+    for (int c = 0; c < 8; ++c) {
+        p0[c] = __float2half_rn(acc[c]);
+        p1[c] = __float2half_rn(acc[c + 8]);
+    }
+    *reinterpret_cast<uint4 *>(dst) = lo;
+    *reinterpret_cast<uint4 *>(dst + 8) = hi;
 }
