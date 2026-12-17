@@ -51,6 +51,27 @@ impl Push {
     }
 }
 
+/// RADV reports FP16-accumulating cooperative matrices, but on gfx12 those kernels produced
+/// large numerical errors (up to negative SSIMULACRA2) instead of the expected small precision
+/// loss. Keep the cooperative-matrix path but accumulate in FP32 on RADV; the portable
+/// (no cooperative matrix) fallback keeps using FP16 partials as before.
+fn radv_half_matrix_quirk(device: &pemulih_gambar_vulkan::AdapterInfo) -> bool {
+    device.vendor_id == 0x1002 && device.driver_name.eq_ignore_ascii_case("radv")
+}
+
+fn half_matrix_supported(
+    context: &pemulih_gambar_vulkan::Context,
+    adapter: &pemulih_gambar_vulkan::Adapter,
+    tile: u32,
+) -> Result<bool> {
+    if radv_half_matrix_quirk(&adapter.info) {
+        return Ok(false);
+    }
+    context
+        .supports_fp16_matrix(adapter, tile, true)
+        .map_err(vk_err)
+}
+
 /// Weight & bias packing precision requested from the model family.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::kernels) enum WeightPrecision {
@@ -1010,9 +1031,7 @@ impl NhwcSession {
         options.set(8, options.coopmat_halo() && matrix);
         let half_matrix = options.fp16_accumulation()
             && options.coopmat_convolution()
-            && context
-                .supports_fp16_matrix(selected, 16, true)
-                .map_err(vk_err)?;
+            && half_matrix_supported(&context, selected, 16)?;
         options.set(10, half_matrix);
 
         context

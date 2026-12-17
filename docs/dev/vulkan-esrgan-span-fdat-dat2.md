@@ -180,19 +180,28 @@ The four new families were benchmarked on RADV Mesa 26.0.8-1ubuntu0.3 in FP16
 and compared with HIP FP16; full tables are in [hip-vs-vulkan.md](hip-vs-vulkan.md)
 and reports under `output/hip/{span,esrgan,dat2,fdat}-baseline/`.
 
-- `cooperative_matrix=1, fp16_accumulation=0` (`vk-coop-acc32`) is numerically
-  valid for all four on RADV and is faster than HIP on DAT2 4x and FDAT
-  (FDAT-M 4x/XL by 28%/25%; FDAT-M 2x essentially tied). SPAN and ESRGAN are
-  still slower than HIP. HIP uses FP32 accumulation, so this is the fair
-  precision-matched comparison. `coop-acc32` quality matched or exceeded HIP
-  except FDAT-M 4x's `image_004.jpg` page (58.62 dB vs 64.17 dB `vk-nocm-acc32`).
-- `cooperative_matrix=1, fp16_accumulation=1` (`vk-coop-acc16`) has RADV
-  numerical issues (lower PSNR / large errors on ESRGAN and FDAT-M 4x/XL), so
-  it is not a quality reference.
-- `cooperative_matrix=0` portable path is **corrupt for SPAN and ESRGAN** on
-  RADV (SPAN PSNR 9.45 dB / SSIM2 -77.9; ESRGAN negative PSNR/SSIM2 and a
-  non-finite page in some presets). The same portable path is valid on DAT2
-  and FDAT but 3.6-4.2x slower than `vk-coop-acc32`. This appears to be a fallback
-  bug rather than an expected precision tradeoff.
+- `cooperative_matrix=1, fp16_accumulation=0` (`vk-coop-acc32`) is the reliable
+  fast mode on RADV. HIP beats it on SPAN, all ESRGAN presets, DAT2 4x and
+  FDAT-M 2x, while Vulkan still beats HIP on FDAT-M 4x/XL (updated HIP Pass 6
+  numbers: DAT2 4x HIP 119.26 vs Vulkan 128.59 ms/tile; FDAT-M 2x 10.69 vs
+  12.48; FDAT-M 4x 54.34 vs 44.25; FDAT-XL 243.82 vs 208.26). `coop-acc32`
+  quality matched or exceeded HIP except FDAT-M 4x's `image_004.jpg` page
+  (58.62 dB vs 64.17 dB `vk-nocm-acc32` and 65.97 dB HIP).
+- On RADV, `cooperative_matrix=1, fp16_accumulation=1` (`vk-coop-acc16`) keeps
+  the cooperative-matrix backend but accumulates in FP32: RADV reported
+  FP16-accumulating cooperative matrices, yet the `FULL_HALF_ACCUMULATION`
+  kernels produced large numerical errors on gfx12. The session detects RADV
+  and sets `coopmat_fp16_accumulation=0`, so `vk-coop-acc16` now matches
+  `vk-coop-acc32` instead of corrupting. Other drivers still use the FP16
+  cooperative-matrix path.
+- The `cooperative_matrix=0` portable path is **valid on RADV** after fixing
+  `common/upscale_ops.comp`: its CONCAT loop used dynamic push-constant vector
+  indexing with a post-increment, which RADV miscompiled and corrupted all
+  SPAN/ESRGAN precisions. Replacing it with explicit slot selection fixes both
+  `vk-nocm-acc16` and `vk-nocm-acc32` for SPAN and ESRGAN (and the fp32/mixed
+  portable modes); DAT2/FDAT were already valid. The portable path is still
+  roughly 2.6-4.2x slower than `vk-coop-acc32` on these four families and lower
+  precision with `fp16_accumulation=1`.
 - Only FP16 was benchmarked in this AMD pass; the RTX 3050 FP32/mixed numbers
-  above remain from the original NVIDIA run.
+  above remain from the original NVIDIA run. The portable-space fixes were also
+  spot-checked in FP32/mixed on RADV.

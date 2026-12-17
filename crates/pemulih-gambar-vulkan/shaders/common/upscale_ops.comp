@@ -69,9 +69,28 @@ void main() {
     int at = op.offsets.x + pixel * op.channels.x + c;
     vec4 v;
     if (op.kind == CONCAT) {
-        int slot = 0;
-        while (c >= op.channels[slot]) c -= op.channels[slot++];
-        v = load4(op.offsets[slot] + pixel * op.channels[slot] + c);
+        int off, width;
+        if (c < op.channels.x) {
+            off = op.offsets.x;
+            width = op.channels.x;
+        } else {
+            c -= op.channels.x;
+            if (c < op.channels.y) {
+                off = op.offsets.y;
+                width = op.channels.y;
+            } else {
+                c -= op.channels.y;
+                if (c < op.channels.z) {
+                    off = op.offsets.z;
+                    width = op.channels.z;
+                } else {
+                    c -= op.channels.z;
+                    off = op.offsets.w;
+                    width = op.channels.w;
+                }
+            }
+        }
+        v = load4(off + pixel * width + c);
     } else if (op.kind == NEAREST) {
         int n = pixel / (op.h * op.w), y = pixel / op.w % op.h, x = pixel % op.w;
         v = load4(op.offsets.x + ((n * op.inputH + y / 2) * op.inputW + x / 2) * op.channels.x + c);
