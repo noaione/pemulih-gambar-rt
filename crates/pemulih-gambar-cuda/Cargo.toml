@@ -10,6 +10,7 @@ description = "CUDA 13, cuBLASLt 13, cuDNN 9, cuFFT 12, NVML bindings, dynamic l
 [dependencies]
 libloading.workspace = true
 sha2.workspace = true
+miniz_oxide.workspace = true
 thiserror.workspace = true
 pemulih-gambar-common.workspace = true
 
@@ -25,6 +26,7 @@ windows-sys = { workspace = true, features = [
 
 [build-dependencies]
 libloading.workspace = true
+miniz_oxide.workspace = true
 
 [lints]
 workspace = true

@@ -27,6 +27,7 @@ pemulih-gambar-vulkan = { path = "crates/pemulih-gambar-vulkan" }
 libloading = "0.9.1"
 libc = "0.2.191"
 sha2 = "0.11.3"
+miniz_oxide = "0.9.1"
 tempfile = "3.27.0"
 thiserror = "2.0.21"
 clap = { version = "4.6.10", features = ["derive"] }

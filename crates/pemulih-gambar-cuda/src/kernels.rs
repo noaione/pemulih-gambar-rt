@@ -23,3 +23,26 @@ pub fn kernel_images(family: ModelFamily) -> (&'static [KernelImage], &'static [
 pub fn tiling_images() -> (&'static [KernelImage], &'static [KernelImage]) {
     (TILING_CUBINS, TILING_PTX)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn embedded_images_decompress() {
+        let families = [
+            kernel_images(ModelFamily::GateRV3),
+            kernel_images(ModelFamily::FDAT),
+            tiling_images(),
+        ];
+        for (cubins, ptxs) in families {
+            for cubin in cubins {
+                assert!(cubin.decompress().unwrap().starts_with(b"\x7fELF"));
+            }
+            // PGRT_SKIP_NVRTC builds embed empty PTX stubs.
+            for ptx in ptxs.iter().filter(|p| !p.data.is_empty()) {
+                assert_eq!(ptx.decompress().unwrap().last(), Some(&0));
+            }
+        }
+    }
+}

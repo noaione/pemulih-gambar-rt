@@ -2,8 +2,11 @@ use std::collections::BTreeSet;
 use std::env;
 use std::ffi::{CStr, CString, OsString};
 use std::fs;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::ptr;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
 
 use libloading::Library;
 
@@ -352,27 +355,114 @@ fn find_nvrtc(cuda_root: &Path, roots: &[PathBuf]) -> Result<PathBuf, String> {
     ))
 }
 
-fn parse_ptx_targets() -> Vec<(String, i32)> {
-    let raw: Vec<String> = match build_setting("CUDA_PTXES").map(OsString::into_string) {
-        Some(Ok(val)) if !val.trim().is_empty() => val
-            .replace(',', " ")
-            .split_whitespace()
-            .map(ToString::to_string)
-            .collect(),
-        _ => DEFAULT_PTX_TARGETS
-            .iter()
-            .map(|s| (*s).to_string())
-            .collect(),
+/// Reads an architecture list setting as `(target, capability)` pairs, such as `("sm_86", 86)`.
+fn parse_targets(setting: &str, defaults: &[&str], prefix: &str) -> Vec<(String, i32)> {
+    let raw = match build_setting(setting).map(OsString::into_string) {
+        Some(Ok(val)) if !val.trim().is_empty() => val,
+        _ => defaults.join(" "),
     };
-    raw.into_iter()
+    raw.replace(',', " ")
+        .split_whitespace()
         .map(|target| {
             let cap = target
-                .strip_prefix("compute_")
+                .strip_prefix(prefix)
                 .and_then(|s| s.parse::<i32>().ok())
-                .unwrap_or_else(|| panic!("Unsupported PTX arch target: {target}"));
-            (target, cap)
+                .unwrap_or_else(|| panic!("Unsupported {setting} target: {target}"));
+            (target.to_string(), cap)
         })
         .collect()
+}
+
+/// One kernel source compiled for one target.
+struct Job<'a> {
+    source_dir: &'a Path,
+    target: &'a str,
+    fast_math: bool,
+    file_name: String,
+}
+
+struct Builder<'a> {
+    nvrtc: &'a NvrtcApi,
+    includes: &'a [PathBuf],
+    common_dir: PathBuf,
+    /// Hash of the compiler and its headers.
+    toolchain: u64,
+    cache: Option<PathBuf>,
+    out: PathBuf,
+}
+
+impl Builder<'_> {
+    fn run(&self, job: &Job) -> Result<(), String> {
+        let dest = self.out.join(&job.file_name);
+        let write = |path: &Path, data: &[u8]| {
+            fs::write(path, data).map_err(|e| format!("Failed to write {}: {e}", path.display()))
+        };
+        let cached = match &self.cache {
+            Some(dir) => Some(dir.join(format!("{:016x}-{}", self.key(job)?, job.file_name))),
+            None => None,
+        };
+        if let Some(data) = cached.as_ref().and_then(|path| fs::read(path).ok()) {
+            return write(&dest, &data);
+        }
+        let image = self
+            .nvrtc
+            .compile(job.source_dir, self.includes, job.target, job.fast_math)?;
+        let data = miniz_oxide::deflate::compress_to_vec_zlib(&image, 9);
+        write(&dest, &data)?;
+        if let Some(path) = cached {
+            // Rename, so an interrupted build cannot leave a truncated entry.
+            let partial = path.with_extension(format!("{}.tmp", std::process::id()));
+            write(&partial, &data)?;
+            fs::rename(&partial, &path)
+                .map_err(|e| format!("Failed to write {}: {e}", path.display()))?;
+        }
+        Ok(())
+    }
+
+    /// Hash of everything that decides the output of `job`.
+    fn key(&self, job: &Job) -> Result<u64, String> {
+        let mut hasher = DefaultHasher::new();
+        // This file holds the compiler and compression options.
+        include_str!("build.rs").hash(&mut hasher);
+        (self.toolchain, job.target, job.fast_math).hash(&mut hasher);
+        for dir in [job.source_dir, &self.common_dir] {
+            let mut files: Vec<PathBuf> = fs::read_dir(dir)
+                .and_then(|entries| entries.map(|e| e.map(|e| e.path())).collect())
+                .map_err(|e| format!("Failed to list {}: {e}", dir.display()))?;
+            files.sort();
+            for file in files {
+                file.file_name().hash(&mut hasher);
+                read(&file)?.hash(&mut hasher);
+            }
+        }
+        Ok(hasher.finish())
+    }
+}
+
+fn read(path: &Path) -> Result<Vec<u8>, String> {
+    fs::read(path).map_err(|e| format!("Failed to read {}: {e}", path.display()))
+}
+
+/// Compiles every job on as many threads as Cargo allows.
+fn run_jobs(builder: &Builder, jobs: &[Job]) {
+    let threads = env::var("NUM_JOBS")
+        .ok()
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(1);
+    let next = AtomicUsize::new(0);
+    thread::scope(|scope| {
+        for _ in 0..jobs.len().min(threads) {
+            scope.spawn(|| {
+                while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    if let Err(e) = builder.run(job) {
+                        // Stop the other threads from starting more work.
+                        next.store(jobs.len(), Ordering::Relaxed);
+                        panic!("{e}");
+                    }
+                }
+            });
+        }
+    });
 }
 
 fn emit_stub_table(out_file: &Path, ptx_targets: &[(String, i32)]) {
@@ -405,6 +495,7 @@ fn main() {
         "CUDA_ARCHES",
         "CUDA_PTXES",
         "SKIP_NVRTC",
+        "KERNEL_CACHE",
     ] {
         println!("cargo:rerun-if-env-changed=PGRT_{name}");
         println!("cargo:rerun-if-env-changed=UMZI_{name}");
@@ -444,7 +535,7 @@ fn main() {
         native_dir.join("common/conv48.cuh").display()
     );
 
-    let ptx_targets = parse_ptx_targets();
+    let ptx_targets = parse_targets("CUDA_PTXES", &DEFAULT_PTX_TARGETS, "compute_");
 
     if build_setting("SKIP_NVRTC").is_some_and(|v| v == "1") {
         emit_stub_table(&embedded_rs, &ptx_targets);
@@ -475,6 +566,18 @@ fn main() {
         })
         .expect("CUDA CCCL headers (nv/target) not found");
 
+    let nvrtc = NvrtcApi::load(&nvrtc_path).unwrap_or_else(|e| panic!("{e}"));
+    let mut toolchain = DefaultHasher::new();
+    fs::metadata(&nvrtc_path)
+        .expect("stat NVRTC")
+        .len()
+        .hash(&mut toolchain);
+    for header in [headers.join("cuda.h"), crt.join("crt/mma.h")] {
+        read(&header)
+            .unwrap_or_else(|e| panic!("{e}"))
+            .hash(&mut toolchain);
+    }
+
     let mut include_set = BTreeSet::new();
     let mut includes = Vec::new();
     for p in [headers, crt, cccl] {
@@ -483,64 +586,66 @@ fn main() {
         }
     }
 
-    let arches: Vec<String> = match build_setting("CUDA_ARCHES").map(OsString::into_string) {
-        Some(Ok(val)) if val.trim().eq_ignore_ascii_case("none") => Vec::new(),
-        Some(Ok(val)) if !val.trim().is_empty() => val
-            .replace(',', " ")
-            .split_whitespace()
-            .map(ToString::to_string)
-            .collect(),
-        _ => DEFAULT_CUBIN_TARGETS
-            .iter()
-            .map(|s| (*s).to_string())
-            .collect(),
+    let arches = if build_setting("CUDA_ARCHES")
+        .is_some_and(|v| v.to_string_lossy().trim().eq_ignore_ascii_case("none"))
+    {
+        Vec::new()
+    } else {
+        parse_targets("CUDA_ARCHES", &DEFAULT_CUBIN_TARGETS, "sm_")
     };
 
-    let nvrtc = NvrtcApi::load(&nvrtc_path).unwrap_or_else(|e| panic!("{e}"));
     let kernel_out = out_dir.join("kernels");
     fs::create_dir_all(&kernel_out).expect("create OUT_DIR/kernels");
+    let cache = build_setting("KERNEL_CACHE")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    if let Some(dir) = &cache {
+        fs::create_dir_all(dir).expect("create PGRT_KERNEL_CACHE");
+    }
 
-    let mut targets: Vec<(&str, PathBuf, bool)> = KERNEL_FAMILIES
+    let mut sources: Vec<(&str, PathBuf, bool)> = KERNEL_FAMILIES
         .iter()
         .map(|(name, fast)| (*name, native_dir.join("kernels").join(name), *fast))
         .collect();
-    targets.push(("tiling", native_dir.join("tiling"), false));
+    sources.push(("tiling", native_dir.join("tiling"), false));
 
     let mut generated = String::new();
-    for (family, source_dir, fast_math) in targets {
+    let mut jobs = Vec::new();
+    for (family, source_dir, fast_math) in &sources {
         let upper = family.to_ascii_uppercase();
-        generated.push_str(&format!("pub static {upper}_CUBINS: &[KernelImage] = &[\n"));
-        for arch in &arches {
-            let cap = arch
-                .strip_prefix("sm_")
-                .and_then(|s| s.parse::<i32>().ok())
-                .unwrap_or_else(|| panic!("Unsupported cubin arch target: {arch}"));
-            let bytes = nvrtc
-                .compile(&source_dir, &includes, arch, fast_math)
-                .unwrap_or_else(|e| panic!("{e}"));
-            let file_name = format!("{family}-{arch}.cubin");
-            let dest = kernel_out.join(&file_name);
-            fs::write(&dest, &bytes).expect("write cubin");
+        for (table, targets, extension) in
+            [("CUBINS", &arches, "cubin"), ("PTX", &ptx_targets, "ptx")]
+        {
             generated.push_str(&format!(
-                "    KernelImage {{ capability: {cap}, data: include_bytes!(concat!(env!(\"OUT_DIR\"), \"/kernels/{file_name}\")) }},\n"
+                "pub static {upper}_{table}: &[KernelImage] = &[\n"
             ));
+            for (target, cap) in targets {
+                let file_name = format!("{family}-{target}.{extension}.z");
+                generated.push_str(&format!(
+                    "    KernelImage {{ capability: {cap}, data: include_bytes!(concat!(env!(\"OUT_DIR\"), \"/kernels/{file_name}\")) }},\n"
+                ));
+                jobs.push(Job {
+                    source_dir,
+                    target,
+                    fast_math: *fast_math,
+                    file_name,
+                });
+            }
+            generated.push_str("];\n");
         }
-        generated.push_str("];\n");
-
-        generated.push_str(&format!("pub static {upper}_PTX: &[KernelImage] = &[\n"));
-        for (ptx_target, ptx_cap) in &ptx_targets {
-            let ptx_bytes = nvrtc
-                .compile(&source_dir, &includes, ptx_target, fast_math)
-                .unwrap_or_else(|e| panic!("{e}"));
-            let ptx_name = format!("{family}-{ptx_target}.ptx");
-            let ptx_dest = kernel_out.join(&ptx_name);
-            fs::write(&ptx_dest, &ptx_bytes).expect("write ptx");
-            generated.push_str(&format!(
-                "    KernelImage {{ capability: {ptx_cap}, data: include_bytes!(concat!(env!(\"OUT_DIR\"), \"/kernels/{ptx_name}\")) }},\n"
-            ));
-        }
-        generated.push_str("];\n");
     }
+
+    let builder = Builder {
+        nvrtc: &nvrtc,
+        includes: &includes,
+        common_dir: native_dir.join("common"),
+        toolchain: toolchain.finish(),
+        cache,
+        out: kernel_out,
+    };
+    // The slowest family, fdat, is near the end; starting with it keeps all threads busy to the end.
+    jobs.reverse();
+    run_jobs(&builder, &jobs);
 
     fs::write(&embedded_rs, generated).expect("write embedded_kernels.rs");
 }

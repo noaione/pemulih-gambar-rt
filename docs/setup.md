@@ -67,7 +67,7 @@ If required libraries are missing, opening a session raises `OSError` naming the
 
 ## Building from source
 
-The package is a [maturin](https://www.maturin.rs/) mixed project: `crates/pemulih-gambar-py` builds the `pemulih_gambar._native` extension, and `src/pemulih_gambar/` holds the Python package around it (`python -m pemulih_gambar read`). The `pemulih-gambar-cuda` build script compiles the CUDA kernels in `crates/pemulih-gambar-cuda/cuda/` with NVRTC into `sm_75`, `sm_86`, `sm_89`, and `sm_120` cubins plus `compute_75` and `compute_80` PTX fallbacks, and embeds them in the extension. Wheels are tagged `cp312-abi3`.
+The package is a [maturin](https://www.maturin.rs/) mixed project: `crates/pemulih-gambar-py` builds the `pemulih_gambar._native` extension, and `src/pemulih_gambar/` holds the Python package around it (`python -m pemulih_gambar read`). The `pemulih-gambar-cuda` build script compiles the CUDA kernels in `crates/pemulih-gambar-cuda/cuda/` with NVRTC into `sm_75`, `sm_86`, `sm_89`, and `sm_120` cubins plus `compute_75` and `compute_80` PTX fallbacks, and embeds them zlib-compressed in the extension. It compiles on as many threads as Cargo uses (`cargo build -j N` limits them). Wheels are tagged `cp312-abi3`.
 
 ### Build prerequisites
 
@@ -105,5 +105,6 @@ The older `UMZI_*` names still work; a `PGRT_*` variable wins when both are set.
 | `PGRT_CUDA_ARCHES` | Space- or comma-separated cubin targets (for example `sm_86,sm_120`, or `none` to skip cubins). Defaults to `sm_75 sm_86 sm_89 sm_120`. |
 | `PGRT_CUDA_PTXES` | Space- or comma-separated PTX fallback targets (for example `compute_75` or `compute_75,compute_80`). Defaults to `compute_75 compute_80`. |
 | `PGRT_CUDA_ROOT` | CUDA tree to build with, checked before `CUDA_PATH`, `CUDA_HOME`, and `CUDA_ROOT`. |
+| `PGRT_KERNEL_CACHE` | Absolute path of a directory that keeps compiled kernels between builds and target directories, so only changed kernels are compiled again. Old entries are not removed; delete the directory to free space. Off by default. |
 | `PGRT_NVRTC_ROOT` | Use NVRTC from a separate `nvidia/cu13` tree. |
 | `PGRT_CRT_INCLUDE`, `PGRT_CCCL_INCLUDE` | Override CRT and CCCL include directories. |

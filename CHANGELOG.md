@@ -12,6 +12,8 @@
 
 - `backend="auto"` now falls back to Vulkan for ESRGAN, DAT2, SPAN and FDAT too, instead of raising the CUDA error.
 - `run_tiled()` on Vulkan blends pages faster.
+- The embedded CUDA kernels are compressed: the Windows CLI shrinks from 91 MB to 27 MB. The wheel download stays about the same size, but takes less space once installed. Session start time and results are unchanged. Existing CUDA plan caches are rebuilt once.
+- Building from source compiles the CUDA kernels on several threads, and `PGRT_KERNEL_CACHE` keeps them between builds.
 
 ## [0.1.0] - 2026-12-16
 

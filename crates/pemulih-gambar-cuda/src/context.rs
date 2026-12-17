@@ -13,7 +13,15 @@ use crate::sys::cuda::*;
 #[derive(Debug, Clone, Copy)]
 pub struct KernelImage {
     pub capability: i32,
+    /// The cubin or PTX as a zlib stream; see `build.rs`.
     pub data: &'static [u8],
+}
+
+impl KernelImage {
+    pub fn decompress(&self) -> Result<Vec<u8>> {
+        miniz_oxide::inflate::decompress_to_vec_zlib(self.data)
+            .map_err(|e| CudaError::Load(format!("Could not decompress the CUDA kernels: {e}")))
+    }
 }
 
 pub fn check_cuda(status: CUresult, operation: &'static str) -> Result<()> {
@@ -184,10 +192,12 @@ impl PrimaryContext {
         let mut image = selected.unwrap_or(ptx);
         let mut module: CUmodule = CUmodule::NULL;
         let mut status =
-            unsafe { (api.cu_module_load_data)(&mut module, image.data.as_ptr().cast()) };
+            unsafe { (api.cu_module_load_data)(&mut module, image.decompress()?.as_ptr().cast()) };
         if status == CUDA_ERROR_NO_BINARY_FOR_GPU && !ptr::eq(image, ptx) {
             image = ptx;
-            status = unsafe { (api.cu_module_load_data)(&mut module, image.data.as_ptr().cast()) };
+            status = unsafe {
+                (api.cu_module_load_data)(&mut module, image.decompress()?.as_ptr().cast())
+            };
         }
         if ptr::eq(image, ptx)
             && (status == CUDA_ERROR_UNSUPPORTED_PTX_VERSION
