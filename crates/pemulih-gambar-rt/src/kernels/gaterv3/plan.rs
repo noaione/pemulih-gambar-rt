@@ -612,12 +612,12 @@ impl ActiveRunner {
 
         self.add_bias = self.lookup(if self.fp16 { "bias16" } else { "bias" })?;
         self.mean_project = self.lookup(if self.fp16 {
-            "mean_project16"
+            "mean_project16_split"
         } else {
-            "mean_project"
+            "mean_project_split"
         })?;
         if self.fp16 && self.variable_pool() {
-            self.dynamic_mean_project = Some(self.lookup("mean_project16_dynamic")?);
+            self.dynamic_mean_project = Some(self.lookup("mean_project16_dynamic_split")?);
         }
         if self.fuse_gate_pool {
             let base = if self.fp16 {

@@ -394,6 +394,7 @@ impl ActiveRunner {
                             &mut params,
                         )?;
                     }
+                    let groups = (oc + 3) / 4;
                     if let Some(dmp) = self.dynamic_mean_project {
                         let mut params: [*mut c_void; 8] = [
                             (&mut y as *mut u64).cast(),
@@ -408,8 +409,8 @@ impl ActiveRunner {
                         launch_kernel(
                             dmp,
                             target,
-                            (self.batch as u32, 1, 1),
-                            (THREADS as u32, 1, 1),
+                            (self.batch as u32 * groups as u32, 1, 1),
+                            (128, 1, 1),
                             0,
                             &mut params,
                         )?;
@@ -426,8 +427,8 @@ impl ActiveRunner {
                         launch_kernel(
                             self.mean_project,
                             target,
-                            (self.batch as u32, 1, 1),
-                            (THREADS as u32, 1, 1),
+                            (self.batch as u32 * groups as u32, 1, 1),
+                            (128, 1, 1),
                             0,
                             &mut params,
                         )?;

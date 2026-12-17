@@ -813,3 +813,24 @@ full page PSNR/SSIMULACRA2/VRAM validation on the reference host is pending.
 The same FP16-accumulate path is available on the `sm_86` (RTX 3050) target.
 See [CUDA Ada/Blackwell tuning](cuda-sm89-blackwell-tuning.md) for the wider
 research findings.
+
+## Split channel-scale projection outputs (2026-12-17)
+
+Adapted the GateRV3 HIP split-output channel projection
+(`mean_project_batch1` in [gaterv3-hip.md](gaterv3-hip.md)) to CUDA. The CUDA
+kernels `mean_project16_split`, `mean_project16_dynamic_split` and
+`mean_project_split` now use 128-thread blocks, four output channels per block
+and grid `batch * ceil(channels/4)`, replacing the old one-block-per-image
+layout that serialized all output channels (and launched only one block at
+batch 1, or 16 blocks at batch 16). The arithmetic and reduction order are
+identical.
+
+Isolated fixtures across channels 32/64/128/256, batch 1/16, FP16/mixed and the
+dynamic FP16 path were bitwise identical. With an identical cached
+cuBLASLt/cuDNN plan on `gaterv3_digital` at 128x128: FP16 batch-1 median
+**1.587 -> 1.349 ms (-15.0%)**, FP16 batch-16 **5.459 -> 5.239 ms (-4.0%)**,
+mixed batch-1 **1.890 -> 1.652 ms (-12.6%)**; FP16 outputs were bit-identical.
+(Compare same-plan runs: the GateRV3 plan key changes with the kernel image, so
+fresh plan selection can move timing by ~10%.) The mapping is
+architecture-independent, so this should also improve `sm_86` and `sm_120` with
+no fidelity change.

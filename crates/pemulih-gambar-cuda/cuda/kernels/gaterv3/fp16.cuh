@@ -256,6 +256,51 @@ extern "C" __global__ void mean_project16_dynamic(half* y, const half* p, const 
     mean_project16_spatial<true>(y, p, k, b, pixels, channels, chunks, chunk);
 }
 
+template<bool Dynamic>
+__device__ void mean_project16_split_spatial(half* out, const half* partial, const half* weight,
+                                             const half* bias, int pixels, int channels, int chunks, int chunk,
+                                             int image, int first, int end) {
+    __shared__ half average[256];
+    int c = threadIdx.x, lane = c % 32, warp = c / 32;
+    for (; c < channels; c += 128) {
+        half sum = __float2half(0);
+        if constexpr (Dynamic) {
+            half scale = __float2half(float(chunk) / pixels);
+            for (int j = 0; j < chunks; ++j)
+                sum = __hfma(partial[(image * chunks + j) * channels + c], scale, sum);
+        } else {
+            for (int j = 0; j < chunks; ++j)
+                sum = __hadd(sum, partial[(image * chunks + j) * channels + c]);
+            sum = __hmul(sum, hrcp(__int2half_rn(chunks)));
+        }
+        average[c] = sum;
+    }
+    __syncthreads();
+    for (int output = first + warp; output < end; output += 4) {
+        half dot = __float2half(0);
+        for (int i = lane; i < channels; i += 32)
+            dot = __hfma(average[i], weight[output * channels + i], dot);
+        dot = warp_sum(dot);
+        if (lane == 0) out[image * channels + output] = __hadd(dot, bias[output]);
+    }
+}
+extern "C" __global__ void mean_project16_split(half* y, const half* p, const half* k, const half* b,
+                                                int pixels, int channels, int chunks) {
+    const int groups = (channels + 3) / 4;
+    const int image = blockIdx.x / groups;
+    const int first = (blockIdx.x % groups) * 4;
+    const int end = first + 4 < channels ? first + 4 : channels;
+    mean_project16_split_spatial<false>(y, p, k, b, pixels, channels, chunks, 256, image, first, end);
+}
+extern "C" __global__ void mean_project16_dynamic_split(half* y, const half* p, const half* k, const half* b,
+                                                        int pixels, int channels, int chunks, int chunk) {
+    const int groups = (channels + 3) / 4;
+    const int image = blockIdx.x / groups;
+    const int first = (blockIdx.x % groups) * 4;
+    const int end = first + 4 < channels ? first + 4 : channels;
+    mean_project16_split_spatial<true>(y, p, k, b, pixels, channels, chunks, chunk, image, first, end);
+}
+
 extern "C" __global__ void local_skip16(half2* out, const half2* gated, const half2* scale,
                                         const half2* skip, const half2* gamma,
                                         int pixels, int channels, int total) {

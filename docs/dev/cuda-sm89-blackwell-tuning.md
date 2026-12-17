@@ -181,6 +181,42 @@ reference host. This should also improve the 2x-FP16-accumulate GeForce/Ampere
 targets (`sm_86`) where the same kernels are used and Tensor Core FP16
 accumulation is faster.
 
+### GateRV3 split channel-scale projection (adapted from HIP)
+
+`crates/pemulih-gambar-cuda/cuda/kernels/gaterv3/fp16.cuh`,
+`.../gaterv3/kernels.cu`, and
+`crates/pemulih-gambar-rt/src/kernels/gaterv3/{plan,forward}.rs`
+
+The GateRV3 HIP port already splits the channel-scale projection (`mean_project`)
+into four output channels per workgroup for batch 1 (see
+[gaterv3-hip.md](gaterv3-hip.md)), cutting that kernel 0.611 -> 0.192 ms on the
+RX 9060 XT. The CUDA path previously launched only `batch` blocks of 256 threads
+(one block for batch 1; 16 blocks for batch 16) and serialized all output
+channels inside each block. Added `mean_project16_split`,
+`mean_project16_dynamic_split` and `mean_project_split` (128 threads, four
+output channels per block, grid `batch * ceil(channels/4)`) and switched the
+CUDA forward launches to them. The half-precision and float arithmetic, chunk
+summing, warp reduction and bias order are unchanged.
+
+Isolated fixtures (`channels` 32/64/128/256, batch 1/16, FP16 and mixed, plus
+the dynamic FP16 path) were bitwise identical between the old and split
+kernels. End-to-end with an identical cached cuBLASLt/cuDNN plan (the GateRV3
+plan key includes the kernel image, so a fresh run on a new binary retunes
+candidate plans and can differ by ~10%; compare with the same plan file):
+
+| GateRV3 digital 1x128x128 | Old median | New median | Change | Output |
+| --- | ---: | ---: | ---: | --- |
+| FP16 batch 1 | 1.587 ms | 1.349 ms | -15.0% | bit-identical |
+| FP16 batch 16 | 5.459 ms | 5.239 ms | -4.0% | bit-identical |
+| mixed batch 1 | 1.890 ms | 1.652 ms | -12.6% | fixture bit-identical |
+
+The split also helps batch 16 on a 128-SM RTX 4090 because the original grid had
+only 16 blocks (and 16/20 SMs on the sm_86 RTX 3050 class means batch 1 was
+also serialized to one SM); the mapping is architecture-independent and
+bit-identical, so `sm_86`/`sm_120` should gain too without precision changes.
+A separate HIP-inspired half2 `depthwise16` vectorization was bit-identical but
+showed no measurable RTX 4090 change, so it was reverted.
+
 ## Measured candidates not landed
 
 ### Wide-GPU Gram split counts (128-SM Ada/170-SM Blackwell)

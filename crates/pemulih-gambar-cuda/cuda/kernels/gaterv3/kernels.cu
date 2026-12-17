@@ -173,6 +173,15 @@ extern "C" __global__ void mean_project(half* out, const float* partial, const h
     mean_project_group<256>(out, partial, weight, bias, pixels, channels, chunks, blockIdx.x, 0, channels);
 }
 
+extern "C" __global__ void mean_project_split(half* out, const float* partial, const half* weight,
+                                              const half* bias, int pixels, int channels, int chunks) {
+    const int groups = (channels + 3) / 4;
+    const int image = blockIdx.x / groups;
+    const int first = (blockIdx.x % groups) * 4;
+    const int end = first + 4 < channels ? first + 4 : channels;
+    mean_project_group<128>(out, partial, weight, bias, pixels, channels, chunks, image, first, end);
+}
+
 extern "C" __global__ void local_skip(half2* out, const half2* gated, const half2* scale,
                                       const half2* skip, const half2* gamma,
                                       int pixels, int channels, int total) {

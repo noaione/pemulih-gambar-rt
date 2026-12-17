@@ -327,6 +327,14 @@ projection kept its original workgroup layout and its measured GPU time was
 and a separate batch-1 tile matched the original HIP outputs bit for bit.
 Reports and traces are in `output/hip/tune-baseline/` and `output/hip/tune-mean/`.
 
+The CUDA GateRV3 backend now uses the same split-output projection for both
+batch sizes (`mean_project16_split` / `mean_project_split`), with 128-thread
+blocks and grid `batch * ceil(channels/4)`; see
+[gaterv3-native-optimization.md](gaterv3-native-optimization.md) and
+[cuda-sm89-blackwell-tuning.md](cuda-sm89-blackwell-tuning.md) for the CUDA
+RTX 4090 measurements (FP16 batch-1 -15.0%, batch-16 -4.0%, mixed batch-1
+-12.6%, bit-identical).
+
 The 32-to-96 pointwise projection now computes all six 16-channel WMMA
 output tiles in one wave, reusing its two input fragments. Across the four
 full-resolution sites, summed GPU time was 0.854 ms at batch 16 versus
