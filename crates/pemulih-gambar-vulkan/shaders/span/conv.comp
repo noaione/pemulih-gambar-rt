@@ -7,13 +7,6 @@
 #define COUT 48
 #include "../common/matrix_conv.glsl"
 
-// Index of the matrix at row block `i` and channel block `j` of a whole-tile read. Rows past an edge
-// read other valid memory of the arena, and their results are not stored.
-uint tileBlock(ConvTile t, int offset, int i, int j) {
-    ivec2 at = rowOrigin(t, i);
-    return uint((offset + ((t.batch * op.h + min(at.y, op.h - 1)) * op.w + at.x) * CIN) / 8 + 2 * j);
-}
-
 float silu(float v) {
 #ifdef FULL_HALF_ACCUMULATION
     return 0.5 * v * (1.0 + tanh(0.5 * v));
@@ -25,7 +18,7 @@ float silu(float v) {
 void main() {
     ConvTile t = convTile();
     if (t.batch >= op.batch) return;
-    stageHalo(t, op.offsets.x, CIN);
+    stageHalo(t, 0, CIN / 8);
     SUM_MATRIX sum[ROWS][COLS];
     CONVOLVE(sum)
 #ifdef MIX
@@ -33,7 +26,7 @@ void main() {
         for (int p = 0; p < PLANES; ++p) {
             coopmat<float16_t, gl_ScopeSubgroup, M, M, gl_MatrixUseA> a[ROWS];
             [[unroll]] for (int i = 0; i < ROWS; ++i)
-                coopMatLoad(a[i], blocks, tileBlock(t, op.offsets[s + 1], i, p), uint(CIN / 8),
+                coopMatLoad(a[i], blocks, tileBlock(t, op.offsets[s + 1], CIN, i, p), uint(CIN / 8),
                             gl_CooperativeMatrixLayoutRowMajor);
             [[unroll]] for (int j = 0; j < COLS; ++j) {
                 coopmat<float16_t, gl_ScopeSubgroup, M, M, gl_MatrixUseB> b;
@@ -50,7 +43,7 @@ void main() {
         [[unroll]] for (int i = 0; i < ROWS; ++i) {
 #ifdef GATE
             HALF_MATRIX shortcut;
-            coopMatLoad(shortcut, blocks, tileBlock(t, op.offsets.y, i, j), uint(COUT / 8),
+            coopMatLoad(shortcut, blocks, tileBlock(t, op.offsets.y, COUT, i, j), uint(COUT / 8),
                         gl_CooperativeMatrixLayoutRowMajor);
 #endif
             [[unroll]] for (int e = 0; e < bias.length(); ++e) {

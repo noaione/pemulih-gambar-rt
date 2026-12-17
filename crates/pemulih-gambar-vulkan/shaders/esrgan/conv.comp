@@ -1,0 +1,105 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// ESRGAN's 3x3 convolutions with the work after them. Input channels are the 64-channel NHWC tensor at
+// offsets.x, then growth planes of 32 channels each at offsets.y.
+//   default:  LeakyReLU, stored in the NHWC tensor (or growth plane `channelOffset`) at outputOffset
+//   RESIDUAL: v * scratch + tensor at offsets.z; with offsets.w, then times 0.2 plus that tensor
+//   UPCONV:   nearest 2x upsampling before the convolution, as 4 output phases of 2x2 input taps
+#if CIN > 64
+#define STAGED 64
+#define SOURCE_BLOCK(pixel, part)                                                                            \
+    ((part) < 8 ? op.offsets.x / 8 + (pixel) * 8 + (part)                                                    \
+                : op.offsets.y / 8 + (((part) - 8) / 4 * op.batch * op.h * op.w + (pixel)) * 4 + (part) % 4)
+#endif
+#include "../common/matrix_conv.glsl"
+
+// Unrolling was chosen by measurement on an RTX 3050; the output does not depend on it.
+#if COUT == 32
+#define CHUNK_LOOP [[unroll]]
+#define TAP_LOOP [[unroll]]
+#elif defined(FULL_HALF_ACCUMULATION)
+#define CHUNK_LOOP [[unroll]]
+#define TAP_LOOP [[dont_unroll]]
+#else
+#define CHUNK_LOOP [[dont_unroll]]
+#define TAP_LOOP [[dont_unroll]]
+#endif
+
+const int CHUNK = 4; // staged at a time, in 8-channel blocks
+const int CHUNKS = CIN / 32;
+const int CHUNK_SIZE = (TH + 2) * HW * CHUNK;
+const int LOADS = (CHUNK_SIZE + 9 * THREADS - 1) / (9 * THREADS); // per invocation and tap
+
+void main() {
+    ConvTile t = convTile();
+    if (t.batch >= op.batch) return;
+    SUM_MATRIX sum[ROWS][COLS];
+    HALF_MATRIX result[ROWS][COLS];
+#ifdef UPCONV
+    stageHalo(t, 0, CIN / 8);
+    [[unroll]] for (int q = 0; q < 4; ++q) {
+        if (q > 0 && t.x + TW > op.w) { // the edge store reuses the halo
+            barrier();
+            stageHalo(t, 0, CIN / 8);
+        }
+        CLEAR(sum)
+        [[unroll]] for (int tap = 0; tap < 4; ++tap) {
+            ACCUMULATE_TAP(sum, 4 * q + tap, q / 2 + tap / 2, q % 2 + tap % 2, 0, PLANES, 0)
+        }
+#else
+    // Two chunks are staged: while one is convolved, the next one loads.
+    CLEAR(sum)
+    stageHalo(t, 0, CHUNK);
+    CHUNK_LOOP for (int c = 0; c < CHUNKS; ++c) {
+        int slot = c % 2;
+        bool more = c + 1 < CHUNKS;
+        TAP_LOOP for (int tap = 0; tap < 9; ++tap) {
+            int i = tap * LOADS * THREADS + int(gl_LocalInvocationIndex);
+            uvec4 next[LOADS];
+            if (more) {
+                [[unroll]] for (int k = 0; k < LOADS; ++k)
+                    next[k] = loadHalo(t, (c + 1) * CHUNK, CHUNK, min(i + k * THREADS, CHUNK_SIZE - 1));
+            }
+            ACCUMULATE_TAP(sum, tap, tap / 3, tap % 3, 2 * c, 2, 2 * slot)
+            if (more) {
+                [[unroll]] for (int k = 0; k < LOADS; ++k) {
+                    int at = i + k * THREADS;
+                    if (at < CHUNK_SIZE)
+                        halo[at / CHUNK * STRIDE + CHUNK * (1 - slot) + at % CHUNK] = next[k];
+                }
+            }
+        }
+        if (more) barrier();
+    }
+#endif
+        [[unroll]] for (int j = 0; j < COLS; ++j) {
+            FLOAT_MATRIX bias;
+            LOAD_BIAS(bias, j)
+            [[unroll]] for (int i = 0; i < ROWS; ++i) {
+#ifdef RESIDUAL
+                HALF_MATRIX shortcut, outer = HALF_MATRIX(0.0);
+                coopMatLoad(shortcut, blocks, tileBlock(t, op.offsets.z, COUT, i, j), uint(COUT / 8),
+                            gl_CooperativeMatrixLayoutRowMajor);
+                if (op.offsets.w >= 0)
+                    coopMatLoad(outer, blocks, tileBlock(t, op.offsets.w, COUT, i, j), uint(COUT / 8),
+                                gl_CooperativeMatrixLayoutRowMajor);
+#endif
+                [[unroll]] for (int e = 0; e < bias.length(); ++e) {
+                    float v = float(sum[i][j][e]) + bias[e];
+#ifdef RESIDUAL
+                    v = v * intBitsToFloat(op.scratch) + float(shortcut[e]);
+                    if (op.offsets.w >= 0) v = v * 0.2 + float(outer[e]);
+#else
+                v = v < 0.0 ? 0.2 * v : v;
+#endif
+                    result[i][j][e] = float16_t(v);
+                }
+            }
+        }
+#ifdef UPCONV
+        STORE_PHASE(result, t, op.outputOffset, 2, ivec2(q % 2, q / 2))
+    }
+#else
+    STORE_TILE(result, t, op.outputOffset + op.channelOffset * op.batch * op.h * op.w * COUT)
+#endif
+}

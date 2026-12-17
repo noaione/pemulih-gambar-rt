@@ -491,7 +491,8 @@ impl Graph {
         let arena_bytes = arena_elems
             .checked_mul(element_bytes)
             .ok_or_else(|| InferError::OutOfMemory("Vulkan arena byte overflow".into()))?;
-        let nhwc_end = align_up(nhwc_start + arena_bytes, 16);
+        // Fused kernels load whole tiles, up to 15 pixels past the last row.
+        let nhwc_end = align_up(nhwc_start + arena_bytes, 16) + EDGE_READ_BYTES;
         let total_bytes = nhwc_end
             .checked_add(out_rgb_bytes)
             .ok_or_else(|| InferError::OutOfMemory("Vulkan buffer size overflow".into()))?;
@@ -536,6 +537,9 @@ impl Graph {
         })
     }
 }
+
+/// 16 pixels of 256 FP16 channels.
+const EDGE_READ_BYTES: usize = 16 * 256 * 2;
 
 struct CompiledStep {
     kind: StepKind,

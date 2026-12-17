@@ -1,6 +1,6 @@
 //! ESRGAN architecture metadata, device weight layout, and request shape checking.
 
-use super::{EsrganSession, THREADS, lanes};
+use super::{THREADS, lanes};
 use crate::error::{InferError, Result, narrow};
 use pemulih_gambar_common::Shape;
 use pemulih_gambar_common::binary::BinaryReader;
@@ -326,8 +326,8 @@ impl Network {
     }
 }
 
-impl EsrganSession {
-    pub(super) fn checked_shape(&self, req: Shape) -> Result<EsrganShape> {
+impl Architecture {
+    pub(super) fn checked_shape(self, req: Shape) -> Result<EsrganShape> {
         let d = req.dimensions;
         let n = d[0];
         let h = d[2];
@@ -345,14 +345,13 @@ impl EsrganSession {
                 "ESRGAN requires positive RGB NCHW dimensions within native indexing limits".into(),
             ));
         }
-        let sf = self.arch.sf() as u32;
+        let sf = self.sf() as u32;
         let hb = h.div_ceil(sf);
         let wb = w.div_ceil(sf);
-        let iscale = self.arch.internal_scale() as u64;
+        let iscale = self.internal_scale() as u64;
         let tail_pixels = u64::from(n) * u64::from(hb) * iscale * u64::from(wb) * iscale;
-        let max_tail = tail_pixels * (self.arch.nf() as u64);
-        let max_body =
-            u64::from(n) * u64::from(hb) * u64::from(wb) * (self.arch.cat_channels() as u64);
+        let max_tail = tail_pixels * (self.nf() as u64);
+        let max_body = u64::from(n) * u64::from(hb) * u64::from(wb) * (self.cat_channels() as u64);
         if max_tail.max(max_body) > (i32::MAX as u64) - (THREADS as u64) {
             return Err(InferError::InvalidArgument(
                 "Requested ESRGAN shape exceeds native tensor indexing limits".into(),

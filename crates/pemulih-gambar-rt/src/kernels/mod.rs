@@ -52,9 +52,7 @@ fn open_vulkan(package: &ModelPackage, options: &SessionOptions) -> Result<Box<d
         ModelFamily::FiGSR => figsr::vulkan::open(package, options),
         ModelFamily::MoESR => moesr::vulkan::open(package, options),
         ModelFamily::MoSR => mosr::vulkan::open(package, options),
-        ModelFamily::ESRGAN => Err(InferError::InvalidArgument(
-            "Vulkan kernel is not implemented for ESRGAN".into(),
-        )),
+        ModelFamily::ESRGAN => esrgan::vulkan::open(package, options),
         ModelFamily::GFISRv2 => gfisrv2::vulkan::open(package, options),
         ModelFamily::DAT2 => Err(InferError::InvalidArgument(
             "Vulkan kernel is not implemented for DAT2".into(),
@@ -76,11 +74,7 @@ fn open_vulkan(_: &ModelPackage, _: &SessionOptions) -> Result<Box<dyn KernelSes
 
 /// Whether [`open_kernel`] has a Vulkan kernel for `family` in this build.
 pub fn vulkan_supports(family: ModelFamily) -> bool {
-    cfg!(feature = "vulkan")
-        && !matches!(
-            family,
-            ModelFamily::ESRGAN | ModelFamily::DAT2 | ModelFamily::FDAT
-        )
+    cfg!(feature = "vulkan") && !matches!(family, ModelFamily::DAT2 | ModelFamily::FDAT)
 }
 
 /// Spatial size and channel counts of one convolution in a kernel's forward pass.

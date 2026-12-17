@@ -10,7 +10,7 @@ float result(int lane, int pixel) { return uintBitsToFloat(halo[(pixel * COUT + 
 void main() {
     ConvTile t = convTile();
     if (t.batch >= op.batch) return;
-    stageHalo(t, op.offsets.x, CIN);
+    stageHalo(t, 0, CIN / 8);
     SUM_MATRIX sum[ROWS][COLS];
     CONVOLVE(sum)
     barrier();
@@ -26,7 +26,7 @@ void main() {
     int s = op.scratch, lanes = 3 * s * s;
     int outH = op.kernelSize, outW = op.channelOffset;
     // Neighbouring invocations write neighbouring output pixels.
-    for (int i = int(gl_LocalInvocationIndex); i < TH * TW * lanes; i += 128) {
+    for (int i = int(gl_LocalInvocationIndex); i < TH * TW * lanes; i += THREADS) {
         int x = i % (TW * s), row = i / (TW * s), y = row % (TH * s), c = row / (TH * s);
         int outX = t.x * s + x, outY = t.y * s + y;
         if (outX >= outW || outY >= outH) continue;

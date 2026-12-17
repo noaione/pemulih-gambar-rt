@@ -7,8 +7,11 @@ use super::pack::Offsets;
 const PACK: i32 = 0;
 const RGB: i32 = 1;
 pub(in crate::kernels) const SILU: i32 = 2;
+pub(in crate::kernels) const LEAKY: i32 = 3;
 pub(in crate::kernels) const SPAN_GATE: i32 = 5;
 pub(in crate::kernels) const CONCAT: i32 = 6;
+const ADD: i32 = 7;
+const NEAREST: i32 = 8;
 
 /// How many tiles of `tile` pixels cover `extent`.
 pub(in crate::kernels) fn tiles(extent: i32, tile: i32) -> i32 {
@@ -95,4 +98,25 @@ pub(in crate::kernels) fn pointwise(
     let (h, w) = (inputs[0].h, inputs[0].w);
     let work = quads(g, c, h, w);
     g.custom(kind, inputs, c, h, w, work, stage, |_| {})
+}
+
+/// `x * scale + y`.
+pub(in crate::kernels) fn add_scaled(
+    g: &mut Graph,
+    x: Tensor,
+    scale: f32,
+    y: Tensor,
+    stage: usize,
+) -> Tensor {
+    let work = quads(g, x.c, x.h, x.w);
+    g.custom(ADD, &[x, y], x.c, x.h, x.w, work, stage, |p| {
+        p.scratch = scale.to_bits() as i32;
+    })
+}
+
+/// Nearest-neighbour 2x upsampling.
+pub(in crate::kernels) fn nearest(g: &mut Graph, x: Tensor, stage: usize) -> Tensor {
+    let (h, w) = (2 * x.h, 2 * x.w);
+    let work = quads(g, x.c, h, w);
+    g.custom(NEAREST, &[x], x.c, h, w, work, stage, |_| {})
 }

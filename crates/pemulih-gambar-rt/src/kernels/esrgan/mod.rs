@@ -5,6 +5,8 @@ mod forward_fp32;
 mod memory;
 mod network;
 mod plan;
+#[cfg(feature = "vulkan")]
+pub(super) mod vulkan;
 mod weights;
 
 use crate::error::{InferError, Result};
@@ -560,7 +562,7 @@ impl KernelSession for EsrganSession {
     }
 
     fn describe(&self, request: Shape) -> Result<IoDesc> {
-        let concrete = self.checked_shape(request)?;
+        let concrete = self.arch.checked_shape(request)?;
         let s = self.arch.scale_u32();
         let mut io = self.tensors();
         io.input.shape = request;
@@ -572,7 +574,7 @@ impl KernelSession for EsrganSession {
     }
 
     fn estimate_memory(&self, request: Shape) -> Result<MemoryInfo> {
-        let concrete = self.checked_shape(request)?;
+        let concrete = self.arch.checked_shape(request)?;
         let _scope = self.shared.primary.scope()?;
         let vram = device_vram_info(self.shared.primary.device)?;
         let act_bytes = self.arena_layout(concrete).bytes as u64;
@@ -599,13 +601,13 @@ impl KernelSession for EsrganSession {
     }
 
     fn prepare_shape(&mut self, request: Shape) -> Result<()> {
-        let concrete = self.checked_shape(request)?;
+        let concrete = self.arch.checked_shape(request)?;
         let _scope = self.shared.primary.scope()?;
         self.prepare(concrete)
     }
 
     fn run_host(&mut self, request: Shape, input: &[u8], output: &mut [u8]) -> Result<()> {
-        let concrete = self.checked_shape(request)?;
+        let concrete = self.arch.checked_shape(request)?;
         let _scope = self.shared.primary.scope()?;
         self.prepare(concrete)?;
         self.wait()?;
@@ -625,7 +627,7 @@ impl KernelSession for EsrganSession {
         output: u64,
         stream: CUstream,
     ) -> Result<()> {
-        let concrete = self.checked_shape(request)?;
+        let concrete = self.arch.checked_shape(request)?;
         let _scope = self.shared.primary.scope()?;
         self.prepare(concrete)?;
         let res = self.enqueue_after_pending(input, output, stream);
