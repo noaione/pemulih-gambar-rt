@@ -293,6 +293,7 @@ More detail: [SMoSR measurements](dev/handoff-smosr.md).
 | `fp16_expand_accumulation` | `0` | `0` or `1` | `"mixed"` only | Uses FP16 accumulation in block expansion (lower latency, lower PSNR vs. FP32). |
 | `fuse_row_gate` | `0` | `0` or `1` | `"mixed"` only | Fuses the 1×17 convolution and spatial gate with FP32 accumulation. |
 | `fuse_expand_gate` | `0` | `0` or `1` | `"mixed"`, `"fp16"` | Fuses the 3×3 expansion, identity gate, and Fourier input packing into one tensor-core kernel. |
+| `fuse_spatial_branch` | `0` | `0` or `1` | `"mixed"`, `"fp16"` | Fuses each 13×13, 1×17, and 17×1 spatial split, convolution, and gate into one tensor-core kernel (adapted from HIP; disables `fuse_row_gate`). Changes spatial accumulation rounding slightly; lower latency. |
 
 - **Diagnostics (`get_session_info()["diagnostics"]`):** `fp32_accumulation_fallbacks`, `cufft_workspace_bytes`, plus `timed_convolution_candidates` and `changed_convolution_plans` when `tune_convolutions=1`.
 
@@ -303,6 +304,8 @@ tuned_mixed = pg.SessionOptions(
     kernel_options={"tune_convolutions": 1, "fuse_row_gate": 1, "fuse_expand_gate": 1},
 )
 ```
+
+On FP16 or mixed, `fuse_spatial_branch=1` can be combined with `fuse_expand_gate=1`; it covers the row branch, so `fuse_row_gate` is unnecessary.
 
 More detail: [FiGSR measurements](dev/handoff-figsr.md).
 

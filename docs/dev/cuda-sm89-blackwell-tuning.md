@@ -217,6 +217,44 @@ bit-identical, so `sm_86`/`sm_120` should gain too without precision changes.
 A separate HIP-inspired half2 `depthwise16` vectorization was bit-identical but
 showed no measurable RTX 4090 change, so it was reverted.
 
+### FiGSR fused spatial branches (adapted from HIP)
+
+`crates/pemulih-gambar-cuda/cuda/kernels/figsr/kernels.cu` and
+`crates/pemulih-gambar-rt/src/kernels/figsr/{mod,plan,forward}.rs`
+
+The FiGSR HIP port fuses the spatial split, 8-to-8 convolution, and spatial gate
+for the 13x13, 1x17, and 17x1 branches into `figsr_conv8_fused_h` (see
+[figsr-hip.md](figsr-hip.md)). Added the CUDA equivalent `spatial_branch`: a
+512-thread shared-halo kernel with 32x16 tiles and `m16n8k16` MMAs that pair
+consecutive 8-channel taps into K=16, accumulate in FP32, and keep the split and
+gate half-rounding points. It reads either the compact fused-expansion layout or
+the full 160-channel expanded layout. It is exposed as the opt-in option
+`fuse_spatial_branch` (default 0, `"mixed"`/`"fp16"` only); when enabled the
+preparer skips the three spatial cuDNN convolution plans and `fuse_row_gate` is
+redundant (disabled with a warning). `fuse_expand_gate` and
+`fuse_spatial_branch` combine.
+
+End-to-end through the Rust harness on the RTX 4090, `1x256x256`, 12 calls per
+run, alternating off/on runs (`fp16`/`mixed` are separate sessions; plan cache
+disabled for FiGSR unless `tune_convolutions=1`):
+
+| FiGSR run | Off medians | On medians | Change |
+| --- | ---: | ---: | ---: |
+| FP16, default options | 6.307 / 6.201 / 6.261 ms | 5.801 / 5.834 / 5.797 ms | -7.1% |
+| FP16, `fuse_expand_gate=1` | 6.188 / 6.208 ms | 5.802 / 5.779 ms | -6.9% |
+| mixed, default options | 7.588 / 7.548 / 7.320 ms | 6.377 / 6.378 / 6.363 ms | -14.9% |
+| mixed, `fuse_expand_gate=1` | 6.305 / 6.380 ms | 5.356 / 5.249 ms | -16.4% |
+
+The branch accumulation order differs from the cuDNN plans, so the option is
+not bit-identical to the default path: at 256x256, `fuse_spatial_branch=1`
+output differed from default by 54.39 dB raw PSNR (max absolute 0.0327) in FP16
+and 62.68 dB (0.0122) in mixed. Compared with the native FP32 session on the
+same deterministic tile, raw PSNR was 55.78 dB for default FP16 versus 56.05 dB
+with fusion, and 63.21 versus 63.22 dB for mixed. Odd shapes (`16x16`, `7x9`,
+`45x83`, batch-2 `34x50`, compact and full expansion layouts) stayed finite and
+within 56.9-62.1 dB (FP16) / 65.2-78.7 dB (mixed) of default. Kept opt-in
+pending full-page Torch/SSIMULACRA2/VRAM validation on the reference host.
+
 ## Measured candidates not landed
 
 ### Wide-GPU Gram split counts (128-SM Ada/170-SM Blackwell)
@@ -310,6 +348,19 @@ grid-size/SM-count-dependent choice rather than replacing the current tile.
 
 ## Rejected / no-op experiments on RTX 4090
 
+- GFISRv2 FP16 8x8 LDS spectral depthwise (adapted from HIP's 8x8 tile that
+  replaced its 16x16 tile): replacing CUDA's 16x16 FP16 tile (44 KB shared) with
+  the HIP-style 8x8/10x10 halo tile (~15 KB shared) was bit-identical on the
+  end-to-end 1x256x256 FP16 output but gave no gain (5.70-5.87 ms before vs
+  5.87-5.91 ms after, within or slightly worse than noise), so it was reverted.
+  HIP's 8x8 win came from RDNA's shared-memory limit; Ada already fits two 16x16
+  blocks per SM.
+- GateRV3 8x16 fused Conv3x3 tile: changing the existing 16x16/256-thread tile
+  to an 8x16/128-thread tile was bit-identical and improved isolated batch-1
+  `1x128x128` from 8.3 to 7.1 us (span 9.1 to 7.9 us, +15%), but regressed
+  batch-16 `16x128x128` (38.6 to 39.8 us) and `1x256x256` (13.4 to 14.4 us).
+  The full-resolution conv is only ~8 us of the ~1.35 ms GateRV3 tile on the
+  4090, so the potential end-to-end gain is under 0.3%; not landed.
 - `cp.async.cg ... .L2::128B` hint and dropping `ldmatrix`'s `"memory"` clobber
   in `common/conv48.cuh`: timings unchanged within 0.5% at all tested shapes
   (16x256x256 conv_silu_f16 0.2239 ms vs 0.2240 ms; gate 319.4 vs 319.1 us).

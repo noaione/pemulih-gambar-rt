@@ -309,6 +309,123 @@ extern "C" __global__ void row_conv_gate(half* dst, const uint4* source, const u
     }
 }
 
+// Fused spatial branch: split + 13x13/1x17/17x1 convolution + gate, in one launch.
+// The 8-channel output of each spatial filter is computed from the compact or
+// full expansion buffer with two taps per m16n8k16 MMA (K=16), then biased and
+// gated into the 80-channel values buffer. Output activations use the same
+// half rounding steps as the scalar split/gate path.
+extern "C" __global__ void __launch_bounds__(512) spatial_branch(
+    half* out, const half* expanded, const half* weight, const float* filter_bias,
+    const float* expand_bias, int offset, int h, int w, int kh, int kw, int compact, int fp16) {
+    constexpr int tile_w = 16, tile_h = 32, max_halo_pixels = 1232;
+    __shared__ __align__(16) half halo[max_halo_pixels * 8 + 8];
+
+    const int radius_x = kw >> 1, radius_y = kh >> 1;
+    const int halo_w = tile_w + 2 * radius_x;
+    const int halo_h = tile_h + 2 * radius_y;
+    const int x0 = int(blockIdx.x) * tile_w;
+    const int y0 = int(blockIdx.y) * tile_h;
+    const int image = int(blockIdx.z);
+    const int tid = threadIdx.x;
+    const int value_bias_base = hidden + offset;
+    const int compact_value = offset - 3 * fourier;
+    const int compact_gate = offset - compact_base;
+
+    for (int i = tid; i < halo_h * halo_w; i += 512) {
+        const int hy = i / halo_w, hx = i - hy * halo_w;
+        const int gy = y0 + hy - radius_y, gx = x0 + hx - radius_x;
+        uint4 packed = make_uint4(0u, 0u, 0u, 0u);
+        if (unsigned(gy) < unsigned(h) && unsigned(gx) < unsigned(w)) {
+            const size_t pixel = (size_t(image) * h + gy) * w + gx;
+            const half* src = compact ? expanded + pixel * compact_expansion + compact_value
+                                      : expanded + pixel * expansion + value_bias_base;
+            const uint4 raw = *reinterpret_cast<const uint4*>(src);
+            const half* hv = reinterpret_cast<const half*>(&raw);
+            half* dst = reinterpret_cast<half*>(&packed);
+#pragma unroll
+            for (int c = 0; c < 8; ++c) {
+                const float v = __half2float(hv[c]) +
+                                round_half(expand_bias[value_bias_base + c], fp16 != 0);
+                dst[c] = __float2half_rn(v);
+            }
+        }
+        *reinterpret_cast<uint4*>(halo + i * 8) = packed;
+    }
+    if (tid == 0) *reinterpret_cast<uint4*>(halo + max_halo_pixels * 8) = make_uint4(0u, 0u, 0u, 0u);
+    __syncthreads();
+
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int taps = kh * kw;
+    Accumulator<false> acc[2];
+    const int out_channel = lane >> 2;
+    const int k_pair = (lane & 3) * 2;
+    const int row_in_16 = lane & 15;
+    const int second_tap = lane >> 4;
+    const half* zero_slot = halo + max_halo_pixels * 8;
+
+    for (int tap0 = 0; tap0 < taps; tap0 += 2) {
+        const int tap1 = tap0 + 1;
+        const bool has_second = tap1 < taps;
+        const int ky0 = tap0 / kw, kx0 = tap0 - ky0 * kw;
+        const int ky1 = has_second ? tap1 / kw : ky0;
+        const int kx1 = has_second ? tap1 - ky1 * kw : kx0;
+        unsigned b0 = *reinterpret_cast<const unsigned*>(
+            weight + (size_t(out_channel) * taps + tap0) * 8 + k_pair);
+        unsigned b1 = 0u;
+        if (has_second)
+            b1 = *reinterpret_cast<const unsigned*>(
+                weight + (size_t(out_channel) * taps + tap1) * 8 + k_pair);
+#pragma unroll
+        for (int rr = 0; rr < 2; ++rr) {
+            const int row = warp * 2 + rr;
+            const int ky = second_tap ? ky1 : ky0;
+            const int kx = second_tap ? kx1 : kx0;
+            const half* ptr = (second_tap && !has_second)
+                                  ? zero_slot
+                                  : halo + ((row + ky) * halo_w + row_in_16 + kx) * 8;
+            unsigned a[4];
+            load_matrix_x4(a, ptr);
+            acc[rr].mma(a, b0, b1);
+        }
+    }
+
+    const int branch_c0 = (lane & 3) * 2;
+    const float fb0 = filter_bias[branch_c0], fb1 = filter_bias[branch_c0 + 1];
+    const float gb0 = expand_bias[offset + branch_c0], gb1 = expand_bias[offset + branch_c0 + 1];
+#pragma unroll
+    for (int rr = 0; rr < 2; ++rr) {
+        const int y = y0 + warp * 2 + rr;
+        if (y >= h) continue;
+#pragma unroll
+        for (int half_row = 0; half_row < 2; ++half_row) {
+            const int x = x0 + (lane >> 2) + half_row * 8;
+            if (x >= w) continue;
+            const size_t pixel = (size_t(image) * h + y) * w + x;
+            const half* gate_src = compact ? expanded + pixel * compact_expansion + compact_gate
+                                           : expanded + pixel * expansion + offset;
+            const float2 conv = acc[rr].pair(half_row);
+            const float values[2] = {conv.x, conv.y};
+            const float filter_b[2] = {fb0, fb1};
+            const float gate_b[2] = {gb0, gb1};
+            const half2 gate_raw = *reinterpret_cast<const half2*>(gate_src + branch_c0);
+            const float gate_in[2] = {__low2float(gate_raw), __high2float(gate_raw)};
+            half result[2];
+#pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                const half conv_h = __float2half_rn(values[j]);
+                const float value = round_half(__half2float(conv_h) + round_half(filter_b[j], fp16 != 0), true);
+                const float g = round_half(gate_in[j] + round_half(gate_b[j], fp16 != 0), true);
+                const float activated = g / (1.f + expf(-g));
+                const float gate = fp16 ? round_half(activated, true) : activated;
+                result[j] = __float2half_rn(value * gate);
+            }
+            *reinterpret_cast<half2*>(out + pixel * hidden + offset + branch_c0) =
+                __halves2half2(result[0], result[1]);
+        }
+    }
+}
+
 extern "C" __global__ void spectrum_norm(void* dst, const float2* source, const float* parameters,
                                          int bins, int pixels, float ortho, bool fp16, bool fp32) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;

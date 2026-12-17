@@ -132,3 +132,19 @@ Reports are under `output/hip/figsr-baseline/figsr/batch-1/`; profiles under
   gfx1200 HSACO total 4.12 -> 0.699 MB.
 - Interleaved ring-strip page (2000x1404, tile 128, batch 4, overlap 19
   centered, uint8): 1407.77 -> 1407.37 ms; outputs bit-identical old vs new.
+
+## CUDA port of the fused spatial branches
+
+The CUDA FiGSR backend now uses the same fused spatial-branch idea as the opt-in
+kernel option `fuse_spatial_branch` (`spatial_branch` in
+`crates/pemulih-gambar-cuda/cuda/kernels/figsr/kernels.cu`, wired in
+`crates/pemulih-gambar-rt/src/kernels/figsr/`). It fuses the 13x13, 1x17, and
+17x1 split + convolution + gate into one shared-halo m16n8k16 kernel, supports
+both the compact `fuse_expand_gate` and full expanded layouts, and defaults off
+pending full reference-host validation. On the RTX 4090 at `1x256x256` it
+reduced FP16 6.26 -> 5.81 ms (-7.1%) and mixed 7.49 -> 6.37 ms (-14.9%); with
+`fuse_expand_gate=1`, mixed went 6.34 -> 5.30 ms (-16.4%). Outputs are close but
+not bit-identical (54.4 dB FP16 / 62.7 dB mixed versus default; raw FP32-reference
+PSNR improved slightly for FP16). See
+[cuda-sm89-blackwell-tuning.md](cuda-sm89-blackwell-tuning.md) for the full
+tables and caveats.

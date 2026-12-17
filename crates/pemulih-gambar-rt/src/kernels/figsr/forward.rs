@@ -52,9 +52,10 @@ enum KernelFn {
     ExtractHalf = 20,
     RowConvGate = 21,
     ExpandGateHalf = 22,
+    SpatialBranch = 23,
 }
 
-pub(super) const KERNEL_NAMES: [&str; 23] = [
+pub(super) const KERNEL_NAMES: [&str; 24] = [
     "pack_rgb",
     "bias_residual",
     "rms_norm",
@@ -78,6 +79,7 @@ pub(super) const KERNEL_NAMES: [&str; 23] = [
     "extract_fourier_half",
     "row_conv_gate",
     "expand_gate_half",
+    "spatial_branch",
 ];
 
 impl FigsrSession {
@@ -478,6 +480,45 @@ impl FigsrSession {
                 .enumerate()
             {
                 let mut count = pixels * FOURIER;
+                let mut f_weight = w_base + filter.weight as u64;
+                let mut f_bias = w_base + filter.bias as u64;
+                if self.fuse_spatial_branch {
+                    let mut compact = i32::from(self.fuse_expand_gate);
+                    let mut sh = spatial.h;
+                    let mut sw = spatial.w;
+                    let mut kh = filter.kh;
+                    let mut kw = filter.kw;
+                    let mut branch_fp16 = i32::from(self.fp16);
+                    let grid = (
+                        (sw as u32).div_ceil(16),
+                        (sh as u32).div_ceil(32),
+                        spatial.n as u32,
+                    );
+                    let mut params: [*mut c_void; 12] = [
+                        (&mut b_vals as *mut CUdeviceptr).cast(),
+                        (&mut b_exp as *mut CUdeviceptr).cast(),
+                        (&mut f_weight as *mut CUdeviceptr).cast(),
+                        (&mut f_bias as *mut CUdeviceptr).cast(),
+                        (&mut expand_bias as *mut CUdeviceptr).cast(),
+                        (&mut offset as *mut i32).cast(),
+                        (&mut sh as *mut i32).cast(),
+                        (&mut sw as *mut i32).cast(),
+                        (&mut kh as *mut i32).cast(),
+                        (&mut kw as *mut i32).cast(),
+                        (&mut compact as *mut i32).cast(),
+                        (&mut branch_fp16 as *mut i32).cast(),
+                    ];
+                    launch_kernel(
+                        self.shared.functions[KernelFn::SpatialBranch as usize],
+                        target,
+                        grid,
+                        (512, 1, 1),
+                        0,
+                        &mut params,
+                    )?;
+                    offset += FOURIER;
+                    continue;
+                }
                 if self.fp32_nchw {
                     self.launch(
                         target,
@@ -510,8 +551,6 @@ impl FigsrSession {
                     )?;
                 }
 
-                let mut f_weight = w_base + filter.weight as u64;
-                let mut f_bias = w_base + filter.bias as u64;
                 if self.fuse_row_gate && kind_idx == 1 {
                     let threads = 32 * ((spatial.w + 15) / 16) * spatial.h * spatial.n;
                     let mut rows_total = spatial.h * spatial.n;

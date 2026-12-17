@@ -62,7 +62,7 @@ struct SharedResources {
     _module: CudaModule,
     _cudnn: CudnnHandleGuard,
     weights: DeviceBuffer,
-    functions: [CUfunction; 23],
+    functions: [CUfunction; 24],
 }
 
 // SAFETY: only the cuDNN/cuBLASLt handles here are `!Sync`. They are used solely by
@@ -86,6 +86,7 @@ pub struct FigsrSession {
     fp32_nchw: bool,
     fp16_expand_accumulation: bool,
     fuse_row_gate: bool,
+    fuse_spatial_branch: bool,
     fuse_expand_gate: bool,
     executable: Option<CudaGraphExec>,
     stage_in: DeviceBuffer,
@@ -148,8 +149,15 @@ impl FigsrSession {
         let mut fp16_expand_accumulation = false;
         let mut fuse_row_gate = false;
         let mut fuse_expand_gate = false;
-        let (mut tune_seen, mut layout_seen, mut expand_seen, mut row_seen, mut fusion_seen) =
-            (false, false, false, false, false);
+        let mut fuse_spatial_branch = false;
+        let (
+            mut tune_seen,
+            mut layout_seen,
+            mut expand_seen,
+            mut row_seen,
+            mut fusion_seen,
+            mut spatial_seen,
+        ) = (false, false, false, false, false, false);
 
         for (name, &value) in &options.kernel_options {
             if value != 0 && value != 1 {
@@ -178,6 +186,10 @@ impl FigsrSession {
                     fusion_seen = true;
                     fuse_expand_gate = value != 0;
                 }
+                "fuse_spatial_branch" if !spatial_seen => {
+                    spatial_seen = true;
+                    fuse_spatial_branch = value != 0;
+                }
                 _ => {
                     return Err(InferError::InvalidArgument(format!(
                         "Invalid or duplicate FiGSR kernel option: {name}"
@@ -205,6 +217,18 @@ impl FigsrSession {
                 .push("Disabled FiGSR fuse_expand_gate: requires mixed or FP16 precision".into());
             fuse_expand_gate = false;
         }
+        if fp32 && fuse_spatial_branch {
+            warnings.push(
+                "Disabled FiGSR fuse_spatial_branch: requires mixed or FP16 precision".into(),
+            );
+            fuse_spatial_branch = false;
+        }
+        if fuse_spatial_branch && fuse_row_gate {
+            warnings.push(
+                "Disabled FiGSR fuse_row_gate: fuse_spatial_branch covers the row branch".into(),
+            );
+            fuse_row_gate = false;
+        }
 
         let net = if fp32 {
             source_net.clone()
@@ -218,7 +242,7 @@ impl FigsrSession {
         let _ = CudaRuntime::cufft()?;
         let (cubins, ptx) = kernel_images(ModelFamily::FiGSR);
         let (module, image) = primary.load_kernel_module(cubins, ptx)?;
-        let mut functions = [CUfunction::NULL; 23];
+        let mut functions = [CUfunction::NULL; 24];
         for (idx, name) in KERNEL_NAMES.iter().enumerate() {
             functions[idx] = module.function(name)?;
         }
@@ -265,6 +289,7 @@ impl FigsrSession {
                         .flag(fp16_expand_accumulation)
                         .flag(fuse_row_gate)
                         .flag(fuse_expand_gate)
+                        .flag(fuse_spatial_branch)
                         .finish();
                 }
                 Err(e) => cache_environment_error = e.to_string(),
@@ -297,6 +322,7 @@ impl FigsrSession {
             fp16_expand_accumulation,
             fuse_row_gate,
             fuse_expand_gate,
+            fuse_spatial_branch,
             executable: None,
             stage_in: DeviceBuffer::empty(context),
             stage_out: DeviceBuffer::empty(context),
@@ -641,6 +667,7 @@ impl KernelSession for FigsrSession {
             fp16_expand_accumulation: self.fp16_expand_accumulation,
             fuse_row_gate: self.fuse_row_gate,
             fuse_expand_gate: self.fuse_expand_gate,
+            fuse_spatial_branch: self.fuse_spatial_branch,
             executable: None,
             stage_in: DeviceBuffer::empty(ctx),
             stage_out: DeviceBuffer::empty(ctx),

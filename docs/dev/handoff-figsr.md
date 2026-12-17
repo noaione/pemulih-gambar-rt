@@ -797,6 +797,23 @@ expansion on `9798855404661.jpg`. The separate matrix rerun moved those
 page means to 40.789 and 42.501 ms/tile, respectively. Individual samples
 from the rotating-order check are in `native-interleaved.json`.
 
+### CUDA fused spatial branch option (adapted from HIP)
+
+The CUDA backend also exposes the HIP fused spatial-branch idea as the opt-in
+kernel option `fuse_spatial_branch=1` (`spatial_branch` in
+`crates/pemulih-gambar-cuda/cuda/kernels/figsr/kernels.cu`, wired in
+`crates/pemulih-gambar-rt/src/kernels/figsr/`). It fuses the 13x13, 1x17, and
+17x1 spatial split, convolution, and gate with shared halos and paired-tap
+m16n8k16 MMAs, supports both compact `fuse_expand_gate` and full expanded
+layouts, and is available in mixed and FP16 modes. On the RTX 4090 at
+`1x256x256` it reduced FP16 medians from 6.26 to 5.81 ms (-7.1%) and mixed from
+7.49 to 6.37 ms (-14.9%); with `fuse_expand_gate=1`, mixed fell from 6.34 to
+5.30 ms (-16.4%). It does not match the default cuDNN spatial plans bit for bit
+(54.4 dB FP16 / 62.7 dB mixed versus default on a 256x256 tile) and raw FP32
+reference PSNR improved slightly in FP16, so it stays opt-in (default 0)
+pending reference-host page validation. Full measurements and stress-shape
+checks are in [cuda-sm89-blackwell-tuning.md](cuda-sm89-blackwell-tuning.md).
+
 ## NHWC Vulkan Runtime (`NhwcSession`)
 
 FiGSR was ported from the legacy scalar NCHW Vulkan path onto `NhwcSession` (`crates/pemulih-gambar-rt/src/kernels/figsr/vulkan.rs`, `crates/pemulih-gambar-vulkan/shaders/figsr/`) supporting FP16, mixed, and FP32 modes with cooperative-matrix `expand`/`project`/`head`/`end`/`combine`/`tail` convolutions:

@@ -379,14 +379,21 @@ impl FigsrSession {
             self.prepare_conv(padded, filter, cap, true)?;
         }
         let body = self.net.blocks[0];
-        for (is_row, is_exp, filter) in [
-            (false, true, body.expand),
-            (false, false, body.square),
-            (true, false, body.row),
-            (false, false, body.column),
-            (false, false, body.project),
+        for (is_row, is_exp, is_spatial, filter) in [
+            (false, true, false, body.expand),
+            (false, false, true, body.square),
+            (true, false, true, body.row),
+            (false, false, true, body.column),
+            (false, false, false, body.project),
         ] {
-            if (!self.fuse_row_gate || !is_row) && (!self.fuse_expand_gate || !is_exp) {
+            let skip = if is_exp {
+                self.fuse_expand_gate
+            } else if is_spatial {
+                self.fuse_spatial_branch || (is_row && self.fuse_row_gate)
+            } else {
+                false
+            };
+            if !skip {
                 self.prepare_conv(padded, filter, cap, true)?;
             }
         }
@@ -414,9 +421,13 @@ impl FigsrSession {
                 Buffer::Normalized,
                 cap,
             )?;
-            for (is_row, filter) in [(false, body.square), (true, body.row), (false, body.column)] {
-                if !self.fuse_row_gate || !is_row {
-                    self.tune_conv(padded, filter, Buffer::Spectral, Buffer::Fourier, cap)?;
+            if !self.fuse_spatial_branch {
+                for (is_row, filter) in
+                    [(false, body.square), (true, body.row), (false, body.column)]
+                {
+                    if !self.fuse_row_gate || !is_row {
+                        self.tune_conv(padded, filter, Buffer::Spectral, Buffer::Fourier, cap)?;
+                    }
                 }
             }
             let key = self.plan_key;
@@ -469,11 +480,12 @@ impl FigsrSession {
             Err(err) => {
                 let _ = self.stream.synchronize();
                 self.release_shape();
-                if !self.fuse_row_gate && !self.fuse_expand_gate {
+                if !self.fuse_row_gate && !self.fuse_expand_gate && !self.fuse_spatial_branch {
                     return Err(err);
                 }
                 self.fuse_row_gate = false;
                 self.fuse_expand_gate = false;
+                self.fuse_spatial_branch = false;
                 self.warnings
                     .push(format!("Disabled FiGSR gate fusion: {err}"));
                 self.prepare_inner(requested)
