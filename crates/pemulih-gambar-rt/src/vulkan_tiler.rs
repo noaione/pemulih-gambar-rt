@@ -18,6 +18,8 @@ const BLEND: usize = 2;
 const FINISH: usize = 3;
 const FINISH_STRIP: usize = 4;
 const MODES: usize = 5;
+/// Rows per blend workgroup, as in `tiling.comp`.
+const BLEND_ROWS: usize = 16;
 
 const GRID_INTS: usize = 27;
 const _: () = assert!(size_of::<TileGrid>() == GRID_INTS * 4);
@@ -153,7 +155,8 @@ impl TileOps for Steps<'_> {
             region.width,
             region.height,
         ];
-        let work = [region.width as usize, region.height as usize];
+        let rows = (region.height as usize).div_ceil(BLEND_ROWS);
+        let work = [region.width as usize, rows];
         self.dispatch(BLEND, grid, &extra, work)
     }
 
@@ -351,7 +354,8 @@ impl VulkanTiler {
         } else {
             weights_offset + align(page.weight_size)
         };
-        let arena_bytes = (result_offset + page.result_size).max(weights_offset + page.weight_size);
+        let arena_bytes = (result_offset + page.result_size.next_multiple_of(4))
+            .max(weights_offset + page.weight_size);
         let limit = (context.limits.max_storage_buffer_range as usize).min(i32::MAX as usize);
         if arena_bytes > limit {
             return Err(InferError::OutOfMemory(
@@ -503,6 +507,11 @@ impl VulkanTiler {
                 device.cmd_fill_buffer(command, arena, sums, page.sum_size as u64, 0);
                 let weights = sums + align(page.sum_size) as u64;
                 device.cmd_fill_buffer(command, arena, weights, page.weight_size as u64, 0);
+            }
+            if page.ring_strip {
+                // Neither blending nor finish_strip writes uncovered pixels.
+                let size = page.result_size.next_multiple_of(4) as u64;
+                device.cmd_fill_buffer(command, arena, result_offset as u64, size, 0);
             }
         }
         context.barrier(
