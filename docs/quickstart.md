@@ -160,8 +160,9 @@ The options, plan caches and diagnostics below are for the CUDA backend. Vulkan 
 | `tune_projections` | `0` | `0` or `1` | Benchmarks extra 1×1 projection candidates using CUDA Graph replay during `prepare()`. Slower first setup, potentially faster steady-state. |
 | `fuse_gate_pool` | `0` | `0` or `1` | Fuses the spatial gate and pooling step on eligible feature maps (uses a specialized kernel at 128×128). |
 | `fp16_qkv` | `0` | `0` or `1` | In `"mixed"` mode, uses FP16 accumulation on QKV attention projections (faster, slightly lower precision). No effect on IDC or `"fp16"`. |
+| `fp16_conv_accum` | `0` | `0` or `1` | In `"fp16"` mode, uses FP16 accumulation in the fused 32-channel 3x3 convolutions (faster, lower raw PSNR; no effect on `"mixed"` or `"fp32"`). See [CUDA Ada/Blackwell tuning](dev/cuda-sm89-blackwell-tuning.md). |
 
-Changing `tune_projections` or `fp16_qkv` creates a separate `gaterv3_<key>.umplan` cache entry; toggling `fuse_silu` or `fuse_gate_pool` reuses existing cached plans.
+Changing `tune_projections` or `fp16_qkv` creates a separate `gaterv3_<key>.umplan` cache entry; toggling `fuse_silu`, `fuse_gate_pool` or `fp16_conv_accum` reuses existing cached plans.
 
 - **Diagnostics (`get_session_info()["diagnostics"]`):** `replay_tuned_shapes`, `fused_gate_pool_sites`, `fp16_qkv_projections`, `split_gate_registers`, `fused_gate_registers`, `fused_silu_count`, `timed_plans`, `plan_workspace_bytes`, `peak_plan_workspace_bytes`.
 

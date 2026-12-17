@@ -685,6 +685,11 @@ RTX 4090 isolated timings (`nvcc -arch=sm_89`): `spectral_proj_gelu_unpack_f32`
 improved from 0.0082 to 0.0076 ms (1x bins 1024), 0.0084 to 0.0079 (1x bins
 4096), 0.0090 to 0.0086 (2x 4096), and 0.0299 to 0.0227 ms (2x bins 16384,
 -24%); `spectral_dw_res_nhwc_f32` improved from 0.0108 to 0.0098 ms (1x 128),
-0.0335 to 0.0301 (1x 256), 0.0554 to 0.0494 (2x 256, -11%). A cuDNN host is
-still needed to confirm full-model parity. See
+0.0335 to 0.0301 (1x 256), 0.0554 to 0.0494 (2x 256, -11%). End-to-end on
+RTX 4090 with cuDNN cached plans (`4x_wtp_MangaScale_GfisrV2`, 1x256x256 mixed,
+30 calls, three alternating rounds) the output was bit-identical (`PSNR = inf`)
+and median tile latency fell from 8.63 / 8.47 / 9.07 ms to 8.41 / 8.21 / 8.22 ms
+(minimum 8.57 / 8.43 / 8.49 to 8.33 / 8.13 / 8.14), about 3-5%. FP16 uses the
+F16 spectral kernels and is unchanged. Full-page Torch/SSIMULACRA2 validation
+still needs the reference host. See
 [CUDA Ada/Blackwell tuning](cuda-sm89-blackwell-tuning.md).

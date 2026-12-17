@@ -315,9 +315,12 @@ half-mode `stage_interaction` paths consume the stored value instead of running
 `sigmoid` per token and channel (65,536 tokens x 192 values per 256x256 tile
 against only `n * 192` stored values). The same `sigmoid` is applied once to the
 same FP32 value, so output is bit-identical; FDAT's channel map already stored
-the sigmoid this way. This host did not have cuDNN 9 installed, so DAT2 model
-timing/fidelity remains to be measured on a cuDNN host; isolated-kernel and
-full-model checks from the handoff above still apply. See
+the sigmoid this way. With cuDNN 9 cached plans on the RTX 4090 (`1x256x256`,
+three alternating rounds), FP16 median tile latency fell from about 25.00 ms to
+24.46-24.58 ms (~2%) and mixed from 29.65-29.75 ms to 29.44-29.49 ms (~0.9%);
+end-to-end output differences were at the same-binary run-to-run floor (about
+77.5 dB raw PSNR mixed, 62.0 dB FP16). Full-page Torch/SSIMULACRA2 validation
+still needs the reference host. See
 [CUDA Ada/Blackwell tuning](cuda-sm89-blackwell-tuning.md) for the related
 wide-GPU `channel_gram` split observation (192 blocks = 1.5 blocks/SM on a
 128-SM RTX 4090) and other findings.

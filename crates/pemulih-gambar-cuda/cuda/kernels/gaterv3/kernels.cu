@@ -1008,7 +1008,7 @@ extern "C" __global__ void strided_conv1x1_48_32_16(half* y, const half* x, cons
     strided_conv1x1_48_32_impl<true>(y, x, weight, bias, ld_in, pixels);
 }
 
-template<bool IsSpan>
+template<bool IsSpan, bool HalfAcc>
 __device__ void conv3x3_32_fused_impl(half* y, const half* x, const half* skip, const half* weight, int h, int w) {
     __shared__ __align__(16) half sX[18 * 18 * 32];
     union SharedWS {
@@ -1036,7 +1036,7 @@ __device__ void conv3x3_32_fused_impl(half* y, const half* x, const half* skip, 
     __syncthreads();
 
     const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
-    Accumulator<false> acc[2][4];
+    Accumulator<HalfAcc> acc[2][4];
     #pragma unroll
     for (int t = 0; t < 9; ++t) {
         const int ky = t / 3, kx = t % 3;
@@ -1105,11 +1105,21 @@ __device__ void conv3x3_32_fused_impl(half* y, const half* x, const half* skip, 
 
 extern "C" __global__ void conv3x3_32_silu(half* y, const half* x, const half* skip, const half* weight,
                                            int h, int w) {
-    conv3x3_32_fused_impl<false>(y, x, skip, weight, h, w);
+    conv3x3_32_fused_impl<false, false>(y, x, skip, weight, h, w);
 }
 
 extern "C" __global__ void conv3x3_32_span(half* y, const half* x, const half* skip, const half* weight,
                                            int h, int w) {
-    conv3x3_32_fused_impl<true>(y, x, skip, weight, h, w);
+    conv3x3_32_fused_impl<true, false>(y, x, skip, weight, h, w);
+}
+
+extern "C" __global__ void conv3x3_32_silu_16(half* y, const half* x, const half* skip, const half* weight,
+                                              int h, int w) {
+    conv3x3_32_fused_impl<false, true>(y, x, skip, weight, h, w);
+}
+
+extern "C" __global__ void conv3x3_32_span_16(half* y, const half* x, const half* skip, const half* weight,
+                                              int h, int w) {
+    conv3x3_32_fused_impl<true, true>(y, x, skip, weight, h, w);
 }
 #endif

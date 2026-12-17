@@ -2,12 +2,14 @@
 
 Research and measured kernel changes on an RTX 4090 (`sm_89`, 128 SMs, 2.565 GHz,
 100 KB shared memory per SM, 72 MiB L2) with CUDA 13.3 and NVRTC 13.3.
-Full-model kernel timings and isolated kernel fixtures were measured on that GPU.
-The host had no cuDNN 9 or PyTorch installation, so end-to-end model runs were
-limited to SPAN and SMoSR (`mixed`/`fp16`, which do not create cuDNN plans);
-GFISRv2, DAT2, FDAT and GateRV3 model runs still need a cuDNN-enabled host for
-PSNR, SSIMULACRA2 and VRAM confirmation. Isolated kernel outputs were compared
-bitwise against the previous kernels on deterministic fixtures.
+Full-model and isolated kernel timings were measured on that GPU. cuDNN 9
+was installed during the session, so end-to-end A/B runs also covered GFISRv2,
+DAT2, FDAT and GateRV3 plus SPAN and SMoSR. The Linux host still has no PyTorch
+or the Windows SSIMULACRA2 executable, so the full-page Torch-FP32 PSNR,
+SSIMULACRA2 and VRAM checks required by `docs/dev/adding-new-kernels.md` remain
+to be run on a configured reference host. Isolated kernel outputs and
+end-to-end outputs were compared directly against the pre-change binaries on
+deterministic inputs.
 
 ## Hardware and compiler findings
 
@@ -108,8 +110,12 @@ Isolated kernel timings on the RTX 4090 (identical outputs bitwise):
 | `spectral_dw_res_nhwc_f32` 2x256x256 | 0.0554 ms | 0.0494 ms | -10.8% |
 
 These kernels are FP32/mixed spectral paths (about 9% + 5% of the RTX 3050
-mixed profile); the full-model PSNR is expected to be bit-identical because the
-FMA order is unchanged, and must be confirmed on a cuDNN host.
+mixed profile); the FMA order is unchanged. With cuDNN 9 installed, cached-plan
+A/B runs through the Rust session harness on `4x_wtp_MangaScale_GfisrV2`
+(`1x256x256`, `mixed`, 30 calls, three alternating rounds) gave bit-identical
+output (`PSNR = inf`) and improved median latency from 8.63 / 8.47 / 9.07 ms
+(min 8.57 / 8.43 / 8.49) to 8.41 / 8.21 / 8.22 ms (min 8.33 / 8.13 / 8.14),
+about 3-5%. FP16 uses the separate F16 spectral kernels and is unchanged.
 
 ### DAT2 channel map precomputed sigmoid
 
@@ -122,7 +128,16 @@ instead of recomputing `sigmoid` for every token and channel. There are only
 this removes millions of precise `expf` + divide operations per block. This is
 bit-identical to the previous path because the same `sigmoid` is evaluated on
 the same FP32 value once; FDAT's channel map already stores the sigmoid this way.
-End-to-end DAT2 timing/fidelity awaits a cuDNN host.
+
+End-to-end with cuDNN 9 cached plans (`1x256x256`, 3 alternating rounds, separate
+plan-cache entries because the kernel image changes the cache key): FP16 medians
+improved from 25.02 / 24.99 / 25.00 ms to 24.46 / 24.58 / 24.51 ms (about -1.5%
+to -2.1%), and mixed medians from 29.73 / 29.65 / 29.75 ms to 29.46 / 29.49 /
+29.44 ms (about -0.8% to -1.0%). The end-to-end output difference between
+binaries was at the same-binary run-to-run floor (about 77.5 dB raw PSNR mixed
+and 62.0 dB FP16, caused by existing DAT2 non-determinism/plan selection); the
+kernel change itself is bit-identical by construction and verified on the
+isolated `channel_map`/interaction fixture.
 
 ### FDAT vectorized Gram partial updates
 
@@ -135,6 +150,36 @@ H=4 path and the global H=6 path. On the RTX 4090 isolated `fc2_gram_h*_fp16`
 fixture, H=4 was unchanged (shared path) while H=6 improved from 0.0734 to
 0.0697 ms (fh=128) and 0.1788 to 0.1720 ms (fh=192), about 4-5%, with bitwise
 identical partial/attention outputs on deterministic inputs.
+
+End-to-end `4x_IllustrationJaNai_V3detail_FDAT_XL_27k_bf16` (`1x256x256`,
+`fp16`, cuDNN cached plans, 4 calls): the kernel change is a small share of the
+40 ms tile; baseline medians were 40.19 / 39.86 ms versus 40.11 / 39.57 ms for
+the new build (minima 39.80 vs 39.48), consistent with the kernel-level gain but
+close to model run noise. H=4 models use the shared path and are unchanged.
+The comparison outputs differed at 57.7 dB raw PSNR only because the kernel
+image changes the plan-cache key and selected a different cuDNN plan.
+
+### GateRV3 opt-in FP16 fused-Conv3x3 accumulation
+
+`crates/pemulih-gambar-cuda/cuda/kernels/gaterv3/kernels.cu` and
+`crates/pemulih-gambar-rt/src/kernels/gaterv3/`
+
+`conv3x3_32_fused_impl` previously hardcoded `Accumulator<false>` (FP32
+accumulation) in `conv3x3_32_silu` and `conv3x3_32_span`, even in full-FP16
+mode. Added `HalfAcc` instantiations `conv3x3_32_silu_16` and
+`conv3x3_32_span_16` and a new opt-in kernel option `fp16_conv_accum` (default
+0, only active in `"fp16"` mode; `mixed` and `fp32` are unchanged). With the
+option enabled on the RTX 4090, isolated kernel fixtures reached 1.30-1.45x for
+the fused 3x3 kernels, and `1x128x128` GateRV3 FP16 batch-1 latency improved
+from 1.578 to 1.547 ms (-1.9%); batch-16 latency improved from 5.672 to 5.480 ms
+(-3.4%). Raw PSNR against the native FP32 session output on a deterministic
+128x128 tile fell from 68.87 dB (default FP16) to 68.06 dB (`fp16_conv_accum=1`),
+with max absolute error 0.00248 vs 0.00232; the new output vs default FP16 was
+72.49 dB. Because this is a real fidelity tradeoff across every 32-channel 3x3
+conv, it defaults off pending page-level PSNR/SSIMULACRA2/VRAM validation on the
+reference host. This should also improve the 2x-FP16-accumulate GeForce/Ampere
+targets (`sm_86`) where the same kernels are used and Tensor Core FP16
+accumulation is faster.
 
 ## Measured candidates not landed
 
@@ -163,36 +208,26 @@ pattern (`GRAM_SPLITS = 32`, 192 blocks = 1.5 blocks/SM on 128 SMs; try 64/128
 with the softmax loop cost). FDAT also has the same `Strips::new` threshold
 tuned on 16 SMs.
 
-### GateRV3 full-FP16 3x3 accumulation and wide-tile fill
-
-`conv3x3_32_fused_impl` is used by `conv3x3_32_silu` and `conv3x3_32_span` and
-currently hardcodes `Accumulator<false>` (FP32 accumulation) even in GateRV3's
-full-FP16 mode. A HalfAcc template instantiation was measured on the RTX 4090:
-
-| Shape | FP32-accum silu | FP16-accum silu | Speedup | Raw PSNR vs FP32-accum (random fixture) | Max abs |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| 16x64x64 | 0.0132 ms | 0.0099 ms | 1.34x | 60.7 dB | 0.0156 |
-| 16x128x128 | 0.0368 ms | 0.0253 ms | 1.45x | 60.6 dB | 0.0176 |
-
-The same 1.30-1.45x held for `conv3x3_32_span`. This is attractive for full FP16
-but changes numerical behavior across every 32-channel 3x3 conv, so it needs
-GateRV3 page PSNR/SSIMULACRA2 validation against Torch FP32 on a cuDNN host
-before landing (possibly as an opt-in, or only in full FP16 if the page score
-holds). Do not put it in `mixed`.
+### GateRV3 wide-tile fill
 
 GateRV3's 16x16 fused Conv3x3 block tile gives only 64 blocks for a 128x128
 batch-1 tile - half of the 128 SMs idle on a 4090 (fine on a 20-SM 3050).
 An 8x16 tile variant would give 128 blocks and could cut batch-1 tile latency on
 wide GPUs; it would double weight traffic for large batches, so it would need a
 grid-size/SM-count-dependent choice rather than replacing the current tile.
+(The full-FP16 half-accumulation idea above was landed as the opt-in
+`fp16_conv_accum` option.)
 
 ### Other audited candidates (not landed)
 
 - **FiGSR**: `expand_gate`, `row_conv_gate`, `gate_spatial` and `inverse_norm`
   evaluate exact `expf` + division in the per-element SiLU gate, and
-  `spectrum_gelu` uses libdevice `erff`. A half-pointwise fast-exp/reciprocal
-  path (or option) is a likely speedup; validate half-output PSNR/SSIMULACRA2
-  first. Precision templating would also remove runtime `fp16`/`fp32` branches.
+  `spectrum_gelu` uses libdevice `erff`. A half-pointwise `__expf`/`__fdividef`
+  SiLU was tested: on a 256x256 FP16 tile it produced bit-identical output and
+  no measurable speed change on the RTX 4090 (min/median changes inside the
+  ~5.8 ms run-to-run noise), so it was dropped; the `erff` GELU replacement and
+  precision templating remain candidates for a host where the gate shows up in
+  profiles.
 - **GFISRv2**: `expand_gate_f16`/`f32` are 38-40% of the tile; the F32 variant
   is at its register cap, and spectral projection/depthwise shared layouts were
   the low-risk wins (now landed). `branch_dw_gate_compact` stride-7 padding was

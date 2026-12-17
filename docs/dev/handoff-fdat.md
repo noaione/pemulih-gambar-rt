@@ -361,7 +361,11 @@ bit-identical to the previous kernel on deterministic inputs:
 | H=6, fh=128 | 0.0734 ms | 0.0697 ms | -5.0% |
 | H=6, fh=192 | 0.1788 ms | 0.1720 ms | -3.8% |
 
-The same tuning pass measured 128 vs 256 `CA_SPLITS` on the 4090 (128 blocks =
+End-to-end with cuDNN cached plans on `4x_IllustrationJaNai_V3detail_FDAT_XL_27k_bf16`
+(`1x256x256`, FP16, 4 calls): baseline medians 40.19 / 39.86 ms versus 40.11 /
+39.57 ms for the new build (minima 39.80 vs 39.48). H=4 uses the shared path
+and is unchanged; the difference is small relative to model noise, as expected
+from the small kernel share. The same tuning pass measured 128 vs 256 `CA_SPLITS` on the 4090 (128 blocks =
 one block/SM on 128 SMs, although the kernel is built for 2 blocks/SM):
 H=4 `fc2_gram_h4_fp16` + `channel_softmax_h4_fp16` total (gram + softmax) fell
 from 0.0487 to 0.0434 ms at fh=128 and 0.1071 to 0.0849 ms at fh=192; H=6 fell

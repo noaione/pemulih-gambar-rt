@@ -719,9 +719,19 @@ impl ActiveRunner {
                         self.prepare_matmul(i, in_t, out, &op)?;
                     }
                 } else if self.conv3x3_fused[i] == 1 {
-                    self.kernel_by_op[i] = Some(self.lookup("conv3x3_32_silu")?);
+                    let name = if self.fp16_conv_accum {
+                        "conv3x3_32_silu_16"
+                    } else {
+                        "conv3x3_32_silu"
+                    };
+                    self.kernel_by_op[i] = Some(self.lookup(name)?);
                 } else if self.conv3x3_fused[i] == 2 {
-                    self.kernel_by_op[i] = Some(self.lookup("conv3x3_32_span")?);
+                    let name = if self.fp16_conv_accum {
+                        "conv3x3_32_span_16"
+                    } else {
+                        "conv3x3_32_span"
+                    };
+                    self.kernel_by_op[i] = Some(self.lookup(name)?);
                 } else {
                     self.prepare_conv(i, in_t, out, &op)?;
                 }

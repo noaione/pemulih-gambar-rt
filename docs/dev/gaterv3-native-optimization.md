@@ -792,3 +792,24 @@ rose from 4.77 to 5.10 MPx/s and its mean SSIMULACRA2 from 96.39 to 96.42.
   the whole graph. Check raw PSNR and SSIMULACRA2 against eager FP32, along
   with batch-16 throughput and measured batch-1 latency in both precisions.
   [Lifetime planner](../../native/kernels/gaterv3/model_file.h)
+
+## FP16 fused-Conv3x3 accumulation option (2026-12-17)
+
+Added the opt-in `fp16_conv_accum` kernel option for full `"fp16"` sessions
+(default `0`): `conv3x3_32_silu_16` and `conv3x3_32_span_16` instantiate the
+fused 32-channel 3x3 kernels with `Accumulator<true>` (FP16 Tensor Core
+accumulation) while keeping the FP32 epilogues. `"mixed"` and `"fp32"` are
+unchanged; `fp16_conv_accum` is ignored outside `"fp16"` and is not part of the
+plan-cache key (toggling it reuses cached cuBLASLt/cuDNN plans).
+
+Measured on the RTX 4090 with cuDNN 9 (`gaterv3_digital`, 128x128 tiles):
+isolated 3x3 kernels reached 1.30-1.45x; end-to-end FP16 batch-1 median
+1.578 -> 1.547 ms (-1.9%) and batch-16 median 5.672 -> 5.480 ms (-3.4%). Raw
+PSNR against the native FP32 session output on the deterministic 128x128 tile
+was 68.87 dB (default) vs 68.06 dB (option), max absolute 0.00232 -> 0.00248;
+option output vs default FP16 was 72.49 dB. The option is kept off by default
+because this is a real precision tradeoff across every 32-channel 3x3 conv;
+full page PSNR/SSIMULACRA2/VRAM validation on the reference host is pending.
+The same FP16-accumulate path is available on the `sm_86` (RTX 3050) target.
+See [CUDA Ada/Blackwell tuning](cuda-sm89-blackwell-tuning.md) for the wider
+research findings.

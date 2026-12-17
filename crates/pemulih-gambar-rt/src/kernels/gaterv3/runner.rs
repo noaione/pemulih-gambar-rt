@@ -36,6 +36,7 @@ pub(super) struct ActiveRunner {
     pub(super) tune_projections: bool,
     pub(super) fuse_gate_pool: bool,
     pub(super) fp16_qkv: bool,
+    pub(super) fp16_conv_accum: bool,
     io_bytes: usize,
     pub(super) weight_bytes: usize,
     pub(super) arena_bytes: usize,
@@ -122,6 +123,7 @@ impl ActiveRunner {
         let tune_projections = features.tune_projections && !fp32;
         let fuse_gate_pool = features.fuse_gate_pool && !fp32;
         let fp16_qkv = !fp16 && !fp32 && features.fp16_qkv;
+        let fp16_conv_accum = fp16 && features.fp16_conv_accum;
         let io_bytes = narrow::<u64, usize>(
             shape.rgb_bytes(fp16) / narrow::<i32, u64>(shape.n, "GateRV3 batch")?,
             "GateRV3 tile bytes",
@@ -183,6 +185,7 @@ impl ActiveRunner {
             tune_projections,
             fuse_gate_pool,
             fp16_qkv,
+            fp16_conv_accum,
             io_bytes,
             weight_bytes: model.weight_bytes * if fp32 { 2 } else { 1 },
             arena_bytes: resolved.arena_bytes,

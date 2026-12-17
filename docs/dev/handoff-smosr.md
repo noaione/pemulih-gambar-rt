@@ -1357,6 +1357,8 @@ SiLU/`tanhf`. On the RTX 4090 (`sm_89`, CUDA 13.3):
   random 256x256 input; against the `mixed` proxy PSNR was 59.06 dB before and
   59.07 dB after (max 0.01024 -> 0.00915), within the FP16 rounding floor.
   `tanh.approx.f32` works from `sm_75+`, so `sm_75`/`sm_86`/`sm_89`/`sm_120`
-  all compile with the faster path (matching SPAN's existing FP16 tradeoff).
-  Full page SSIMULACRA2 still needs a cuDNN-enabled host run. See
+  all compile with the faster path (matching SPAN's existing FP16 tradeoff);
+  the handoff-span fast-tanh change measured ~4% page time on the RTX 3050
+  (`sm_86`), so this should also improve the sm_86 FP16 numbers. Full page
+  SSIMULACRA2 still needs a cuDNN-enabled reference host run. See
   [CUDA Ada/Blackwell tuning](cuda-sm89-blackwell-tuning.md).
