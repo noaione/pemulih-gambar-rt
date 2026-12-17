@@ -3,6 +3,10 @@
 #include <hip/hip_fp16.h>
 #include "common.hpp"
 
+extern "C" __global__ void fdat_gram(float *partial, const half *q, const half *k, int batch, int heads, int area) {
+    fdat_gram_scalar_impl(partial, q, k, batch, heads, area);
+}
+
 namespace {
 
 __device__ __forceinline__ half2 fdat_h2_from_bits(unsigned int bits) {

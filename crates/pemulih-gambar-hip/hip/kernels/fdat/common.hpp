@@ -29,10 +29,12 @@ __device__ __forceinline__ float inf_f() { return __int_as_float(0x7f800000); }
 __device__ __forceinline__ float gelu_half(float x) {
     const float x2 = fminf(x * x, 100.0f);
     const float arg = x * (0.797704294f + x2 * (0.0368194288f - 0.000320606758f * x2));
-    return 0.5f * x * (1.0f + tanhf(arg));
+    const float e = __expf(-2.0f * fabsf(arg));
+    const float t = copysignf(1.0f - 2.0f * e / (1.0f + e), arg);
+    return 0.5f * x * (1.0f + t);
 }
 
-__device__ __forceinline__ float sigmoid(float x) { return 1.0f / (1.0f + expf(-x)); }
+__device__ __forceinline__ float sigmoid(float x) { return 1.0f / (1.0f + __expf(-x)); }
 
 __device__ __forceinline__ float load_r(const void *p, long long i, int fp16) {
     return fp16 ? __half2float(static_cast<const half *>(p)[i]) : static_cast<const float *>(p)[i];
@@ -190,9 +192,11 @@ extern "C" __global__ void fdat_fc2_add_norm(void *x, half *out, const float *ad
     for (int k = 0; k < 8; ++k) {
         if (k < heads) {
             const long long at = base + k * 32;
-            const float val = load_r(x, at, fp16) + add[at];
-            store_r(x, at, val, fp16);
-            out[at] = __float2half_rn(val);
+            const float val = add ? load_r(x, at, fp16) + add[at] : load_r(x, at, fp16);
+            if (add)
+                store_r(x, at, val, fp16);
+            if (out)
+                out[at] = __float2half_rn(val);
             v[k] = lane < 30 ? val : 0.0f;
         }
     }
@@ -207,7 +211,7 @@ extern "C" __global__ void fdat_fc2_add_norm(void *x, half *out, const float *ad
 // a shared halo, so each input pixel is fetched once for all 9 taps.
 extern "C" __global__ void fdat_depthwise(half *out, const half *in, const float *weight, float *sums, int batch,
                                           int h, int w, int S, int channels, int gelu, int do_sums) {
-    constexpr int TH = 8, TW = 16;
+    constexpr int TH = 16, TW = 16;
     constexpr int SH_H = TH + 2, SH_W = TW + 2;
     constexpr int HALO = SH_H * SH_W;
     __shared__ __align__(16) half sh[HALO * 64];
@@ -320,7 +324,7 @@ extern "C" __global__ void fdat_channel_map(float *cmap, const float *sums, cons
     }
 }
 
-extern "C" __global__ void fdat_gram(float *partial, const half *q, const half *k, int batch, int heads, int area) {
+__device__ void fdat_gram_scalar_impl(float *partial, const half *q, const half *k, int batch, int heads, int area) {
     __shared__ float sq[64 * 32];
     __shared__ float sk[64 * 32];
     const int split = blockIdx.x;

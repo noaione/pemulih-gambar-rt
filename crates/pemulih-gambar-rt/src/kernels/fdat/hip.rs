@@ -41,7 +41,7 @@ fn depthwise_grid(h: i32, w: i32, batch: i32, channels: i32) -> [u32; 3] {
     [
         cdiv(channels as usize, 64),
         cdiv(w as usize, 16),
-        (batch as usize * (h as usize).div_ceil(8)) as u32,
+        (batch as usize * (h as usize).div_ceil(16)) as u32,
     ]
 }
 
@@ -298,6 +298,53 @@ fn push_conv_f32<'m>(
             Arg::Int(out_stride),
             Arg::Int(0),
             Arg::Int(0),
+        ],
+    )
+}
+
+fn conv3_kernel(no_matmul: bool, cout: usize) -> (&'static str, usize) {
+    if no_matmul {
+        return ("fdat_conv3", 64);
+    }
+    match cout {
+        128 => ("fdat_conv3_8", 128),
+        192 => ("fdat_conv3_6", 96),
+        8 => ("fdat_conv3_1", 16),
+        _ => ("fdat_conv3", 64),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_conv3<'m>(
+    list: &mut Launches<'m>,
+    out: *mut c_void,
+    input: *mut c_void,
+    weight: *mut c_void,
+    h: i32,
+    w: i32,
+    batch: i32,
+    in_stride: i32,
+    cin: i32,
+    cout: i32,
+    out_stride: i32,
+) -> Result<()> {
+    let (name, filters) = conv3_kernel(list.no_matmul, cout as usize);
+    let sites = batch as usize * h as usize * w as usize;
+    list.push(
+        name,
+        [cdiv(sites, 64), cdiv(cout as usize, filters), 1],
+        128,
+        vec![
+            Arg::Address(out),
+            Arg::Address(input),
+            Arg::Address(weight),
+            Arg::Int(h),
+            Arg::Int(w),
+            Arg::Int(batch),
+            Arg::Int(in_stride),
+            Arg::Int(cin),
+            Arg::Int(cout),
+            Arg::Int(out_stride),
         ],
     )
 }
@@ -979,10 +1026,6 @@ fn build_launches<'m>(
         ],
     )?;
 
-    let conv3_grid = |ch: i32, cw: i32, batch: i32, cout: i32| -> [u32; 3] {
-        let sites = batch as usize * ch as usize * cw as usize;
-        [cdiv(sites, 64), cdiv(cout as usize, 64), 1]
-    };
     let scalar_kernels = list.no_matmul;
     let out_tiles = |cout: i32| -> usize {
         if cout % 128 == 0 {
@@ -999,23 +1042,18 @@ fn build_launches<'m>(
     };
     let gemm_threads = 128u32;
 
-    push(
+    push_conv3(
         &mut list,
-        "fdat_conv3",
-        conv3_grid(fh, fw, n, slots),
-        128,
-        vec![
-            Arg::Address(x),
-            Arg::Address(in_packed),
-            Arg::Address(wptr(net.first_w)),
-            Arg::Int(fh),
-            Arg::Int(fw),
-            Arg::Int(n),
-            Arg::Int(in_lanes),
-            Arg::Int(in_lanes),
-            Arg::Int(slots),
-            Arg::Int(slots),
-        ],
+        x,
+        in_packed,
+        wptr(net.first_w),
+        fh,
+        fw,
+        n,
+        in_lanes,
+        in_lanes,
+        slots,
+        slots,
     )?;
     push(
         &mut list,
@@ -1141,11 +1179,12 @@ fn build_launches<'m>(
                     ],
                 )?;
             } else {
+                let gram_threads = if list.no_matmul { 256 } else { 128 };
                 push(
                     &mut list,
                     "fdat_gram",
                     [GRAM_SPLITS as u32, heads as u32, n as u32],
-                    256,
+                    gram_threads,
                     vec![
                         Arg::Address(gram),
                         Arg::Address(qkv),
@@ -1285,78 +1324,110 @@ fn build_launches<'m>(
                     Arg::Int(0),
                 ],
             )?;
-            push(
-                &mut list,
-                &gemm_pair_name,
-                gemm_grid(slots),
-                gemm_threads,
-                vec![
-                    Arg::Address(proj),
-                    Arg::Address(mix),
-                    Arg::Address(wptr(block.fc2)),
-                    Arg::Address(wptr(block.fc2 + square_bytes)),
-                    Arg::Int(tokens_i),
-                    Arg::Int(hidden_channels),
-                    Arg::Int(slots),
-                    Arg::Int(slots),
-                    Arg::Int(slots),
-                ],
-            )?;
-            if let Some(next) = group.blocks.get(block_index + 1) {
+            if list.no_matmul {
                 push(
                     &mut list,
-                    "fdat_fc2_add_norm",
-                    grid_x(tokens, 8),
-                    256,
+                    &gemm_pair_name,
+                    gemm_grid(slots),
+                    gemm_threads,
                     vec![
-                        Arg::Address(x),
-                        Arg::Address(qkv),
                         Arg::Address(proj),
-                        Arg::Address(norm),
-                        Arg::Address(wptr(next.norm1[0])),
-                        Arg::Address(wptr(next.norm1[1])),
+                        Arg::Address(mix),
+                        Arg::Address(wptr(block.fc2)),
+                        Arg::Address(wptr(block.fc2 + square_bytes)),
                         Arg::Int(tokens_i),
-                        Arg::Int(heads),
-                        Arg::Int(fp16i),
+                        Arg::Int(hidden_channels),
+                        Arg::Int(slots),
+                        Arg::Int(slots),
+                        Arg::Int(slots),
                     ],
                 )?;
+                if let Some(next) = group.blocks.get(block_index + 1) {
+                    push(
+                        &mut list,
+                        "fdat_fc2_add_norm",
+                        grid_x(tokens, 8),
+                        256,
+                        vec![
+                            Arg::Address(x),
+                            Arg::Address(null),
+                            Arg::Address(proj),
+                            Arg::Address(norm),
+                            Arg::Address(wptr(next.norm1[0])),
+                            Arg::Address(wptr(next.norm1[1])),
+                            Arg::Int(tokens_i),
+                            Arg::Int(heads),
+                            Arg::Int(fp16i),
+                        ],
+                    )?;
+                } else {
+                    push(
+                        &mut list,
+                        "fdat_fc2_add_norm",
+                        grid_x(tokens, 8),
+                        256,
+                        vec![
+                            Arg::Address(x),
+                            Arg::Address(qkv),
+                            Arg::Address(proj),
+                            Arg::Address(null),
+                            Arg::Address(null),
+                            Arg::Address(null),
+                            Arg::Int(tokens_i),
+                            Arg::Int(heads),
+                            Arg::Int(fp16i),
+                        ],
+                    )?;
+                }
             } else {
+                let fc2_name = format!("fdat_fc2_{slots_tiles}");
+                let out_half = if group.blocks.get(block_index + 1).is_some() {
+                    null
+                } else {
+                    qkv
+                };
+                let (next_norm, next_gamma, next_beta) =
+                    if let Some(next) = group.blocks.get(block_index + 1) {
+                        (norm, wptr(next.norm1[0]), wptr(next.norm1[1]))
+                    } else {
+                        (null, null, null)
+                    };
                 push(
                     &mut list,
-                    "fdat_fc2_add_norm",
-                    grid_x(tokens, 8),
-                    256,
+                    &fc2_name,
+                    gemm_grid(slots),
+                    gemm_threads,
                     vec![
                         Arg::Address(x),
-                        Arg::Address(qkv),
-                        Arg::Address(proj),
-                        Arg::Address(null),
-                        Arg::Address(null),
-                        Arg::Address(null),
+                        Arg::Address(out_half),
+                        Arg::Address(next_norm),
+                        Arg::Address(mix),
+                        Arg::Address(wptr(block.fc2)),
+                        Arg::Address(wptr(block.fc2 + square_bytes)),
+                        Arg::Address(next_gamma),
+                        Arg::Address(next_beta),
                         Arg::Int(tokens_i),
-                        Arg::Int(heads),
+                        Arg::Int(hidden_channels),
+                        Arg::Int(slots),
+                        Arg::Int(slots),
+                        Arg::Int(slots),
                         Arg::Int(fp16i),
                     ],
                 )?;
             }
         }
-        push(
+        push_conv3(
             &mut list,
-            "fdat_conv3",
-            conv3_grid(fh, fw, n, slots),
-            128,
-            vec![
-                Arg::Address(conv_out),
-                Arg::Address(qkv),
-                Arg::Address(wptr(group.conv)),
-                Arg::Int(fh),
-                Arg::Int(fw),
-                Arg::Int(n),
-                Arg::Int(slots),
-                Arg::Int(slots),
-                Arg::Int(slots),
-                Arg::Int(slots),
-            ],
+            conv_out,
+            qkv,
+            wptr(group.conv),
+            fh,
+            fw,
+            n,
+            slots,
+            slots,
+            slots,
+            slots,
         )?;
     }
 
@@ -1373,41 +1444,31 @@ fn build_launches<'m>(
             Arg::Int(fp16i),
         ],
     )?;
-    push(
+    push_conv3(
         &mut list,
-        "fdat_conv3",
-        conv3_grid(fh, fw, n, slots),
-        128,
-        vec![
-            Arg::Address(conv_out),
-            Arg::Address(qkv),
-            Arg::Address(wptr(net.after_w)),
-            Arg::Int(fh),
-            Arg::Int(fw),
-            Arg::Int(n),
-            Arg::Int(slots),
-            Arg::Int(slots),
-            Arg::Int(slots),
-            Arg::Int(slots),
-        ],
+        conv_out,
+        qkv,
+        wptr(net.after_w),
+        fh,
+        fw,
+        n,
+        slots,
+        slots,
+        slots,
+        slots,
     )?;
-    push(
+    push_conv3(
         &mut list,
-        "fdat_conv3",
-        conv3_grid(fh, fw, n, slots),
-        128,
-        vec![
-            Arg::Address(qkv),
-            Arg::Address(in_packed),
-            Arg::Address(wptr(net.first_w)),
-            Arg::Int(fh),
-            Arg::Int(fw),
-            Arg::Int(n),
-            Arg::Int(in_lanes),
-            Arg::Int(in_lanes),
-            Arg::Int(slots),
-            Arg::Int(slots),
-        ],
+        qkv,
+        in_packed,
+        wptr(net.first_w),
+        fh,
+        fw,
+        n,
+        in_lanes,
+        in_lanes,
+        slots,
+        slots,
     )?;
     push(
         &mut list,
@@ -1446,9 +1507,11 @@ fn build_launches<'m>(
                 args,
             )
         } else {
+            let tiles = out_tiles(slots);
+            let name = format!("fdat_upsample_gelu_{tiles}");
             list.push(
-                "fdat_upsample_gelu",
-                [cdiv(tokens, 64), cdiv(slots_us, 16), 4],
+                &name,
+                [cdiv(tokens, 64), cdiv(slots_us, 16 * tiles), 4],
                 128,
                 args,
             )
@@ -1480,23 +1543,18 @@ fn build_launches<'m>(
     };
     up1_args(&mut list)?;
 
-    push(
+    push_conv3(
         &mut list,
-        "fdat_conv3",
-        conv3_grid(4 * fh, 4 * fw, n, 8),
-        128,
-        vec![
-            Arg::Address(last),
-            Arg::Address(up1),
-            Arg::Address(wptr(net.last_w)),
-            Arg::Int(4 * fh),
-            Arg::Int(4 * fw),
-            Arg::Int(n),
-            Arg::Int(8),
-            Arg::Int(8),
-            Arg::Int(8),
-            Arg::Int(8),
-        ],
+        last,
+        up1,
+        wptr(net.last_w),
+        4 * fh,
+        4 * fw,
+        n,
+        8,
+        8,
+        8,
+        8,
     )?;
     let oh = h * scale;
     let ow = w * scale;
