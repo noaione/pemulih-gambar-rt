@@ -4,26 +4,34 @@
 
 ### Added
 
-- **AMD HIP backend on Windows and Linux x64.** Wheels and standalone CLIs include HIP kernels for all 11 model families. CI builds with ROCm 10.2 for `gfx11-generic`, `gfx12-generic`, `gfx10-1-generic`, and `gfx10-3-generic`. See [setup](docs/setup.md) for runtime dependencies.
-- **`load_hip_libraries()`** in Python and Rust preloads the HIP runtime and optionally hipFFT from supplied directories.
-- **`get_providers()`, `available_providers()`, and `preload_dll_libraries()`** list compiled backends, probe usable backends, and preload inference libraries across backends.
-- CUDA runtime library discovery searches `CUDA_PATH`, `CUDA_HOME`, and `CUDA_ROOT` before the OS loader's default locations.
-- **ESRGAN, DAT2, SPAN and FDAT on Vulkan** in `fp32`, `mixed` and `fp16`, so every model family now runs on both backends. Existing `.ummodel` files work as they are.
-  - On an RTX 3050 Laptop, whole pages take between 2% less and 22% more time than on CUDA at equal accumulation precision (`fp16` with `fp16_accumulation=1`). They need more VRAM than on CUDA, most for 4× ESRGAN. AMD RADV Mesa 26.0.8 has also been validated for these four families; see [Vulkan RADV validation](docs/dev/vulkan-esrgan-span-fdat-dat2.md). Intel and MoltenVK are untested for these four families.
-  - The fast kernels need cooperative matrices and 36–48 KiB of shared memory. Other GPUs use a slower portable path; see [Vulkan requirements](docs/vulkan.md#requirements).
+- **AMD HIP backend** (`backend="hip"`) on Windows and Linux x64 for all 11 model families in `fp32`, `mixed` and `fp16`. Wheels and CLIs embed `gfx11-generic` and `gfx12-generic` WMMA kernels plus a scalar fallback for `gfx10-1-generic` and `gfx10-3-generic`, built with ROCm 10.2. `run_tiled()` tiles pages on the GPU. `load_hip_libraries()`, `hip_devices()` and `hip_device_memory()` load the runtime and list devices; see [setup](docs/setup.md).
+  - On an RX 9060 XT with FP16, HIP beats RADV Vulkan on FDAT tile latency and GateRV3 throughput. The latest GateRV3 pass raised batch-16 throughput about 40% (to 11.7 MPx/s, 14.7 MPx/s for IDC) and cut batch-1 latency about 13%. See [HIP versus Vulkan](docs/dev/hip-vs-vulkan.md).
+- **ESRGAN, DAT2, SPAN and FDAT on Vulkan** in `fp32`, `mixed` and `fp16`, so every family now runs on CUDA, HIP and Vulkan. Existing `.ummodel` files work as they are.
+  - On an RTX 3050 Laptop, whole pages take between 2% less and 22% more time than on CUDA at equal accumulation precision, with more VRAM (most for 4× ESRGAN). Validated on NVIDIA and AMD RADV (Mesa 26.0.8); Intel and MoltenVK are untested for these four families.
+  - The fast kernels need cooperative matrices and 36–48 KiB of shared memory; other GPUs use a slower portable path. See [Vulkan requirements](docs/vulkan.md#requirements).
+- **`get_providers()`, `available_providers()` and `preload_dll_libraries()`** list compiled backends, probe which are usable, and preload their libraries. `pemulih-gambar-cli backends` prints the same.
+- **`pemulih-gambar-cli run`** benchmarks the cross product of repeated `--backend` and `--precision`, with `--kernel-option` (scoped as `cuda:`, `vulkan:` or `hip:`) and GPU page tiling (`--tile-size`, `--batch-size`, `--overlap`, `--tiling`, `--overlap-method`). See [export](docs/export.md).
+- New opt-in CUDA kernel options, both off by default because they change rounding:
+  - GateRV3 `fp16_conv_accum=1` (`fp16` only): FP16 accumulation in the fused 32-channel 3×3 convolutions. About 10% lower batch-1 tile latency and 4% faster batch-16 pages on an RTX 3050; raw PSNR and SSIMULACRA2 against Torch FP32 are unchanged.
+  - FiGSR `fuse_spatial_branch=1` (`mixed`, `fp16`): one tensor-core kernel per 13×13, 1×17 and 17×1 branch, replacing their cuDNN convolutions and `fuse_row_gate`. Pages are 13–16% faster in `mixed` and 3–5% in `fp16` on an RTX 3050, with page quality against Torch FP32 unchanged.
 
 ### Changed
 
-- `backend="auto"` tries CUDA, AMD HIP, and Vulkan in order. It skips disabled backends, and `backend_fallback` reports the errors from earlier attempts. Vulkan fallback now covers all model families.
-- HIP accepts and ignores `kernel_options`, so CUDA or Vulkan options can stay in a shared configuration when `backend="auto"` selects HIP.
+- `backend="auto"` tries CUDA, HIP and Vulkan in order, skips disabled backends, and reports earlier failures in `backend_fallback`.
+- HIP accepts and ignores `kernel_options`, so a shared configuration works whichever backend `auto` picks.
+- Faster CUDA kernels, measured on an RTX 3050 Laptop:
+  - GateRV3 and IDC: channel-scale projection spread over more blocks, 3–7% lower batch-1 tile latency, bit-identical output.
+  - SMoSR `fp16` (and `mixed` with `fp16_accumulation=1`): approximate `tanh` in the gate, about 4.5% faster pages, unchanged quality against Torch FP32.
+  - GFISRv2 `mixed`: padded shared memory in the spectral kernels, about 2.5% faster pages, bit-identical output.
+  - DAT2: channel-map sigmoid computed once per tile, up to 2% faster in `fp16`. FDAT's channel-attention update is also vectorized; no change on this GPU.
 - `run_tiled()` on Vulkan blends pages faster.
-- The embedded CUDA kernels are compressed: the Windows CLI shrinks from 91 MB to 27 MB. The wheel download stays about the same size, but takes less space once installed. Session start time and results are unchanged. Existing CUDA plan caches are rebuilt once.
-- Building from source compiles the CUDA kernels on several threads, and `PGRT_KERNEL_CACHE` keeps them between builds.
-- HIP DAT2 and FDAT linear mega-kernels run vectorized register epilogues, and DAT2 uses a WMMA interaction gate; FP16 batch-1 tile latency improves DAT2 4× from 139.7 to 119.3 ms, FDAT-M 2× from 12.68 to 10.69 ms, FDAT-M 4× from 61.4 to 54.3 ms, and FDAT-XL 4× from 279.8 to 243.8 ms. FDAT's Pass 7 window-fused depthwise/fc2 and all-heads spatial-attention/channel-apply workgroups take FDAT-M 4× to 42.4 ms/tile and FDAT-XL 4× to 197.8 ms/tile, now faster than Vulkan on both.
+- CUDA runtime libraries are searched in `CUDA_PATH`, `CUDA_HOME` and `CUDA_ROOT` (cuDNN also in `CUDNN_HOME` and `CUDNN_ROOT`) before the system loader paths.
+- The embedded CUDA kernels are compressed: the Windows CLI shrinks from 91 MB to 27 MB and installed wheels take less space. Existing CUDA plan caches are rebuilt once.
+- Building from source compiles CUDA and HIP kernels on several threads, and `PGRT_KERNEL_CACHE` keeps compiled CUDA kernels between builds.
 
 ### Fixed
 
-- Vulkan no longer corrupts portable (`cooperative_matrix=0`) SPAN/ESRGAN output on RADV: the shared CONCAT shader now uses explicit slot selection. On RADV, FP16-accumulating cooperative matrices are also disabled in favor of FP32 accumulation while keeping the fast cooperative-matrix kernels, avoiding the large numerical errors reported by Mesa on gfx12.
+- Vulkan portable kernels (`cooperative_matrix=0`) no longer corrupt SPAN and ESRGAN output on AMD RADV. On RADV, cooperative-matrix kernels now accumulate in FP32, since its FP16 accumulation gives large errors on gfx12.
 
 ## [0.1.0] - 2026-12-16
 
