@@ -7,13 +7,17 @@ use pemulih_gambar_common::schema::{FDAT_HEAD_DIM, FDAT_WINDOW, FdatLayoutSpec};
 use pemulih_gambar_common::{ModelFamily, ModelInfo, ModelPackage, TilingConstraints};
 use pemulih_gambar_vulkan::shaders;
 
-use super::{FdatShape, GRAM_SPLITS, SUPPORTED_HEADS, minimum_size};
+use super::{FdatShape, SUPPORTED_HEADS, minimum_size};
 use crate::error::{InferError, Result};
 use crate::kernel::KernelSession;
 use crate::kernels::vulkan::nhwc::{
     ExtraPipeline, Graph, NhwcModel, NhwcSession, Push, Tensor, WeightPrecision, WorkSize,
 };
 use crate::kernels::vulkan::pack::{Offsets, Packer, read_f32};
+use crate::kernels::vulkan::tokens::{
+    self, APPLY, GRAM_SPLITS, INTERACT_CHANNEL, INTERACT_SPATIAL, WINDOW, channel_map,
+    channel_softmax, depthwise, gram_size, per_quad, per_token, token_op,
+};
 use crate::kernels::vulkan::upscale::{self, tiles};
 use crate::session::SessionOptions;
 
@@ -42,7 +46,9 @@ const STAGE_NAMES: [&str; 11] = [
     "gpu_ffn_ns",
 ];
 
-const PIPE_TOKENS: usize = 0;
+const EPSILON: f32 = 1e-5;
+
+// Number 0 is `tokens::PIPE`.
 const PIPE_NORM_ATTENTION: usize = 1;
 const PIPE_PROJECT: usize = 2;
 const PIPE_PROJECT_CHANNEL: usize = 3;
@@ -54,21 +60,6 @@ const PIPE_CONV: usize = 7;
 const PIPE_CONV_HALF: usize = 8;
 const PIPE_UPSAMPLE: usize = 9;
 const PIPE_BRANCH: usize = 10;
-
-// Kinds of `common/token_ops.comp`.
-const NORM: i32 = 0;
-const WINDOW: i32 = 1;
-const DEPTHWISE: i32 = 2;
-const ROW_SUM: i32 = 3;
-const CHANNEL_MAP: i32 = 4;
-const GRAM: i32 = 5;
-const SOFTMAX: i32 = 6;
-const APPLY: i32 = 7;
-const INTERACT_SPATIAL: i32 = 8;
-const INTERACT_CHANNEL: i32 = 9;
-
-/// FP32 values per partial Gram matrix, `PARTIAL` in the shaders.
-const GRAM_PARTIAL: usize = 1088;
 
 const fn slot(channel: usize) -> usize {
     let head_dim = FDAT_HEAD_DIM as usize;
@@ -373,103 +364,12 @@ fn conv(g: &mut Graph, x: Tensor, c: i32, k: i32, f: Offsets, stage: usize) -> T
     g.conv(x, c, k, f.weight, f.bias, stage)
 }
 
-/// Work groups for one invocation per token, or per four channels of each token.
-fn per_token(g: &Graph, x: Tensor) -> WorkSize {
-    WorkSize::Groups(tiles(g.batch() * x.h * x.w, 64))
-}
-fn per_quad(g: &Graph, x: Tensor) -> WorkSize {
-    WorkSize::Groups(tiles(g.batch() * x.h * x.w * (x.c / 4), 64))
-}
-
-/// An operation of `common/token_ops.comp` whose output has the shape of the first input.
-fn token_op(
-    g: &mut Graph,
-    kind: i32,
-    inputs: &[Tensor],
-    work: WorkSize,
-    weights: [usize; 2],
-    stage: usize,
-) -> Tensor {
-    let x = inputs[0];
-    let pipe = Some(PIPE_TOKENS);
-    g.dispatch(pipe, kind, inputs, x.c, x.h, x.w, false, work, stage, |p| {
-        p.weights = [weights[0] as i32, weights[1] as i32, 0, 0];
-    })
-}
-
-fn depthwise(g: &mut Graph, x: Tensor, weight: usize, gelu: bool, stage: usize) -> Tensor {
-    let work = per_quad(g, x);
-    let pipe = Some(PIPE_TOKENS);
-    let set = |p: &mut Push| {
-        p.weights[0] = weight as i32;
-        p.kernel_size = i32::from(gelu);
-    };
-    g.dispatch(
-        pipe,
-        DEPTHWISE,
-        &[x],
-        x.c,
-        x.h,
-        x.w,
-        false,
-        work,
-        stage,
-        set,
-    )
-}
-
-/// The channel map of a spatial block from partial sums `[n][parts][c]` of its branch.
-fn channel_map(g: &mut Graph, sums: Tensor, pixels: i32, aim: i32, gate: [usize; 2]) -> Tensor {
-    let (pipe, stage, work) = (Some(PIPE_TOKENS), STAGE_BRANCH, WorkSize::Groups(g.batch()));
-    g.dispatch(
-        pipe,
-        CHANNEL_MAP,
-        &[sums],
-        sums.c,
-        1,
-        1,
-        true,
-        work,
-        stage,
-        |p| {
-            p.weights = [gate[0] as i32, gate[1] as i32, tiles(aim, 4), 0];
-            p.kernel_size = aim;
-            p.scratch = pixels;
-        },
-    )
-}
-
-/// The channel attention matrices from `GRAM_SPLITS` partial sums per head.
-fn channel_softmax(g: &mut Graph, sums: Tensor, heads: i32, temperature: usize) -> Tensor {
-    let work = WorkSize::Groups(g.batch() * heads);
-    let (pipe, c) = (Some(PIPE_TOKENS), heads * 1024);
-    g.dispatch(
-        pipe,
-        SOFTMAX,
-        &[sums],
-        c,
-        1,
-        1,
-        false,
-        work,
-        STAGE_CHANNEL,
-        |p| {
-            p.weights[0] = temperature as i32;
-            p.kernel_size = heads;
-        },
-    )
-}
-
-const fn gram_size(heads: i32) -> i32 {
-    heads * (GRAM_SPLITS * GRAM_PARTIAL) as i32
-}
-
 fn plain_block(g: &mut Graph, spec: &FdatLayoutSpec, block: &Block, x: Tensor) -> Tensor {
     let (s, heads, parts) = (x.c, x.c / 32, &block.parts);
     let work = per_token(g, x);
-    let n = token_op(g, NORM, &[x], work, parts.norm1, STAGE_ATTENTION);
+    let n = tokens::norm(g, x, parts.norm1, EPSILON, STAGE_ATTENTION);
     let [q, k, v] = parts.qkv.map(|f| conv(g, n, s, 1, f, STAGE_ATTENTION));
-    let side = depthwise(g, n, parts.branch, true, STAGE_BRANCH);
+    let side = depthwise(g, n, parts.branch, None, true, STAGE_BRANCH);
     let x = if block.spatial {
         let windows = tiles(x.h, FDAT_WINDOW as i32) * tiles(x.w, FDAT_WINDOW as i32);
         let each = WorkSize::Groups(g.batch() * windows * heads);
@@ -482,17 +382,15 @@ fn plain_block(g: &mut Graph, spec: &FdatLayoutSpec, block: &Block, x: Tensor) -
             STAGE_ATTENTION,
         );
         let a = conv(g, a, s, 1, parts.proj, STAGE_PROJECT);
-        let (pipe, stage) = (Some(PIPE_TOKENS), STAGE_BRANCH);
-        let rows = WorkSize::Groups(tiles(g.batch() * x.h * (s / 4), 64));
-        let sums = g.dispatch(pipe, ROW_SUM, &[side], s, x.h, 1, true, rows, stage, |_| {});
-        let map = channel_map(g, sums, x.h * x.w, spec.aim_dim as i32, block.gate);
+        let sums = tokens::row_sums(g, side, STAGE_BRANCH);
+        let aim = spec.aim_dim as i32;
+        let map = channel_map(g, sums, x.h * x.w, aim, block.gate, STAGE_BRANCH);
         let inputs = [x, a, side, map];
         token_op(g, INTERACT_SPATIAL, &inputs, work, [0, 0], STAGE_PROJECT)
     } else {
-        let (pipe, stage, c) = (Some(PIPE_TOKENS), STAGE_CHANNEL, gram_size(heads));
-        let splits = WorkSize::Groups(g.batch() * heads * GRAM_SPLITS as i32);
-        let sums = g.dispatch(pipe, GRAM, &[q, k], c, 1, 1, true, splits, stage, |_| {});
-        let attention = channel_softmax(g, sums, heads, block.table);
+        let stage = STAGE_CHANNEL;
+        let sums = tokens::gram(g, &[q, k], stage);
+        let (attention, _) = channel_softmax(g, sums, heads, block.table, stage);
         let each = per_quad(g, x);
         let a = token_op(g, APPLY, &[v, attention], each, [0, 0], stage);
         let a = conv(g, a, s, 1, parts.proj, STAGE_PROJECT_CHANNEL);
@@ -507,10 +405,10 @@ fn plain_block(g: &mut Graph, spec: &FdatLayoutSpec, block: &Block, x: Tensor) -
         )
     };
     let stage = STAGE_FFN;
-    let y = token_op(g, NORM, &[x], work, parts.norm2, stage);
+    let y = tokens::norm(g, x, parts.norm2, EPSILON, stage);
     let y = conv(g, y, 2 * s, 1, parts.fc1, stage);
     let y = upscale::pointwise(g, upscale::GELU, &[y], 2 * s, stage);
-    let y = depthwise(g, y, parts.smix, false, stage);
+    let y = depthwise(g, y, parts.smix, None, false, stage);
     let y = conv(g, y, s, 1, parts.fc2, stage);
     upscale::add_scaled(g, y, 1.0, x, stage)
 }
@@ -579,10 +477,10 @@ fn fused_group(
             let (side, sums) =
                 g.dispatch_pair(pipe, 0, &[norm], plane, sums, work, STAGE_BRANCH, set);
             let aim = spec.aim_dim as i32;
-            let map = channel_map(g, sums, x.h * x.w, aim, block.gate);
+            let map = channel_map(g, sums, x.h * x.w, aim, block.gate, STAGE_BRANCH);
             (PIPE_PROJECT, side, map, STAGE_PROJECT)
         } else {
-            let attention = channel_softmax(g, sums, heads, block.table);
+            let (attention, _) = channel_softmax(g, sums, heads, block.table, STAGE_CHANNEL);
             let stage = STAGE_PROJECT_CHANNEL;
             (PIPE_PROJECT_CHANNEL, norm, attention, stage)
         };
@@ -598,7 +496,7 @@ fn fused_group(
         let (pipe, work, stage) = if next.spatial {
             (PIPE_FFN_ATTENTION, windows, STAGE_FFN_ATTENTION)
         } else {
-            let splits = WorkSize::Groups(n * GRAM_SPLITS as i32);
+            let splits = WorkSize::Groups(n * GRAM_SPLITS);
             (PIPE_FFN_GRAM, splits, STAGE_FFN_GRAM)
         };
         let weights = bundles(block.bundles.ffn, next.bundles.attention);
@@ -752,12 +650,7 @@ pub(in crate::kernels) fn open(
             pipe(shaders::FDAT_XL_UPSAMPLE, shaders::FDAT_XL_UPSAMPLE),
         ]
     };
-    let mut extra_pipelines = vec![ExtraPipeline {
-        fp32: shaders::COMMON_TOKEN_OPS,
-        mixed: shaders::COMMON_TOKEN_OPS_HALF,
-        fp16: shaders::COMMON_TOKEN_OPS_HALF,
-        coopmat: None,
-    }];
+    let mut extra_pipelines = vec![tokens::PIPELINE];
     extra_pipelines.extend(fused);
     extra_pipelines.push(pipe(shaders::FDAT_BRANCH, shaders::FDAT_BRANCH));
     // `fdat/window.comp` needs two tiles, and `common/chunk_conv.comp` the halo of 64 channels.

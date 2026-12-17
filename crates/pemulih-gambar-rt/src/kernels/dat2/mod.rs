@@ -3,6 +3,8 @@
 mod forward;
 mod layout;
 mod plan;
+#[cfg(feature = "vulkan")]
+pub(super) mod vulkan;
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;

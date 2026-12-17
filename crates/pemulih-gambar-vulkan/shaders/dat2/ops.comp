@@ -1,0 +1,88 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "../common/quartets.glsl"
+
+// Operations of the DAT2 blocks without cooperative matrices, on heads of 30 channels in 32 slots.
+layout(local_size_x = 64) in;
+#include "windows.glsl"
+
+const int WINDOW = 0;   // attention of Q, K and V, with the bias table at weights.x
+const int INTERACT = 1; // u * channel map + v * spatial map(u)
+const int GATE = 2;     // product of both inputs
+
+const int SPATIAL_HIDDEN = 11;
+const int KEYS = 64; // staged at a time
+shared vec4 stageK[KEYS * 8];
+shared vec4 stageV[KEYS * 8];
+
+// One workgroup computes 64 of the queries.
+void windowAttention() {
+    setWindow(groupIndex(), 4);
+    if (batch >= op.batch) return;
+    int me = int(gl_LocalInvocationIndex), query = groupIndex() % 4 * 64 + me;
+    ivec2 cell = cellOf(query), at = position(query);
+    bool ok = inside(at);
+    int token = pixelAt(at) * op.outputChannels + head * 32;
+    vec4 q[8], sum[8];
+    for (int k = 0; k < 8; ++k) {
+        q[k] = ok ? load4(op.offsets.x + token + 4 * k) : vec4(0);
+        sum[k] = vec4(0);
+    }
+    float top = -1e30, total = 0.0;
+    for (int start = 0; start < TOKENS; start += KEYS) {
+        barrier();
+        for (int i = me; i < KEYS * 8; i += 64) {
+            ivec2 from = position(start + i / 8);
+            int key = pixelAt(from) * op.outputChannels + head * 32 + i % 8 * 4;
+            stageK[i] = inside(from) ? load4(op.offsets.y + key) : vec4(0);
+            stageV[i] = inside(from) ? load4(op.offsets.z + key) : vec4(0);
+        }
+        barrier();
+        for (int j = 0; j < KEYS; ++j) {
+            ivec2 key = cellOf(start + j);
+            float s = 0.0;
+            for (int k = 0; k < 8; ++k) s += dot(q[k], stageK[j * 8 + k]);
+            s = s * ATTENTION_SCALE + paramF32(op.weights.x, biasEntry(cell, key) * 3 + head % 3);
+            if (masked(cell, key)) s += MASKED;
+            float next = max(top, s), scale = exp(top - next), p = exp(s - next);
+            top = next;
+            total = total * scale + p;
+            for (int k = 0; k < 8; ++k) sum[k] = sum[k] * scale + p * stageV[j * 8 + k];
+        }
+    }
+    if (!ok) return;
+    for (int k = 0; k < 8; ++k) store4(op.outputOffset + token + 4 * k, sum[k] / total);
+}
+
+// The spatial map is sigmoid(w2 GELU(w1 u + b1) + b2), with w1 at weights.x and b1, w2, b2 at weights.y.
+void interact(int token) {
+    const int HIDDEN_QUADS = (SPATIAL_HIDDEN + 3) / 4;
+    int c = op.outputChannels, at = token * c, n = token / (op.h * op.w);
+    if (token >= op.batch * op.h * op.w) return;
+    vec4 hidden[HIDDEN_QUADS];
+    for (int i = 0; i < HIDDEN_QUADS; ++i) hidden[i] = vec4(0);
+    for (int q = 0; q < c / 4; ++q) {
+        vec4 u = load4(op.offsets.x + at + 4 * q);
+        for (int i = 0; i < SPATIAL_HIDDEN; ++i)
+            for (int k = 0; k < 4; ++k)
+                hidden[i / 4][i % 4] += u[k] * paramF32(op.weights.x, i * c + 4 * q + k);
+    }
+    float map = paramF32(op.weights.y, 2 * SPATIAL_HIDDEN);
+    for (int i = 0; i < SPATIAL_HIDDEN; ++i)
+        map += gelu4(vec4(hidden[i / 4][i % 4] + paramF32(op.weights.y, i))).x *
+               paramF32(op.weights.y, SPATIAL_HIDDEN + i);
+    map = sigmoid(map);
+    for (int q = 0; q < c / 4; ++q) {
+        vec4 v = load4(op.offsets.x + at + 4 * q);
+        for (int k = 0; k < 4; ++k) v[k] *= rgb[floatIndex(op.offsets.z) + n * c + 4 * q + k];
+        store4(op.outputOffset + at + 4 * q, v + map * load4(op.offsets.y + at + 4 * q));
+    }
+}
+
+void main() {
+    int i = 64 * groupIndex() + int(gl_LocalInvocationIndex);
+    if (op.kind == WINDOW) windowAttention();
+    if (op.kind == INTERACT) interact(i);
+    if (op.kind == GATE && i < op.batch * op.h * op.w * (op.outputChannels / 4))
+        store4(op.outputOffset + 4 * i, load4(op.offsets.x + 4 * i) * load4(op.offsets.y + 4 * i));
+}

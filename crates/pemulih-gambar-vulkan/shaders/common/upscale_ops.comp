@@ -9,7 +9,7 @@ layout(local_size_x = 64) in;
 const int PACK = 0;
 const int RGB = 1;
 const int SILU = 2;
-const int LEAKY = 3;
+const int LEAKY = 3; // with the slope in `scratch`
 const int GELU = 4;
 const int SPAN_GATE = 5;
 const int CONCAT = 6;
@@ -84,7 +84,7 @@ void main() {
         if (op.kind == SILU) {
             v = silu4(v);
         } else if (op.kind == LEAKY) {
-            v = mix(v, 0.2 * v, lessThan(v, vec4(0)));
+            v = mix(v, intBitsToFloat(op.scratch) * v, lessThan(v, vec4(0)));
         } else if (op.kind == GELU) {
             v = gelu4(v);
         } else if (op.kind == SPAN_GATE) {

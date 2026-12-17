@@ -3,9 +3,10 @@
 // 3x3 convolution of CIN to OUT_CHANNELS channels, 64 of them per workgroup.
 //   SHORTCUT: adds the tensor at offsets.y, which is FP32 if FLOAT_SHORTCUT is defined
 //   UPCONV:   transposed 4x4 convolution of stride 2 as 4 output phases of 2x2 input taps
-//   GELU:     applied last
+//   SHUFFLE:  2x pixel shuffle of 256 output channels, whose phases each have their own filter and bias
+//   GELU, LEAKY: applied last
 #define COUT 64
-#ifdef UPCONV
+#if defined(UPCONV) || defined(SHUFFLE)
 #define PHASES 4
 #else
 #define PHASES 1
@@ -15,6 +16,9 @@
 #define STAGED min(CIN, 64)
 #define CHUNK_LOOP [[unroll]]
 #define TAP_LOOP [[dont_unroll]]
+#ifdef SHUFFLE
+#define BIAS_AT (op.weights.y + groupIndex() / SLICES % 4 * 16 * 4 * OUT_CHANNELS)
+#endif
 #include "matrix_conv.glsl"
 #include "gelu.glsl"
 
@@ -30,10 +34,14 @@ void main() {
     ConvTile t = convTile(groupIndex() / (SLICES * PHASES));
     if (t.batch >= op.batch) return;
     SUM_MATRIX sum[ROWS][COLS];
-#ifdef UPCONV
+#if PHASES == 4
     const int s = 2, q = groupIndex() / SLICES % 4;
     ivec2 phase = ivec2(q % 2, q / 2);
+#ifdef SHUFFLE
+    CONVOLVE_CHUNKS(sum, 9 * q, 9, tap / 3, tap % 3)
+#else
     CONVOLVE_CHUNKS(sum, 4 * q, 4, phase.y + tap / 2, phase.x + tap % 2)
+#endif
 #else
     const int s = 1;
     const ivec2 phase = ivec2(0);
@@ -59,6 +67,9 @@ void main() {
 #endif
 #ifdef GELU
                 v = fastGelu(v);
+#endif
+#ifdef LEAKY
+                v = max(v, 0.01 * v);
 #endif
                 result[i][j][e] = OUT_COMPONENT(v);
             }

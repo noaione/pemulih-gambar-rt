@@ -1,8 +1,7 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
 // Last 3x3 convolution and pixel shuffle in one kernel: CIN channels to planar FP32 RGB, cropped to
-// the output. `scratch` is the shuffle factor. Sums and output are
-// FP32 in every precision.
+// the output. `scratch` is the shuffle factor. Sums and output are FP32 in every precision.
 #undef FULL_HALF_ACCUMULATION
 #define CHUNK_LOOP [[unroll]]
 #define TAP_LOOP [[unroll]]

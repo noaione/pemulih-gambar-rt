@@ -222,8 +222,7 @@ fn plain(g: &mut Graph, x: Tensor, c: i32, f: Offsets, stage: usize) -> Tensor {
 
 fn build_plain_graph(g: &mut Graph, arch: Architecture, weights: &Weights, x: Tensor) -> Tensor {
     let (nf, gc) = (arch.num_filters, arch.growth_channels);
-    let leaky =
-        |g: &mut Graph, x: Tensor, stage| upscale::pointwise(g, upscale::LEAKY, &[x], x.c, stage);
+    let leaky = |g: &mut Graph, x: Tensor, stage| upscale::leaky(g, x, 0.2, stage);
     let first = plain(g, x, nf, weights.first, STAGE_GROWTH);
     let mut x = first;
     for block in weights.dense.as_chunks::<3>().0 {

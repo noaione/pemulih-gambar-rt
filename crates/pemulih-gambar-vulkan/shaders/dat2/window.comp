@@ -1,0 +1,258 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// DAT2's fused block steps on tiles of 16x4 tokens. The tensor of three planes holds V, K and Q, then
+// the attention output in place of Q and the depthwise branch in place of K.
+//   AFFINE   a LayerNorm with scale and shift: the first one writes the residual stream, LAST reads it
+//   NORM     QKV of LN(x), for the first block of a group
+//   PROJECT  x = input + proj(u * channel map + v * spatial map(u)), then both halves of the hidden
+//            channels GELU(fc1(LN(x))), the second one normalized. Spatial blocks have u = attention and
+//            v = branch; CHANNEL has u = branch and v = attention, and computes both here from V
+//   FFN      x + fc2(first half * depthwise(second half)), stored in `out`, or in x and followed by the
+//            next block's QKV (three planes) or GRAM (sums for channel attention and the plane V)
+// Weights are bundles: [branch, bias][spatial map][proj][scale, shift][fc1] or [depthwise, bias][fc2] at
+// weights.x, and the next block's QKV at weights.y. The residual stream is divided by 64 to stay in the
+// FP16 range. Slot 30 of each normalized or gated row is 1, so matrices include their biases.
+#define TILE_W 16
+#define TILE_H 4
+#define RESIDUAL_SCALE 64.0
+#include "../common/token_tile.glsl"
+
+const float EPSILON = 1e-5 / (RESIDUAL_SCALE * RESIDUAL_SCALE);
+const int SPATIAL_HIDDEN = 11;
+
+void fillSpare(inout vec2 v[PAIRS]) {
+    if (lane() % 16 == 15) [[unroll]]
+        for (int k = 0; k < PAIRS; ++k) v[k] = vec2(1, 0);
+}
+
+#if defined(NORM) || defined(QKV) || defined(GRAM)
+// Leaves LN(v) in tile A, as the input of the QKV projection.
+void nextNorm(vec2 v[PAIRS], int row, bool ok) {
+    normalizeToken(v, EPSILON);
+    fillSpare(v);
+    [[unroll]] for (int k = 0; k < PAIRS; ++k)
+        storeTilePair(TILE_A, row, 32 * k + lane(), ok ? v[k] : vec2(0));
+}
+#endif
+
+#if defined(NORM) || defined(QKV)
+void projectQkv(Window w) {
+    int plane = op.batch * op.h * op.w * S;
+    PART_LOOP for (int part = 0; part < 3; ++part) {
+        SUM sum[2][2];
+        CLEAR(sum)
+        MULTIPLY(sum, op.weights.y + part * SQUARE)
+        STORE_TILE(TILE_B, sum)
+        barrier();
+        writePlane(TILE_B, op.outputOffset + part * plane, w);
+        barrier();
+    }
+}
+#endif
+
+#ifdef AFFINE
+void main() {
+    int row = groupIndex() * SUBGROUPS + subgroup();
+    if (row >= op.batch * op.h * op.w) return;
+    vec2 v[PAIRS];
+    [[unroll]] for (int k = 0; k < PAIRS; ++k)
+        v[k] = loadResidual(op.offsets.x, row, 32 * k + lane());
+#ifdef LAST
+    layerNorm(v, op.weights.x, op.weights.x + VECTOR, EPSILON);
+#else
+    layerNorm(v, op.weights.x, op.weights.x + VECTOR, 1e-5);
+#endif
+    [[unroll]] for (int k = 0; k < PAIRS; ++k)
+#ifdef LAST
+        storePair(op.outputOffset, row, 32 * k + lane(), v[k]);
+#else
+        storeResidual(op.outputOffset, row, 32 * k + lane(), v[k]);
+#endif
+}
+#endif
+
+#ifdef NORM
+void main() {
+    Window w = windowAt(groupIndex() / windowCount(), groupIndex() % windowCount());
+    if (w.batch >= op.batch) return;
+    ROW_LOOP for (int i = 0; i < ROWS; ++i) {
+        int row = subgroup() + i * SUBGROUPS;
+        if (row >= 64) break;
+        bool ok = valid(w, row);
+        int token = ok ? tokenAt(w, row) : 0;
+        vec2 v[PAIRS];
+        [[unroll]] for (int k = 0; k < PAIRS; ++k)
+            v[k] = loadResidual(op.offsets.x, token, 32 * k + lane());
+        nextNorm(v, row, ok);
+    }
+    barrier();
+    projectQkv(w);
+}
+#endif
+
+#ifdef PROJECT
+void main() {
+    Window w = windowAt(groupIndex() / windowCount(), groupIndex() % windowCount());
+    if (w.batch >= op.batch) return;
+    int branchW = op.weights.x, map = branchW + 10 * VECTOR, mapOut = map + SPATIAL_HIDDEN * VECTOR;
+    int projW = mapOut + 128, norm = projW + SQUARE, fc1 = norm + 2 * VECTOR;
+    int plane = op.batch * op.h * op.w * S;
+#ifdef CHANNEL
+    stagePlane(TILE_A, op.offsets.y, w);
+    barrier();
+    {
+        FLOAT_SUM o[2][2];
+        APPLY_ATTENTION(o, op.more[0].x)
+        barrier();
+        STORE_TILE(TILE_A, o)
+        barrier();
+    }
+    uint branch[ROWS][PAIRS];
+    GROUP_LOOP for (int group = 0; group < PAIRS; ++group) {
+        vec2 sums[ROWS];
+        stageHalo(TILE_B, op.offsets.y, group, w);
+        barrier();
+        depthwise(sums, TILE_B, group, branchW);
+        vec2 bias = param(branchW + 9 * VECTOR, 32 * group + lane());
+        barrier();
+        ROW_LOOP for (int i = 0; i < ROWS; ++i) branch[i][group] = packHalf2x16(fastGelu(sums[i] + bias));
+    }
+#endif
+    ROW_LOOP for (int i = 0; i < ROWS; ++i) {
+        int row = subgroup() + i * SUBGROUPS;
+        if (row >= 64) break;
+        bool ok = valid(w, row);
+        int token = ok ? tokenAt(w, row) : 0;
+        vec2 u[PAIRS], v[PAIRS];
+        [[unroll]] for (int k = 0; k < PAIRS; ++k) {
+            int pair = 32 * k + lane();
+#ifdef CHANNEL
+            u[k] = unpackHalf2x16(branch[i][k]);
+            v[k] = tilePair(TILE_A, row, pair);
+#else
+            u[k] = loadPair(op.offsets.y + 2 * plane, token, pair);
+            v[k] = loadPair(op.offsets.y + plane, token, pair);
+#endif
+        }
+        // `mapOut` holds the hidden biases, the output weights and the output bias.
+        float gate = scalar(mapOut, 2 * SPATIAL_HIDDEN);
+        [[unroll]] for (int h = 0; h < SPATIAL_HIDDEN; ++h) {
+            float sum = 0.0;
+            [[unroll]] for (int k = 0; k < PAIRS; ++k)
+                sum += dot(u[k], param(map + h * VECTOR, 32 * k + lane()));
+            gate += fastGelu(subgroupAdd(sum) + scalar(mapOut, h)) * scalar(mapOut, SPATIAL_HIDDEN + h);
+        }
+        gate = sigmoid(gate);
+        [[unroll]] for (int k = 0; k < PAIRS; ++k)
+            u[k] = u[k] * floatPairs[op.offsets.w / 4 + w.batch * (S / 2) + 32 * k + lane()] + v[k] * gate;
+        fillSpare(u);
+        [[unroll]] for (int k = 0; k < PAIRS; ++k)
+            storeTilePair(TILE_A, row, 32 * k + lane(), u[k]);
+    }
+    barrier();
+    SUM sum[2][2];
+    CLEAR(sum)
+    MULTIPLY(sum, projW)
+    STORE_TILE(TILE_B, sum)
+    barrier();
+    ROW_LOOP for (int i = 0; i < ROWS; ++i) {
+        int row = subgroup() + i * SUBGROUPS;
+        if (row >= 64) break;
+        bool ok = valid(w, row);
+        int token = ok ? tokenAt(w, row) : 0;
+        vec2 v[PAIRS];
+        [[unroll]] for (int k = 0; k < PAIRS; ++k)
+            v[k] = loadResidual(op.offsets.x, token, 32 * k + lane()) +
+                   tilePair(TILE_B, row, 32 * k + lane()) / RESIDUAL_SCALE;
+        [[unroll]] for (int k = 0; k < PAIRS; ++k)
+            if (ok) storeResidual(op.outputOffset, token, 32 * k + lane(), v[k]);
+        normalizeToken(v, EPSILON);
+        fillSpare(v);
+        [[unroll]] for (int k = 0; k < PAIRS; ++k)
+            storeTilePair(TILE_A, row, 32 * k + lane(), v[k]);
+    }
+    PART_LOOP for (int part = 0; part < 2; ++part) {
+        barrier();
+        CLEAR(sum)
+        MULTIPLY(sum, fc1 + part * SQUARE)
+        STORE_GELU(TILE_B, sum)
+        barrier();
+        if (part == 0) writePlane(TILE_B, op.offsets.y + 2 * plane, w);
+    }
+    ROW_LOOP for (int i = 0; i < ROWS; ++i) {
+        int row = subgroup() + i * SUBGROUPS;
+        if (row >= 64) break;
+        bool ok = valid(w, row);
+        vec2 v[PAIRS];
+        [[unroll]] for (int k = 0; k < PAIRS; ++k)
+            v[k] = tilePair(TILE_B, row, 32 * k + lane());
+        layerNorm(v, norm, norm + VECTOR, 1e-5);
+        [[unroll]] for (int k = 0; k < PAIRS; ++k)
+            if (ok) storePair(op.offsets.z, tokenAt(w, row), 32 * k + lane(), v[k]);
+    }
+}
+#endif
+
+#ifdef FFN
+void ffn(Window w) {
+    int gateW = op.weights.x, fc2 = gateW + 10 * VECTOR, plane = op.batch * op.h * op.w * S;
+    GROUP_LOOP for (int group = 0; group < PAIRS; ++group) {
+        vec2 sums[ROWS];
+        stageHalo(TILE_B, op.offsets.z, group, w);
+        barrier();
+        depthwise(sums, TILE_B, group, gateW);
+        vec2 bias = param(gateW + 9 * VECTOR, 32 * group + lane());
+        ROW_LOOP for (int i = 0; i < ROWS; ++i) {
+            int row = subgroup() + i * SUBGROUPS;
+            if (row >= 64) break;
+            int token = valid(w, row) ? tokenAt(w, row) : 0;
+            vec2 v = loadPair(op.offsets.y + 2 * plane, token, 32 * group + lane()) * (sums[i] + bias);
+            storeTilePair(TILE_A, row, 32 * group + lane(), lane() % 16 == 15 ? vec2(1, 0) : v);
+        }
+        barrier();
+    }
+    SUM sum[2][2];
+    CLEAR(sum)
+    MULTIPLY(sum, fc2)
+    barrier();
+    STORE_TILE(TILE_B, sum)
+    barrier();
+    ROW_LOOP for (int i = 0; i < ROWS; ++i) {
+        int row = subgroup() + i * SUBGROUPS;
+        if (row >= 64) break;
+        bool ok = valid(w, row);
+        int token = ok ? tokenAt(w, row) : 0;
+        vec2 v[PAIRS];
+        [[unroll]] for (int k = 0; k < PAIRS; ++k)
+            v[k] = loadResidual(op.offsets.x, token, 32 * k + lane()) +
+                   tilePair(TILE_B, row, 32 * k + lane()) / RESIDUAL_SCALE;
+#if defined(QKV) || defined(GRAM)
+        [[unroll]] for (int k = 0; k < PAIRS; ++k)
+            if (ok) storeResidual(op.offsets.x, token, 32 * k + lane(), v[k]);
+        nextNorm(v, row, ok);
+#else
+        [[unroll]] for (int k = 0; k < PAIRS; ++k)
+            if (ok) storePair(op.outputOffset, token, 32 * k + lane(), v[k]);
+#endif
+    }
+    barrier();
+}
+
+#ifdef GRAM
+// The planes V, K and Q have their weights in that order.
+#define VALUE_SUMS
+#define VALUE_WEIGHTS op.weights.y
+#define KEY_WEIGHTS (op.weights.y + SQUARE)
+#define QUERY_WEIGHTS (op.weights.y + 2 * SQUARE)
+#include "../common/token_gram.glsl"
+#else
+void main() {
+    Window w = windowAt(groupIndex() / windowCount(), groupIndex() % windowCount());
+    if (w.batch >= op.batch) return;
+    ffn(w);
+#ifdef QKV
+    projectQkv(w);
+#endif
+}
+#endif
+#endif

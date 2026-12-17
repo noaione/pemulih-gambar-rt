@@ -11,7 +11,7 @@ use pemulih_gambar_cuda::{PrimaryContext, load_cuda_libraries};
 
 use crate::error::{InferError, Result};
 use crate::kernel::KernelSession;
-use crate::kernels::{open_kernel, vulkan_supports};
+use crate::kernels::open_kernel;
 use crate::tiler::{PageBuffers, PageTiler, run_tiled as tiler_run};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -123,7 +123,7 @@ fn open_auto(
         Err(err) => err,
     };
     *fallback = Some(cuda_err.to_string());
-    if !vulkan_supports(package.family) {
+    if !cfg!(feature = "vulkan") {
         return Err(cuda_err);
     }
     options.backend = Backend::Vulkan;

@@ -54,9 +54,7 @@ fn open_vulkan(package: &ModelPackage, options: &SessionOptions) -> Result<Box<d
         ModelFamily::MoSR => mosr::vulkan::open(package, options),
         ModelFamily::ESRGAN => esrgan::vulkan::open(package, options),
         ModelFamily::GFISRv2 => gfisrv2::vulkan::open(package, options),
-        ModelFamily::DAT2 => Err(InferError::InvalidArgument(
-            "Vulkan kernel is not implemented for DAT2".into(),
-        )),
+        ModelFamily::DAT2 => dat2::vulkan::open(package, options),
         ModelFamily::SPAN => span::vulkan::open(package, options),
         ModelFamily::FDAT => fdat::vulkan::open(package, options),
     }
@@ -68,11 +66,6 @@ fn open_vulkan(_: &ModelPackage, _: &SessionOptions) -> Result<Box<dyn KernelSes
         "This build of pemulih-gambar has no Vulkan backend; rebuild with the `vulkan` feature"
             .into(),
     ))
-}
-
-/// Whether [`open_kernel`] has a Vulkan kernel for `family` in this build.
-pub fn vulkan_supports(family: ModelFamily) -> bool {
-    cfg!(feature = "vulkan") && family != ModelFamily::DAT2
 }
 
 /// Spatial size and channel counts of one convolution in a kernel's forward pass.

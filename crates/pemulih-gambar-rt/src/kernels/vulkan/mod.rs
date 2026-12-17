@@ -2,4 +2,5 @@
 
 pub(in crate::kernels) mod nhwc;
 pub(in crate::kernels) mod pack;
+pub(in crate::kernels) mod tokens;
 pub(in crate::kernels) mod upscale;

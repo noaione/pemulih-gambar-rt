@@ -11,12 +11,8 @@
 #define TILE_H (64 / TILE_W)
 #include "../common/token_tile.glsl"
 
-const int SQUARE = S * S * 2; // bytes of an FP16 matrix
-const int VECTOR = S * 4;     // bytes of an FP32 vector
 const float EPSILON = 1e-5;
 const float ATTENTION_SCALE = 0.18257418583505536; // 30^-0.5
-const int SPLITS = 128;                            // partial sums per head, as in token_ops.comp
-const int PARTIAL = 1088;                          // floats each
 
 #if defined(NORM_ATTENTION) || defined(ATTENTION)
 // Attention of the normalized rows in tile A. Tokens outside the image are zero rows there, but keep
@@ -154,24 +150,8 @@ void main() {
     stagePlane(TILE_A, op.offsets.y, w);
     barrier();
 #ifdef CHANNEL
-    // Each head's values times its attention matrix.
     FLOAT_SUM o[2][2];
-    [[unroll]] for (int j = 0; j < 2; ++j) {
-        o[0][j] = FLOAT_SUM(0.0);
-        o[1][j] = FLOAT_SUM(0.0);
-        [[unroll]] for (int k = 0; k < 2; ++k) {
-            RIGHT b;
-            coopMatLoad(b, blocks,
-                        uint(op.more[0].x / 8 + ((w.batch * HEADS + head()) * 32 + M * j) * 4 + 2 * k), 4u,
-                        COLUMN_MAJOR);
-            [[unroll]] for (int i = 0; i < 2; ++i) {
-                LEFT a;
-                coopMatLoad(a, tile, tileMatrix(TILE_A, firstRow() + M * i, 2 * head() + k), TILE_STRIDE,
-                            ROW_MAJOR);
-                o[i][j] = coopMatMulAdd(a, b, o[i][j]);
-            }
-        }
-    }
+    APPLY_ATTENTION(o, op.more[0].x)
     barrier();
     STORE_TILE(TILE_A, o)
     barrier();
@@ -230,14 +210,7 @@ void main() {
         barrier();
         CLEAR(sum)
         MULTIPLY(sum, fc1 + part * SQUARE)
-        [[unroll]] for (int i = 0; i < 2; ++i) [[unroll]]
-            for (int j = 0; j < 2; ++j) {
-                HALF_SUM v;
-                [[unroll]] for (int e = 0; e < v.length(); ++e)
-                    v[e] = float16_t(fastGelu(float(sum[i][j][e])));
-                coopMatStore(v, tile, tileMatrix(TILE_B, firstRow() + M * i, 2 * head() + j), TILE_STRIDE,
-                             ROW_MAJOR);
-            }
+        STORE_GELU(TILE_B, sum)
         barrier();
         writePlane(TILE_B, op.offsets.w + part * plane, w);
     }
@@ -289,69 +262,10 @@ void ffn(Window w) {
 }
 
 #ifdef GRAM
-// Adds to `norms` this invocation's share of the squared norms of the head's channels in tile B.
-void addNorms(inout vec2 norms) {
-    vec2 sum = vec2(0);
-    [[unroll]] for (int i = 0; i < 32; ++i) {
-        vec2 v = tilePair(TILE_B, lane() / 16 * 32 + i, 16 * head() + lane() % 16);
-        sum += v * v;
-    }
-    norms += sum + subgroupShuffleXor(sum, 16u);
-}
-
-// A workgroup handles every SPLITS-th tile and adds to one set of partial sums. The Gram matrix stays in
-// the buffer between tiles to free registers, see `attention`.
-void main() {
-    int batch = groupIndex() / SPLITS, split = groupIndex() % SPLITS;
-    if (batch >= op.batch) return;
-    int qkv = op.weights.y + 2 * VECTOR, side = subgroup() % 2;
-    int to = op.offsets.w / 8 + ((batch * HEADS + head()) * SPLITS + split) * (PARTIAL / 4);
-    vec2 norms = vec2(0); // of Q in the first subgroup of a head, and of K in the second
-    if (split >= windowCount()) {
-        [[unroll]] for (int j = 0; j < 2; ++j)
-            coopMatStore(FLOAT_SUM(0.0), parked, uint(to + side * M * 8 + 4 * j), 8u, ROW_MAJOR);
-    }
-    for (int index = split; index < windowCount(); index += SPLITS) {
-        Window w = windowAt(batch, index);
-        ffn(w);
-        SUM sum[2][2];
-        CLEAR(sum)
-        MULTIPLY(sum, qkv + 2 * SQUARE)
-        STORE_TILE(TILE_B, sum)
-        barrier();
-        writePlane(TILE_B, op.outputOffset, w);
-        CLEAR(sum)
-        MULTIPLY(sum, qkv)
-        barrier();
-        STORE_TILE(TILE_B, sum)
-        barrier();
-        if (side == 0) addNorms(norms);
-        // The columns of 16 channels, for this subgroup's rows of Q^T K.
-        LEFT q[4];
-        [[unroll]] for (int step = 0; step < 4; ++step)
-            coopMatLoad(q[step], tile, tileMatrix(TILE_B, M * step, 2 * head() + side), TILE_STRIDE,
-                        COLUMN_MAJOR);
-        CLEAR(sum)
-        MULTIPLY(sum, qkv + SQUARE)
-        barrier();
-        STORE_TILE(TILE_B, sum)
-        barrier();
-        if (side == 1) addNorms(norms);
-        [[unroll]] for (int j = 0; j < 2; ++j) {
-            uint at = uint(to + side * M * 8 + 4 * j);
-            FLOAT_SUM gram = FLOAT_SUM(0.0);
-            if (index != split) coopMatLoad(gram, parked, at, 8u, ROW_MAJOR);
-            [[unroll]] for (int step = 0; step < 4; ++step) {
-                RIGHT k;
-                coopMatLoad(k, tile, tileMatrix(TILE_B, M * step, 2 * head() + j), TILE_STRIDE, ROW_MAJOR);
-                gram = coopMatMulAdd(q[step], k, gram);
-            }
-            coopMatStore(gram, parked, at, 8u, ROW_MAJOR);
-        }
-        BUFFER_BARRIER;
-    }
-    if (lane() < 16) floatPairs[to * 2 + 512 + 16 * side + lane()] = norms;
-}
+#define QUERY_WEIGHTS (op.weights.y + 2 * VECTOR)
+#define KEY_WEIGHTS (QUERY_WEIGHTS + SQUARE)
+#define VALUE_WEIGHTS (QUERY_WEIGHTS + 2 * SQUARE)
+#include "../common/token_gram.glsl"
 #else
 void main() {
     Window w = windowAt(groupIndex() / windowCount(), groupIndex() % windowCount());

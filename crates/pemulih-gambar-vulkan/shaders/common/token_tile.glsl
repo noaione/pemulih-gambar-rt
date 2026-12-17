@@ -51,7 +51,9 @@ const int SUBGROUPS = 2 * HEADS;
 const int PAIRS = HEADS / 2;
 const int ROWS = (64 + SUBGROUPS - 1) / SUBGROUPS;
 const int M = 16;
-const int BLOCKS = S / 8; // per token, of 8 channels
+const int BLOCKS = S / 8;     // per token, of 8 channels
+const int SQUARE = S * S * 2; // bytes of an FP16 matrix
+const int VECTOR = S * 4;     // bytes of an FP32 vector
 const int TILE_A = 0;
 const int TILE_B = 64 * BLOCKS;
 
@@ -123,6 +125,7 @@ void storeTilePair(int base, int row, int pair, vec2 v) {
     tile[tileBlock(base, row, pair / 4)][pair % 4] = packHalf2x16(v);
 }
 vec2 param(int byteOffset, int pair) { return params2[byteOffset / 8 + pair]; }
+float scalar(int byteOffset, int i) { return uintBitsToFloat(packed[byteOffset / 4 + i]); }
 
 // Copies the tile of an FP16 plane to shared memory, with zeros outside the image, and back. The parking
 // forms are for planes that the same workgroup reads again, after BUFFER_BARRIER.
@@ -177,8 +180,38 @@ WRITE_PLANE(parkPlane, parked)
             coopMatStore(HALF_SUM(value[i][j]), tile, tileMatrix(base, firstRow() + M * i, 2 * head() + j),  \
                          TILE_STRIDE, ROW_MAJOR);
 
-// LayerNorm of one token over this subgroup.
-void layerNorm(inout vec2 v[PAIRS], int scale, int shift, float epsilon) {
+// The same for GELU(sum).
+#define STORE_GELU(base, sum)                                                                                \
+    [[unroll]] for (int i = 0; i < 2; ++i) [[unroll]]                                                        \
+        for (int j = 0; j < 2; ++j) {                                                                        \
+            HALF_SUM v;                                                                                      \
+            [[unroll]] for (int e = 0; e < v.length(); ++e)                                                  \
+                v[e] = float16_t(fastGelu(float(sum[i][j][e])));                                             \
+            coopMatStore(v, tile, tileMatrix(base, firstRow() + M * i, 2 * head() + j), TILE_STRIDE,         \
+                         ROW_MAJOR);                                                                         \
+        }
+
+// o = each head's values in tile A times its channel attention matrix, from the tensor at `offset`.
+#define APPLY_ATTENTION(o, offset)                                                                           \
+    [[unroll]] for (int j = 0; j < 2; ++j) {                                                                 \
+        o[0][j] = FLOAT_SUM(0.0);                                                                            \
+        o[1][j] = FLOAT_SUM(0.0);                                                                            \
+        [[unroll]] for (int k = 0; k < 2; ++k) {                                                             \
+            RIGHT b;                                                                                         \
+            coopMatLoad(b, blocks,                                                                           \
+                        uint((offset) / 8 + ((w.batch * HEADS + head()) * 32 + M * j) * 4 + 2 * k), 4u,      \
+                        COLUMN_MAJOR);                                                                       \
+            [[unroll]] for (int i = 0; i < 2; ++i) {                                                         \
+                LEFT a;                                                                                      \
+                coopMatLoad(a, tile, tileMatrix(TILE_A, firstRow() + M * i, 2 * head() + k), TILE_STRIDE,    \
+                            ROW_MAJOR);                                                                      \
+                o[i][j] = coopMatMulAdd(a, b, o[i][j]);                                                      \
+            }                                                                                                \
+        }                                                                                                    \
+    }
+
+// LayerNorm of one token over this subgroup, without and with scale and shift.
+void normalizeToken(inout vec2 v[PAIRS], float epsilon) {
     const float n = float(30 * HEADS);
     bool spare = lane() % 16 == 15; // the two unused slots of a head
     float sum = 0.0, squares = 0.0;
@@ -191,7 +224,12 @@ void layerNorm(inout vec2 v[PAIRS], int scale, int shift, float epsilon) {
     }
     float norm = inversesqrt(subgroupAdd(squares) / n + epsilon);
     [[unroll]] for (int k = 0; k < PAIRS; ++k)
-        v[k] = v[k] * norm * param(scale, 32 * k + lane()) + param(shift, 32 * k + lane());
+        v[k] *= norm;
+}
+void layerNorm(inout vec2 v[PAIRS], int scale, int shift, float epsilon) {
+    normalizeToken(v, epsilon);
+    [[unroll]] for (int k = 0; k < PAIRS; ++k)
+        v[k] = v[k] * param(scale, 32 * k + lane()) + param(shift, 32 * k + lane());
 }
 
 // 3x3 depthwise convolution of the 64 channels from `64 * group` on, for this subgroup's tokens.

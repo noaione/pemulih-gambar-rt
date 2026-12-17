@@ -1,7 +1,8 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
 // GELU of a 3x3 depthwise convolution of 64 channels on one 16x16 tile, and the FP32 sums of the result
-// over the tile. Subgroup i computes channels 8 * i to 8 * i + 7.
+// over the tile. Subgroup i computes channels 8 * i to 8 * i + 7. BIAS adds the vector after the filter. The
+// output goes to plane number `scratch` of its tensor.
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_EXT_control_flow_attributes : require
@@ -39,9 +40,15 @@ void main() {
     [[unroll]] for (int tap = 0; tap < 9; ++tap) [[unroll]]
         for (int k = 0; k < 2; ++k)
             taps[tap][k] = params4[op.weights.x / 16 + (tap * width + channel) * 2 + k];
+    vec4 bias[2] = vec4[2](vec4(0), vec4(0));
+#ifdef BIAS
+    [[unroll]] for (int k = 0; k < 2; ++k)
+        bias[k] = params4[op.weights.x / 16 + (9 * width + channel) * 2 + k];
+#endif
+    int to = op.outputOffset / 8 + (op.scratch * op.batch * op.h * op.w + image) * width + channel;
     [[unroll]] for (int i = lane; i < T * T; i += 32) {
         ivec2 at = ivec2(i % T, i / T);
-        vec4 sum[2] = vec4[2](vec4(0), vec4(0));
+        vec4 sum[2] = bias;
         [[unroll]] for (int tap = 0; tap < 9; ++tap) {
             uvec4 v = halo[((at.y + tap / 3) * HALO_W + at.x + tap % 3) * 9 + block];
             sum[0] += vec4(unpackHalf2x16(v.x), unpackHalf2x16(v.y)) * taps[tap][0];
@@ -53,9 +60,8 @@ void main() {
             sum[k] = vec4(fastGelu(sum[k].xy), fastGelu(sum[k].zw));
             total[k] += sum[k];
         }
-        blocks[op.outputOffset / 8 + (image + at.y * op.w + at.x) * width + channel] =
-            uvec4(packHalf2x16(sum[0].xy), packHalf2x16(sum[0].zw), packHalf2x16(sum[1].xy),
-                  packHalf2x16(sum[1].zw));
+        blocks[to + (at.y * op.w + at.x) * width] = uvec4(packHalf2x16(sum[0].xy), packHalf2x16(sum[0].zw),
+                                                          packHalf2x16(sum[1].xy), packHalf2x16(sum[1].zw));
     }
     [[unroll]] for (int k = 0; k < 2; ++k) {
         vec4 v = subgroupAdd(total[k]);

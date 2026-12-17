@@ -140,8 +140,11 @@ int outputBlock(ConvTile t, int offset, ivec2 at, int s, ivec2 phase) {
     [[unroll]] for (int tap = 0; tap < 9; ++tap) { ACCUMULATE_TAP(sum, tap, tap / 3, tap % 3, 0, PLANES, 0) }
 
 // Biases are stored as M equal rows of OUT_CHANNELS floats, ready to load as matrices.
+#ifndef BIAS_AT
+#define BIAS_AT op.weights.y
+#endif
 #define LOAD_BIAS(bias, j)                                                                                   \
-    coopMatLoad(bias, filters, uint(op.weights.y / 16 + OUT_FIRST / 4 + 4 * (j)), uint(OUT_CHANNELS / 4),    \
+    coopMatLoad(bias, filters, uint(BIAS_AT / 16 + OUT_FIRST / 4 + 4 * (j)), uint(OUT_CHANNELS / 4),         \
                 gl_CooperativeMatrixLayoutRowMajor);
 
 // Convolves the tile over `taps` filter taps from `firstTap` on, reading the halo at (dy, dx) for each

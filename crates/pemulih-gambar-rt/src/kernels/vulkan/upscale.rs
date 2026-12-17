@@ -7,7 +7,7 @@ use super::pack::Offsets;
 const PACK: i32 = 0;
 const RGB: i32 = 1;
 pub(in crate::kernels) const SILU: i32 = 2;
-pub(in crate::kernels) const LEAKY: i32 = 3;
+const LEAKY: i32 = 3;
 pub(in crate::kernels) const GELU: i32 = 4;
 pub(in crate::kernels) const SPAN_GATE: i32 = 5;
 pub(in crate::kernels) const CONCAT: i32 = 6;
@@ -100,6 +100,14 @@ pub(in crate::kernels) fn pointwise(
     let (h, w) = (inputs[0].h, inputs[0].w);
     let work = quads(g, c, h, w);
     g.custom(kind, inputs, c, h, w, work, stage, |_| {})
+}
+
+/// Leaky ReLU.
+pub(in crate::kernels) fn leaky(g: &mut Graph, x: Tensor, slope: f32, stage: usize) -> Tensor {
+    let work = quads(g, x.c, x.h, x.w);
+    g.custom(LEAKY, &[x], x.c, x.h, x.w, work, stage, |p| {
+        p.scratch = slope.to_bits() as i32;
+    })
 }
 
 /// `x * scale + y`.
