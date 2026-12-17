@@ -2,7 +2,16 @@
 
 ## Unreleased
 
-Nothing yet!
+### Added
+
+- **ESRGAN, DAT2, SPAN and FDAT on Vulkan** in `fp32`, `mixed` and `fp16`, so every model family now runs on both backends. Existing `.ummodel` files work as they are.
+  - On an RTX 3050 Laptop, whole pages take between 2% less and 22% more time than on CUDA at equal accumulation precision (`fp16` with `fp16_accumulation=1`). They need more VRAM than on CUDA, most for 4× ESRGAN. AMD, Intel and MoltenVK are untested for these four families.
+  - The fast kernels need cooperative matrices and 36–48 KiB of shared memory. Other GPUs use a slower portable path; see [Vulkan requirements](docs/vulkan.md#requirements).
+
+### Changed
+
+- `backend="auto"` now falls back to Vulkan for ESRGAN, DAT2, SPAN and FDAT too, instead of raising the CUDA error.
+- `run_tiled()` on Vulkan blends pages faster.
 
 ## [0.1.0] - 2026-12-16
 

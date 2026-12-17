@@ -1,6 +1,6 @@
 # Python inference quickstart
 
-`pemulih-gambar-rt` runs packed `.ummodel` models through one Python API (`InferenceSession`), on NVIDIA GPUs with CUDA or on other GPUs with the [Vulkan backend](vulkan.md). Supported families: **GateRV3**, **GateRV2**, **MoESR**, **GFISRv2**, **SMoSR**, **FiGSR**, **MoSR**, **ESRGAN**, **DAT2**, **SPAN**, and **FDAT** (ESRGAN, DAT2, SPAN and FDAT are CUDA only).
+`pemulih-gambar-rt` runs packed `.ummodel` models through one Python API (`InferenceSession`), on NVIDIA GPUs with CUDA or on other GPUs with the [Vulkan backend](vulkan.md). Supported families: **GateRV3**, **GateRV2**, **MoESR**, **GFISRv2**, **SMoSR**, **FiGSR**, **MoSR**, **ESRGAN**, **DAT2**, **SPAN**, and **FDAT**. All of them run on both backends.
 
 **Prerequisites:**
 
@@ -47,7 +47,7 @@ Image.fromarray(png).save("output/restored-tile.png")
 - **Output shape:** `session.run(None, {"input": tiles})` (or `session.run(["output"], {"input": tiles})`) returns a new NumPy array of shape `(N, 3, scale * H, scale * W)` with the same dtype as the input, where `scale` is `session.scale_factor`.
 - **Precision and dtype must match:**
   - `precision="mixed"` (default) expects `np.float32` input and returns `np.float32`.
-  - `precision="fp16"` expects `np.float16` input (`tiles.astype(np.float16)`) and returns `np.float16`.
+  - `precision="fp16"` expects `np.float16` input (`tiles.astype(np.float16)`) and returns `np.float16` on CUDA. Vulkan takes and returns `np.float32` in every mode.
   - `precision="fp32"` (every family except GateRV2 and MoESR on CUDA) expects `np.float32` input and returns `np.float32`.
   - One `.ummodel` file works with every precision mode supported by its family.
 - **Batching:** Stack equal-size CHW tiles with `np.stack(chw_tiles)` to form `(N, 3, H, W)`; `restored[i]` corresponds to tile `i`.
@@ -104,9 +104,9 @@ Pass a `pg.SessionOptions(...)` instance to `InferenceSession` to configure prec
 | Field | Default | What it does |
 | --- | --- | --- |
 | `precision` | `"mixed"` | `"mixed"` (FP32 NumPy I/O, half-precision weights/ops where supported), `"fp16"` (FP16 NumPy I/O), or `"fp32"` (every family except GateRV2 and MoESR on CUDA). On Vulkan, every mode takes FP32 NumPy I/O. |
-| `backend` | `"cuda"` | `"cuda"`, `"vulkan"` (see [Vulkan backend](vulkan.md)), or `"auto"`. `"auto"` tries CUDA when the session opens and falls back to Vulkan if CUDA cannot open the model (no NVIDIA driver, device or CUDA libraries, or an option CUDA lacks) and the model has a Vulkan kernel. On macOS it opens Vulkan directly. `session.get_backend()` returns the backend that opened; `get_session_info()` and `repr(session)` also report it (see below). `kernel_options` go to whichever backend opens, so options for the other one raise an error. |
+| `backend` | `"cuda"` | `"cuda"`, `"vulkan"` (see [Vulkan backend](vulkan.md)), or `"auto"`. `"auto"` tries CUDA when the session opens and falls back to Vulkan if CUDA cannot open the model (no NVIDIA driver, device or CUDA libraries, or an option CUDA lacks). On macOS it opens Vulkan directly. `session.get_backend()` returns the backend that opened; `get_session_info()` and `repr(session)` also report it (see below). `kernel_options` go to whichever backend opens, so options for the other one raise an error. |
 | `device_id` | `0` | GPU index: a CUDA device (respects `CUDA_VISIBLE_DEVICES`), or a `vulkan_devices()` index on Vulkan, including after an `"auto"` fallback. |
-| `cache_dir` | `None` | Writable directory for saving tuned GPU algorithm choices (`.umplan` files) so subsequent runs skip tuning. Used by GateRV3, GateRV2, MoESR, MoSR, GFISRv2 (`mixed`/`fp16`), FiGSR (`tune_convolutions=1`), ESRGAN, DAT2, and FDAT. CUDA Graphs are still captured per process. Vulkan sessions of every supported family also keep their compiled pipelines there (`vulkan_<driver cache UUID>_<shader hash>.umpipeline`), so later sessions skip SPIR-V compilation; GPU drivers keep their own shader caches as well. |
+| `cache_dir` | `None` | Writable directory for saving tuned GPU algorithm choices (`.umplan` files) so subsequent runs skip tuning. Used by GateRV3, GateRV2, MoESR, MoSR, GFISRv2 (`mixed`/`fp16`), FiGSR (`tune_convolutions=1`), ESRGAN, DAT2, and FDAT. CUDA Graphs are still captured per process. Vulkan sessions of every family also keep their compiled pipelines there (`vulkan_<driver cache UUID>_<shader hash>.umpipeline`), so later sessions skip SPIR-V compilation; GPU drivers keep their own shader caches as well. |
 | `enable_cuda_graph` | `True` | Captures the forward pass into a CUDA Graph and replays it to reduce CPU launch overhead. Set `False` to submit kernels directly. |
 | `kernel_options` | `{}` | Dictionary of `name: int` switches specific to the model family (see below). Unknown names or invalid values raise `RuntimeError`. |
 | `dll_dirs` | `()` | Directories searched in order to load CUDA dependencies (`cublasLt`, `cudnn`, and `cufft` for GFISRv2/FiGSR) before opening the session. Leave empty if PyTorch or `PATH` already loaded them. |
@@ -144,6 +144,8 @@ standalone = pg.SessionOptions(
 ## 4. Model-specific `kernel_options`
 
 The `.ummodel` header selects the kernel family automatically (`gaterv3`, `gaterv2`, `moesr`, `gfisrv2`, `smosr`, `figsr`, `mosr`, `esrgan`, `dat2`, `span`, or `fdat`). All `kernel_options` values are integers (`0` or `1` unless a range is noted).
+
+The options, plan caches and diagnostics below are for the CUDA backend. Vulkan sessions take the same [Vulkan options](vulkan.md#options) for every family and reject the CUDA ones.
 
 ### GateRV3
 
@@ -376,7 +378,7 @@ More detail: [DAT2 measurements](dev/handoff-dat2.md).
 - **Scale & precisions:** 2× · `"fp32"`, `"mixed"`, `"fp16"`
 - **Input constraints:** Any positive spatial dimensions (`H >= 1`, `W >= 1`)
 
-SPAN has no kernel options and does not use `cache_dir`. Each output pixel depends on at most 21 input pixels in every direction, so `overlap=32` is enough to hide tile edges at any tile size.
+On CUDA, SPAN has no kernel options and does not use `cache_dir`. Each output pixel depends on at most 21 input pixels in every direction, so `overlap=32` is enough to hide tile edges at any tile size.
 
 More detail: [SPAN measurements](dev/handoff-span.md).
 

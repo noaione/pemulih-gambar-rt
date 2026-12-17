@@ -1,6 +1,6 @@
 # pemulih-gambar-rt
 
-Native GPU inference runtime for image restoration and upscaling models: the [Umzi](https://github.com/umzi2) families, plus ESRGAN, DAT2, SPAN and FDAT. Checkpoints are packed into a single `.ummodel` file and run through one Python API (`InferenceSession`): on NVIDIA GPUs with custom CUDA kernels, tuned cuBLASLt/cuDNN plans, and CUDA Graph replay, or on any Vulkan GPU (AMD, Intel, NVIDIA, and macOS through MoltenVK) with the [Vulkan backend](docs/vulkan.md) (every family except ESRGAN, DAT2, SPAN and FDAT).
+Native GPU inference runtime for image restoration and upscaling models: the [Umzi](https://github.com/umzi2) families, plus ESRGAN, DAT2, SPAN and FDAT. Checkpoints are packed into a single `.ummodel` file and run through one Python API (`InferenceSession`): on NVIDIA GPUs with custom CUDA kernels, tuned cuBLASLt/cuDNN plans, and CUDA Graph replay, or on any Vulkan GPU (AMD, Intel, NVIDIA, and macOS through MoltenVK) with the [Vulkan backend](docs/vulkan.md), which runs every family.
 
 > **serik.at image toolkit**
 >

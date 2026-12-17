@@ -17,6 +17,8 @@ usually faster.
   (`maxComputeSharedMemorySize`): 48 KiB for DAT2 and FDAT-XL, 46 KiB for FDAT-M and ESRGAN, and
   36 KiB for SPAN. GPUs with less take the portable path, which is about 5 times slower for DAT2 on
   an RTX 3050.
+- Vulkan uses more VRAM than CUDA for ESRGAN, DAT2, SPAN and FDAT, most for 4× ESRGAN: about 550 MiB
+  against 100 MiB with 256 px tiles.
 - The backend is the `vulkan` Cargo feature, on by default in the wheels and `pemulih-gambar-cli`. A build
   with `--no-default-features` leaves it out: `backend="vulkan"` then raises an error and
   `vulkan_devices()` returns an empty list.
@@ -84,4 +86,5 @@ compilation. A new driver or GPU starts a new file. `get_session_info()["cache_s
 new pipelines were added to it. Most drivers also keep their own shader cache.
 
 Benchmarks and implementation notes are in [the GateRV3 Vulkan notes](dev/gaterv3-vulkan.md) and
-the model handoffs under [`dev/`](dev/).
+the model handoffs under [`dev/`](dev/). ESRGAN, SPAN, FDAT and DAT2 are compared with CUDA in
+[their Vulkan port notes](dev/vulkan-esrgan-span-fdat-dat2.md).
