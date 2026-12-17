@@ -107,6 +107,14 @@ Repeat `--backend` and `--precision` to benchmark their cross product. Each pair
 pemulih-gambar-cli run --model output/native/moesr.ummodel --input input.png --output output.png --backend cuda --backend vulkan --precision mixed --precision fp16 --warmup 2 --runs 5
 ```
 
+Pass repeatable `--kernel-option NAME=VALUE` arguments to customize kernel behavior; an unscoped option is sent to every selected pair. Since CUDA and Vulkan accept different options, prefix backend-specific ones with `cuda:`, `vulkan:`, or `hip:`. For example, a GateRV3 matrix can set `fp16_qkv` only for CUDA and `fp16_accumulation` only for Vulkan:
+
+```powershell
+pemulih-gambar-cli run --model output/native/gaterv3.ummodel --input input.png --output output.png --backend cuda --backend vulkan --precision mixed --precision fp16 --kernel-option cuda:fp16_qkv=1 --kernel-option vulkan:fp16_accumulation=1 --cache-dir output/cache
+```
+
+Backend-scoped options require an explicit `--backend`; `--backend auto` cannot select between different backend option sets. See [model-specific kernel options](quickstart.md#4-model-specific-kernel_options) and [Vulkan options](vulkan.md#options) for supported names and values. The older `--option` spelling remains an alias.
+
 Use `--warmup 0` to skip warm-up or `--runs N` to choose the number of measured passes. The report includes cache status, setup time, each warm-up and timed run, median, range, and input megapixels per second. Fastest and slowest are based on median latency. Every successful pair writes the result to `--output`, so the final PNG is from the last successful pair. This command runs the PNG dimensions as one inference shape; use the Python page tiler for larger images that exceed a model's supported shape.
 
 The same `CUDA_HOME` and `CUDNN_HOME`/`CUDNN_ROOT` variables are used by `run`. Alternatively, repeat `--dll-dir` with exact folders containing DLLs.

@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::{BufReader, BufWriter, IsTerminal};
+use std::io::{BufReader, BufWriter, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -68,7 +68,12 @@ enum Command {
         cache_dir: Option<PathBuf>,
         #[arg(long)]
         direct: bool,
-        #[arg(long = "option", value_name = "NAME=VALUE")]
+        /// Integer kernel option NAME=VALUE or BACKEND:NAME=VALUE; repeat to set multiple
+        #[arg(
+            long = "kernel-option",
+            visible_alias = "option",
+            value_name = "NAME=VALUE"
+        )]
         options: Vec<String>,
     },
 }
@@ -327,9 +332,36 @@ fn benchmark_configuration(
     dll_dirs: &[PathBuf],
     cache_dir: Option<&Path>,
     direct: bool,
-    kernel_options: &BTreeMap<String, i64>,
+    shared_kernel_options: &BTreeMap<String, i64>,
+    backend_kernel_options: &BTreeMap<String, BTreeMap<String, i64>>,
     color: bool,
 ) -> Result<BenchSummary, Box<dyn std::error::Error>> {
+    let requested_label = format!(
+        "{} / {}",
+        backend_name(requested_backend),
+        precision_name(precision)
+    );
+    println!(
+        "\n  {} · opening session",
+        paint(&requested_label, "1;36", color)
+    );
+    std::io::stdout().flush()?;
+    if requested_backend == Backend::Auto && !backend_kernel_options.is_empty() {
+        return Err(
+            "Backend-scoped kernel options require an explicit --backend (cuda, vulkan, or hip)"
+                .into(),
+        );
+    }
+    let mut kernel_options = shared_kernel_options.clone();
+    let backend_key = match requested_backend {
+        Backend::Cuda => Some("cuda"),
+        Backend::Vulkan => Some("vulkan"),
+        Backend::Hip => Some("hip"),
+        Backend::Auto => None,
+    };
+    if let Some(scoped) = backend_key.and_then(|key| backend_kernel_options.get(key)) {
+        kernel_options.extend(scoped.clone());
+    }
     let mut session = InferenceSession::open(
         model,
         SessionOptions {
@@ -339,7 +371,7 @@ fn benchmark_configuration(
             enable_cuda_graph: !direct,
             dll_dirs: dll_dirs.to_vec(),
             cache_dir: cache_dir.map(Path::to_path_buf),
-            kernel_options: kernel_options.clone(),
+            kernel_options,
         },
     )?;
     let backend = session.backend();
@@ -354,6 +386,11 @@ fn benchmark_configuration(
         .into());
     }
     let mut out_bytes = vec![0u8; usize::try_from(io.output.bytes)?];
+    println!(
+        "  Preparing   {} × {} shape; first use may tune kernel plans",
+        width, height
+    );
+    std::io::stdout().flush()?;
     session.prepare(shape)?;
     let setup = session.session_info();
     let model_info = session.model_info();
@@ -374,7 +411,7 @@ fn benchmark_configuration(
         CacheStatus::Disabled => "2",
     };
 
-    println!("\n  {}", paint(&label, "1;36", color));
+    println!("  Session     {}", paint(&label, "1;36", color));
     println!(
         "  Engine      {}  ·  device {}",
         model_info.kernel,
@@ -433,7 +470,7 @@ fn benchmark_configuration(
     } else {
         sorted_times[middle]
     };
-    Ok(BenchSummary {
+    let summary = BenchSummary {
         requested_backend,
         backend,
         precision,
@@ -443,7 +480,12 @@ fn benchmark_configuration(
         max_ms: sorted_times[sorted_times.len() - 1],
         output_width,
         output_height,
-    })
+    };
+    print!("  Releasing   {} session...", paint(&label, "36", color));
+    std::io::stdout().flush()?;
+    drop(session);
+    println!(" done");
+    Ok(summary)
 }
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
@@ -543,13 +585,31 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             direct,
             options,
         } => {
-            let mut kernel_options = BTreeMap::new();
+            let mut shared_kernel_options = BTreeMap::new();
+            let mut backend_kernel_options = BTreeMap::<String, BTreeMap<String, i64>>::new();
             for entry in options {
-                let (name, val) = entry
+                let (scope, assignment) = if let Some((backend, assignment)) = entry.split_once(':')
+                {
+                    let backend = backend.to_ascii_lowercase();
+                    if !matches!(backend.as_str(), "cuda" | "vulkan" | "hip") {
+                        return Err(format!(
+                            "Unknown kernel-option backend '{backend}'; use cuda, vulkan, or hip"
+                        )
+                        .into());
+                    }
+                    (Some(backend), assignment)
+                } else {
+                    (None, entry.as_str())
+                };
+                let (name, val) = assignment
                     .split_once('=')
                     .filter(|(k, v)| !k.is_empty() && !v.is_empty())
                     .ok_or_else(|| format!("Kernel options must use name=value format: {entry}"))?;
-                kernel_options.insert(name.to_string(), val.parse()?);
+                let target = match scope {
+                    Some(backend) => backend_kernel_options.entry(backend).or_default(),
+                    None => &mut shared_kernel_options,
+                };
+                target.insert(name.to_string(), val.parse()?);
             }
 
             if runs == 0 {
@@ -602,7 +662,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         &dll_dirs,
                         cache_dir.as_deref(),
                         direct,
-                        &kernel_options,
+                        &shared_kernel_options,
+                        &backend_kernel_options,
                         color,
                     ) {
                         Ok(summary) => summaries.push(summary),
