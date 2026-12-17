@@ -73,7 +73,7 @@ pub struct Adapter {
     pub family: u32,
     pub timestamp_bits: u32,
     pub subgroup32_arithmetic: bool,
-    /// Compute subgroups have arithmetic and shuffle operations.
+    /// Compute subgroups have arithmetic, shuffle and vote operations.
     subgroup_operations: bool,
     pub info: AdapterInfo,
 }
@@ -236,7 +236,9 @@ impl Context {
                 .supported_stages
                 .contains(vk::ShaderStageFlags::COMPUTE)
                 && subgroup.supported_operations.contains(
-                    vk::SubgroupFeatureFlags::ARITHMETIC | vk::SubgroupFeatureFlags::SHUFFLE,
+                    vk::SubgroupFeatureFlags::ARITHMETIC
+                        | vk::SubgroupFeatureFlags::SHUFFLE
+                        | vk::SubgroupFeatureFlags::VOTE,
                 );
             let limits = &properties.limits;
             let info = AdapterInfo {

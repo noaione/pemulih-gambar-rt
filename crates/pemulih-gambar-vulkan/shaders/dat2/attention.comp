@@ -9,16 +9,16 @@
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_vote : require
 #extension GL_EXT_control_flow_attributes : require
 #pragma use_vulkan_memory_model
 #include "../common/schedule.glsl"
-
 #include "windows.glsl"
 
 const int S = 192;
 const int M = 16;
-// How far scores may exceed the reference of the running softmax: exp(8) is still precise in FP16.
-const float HEADROOM = 8.0;
+// How far scores may exceed the reference of the running softmax: exp(10) fits in FP16.
+const float HEADROOM = 10.0;
 
 layout(local_size_x = 256) in;
 layout(set = 0, binding = 0, std430) buffer ActivationBlocks { uvec4 blocks[]; };
@@ -59,7 +59,6 @@ void stage(int base, int plane) {
 void main() {
     setWindow(groupIndex(), 1);
     if (batch >= op.batch) return;
-
     stage(TILE_K, 1);
     stage(TILE_V, 2); // Q, until it is in registers
     [[unroll]] for (int i = int(gl_LocalInvocationIndex); i < 945; i += 256)
@@ -76,79 +75,76 @@ void main() {
 
     int lane = int(gl_SubgroupInvocationID), exchange = EXCHANGE + 64 * int(gl_SubgroupID);
     int row = lane % 16, side = lane / 16; // two invocations share a query
-    FLOAT_SUM o[2][2];
-    float reference[2], total[2];
-    ivec2 cell[2];
-    [[unroll]] for (int i = 0; i < 2; ++i) {
+    // Sixteen queries at a time, to free registers.
+    [[dont_unroll]] for (int i = 0; i < 2; ++i) {
+        FLOAT_SUM o[2];
+        o[0] = FLOAT_SUM(0.0);
+        o[1] = FLOAT_SUM(0.0);
         int query = first + M * i + row;
-        cell[i] = cellOf(query);
-        total[i] = 0.0;
-        o[i][0] = FLOAT_SUM(0.0);
-        o[i][1] = FLOAT_SUM(0.0);
-    }
-    [[dont_unroll]] for (int start = 0; start < TOKENS; start += M) {
-        RIGHT key[2], value[2];
-        [[unroll]] for (int k = 0; k < 2; ++k) {
-            coopMatLoad(key[k], tile, uint(TILE_K + k * 2 * TOKENS + start * 2), 2u, COLUMN_MAJOR);
-            coopMatLoad(value[k], tile, uint(TILE_V + k * 2 * TOKENS + start * 2), 2u, ROW_MAJOR);
-        }
-        // This invocation's 8 keys are neighbours in one row of the window.
-        ivec2 keyCell = cellOf(start + 8 * side);
-        [[unroll]] for (int i = 0; i < 2; ++i) {
-            SUM score = coopMatMulAdd(q[i][0], key[0], SUM(0.0));
-            score = coopMatMulAdd(q[i][1], key[1], score);
+        ivec2 cell = cellOf(query);
+        float reference = 0.0, total = 0.0;
+        [[dont_unroll]] for (int start = 0; start < TOKENS; start += M) {
+            SUM score = SUM(0.0);
+            [[unroll]] for (int k = 0; k < 2; ++k) {
+                RIGHT key;
+                coopMatLoad(key, tile, uint(TILE_K + k * 2 * TOKENS + start * 2), 2u, COLUMN_MAJOR);
+                score = coopMatMulAdd(q[i][k], key, score);
+            }
             coopMatStore(FLOAT_SUM(score), tile, uint(exchange), 4u, ROW_MAJOR);
             subgroupBarrier();
-            int entry = biasEntry(cell[i], keyCell);
+            // This invocation's 8 keys are neighbours in one row of the window.
+            ivec2 keyCell = cellOf(start + 8 * side);
+            int entry = biasEntry(cell, keyCell);
             vec4 s[2];
             [[unroll]] for (int k = 0; k < 2; ++k) {
                 s[k] = uintBitsToFloat(tile[exchange + row * 4 + side * 2 + k]) * ATTENTION_SCALE;
-                [[unroll]] for (int c = 0; c < 4; ++c) {
+                [[unroll]] for (int c = 0; c < 4; ++c)
                     s[k][c] += table[entry - 4 * k - c];
-                    if (masked(cell[i], keyCell + ivec2(4 * k + c, 0))) s[k][c] += MASKED;
-                }
+                // Four neighbours are always in the same region.
+                if (masked(cell, keyCell + ivec2(4 * k, 0))) s[k] += MASKED;
             }
             vec4 highest = max(s[0], s[1]);
             float top = max(max(highest.x, highest.y), max(highest.z, highest.w));
             top = max(top, subgroupShuffleXor(top, 16u));
             subgroupBarrier();
             if (start == 0) {
-                reference[i] = top;
-            } else if (subgroupMax(top - reference[i]) > HEADROOM) {
-                float next = max(top, reference[i]), scale = exp(reference[i] - next);
-                reference[i] = next;
-                total[i] *= scale;
+                reference = top;
+            } else if (subgroupAny(top - reference > HEADROOM)) {
+                float next = max(top, reference), scale = exp(reference - next);
+                reference = next;
+                total *= scale;
                 [[unroll]] for (int k = 0; k < 2; ++k) {
-                    coopMatStore(o[i][k], tile, uint(exchange), 4u, ROW_MAJOR);
+                    coopMatStore(o[k], tile, uint(exchange), 4u, ROW_MAJOR);
                     subgroupBarrier();
                     [[unroll]] for (int c = 0; c < 2; ++c) {
                         int at = exchange + row * 4 + side * 2 + c;
                         tile[at] = floatBitsToUint(uintBitsToFloat(tile[at]) * scale);
                     }
                     subgroupBarrier();
-                    coopMatLoad(o[i][k], tile, uint(exchange), 4u, ROW_MAJOR);
+                    coopMatLoad(o[k], tile, uint(exchange), 4u, ROW_MAJOR);
                     subgroupBarrier();
                 }
             }
             [[unroll]] for (int k = 0; k < 2; ++k) {
-                s[k] = exp(s[k] - reference[i]);
-                total[i] += dot(s[k], vec4(1));
+                s[k] = exp(s[k] - reference);
+                total += dot(s[k], vec4(1));
             }
             tile[exchange + row * 2 + side] = uvec4(packHalf2x16(s[0].xy), packHalf2x16(s[0].zw),
                                                     packHalf2x16(s[1].xy), packHalf2x16(s[1].zw));
             subgroupBarrier();
             LEFT p;
             coopMatLoad(p, tile, uint(exchange), 2u, ROW_MAJOR);
-            [[unroll]] for (int k = 0; k < 2; ++k)
-                o[i][k] = coopMatMulAdd(p, value[k], o[i][k]);
+            [[unroll]] for (int k = 0; k < 2; ++k) {
+                RIGHT value;
+                coopMatLoad(value, tile, uint(TILE_V + k * 2 * TOKENS + start * 2), 2u, ROW_MAJOR);
+                o[k] = coopMatMulAdd(p, value, o[k]);
+            }
             subgroupBarrier();
         }
-    }
-    [[unroll]] for (int i = 0; i < 2; ++i) {
-        float scale = 1.0 / (total[i] + subgroupShuffleXor(total[i], 16u));
-        ivec2 at = position(first + M * i + row);
+        float scale = 1.0 / (total + subgroupShuffleXor(total, 16u));
+        ivec2 at = position(query);
         [[unroll]] for (int k = 0; k < 2; ++k) {
-            coopMatStore(o[i][k], tile, uint(exchange), 4u, ROW_MAJOR);
+            coopMatStore(o[k], tile, uint(exchange), 4u, ROW_MAJOR);
             subgroupBarrier();
             vec4 a = uintBitsToFloat(tile[exchange + row * 4 + side * 2]) * scale;
             vec4 b = uintBitsToFloat(tile[exchange + row * 4 + side * 2 + 1]) * scale;
