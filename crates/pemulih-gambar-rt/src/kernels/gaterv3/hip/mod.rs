@@ -212,9 +212,13 @@ impl HipSession {
             .map(|op| match op.kind {
                 OpKind::MeanProject => {
                     let input = resolved.tensors[op.input[0] as usize];
-                    (input.pixels() as u64).div_ceil(if input.c == 32 { 64 } else { 256 })
-                        * input.c as u64
-                        * 4
+                    let chunk = match input.c {
+                        32 | 64 => 64,
+                        128 => 32,
+                        256 => 16,
+                        _ => 256,
+                    };
+                    (input.pixels() as u64).div_ceil(chunk) * input.c as u64 * 4
                 }
                 _ => 0,
             })

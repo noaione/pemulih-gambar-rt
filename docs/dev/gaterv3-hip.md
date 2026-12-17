@@ -412,3 +412,134 @@ in `output/hip/opt-final-*`, `output/hip/page-final-*`, and
   4.12 -> 0.699 MB (global kernels 627 -> 431).
 - Tiled even/overlap/ring-strip pages and direct runs finite; tiled eval output
   bit-identical old vs new.
+
+## Optimization log pass 2 (RDNA3/RDNA4 2D LDS tiling, Inception & gate-pool halos)
+
+- **Split `mean_project` at all batch sizes** (`mean_project_split_hip` with 4
+  outputs/block at `batch == 1` and `mean_project_split8_hip` with 8
+  outputs/block at `batch > 1`): replaces the 1-block-per-image batch-16
+  launch so wide GPUs (such as 96-CU RDNA3) keep high CU occupancy across all 24
+  channel-scale projections.
+- **Unified single-pass LDS-tiled `inception_bands32` (16×16) and
+  `inception_bands64` (8×16)**: loads the 5-pixel spatial halo into odd-padded
+  LDS once, computes all three depthwise branches in registers, and writes all
+  hidden channels in one coalesced pass (`inception_bands32` fell from 4.369 to
+  1.430 ms at batch 16; `inception_bands64` fell from 0.728 to 0.502 ms).
+- **2D A+B double-buffered LDS 1×1 GEMMs & small-`cin` pointwise kernels**:
+  added `conv1x1_64x128_lds` (64×128, 256 threads) and `conv1x1_64x64_lds`
+  (64×64, 128 threads) with XOR-swizzled `pgrt_wmma::panel_store`/`panel_load`
+  double-buffering of both input and weight panels for high-grid shapes,
+  `conv1x1_32_64` (4 output tiles/wave), `conv1x1_48_32_lds` (weights in LDS),
+  and LDS weight staging in `concat_conv1x1_32`.
+- **8×8 halo + double-buffered weight-LDS 3×3 convolution**: added
+  `conv3x3_halo8x8_128` (256 threads) and `conv3x3_halo8x8_64` (128 threads) for
+  32-aligned non-32→32 3×3 encoder/decoder layers (`conv3x3_32` fell from
+  2.522 ms to 0.841 ms in `conv3x3_halo8x8_128`). A 16×16 weight-LDS variant
+  for 128×128 32→32 (`convolve_halo_128_16x16`) regressed against the existing
+  32×2 halo kernel and was reverted.
+- **LDS-halo-tiled `gate_pool32_hip`**: stages the 10×10 64-channel input
+  halo (`in_tile[10][10][33]`), weights, and bias in LDS for each 8×8 output
+  block (`gate_pool32` fell from 0.956 to 0.869 ms).
+- **Code object check (`gfx11-generic` and `gfx12-generic`)**: `llvm-readobj`
+  confirmed `0` VGPR spills and `0` scratch bytes on every GateRV3 kernel across
+  both architectures (`conv1x1_64x128_lds` 92/82 VGPRs, `conv1x1_64x64_lds`
+  105/88, `conv3x3_halo8x8_128` 132/99, `gate_pool32_hip` 94/94,
+  `inception_bands32` 19/19, `inception_bands64` 24/24).
+
+Measured on RX 9060 XT (`output/hip/opt-v2/`, median of 3 runs vs baseline at
+`a218ade`, using the FP32 Torch reference in `output/hip/vulkan-compare/`):
+
+| Checkpoint | Before b16 (ms / MPx/s) | After b16 (ms / MPx/s) | Before b1 (ms) | After b1 (ms) | Raw PSNR (dB) | SSIMULACRA2 mean / min | Peak VRAM (MiB) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Original GateRV3 | 1,013.54 / 8.311 | **741.44 / 11.362 (+36.7%)** | 3.963 | **3.789 (−4.4%)** | 85.773 | 92.340 / 91.062 | 446.4 |
+| IDC GateRV3 | 800.42 / 10.524 | **587.12 / 14.348 (+36.3%)** | 2.504 | **2.321 (−7.3%)** | 71.825 | 91.980 / 90.719 | 384.2 |
+
+In `rocprofv3` on original GateRV3, a single warmed batch-16 pass dropped from
+27.908 ms summed kernel time (29.570 ms GPU wall) to **20.084 ms** (**21.772 ms**
+GPU wall), and batch-1 dropped from 3.233 ms (4.892 ms wall) to **3.030 ms**
+(**4.695 ms** wall). Warmed GPU `run_tiled` (Even, overlap 0, batch 16, float32
+output) reached **11.786 MPx/s** (714.72 ms across 3 pages) on original and
+**14.801 MPx/s** (569.14 ms) on IDC; odd-shape (`79×167`) and overlap (`273×259`,
+overlap 0/19) checks against Vulkan measured 81.06–81.40 dB (original) and
+73.35–73.88 dB (IDC).
+
+## Optimization log pass 3 (RDNA3 VGPR cleanup and dispatch-reducing fusions)
+
+Targeted the actionable RDNA3 occupancy cliffs and fixed-gap dispatch overhead in
+[the HIP kernel source](../../crates/pemulih-gambar-hip/hip/kernels/gaterv3/kernels.hip)
+and [its forward dispatcher](../../crates/pemulih-gambar-rt/src/kernels/gaterv3/hip/forward.rs):
+
+- **RDNA3 (`gfx11-generic`) VGPR/occupancy fix**: Added `#if defined(__GFX11__) #pragma unroll 1 #else #pragma unroll #endif`
+  on the two-iteration `part` accumulation loop in `conv1x1_gemm_lds` and
+  `conv3x3_halo8x8_lds`. In `llvm-readobj` on `gaterv3-0-gfx11-generic.hsaco`,
+  `conv3x3_halo8x8_128` and `conv3x3_halo8x8_64` dropped from **132** to
+  **103** VGPRs (back under RDNA3's 128-VGPR 2-wave threshold, `0` spills),
+  `conv1x1_64x128_lds` dropped from **92** to **90** VGPRs, and
+  `conv1x1_64x64_lds` dropped from **105** to **102** VGPRs (`0` spills /
+  `0` scratch across all kernels on both `gfx11-generic` and `gfx12-generic`).
+- **Fused `gate_pool{64,128,256}_hip` (−20 dispatches)**: Templated
+  `gate_pool_hip<C, W, Chunk>` (`31–32` VGPRs, `2,048` B LDS, `0` spills) to
+  fuse `local_gate{64,128,256}` with `mean_partial_dynamic_hip` using matching
+  pixel chunk sizes (`64` for `C=32/64`, `32` for `C=128`, `16` for `C=256`).
+- **Fused `depthwise_attention_hip` (−12 dispatches)**: Loaded the 8×8 QKV
+  latent slice into a shared-memory union (`ScoresOrIn`, `36,864` B LDS, `79`
+  VGPRs on `gfx11-generic`, `48` VGPRs on `gfx12-generic`, `0` spills) to run
+  3×3 depthwise convolution directly before WMMA attention without a 1,536-channel
+  global round-trip.
+- **Fused `conv1x1_*_gate` (−12 dispatches) & `conv1x1_*_gskip` (−8 dispatches on original)**:
+  Added `Epilogue::Gate` and `Epilogue::GlobalSkip` to `store_conv` across
+  `conv1x1_64x128_lds`, `conv1x1_64x64_lds`, `conv1x1_32_lds`, and
+  `conv1x1_48_32_lds` when consumer/overlap guards hold.
+
+Measured medians across 3 `scripts/benchmark_hip.py hip` runs on the full-arch
+build (`gfx10-1`, `gfx10-3`, `gfx11`, `gfx12`; `cargo test -p pemulih-gambar-rt --features hip`
+19 passed, 0 failed):
+
+| Checkpoint | Baseline b16 (ms / MPx/s) | Pass 2 b16 (ms / MPx/s) | Pass 3 b16 (ms / MPx/s) | Pass 3 b1 (ms) | Raw PSNR (dB) | SSIMULACRA2 mean / min | Peak VRAM (MiB) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Original GateRV3 | 1,013.54 / 8.311 | 741.44 / 11.362 | **720.66 / 11.689 (+40.6% vs base)** | **3.433 (−13.4% vs base)** | 85.772 | 92.312 / 90.958 | 446.5 |
+| IDC GateRV3 | 800.42 / 10.524 | 587.12 / 14.348 | **571.92 / 14.729 (+39.9% vs base)** | **2.158 (−13.8% vs base)** | 71.825 | 91.984 / 90.765 | 384.3 |
+
+In warmed `rocprofv3` traces on original GateRV3, dispatches per pass dropped
+from **351** to **299** (**−52 dispatches**):
+
+- **Batch-16**: `19.029 ms` summed kernel time (`20.448 ms` GPU wall, `1.420 ms`
+  gap) on the final pass, with a last-10-run median of `19.356 ms` kernel /
+  `20.788 ms` wall / `1.432 ms` gap (vs `20.084 ms` / `21.772 ms` / `1.688 ms`
+  in Pass 2).
+- **Batch-1**: `2.791 ms` summed kernel time (`4.204 ms` GPU wall, `1.413 ms`
+  gap) on the final pass, with a last-10-run median of `2.793 ms` kernel /
+  `4.208 ms` wall / `1.415 ms` gap (vs `3.030 ms` / `4.695 ms` / `1.665 ms` in
+  Pass 2).
+- **Tiled & odd-shape parity vs Vulkan**: Warmed GPU `run_tiled` (Even,
+  overlap 0, batch 16, float32 output) reached **12.054 MPx/s** (`698.84 ms`
+  across 3 pages) on original and **14.946 MPx/s** (`563.65 ms`) on IDC;
+  odd-shape (`79×167`) and overlap (`273×259`, overlap 0/19) raw PSNRs against
+  Vulkan measured `81.24–81.50 dB` (original) and `73.42–74.15 dB` (IDC).
+
+### RDNA3 / wide-GPU headwinds and next candidates
+
+Pass 3 resolved the `conv3x3_halo8x8_{128,64}` RDNA3 128-VGPR cliff and cut the
+graph from 351 to **299 dispatches** (`~1.42 ms` fixed gap on Linux ROCm). What
+remains open:
+
+1. **Remaining fixed-gap fusions (~1.42 ms across 299 dispatches, potentially higher on Windows WDDM):**
+   - Fuse remaining `local_norm{32,64,128,256}` / `mean_project_split8_hip`
+     consumers, the remaining standalone `global_skip` (after `add`/`conv3x3`),
+     and `global_skip` → `rms` pairs where aliasing/bounds permit.
+2. **Remaining RDNA3 (`gfx11-generic`) VGPR/load pressure (needs 7900 XTX for wall-clock confirmation):**
+   - `conv1x1_64x64_lds` is now **102 VGPRs** on `gfx11-generic` (down from 105,
+     still in the 97–120 VGPR allocation bucket vs 96 for `conv1x1_64x128_lds` at
+     90 VGPRs).
+   - `conv3x3_32_32_halo*` (`112` VGPRs on `gfx11-generic` vs `92` on
+     `gfx12-generic`) issues 75 `global_load`s vs 39 on `gfx12-generic`; a 7900
+     XTX profile is needed to tell whether the 96 MB Infinity Cache hides those
+     weight reads or if a 32×2 kernel with lightweight weight staging helps on
+     `gfx11`.
+3. **Wide-GPU (96-CU) grid thresholds and Windows WDDM vs Linux ROCm (requires a 7900 XTX):**
+   - Routing thresholds in `crates/pemulih-gambar-rt/src/kernels/gaterv3/hip/forward.rs`
+     (`>= 96` blocks for `conv1x1_64x128_lds`, `>= 48` for `conv1x1_64x64_lds`,
+     `>= 64` for `conv3x3_halo8x8_128`) were tuned on 32 CUs. On 96 CUs,
+     64-block or 128-block grids can leave tail waves underutilized and should
+     be retuned against 7900 XTX `rocprofv3` traces (alongside Linux ROCm vs
+     Windows WDDM comparisons to isolate kernel time from submit overhead).

@@ -237,6 +237,26 @@ extern "C" __global__ void mean_project_batch1(half *out, const float *partial, 
     mean_project_group<128>(out, partial, weight, bias, pixels, channels, chunks, 0, first, first + 4);
 }
 
+extern "C" __global__ void __launch_bounds__(128) mean_project_split_hip(
+    half *out, const float *partial, const half *weight, const half *bias,
+    int pixels, int channels, int chunks) {
+    const int groups = (channels + 3) / 4;
+    const int image = blockIdx.x / groups;
+    const int first = (blockIdx.x % groups) * 4;
+    const int end = first + 4 < channels ? first + 4 : channels;
+    mean_project_group<128>(out, partial, weight, bias, pixels, channels, chunks, image, first, end);
+}
+
+extern "C" __global__ void __launch_bounds__(128) mean_project_split8_hip(
+    half *out, const float *partial, const half *weight, const half *bias,
+    int pixels, int channels, int chunks) {
+    const int groups = (channels + 7) / 8;
+    const int image = blockIdx.x / groups;
+    const int first = (blockIdx.x % groups) * 8;
+    const int end = first + 8 < channels ? first + 8 : channels;
+    mean_project_group<128>(out, partial, weight, bias, pixels, channels, chunks, image, first, end);
+}
+
 extern "C" __global__ void depthwise_hip(half *y, const half *x, const half *k, const half *b,
                                          int stride, int total) {
     depthwise_hip_spatial<8>(y, x, k, b, stride, total);
