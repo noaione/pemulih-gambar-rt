@@ -40,8 +40,8 @@ windows-sys = "0.101.0"
 candle-core = { version = "0.11.1", default-features = false }
 candle-nn = { version = "0.11.1", default-features = false }
 # Unreleased ash master: Vulkan 1.4.352 headers (cooperative_matrix2, cooperative_vector).
-ash = { git = "https://github.com/ash-rs/ash", rev = "69caaf042f4a570e0a353ad6d5b72878fb0c77fa", default-features = false, features = ["loaded", "debug", "std"] }
-zip = { version = "9.1.3", default-features = false }
+ash = { git = "https://github.com/ash-rs/ash", rev = "262b731dca440eba411f2abd70cbfc3c7edec0d2", default-features = false, features = ["loaded", "debug", "std"] }
+zip = { version = "9.10.0", default-features = false }
 png = "0.18.1"
 
 [workspace.lints.rust]

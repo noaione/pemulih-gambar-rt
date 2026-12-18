@@ -2,7 +2,9 @@
 
 ## Unreleased
 
-Nothing yet!
+### Build
+
+- Bump `ash` (`262b731dca440eba411f2abd70cbfc3c7edec0d2`) and `zip` (9.10.0)
 
 ## [0.2.0] - 2026-12-18
 

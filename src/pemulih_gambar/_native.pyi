@@ -3,9 +3,10 @@ from __future__ import annotations
 import os
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Any, Literal, Self
+from typing import TYPE_CHECKING, Any, Literal, Self
 
-import numpy as np
+if TYPE_CHECKING:
+    import numpy as np  # pyrefly: ignore[missing-import]
 
 PathArg = str | os.PathLike[str]
 __version__: str
@@ -60,11 +61,11 @@ class InferenceSession:
     def run(
         self,
         output_names: Sequence[str] | None,
-        input_feed: Mapping[str, np.ndarray],
-    ) -> list[np.ndarray]: ...
+        input_feed: Mapping[str, "np.ndarray"],
+    ) -> list["np.ndarray"]: ...
     def run_tiled(
         self,
-        image: np.ndarray,
+        image: "np.ndarray",
         *,
         tile_size: int,
         batch_size: int,
@@ -72,8 +73,8 @@ class InferenceSession:
         tiling: Literal["fixed", "variable", "even", "fewest-even"] = "fixed",
         overlap_method: Literal["centered", "linear"] = "centered",
         background: str = "white",
-        output_dtype: type[np.uint8] | type[np.float32] = ...,
-    ) -> np.ndarray: ...
+        output_dtype: type["np.uint8"] | type["np.float32"] = ...,
+    ) -> "np.ndarray": ...
     def estimate_tiled_memory(
         self,
         height: int,
@@ -84,7 +85,7 @@ class InferenceSession:
         overlap: int = 0,
         tiling: Literal["fixed", "variable", "even", "fewest-even"] = "fixed",
         overlap_method: Literal["centered", "linear"] = "centered",
-        output_dtype: type[np.uint8] | type[np.float32] = ...,
+        output_dtype: type["np.uint8"] | type["np.float32"] = ...,
     ) -> dict[str, Any]: ...
     def fit_tile_size(
         self,
@@ -99,7 +100,7 @@ class InferenceSession:
         max_whole_tile: int = 2048,
         tiling: Literal["fixed", "variable", "even", "fewest-even"] = "even",
         overlap_method: Literal["centered", "linear"] = "centered",
-        output_dtype: type[np.uint8] | type[np.float32] = ...,
+        output_dtype: type["np.uint8"] | type["np.float32"] = ...,
         headroom_fraction: float = 0.125,
     ) -> int: ...
 
