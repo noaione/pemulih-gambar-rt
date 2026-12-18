@@ -558,8 +558,8 @@ impl HipPlan {
             let mut offset = 0usize;
             while offset < cout {
                 let local = (cout - offset).min(128);
-                let out_tiles = (local + 15) / 16;
-                let use_w64 = no_matmul && local % 64 == 0;
+                let out_tiles = local.div_ceil(16);
+                let use_w64 = no_matmul && local.is_multiple_of(64);
                 let name = if use_w64 {
                     format!("moesr_conv_w_{out_tiles}")
                 } else {

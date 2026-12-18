@@ -208,7 +208,7 @@ impl HipPlan {
                 let sites = requested.n as usize * h as usize * w as usize;
                 let grid = [
                     (sites.div_ceil(64)).max(1) as u32,
-                    (filter.cout as usize).div_ceil(32).max(1) as u32,
+                    filter.cout.div_ceil(32).max(1) as u32,
                     1,
                 ];
                 let bias = if use_bias {

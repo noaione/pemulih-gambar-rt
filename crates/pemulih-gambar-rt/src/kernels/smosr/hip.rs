@@ -135,8 +135,7 @@ impl HipPlan {
             )?;
             push_conv(&mut list, rgb_skip, 16, 0, rgb_in, 8, 0, filters.rgb, 0)?;
             push_conv(&mut list, saved, 48, 0, rgb_in, 8, 0, filters.first_skip, 0)?;
-            for i in 0..filters.blocks.len() {
-                let [first, second, project] = filters.blocks[i];
+            for (i, &[first, second, project]) in filters.blocks.iter().enumerate() {
                 let from = if i == 0 { rgb_in } else { state };
                 let from_stride = if i == 0 { 8 } else { 48 };
                 let first_cin = if i == 0 { 8 } else { 48 };
@@ -249,8 +248,7 @@ impl HipPlan {
                 (padded_pixels as i32).into(),
             ],
         )?;
-        for i in 0..filters.blocks.len() {
-            let [first, second, project] = filters.blocks[i];
+        for (i, &[first, second, project]) in filters.blocks.iter().enumerate() {
             let (name, from) = if i == 0 {
                 ("conv_rgb_silu", activated)
             } else {

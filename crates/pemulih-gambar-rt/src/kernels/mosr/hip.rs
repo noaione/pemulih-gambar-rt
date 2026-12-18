@@ -201,7 +201,7 @@ impl HipPlan {
                 let sites = n as usize * conv_h as usize * conv_w as usize;
                 let grid = [
                     sites.div_ceil(64).max(1) as u32,
-                    (filter.cout as usize).div_ceil(32).max(1) as u32,
+                    filter.cout.div_ceil(32).max(1) as u32,
                     1,
                 ];
                 let bias = if filter.bias != 0 {
@@ -414,7 +414,7 @@ impl HipPlan {
                     h,
                     w,
                 )?;
-                let total = pixels * arch.s() as usize * arch.s() as usize * arch.groups() as usize;
+                let total = pixels * arch.s() * arch.s() * arch.groups();
                 push_elem(
                     &mut list,
                     "mosr_dysample_f32",
@@ -445,8 +445,8 @@ impl HipPlan {
                     dh,
                     dw,
                 )?;
-                let area = pixels * arch.s() as usize * arch.s() as usize / requested.n as usize;
-                let total = pixels * arch.s() as usize * arch.s() as usize;
+                let area = pixels * arch.s() * arch.s() / requested.n as usize;
+                let total = pixels * arch.s() * arch.s();
                 push_elem(
                     &mut list,
                     "mosr_unpack_rgb_f32",
@@ -472,7 +472,7 @@ impl HipPlan {
                     w,
                 )?;
                 let ens = arch.gps_ensemble();
-                let total = pixels * 3 * arch.s() as usize * arch.s() as usize;
+                let total = pixels * 3 * arch.s() * arch.s();
                 push_elem(
                     &mut list,
                     "mosr_gps_shuffle_f32",
@@ -671,8 +671,10 @@ impl HipPlan {
             push_conv(&mut list, projected, norm_out, blk.fc1, h, w)?;
             let fc1_bias = weights.wrapping_byte_add(blk.fc1.bias);
             if plain > 0 {
-                let use_vec8 =
-                    plain % 8 == 0 && proj_ch % 8 == 0 && gated_ch % 8 == 0 && gated_ch == hd;
+                let use_vec8 = plain.is_multiple_of(8)
+                    && proj_ch % 8 == 0
+                    && gated_ch % 8 == 0
+                    && gated_ch == hd;
                 let (name, count) = if use_vec8 {
                     ("plain_gate_nhwc_vec8", requested.pixels() * (plain / 8))
                 } else {
@@ -698,9 +700,9 @@ impl HipPlan {
             }
             let dw_weight = weights.wrapping_byte_add(blk.dw.weight);
             let dw_bias = weights.wrapping_byte_add(blk.dw.bias);
-            let use_dw_8ch = arch.d() % 8 == 0
-                && (2 * arch.hd() - arch.d()) % 8 == 0
-                && (arch.hd() - arch.d()) % 8 == 0
+            let use_dw_8ch = arch.d().is_multiple_of(8)
+                && (2 * arch.hd() - arch.d()).is_multiple_of(8)
+                && (arch.hd() - arch.d()).is_multiple_of(8)
                 && proj_ch % 8 == 0
                 && gated_ch % 8 == 0
                 && (k == 7 || k == 17);

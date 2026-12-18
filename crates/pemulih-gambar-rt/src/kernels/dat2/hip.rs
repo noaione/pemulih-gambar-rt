@@ -228,7 +228,7 @@ impl<'m> Launches<'m> {
     }
 
     fn push(&mut self, name: &str, grid: [u32; 3], threads: u32, args: Vec<Arg>) -> Result<()> {
-        if grid.iter().any(|v| *v == 0) {
+        if grid.contains(&0) {
             return Err(InferError::InvalidArgument("zero DAT2 launch grid".into()));
         }
         let kernel = if let Some(&kernel) = self.kernels.get(name) {
@@ -1274,7 +1274,7 @@ fn build_launches<'m>(
                 let gram_threads = if list.no_matmul { 256 } else { 128 };
                 list.push(
                     "dat2_channel_gram",
-                    [GRAM_SPLITS as u32, 6, n as u32],
+                    [GRAM_SPLITS, 6, n as u32],
                     gram_threads,
                     vec![
                         Arg::Address(gram),
@@ -1816,7 +1816,7 @@ impl HipPlan {
             &session.module,
             &session.network,
             weights,
-            &arena,
+            arena,
             &layout,
             input.as_ptr(),
             output.as_ptr(),

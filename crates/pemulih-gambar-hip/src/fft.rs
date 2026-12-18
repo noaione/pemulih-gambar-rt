@@ -69,6 +69,8 @@ impl FftPlan {
         Ok((plan, bytes))
     }
 
+    // Device addresses are only handed to hipFFT; the host never dereferences them.
+    #[allow(clippy::not_unsafe_ptr_arg_deref)]
     pub fn set_work_area(&self, workspace: *mut c_void) -> Result<()> {
         let api = HipRuntime::hipfft()?;
         // SAFETY: workspace outlives the plan's execution in the caller.
@@ -87,6 +89,8 @@ impl FftPlan {
         )
     }
 
+    // Device addresses are only handed to hipFFT; the host never dereferences them.
+    #[allow(clippy::not_unsafe_ptr_arg_deref)]
     pub fn exec_r2c(&self, input: *mut c_void, output: *mut c_void) -> Result<()> {
         let api = HipRuntime::hipfft()?;
         // SAFETY: both pointers address live device buffers of the planned shape.
@@ -96,6 +100,8 @@ impl FftPlan {
         )
     }
 
+    // Device addresses are only handed to hipFFT; the host never dereferences them.
+    #[allow(clippy::not_unsafe_ptr_arg_deref)]
     pub fn exec_c2r(&self, input: *mut c_void, output: *mut c_void) -> Result<()> {
         let api = HipRuntime::hipfft()?;
         // SAFETY: both pointers address live device buffers of the planned shape.

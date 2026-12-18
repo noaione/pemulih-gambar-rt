@@ -219,13 +219,13 @@ fn read_png(path: &Path) -> Result<(u32, u32, Vec<u8>), Box<dyn std::error::Erro
             }
         }
         png::ColorType::GrayscaleAlpha => {
-            for pixel in decoded.chunks_exact(2) {
+            for pixel in decoded.as_chunks::<2>().0 {
                 rgb.extend_from_slice(&[pixel[0], pixel[0], pixel[0]]);
             }
         }
         png::ColorType::Rgb => rgb.extend_from_slice(decoded),
         png::ColorType::Rgba => {
-            for pixel in decoded.chunks_exact(4) {
+            for pixel in decoded.as_chunks::<4>().0 {
                 rgb.extend_from_slice(&pixel[..3]);
             }
         }
@@ -241,7 +241,7 @@ fn rgb_to_tensor(rgb: &[u8], dtype: Dtype) -> Result<Vec<u8>, Box<dyn std::error
     let mut tensor = Vec::new();
     tensor.try_reserve_exact(capacity)?;
     for channel in 0..3 {
-        for pixel in rgb.chunks_exact(3) {
+        for pixel in rgb.as_chunks::<3>().0 {
             let value = f32::from(pixel[channel]) / 255.0;
             match dtype {
                 Dtype::Float16 => {
@@ -391,6 +391,7 @@ fn benchmark_name(summary: &BenchSummary) -> String {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn benchmark_configuration(
     model: &Path,
     output: &Path,

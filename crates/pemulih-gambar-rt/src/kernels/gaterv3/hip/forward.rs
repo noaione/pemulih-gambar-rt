@@ -399,7 +399,7 @@ impl Plan {
                         let x1 = act(cat.input[1]);
                         let x2 = act(cat.input[2]);
                         let x3 = act(cat.input[3]);
-                        let px = sites as i32;
+                        let px = sites;
                         launch!(
                             "concat_conv1x1_32",
                             groups(px, 128),

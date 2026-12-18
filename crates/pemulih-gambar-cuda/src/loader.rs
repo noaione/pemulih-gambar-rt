@@ -189,7 +189,7 @@ fn load_from_search_path(name: &str, directories: &[&Path]) -> Result<(Library, 
     };
     let roots = root_names
         .iter()
-        .filter_map(|name| env::var_os(name))
+        .filter_map(env::var_os)
         .filter(|root| !root.is_empty())
         .map(PathBuf::from);
     for root in roots {

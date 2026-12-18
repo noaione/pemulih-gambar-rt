@@ -626,9 +626,9 @@ impl<'a, 'm> Forward<'a, 'm> {
             h: spatial.h,
             w: spatial.w / 2 + 1,
         };
-        let area = spatial.area() as i32;
+        let area = spatial.area();
         let pixels = spatial.pixels() as i32;
-        let bins = freq.area() as i32;
+        let bins = freq.area();
         let freq_pixels = freq.pixels() as i32;
         let ortho = 1.0f32 / (area as f32).sqrt();
         let fp16 = self.fp16 as i32;
@@ -688,8 +688,8 @@ impl<'a, 'm> Forward<'a, 'm> {
             vec![
                 stem.into(),
                 state.into(),
-                (FEATURES as i32).into(),
-                (FEATURES as i32).into(),
+                FEATURES.into(),
+                FEATURES.into(),
                 0i32.into(),
                 0i32.into(),
                 FEATURES.into(),
@@ -935,8 +935,8 @@ impl<'a, 'm> Forward<'a, 'm> {
                     vec![
                         middle.into(),
                         state.into(),
-                        (FEATURES as i32).into(),
-                        (FEATURES as i32).into(),
+                        FEATURES.into(),
+                        FEATURES.into(),
                         0i32.into(),
                         0i32.into(),
                         FEATURES.into(),
@@ -962,11 +962,7 @@ impl<'a, 'm> Forward<'a, 'm> {
             ],
         )?;
         let wide = 3 * FEATURES as usize;
-        for (out_off, src) in [
-            (0i32, norm),
-            (FEATURES as i32, stem),
-            (2 * FEATURES as i32, middle),
-        ] {
+        for (out_off, src) in [(0i32, norm), (FEATURES, stem), (2 * FEATURES, middle)] {
             self.elementwise(
                 "copy_channels",
                 feature_count,
@@ -1471,7 +1467,7 @@ impl<'m> Launches<'m> {
         threads: u32,
         args: Vec<Arg>,
     ) -> Result<()> {
-        if grid.iter().any(|v| *v == 0) {
+        if grid.contains(&0) {
             return Err(InferError::InvalidArgument("zero FiGSR launch grid".into()));
         }
         let kernel = if let Some(&kernel) = self.kernels.get(name) {

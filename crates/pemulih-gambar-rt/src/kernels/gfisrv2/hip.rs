@@ -142,6 +142,7 @@ fn expand_channel(index: usize, canon: &[usize; HIDDEN]) -> usize {
 }
 
 /// Packs an OIHW 3x3 convolution as half OHWC with output/input channel maps.
+#[allow(clippy::too_many_arguments)]
 fn pack_conv(
     blob: &mut Blob,
     raw: &[u8],
@@ -439,7 +440,7 @@ impl<'m> Launches<'m> {
         threads: u32,
         args: Vec<Arg>,
     ) -> Result<()> {
-        if grid.iter().any(|v| *v == 0) {
+        if grid.contains(&0) {
             return Err(InferError::InvalidArgument(
                 "zero GFISRv2 launch grid".into(),
             ));
@@ -493,6 +494,7 @@ impl<'m> Launches<'m> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn push_conv<'m>(
     list: &mut Launches<'m>,
     weights: *mut c_void,
@@ -560,6 +562,7 @@ fn push_conv<'m>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn push_conv_f32<'m>(
     list: &mut Launches<'m>,
     weights: *mut c_void,
@@ -600,6 +603,7 @@ fn push_conv_f32<'m>(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_launches_fp32<'m>(
     module: &'m Module,
     packed: &WeightLayout,
@@ -1352,7 +1356,7 @@ impl HipPlan {
             &session.module,
             &session.packed,
             weights_ptr,
-            &arena,
+            arena,
             &layout,
             input_ptr,
             output_ptr,

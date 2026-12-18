@@ -209,7 +209,7 @@ impl<'m> Launches<'m> {
     }
 
     fn push(&mut self, name: &str, grid: [u32; 3], threads: u32, args: Vec<Arg>) -> Result<()> {
-        if grid.iter().any(|v| *v == 0) {
+        if grid.contains(&0) {
             return Err(InferError::InvalidArgument("zero FDAT launch grid".into()));
         }
         let kernel = if let Some(&kernel) = self.kernels.get(name) {
@@ -1723,7 +1723,7 @@ impl HipPlan {
             &session.module,
             &session.network,
             weights,
-            &arena,
+            arena,
             &layout,
             input.as_ptr(),
             output.as_ptr(),

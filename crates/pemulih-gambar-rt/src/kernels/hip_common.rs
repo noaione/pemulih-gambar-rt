@@ -80,7 +80,7 @@ impl<'module> HipLaunches<'module> {
         threads: u32,
         args: Vec<HipArg>,
     ) -> pemulih_gambar_hip::Result<()> {
-        if grid.iter().any(|value| *value == 0) {
+        if grid.contains(&0) {
             return Err(pemulih_gambar_hip::Error::Load(
                 "zero HIP launch grid".into(),
             ));

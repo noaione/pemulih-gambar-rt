@@ -47,24 +47,13 @@ impl TilingKernel {
     }
 }
 
+#[derive(Default)]
 pub(crate) struct PageMemory {
     pub(crate) arena: Option<DeviceBuffer>,
     pub(crate) host: Option<PinnedBuffer>,
     downloads: Option<Stream>,
     tiling_module: Option<Module>,
     tiling_kernels: [Option<KernelHandle>; 5],
-}
-
-impl Default for PageMemory {
-    fn default() -> Self {
-        Self {
-            arena: None,
-            host: None,
-            downloads: None,
-            tiling_module: None,
-            tiling_kernels: [None; 5],
-        }
-    }
 }
 
 impl PageMemory {

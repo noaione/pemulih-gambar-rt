@@ -410,6 +410,7 @@ impl<'a, 'm> Forward<'a, 'm> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn conv3(
         &mut self,
         out: *mut c_void,
@@ -1183,6 +1184,7 @@ impl<'a, 'm> Fp32Forward<'a, 'm> {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn conv3_f32(
         &mut self,
         out: *mut c_void,

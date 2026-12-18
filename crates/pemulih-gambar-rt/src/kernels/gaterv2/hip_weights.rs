@@ -91,14 +91,15 @@ pub(super) fn pack_weights(
     data: &[u8],
     fp32: bool,
 ) -> Result<PackedWeights> {
-    if data.len() % 4 != 0 {
+    let (chunks, rest) = data.as_chunks::<4>();
+    if !rest.is_empty() {
         return Err(InferError::InvalidArgument(
             "Invalid GateRV2 parameter bytes".into(),
         ));
     }
-    let mut values: Vec<f32> = data
-        .chunks_exact(4)
-        .map(|chunk| f32::from_le_bytes(chunk.try_into().expect("4-byte chunk")))
+    let mut values: Vec<f32> = chunks
+        .iter()
+        .map(|&chunk| f32::from_le_bytes(chunk))
         .collect();
 
     let prepare_level = |values: &mut Vec<f32>, level: &Level, decoder: bool| -> Result<()> {
