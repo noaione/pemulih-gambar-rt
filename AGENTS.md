@@ -37,6 +37,18 @@ support and benchmarks. The GateRV3 settings below apply to that model.
   individual batch-1 tile latency. Do not label latency as tiles per second.
 - Keep the detailed baseline instructions and measured results in `docs/dev/`; `docs/` itself holds the user guides.
 
+## Documentation
+
+- Keep internal design notes, handoffs, baseline instructions, and benchmark
+  results in `docs/dev/`. Any level of technical detail is fine there as long
+  as it is recorded clearly.
+- Keep user-facing documentation (`README.md` and `docs/*.md` outside
+  `docs/dev/`) simple, direct, and easy for end users to follow:
+  - Lead with the task and copy-pasteable commands or code snippets; avoid filler
+    prose, redundant restatements of CLI `--help` output, and internal
+    implementation/repository details.
+  - Prefer short bullet points and compact tables over long paragraphs.
+
 ## Python formatting and checking
 
 After changing Python files, always run these commands from the repository
