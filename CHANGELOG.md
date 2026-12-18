@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+Nothing yet!
+
+## [0.2.0] - 2026-12-18
+
 ### Added
 
 - **AMD HIP backend** (`backend="hip"`) on Windows and Linux x64 for all 11 model families in `fp32`, `mixed` and `fp16`. Wheels and CLIs embed `gfx11-generic` and `gfx12-generic` WMMA kernels plus a scalar fallback for `gfx10-1-generic` and `gfx10-3-generic`, built with ROCm 10.2. `run_tiled()` tiles pages on the GPU. `load_hip_libraries()`, `hip_devices()` and `hip_device_memory()` load the runtime and list devices; see [setup](docs/setup.md).

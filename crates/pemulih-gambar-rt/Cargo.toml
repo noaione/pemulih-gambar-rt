@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-description = "Native CUDA inference runtime for image restoration and upscaling models"
+description = "Native CUDA, HIP and Vulkan inference runtime for image restoration and upscaling models"
 
 [dependencies]
 sha2.workspace = true

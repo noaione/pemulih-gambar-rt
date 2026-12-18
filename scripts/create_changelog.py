@@ -18,7 +18,7 @@ If you find any problems, please report them on the [issues](https://github.com/
 > **Requirements**:
 > - NVIDIA GPU with compute capability 7.5 or newer (Turing / RTX 20 series and later)
 > - CUDA 13-compatible NVIDIA driver, cuBLASLt 13, and cuDNN 9 (plus cuFFT 12 for **GFISRv2** and **FiGSR**)
-> - OR, AMD GPU with ROCm 10.2 runtime libraries on Linux x64 for the HIP backend
+> - OR, AMD GPU with ROCm 10.2 runtime libraries on Windows or Linux x64 for the HIP backend
 > - OR, Vulkan 1.2 compatible GPU for the Vulkan backend
 
 ### Installing
