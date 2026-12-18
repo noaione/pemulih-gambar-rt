@@ -163,6 +163,7 @@ jobs:
               assert actual_version == expected_version, f"Expected wheel version {expected_version}, got {actual_version}"
 
           assert callable(pemulih_gambar.InferenceSession)
+          assert callable(pemulih_gambar.export_model)
           assert callable(pemulih_gambar.peek_model)
           assert callable(pemulih_gambar.hip_devices)
           assert callable(pemulih_gambar.hip_device_memory)
@@ -311,6 +312,7 @@ jobs:
               assert actual_version == expected_version, f"Expected wheel version {expected_version}, got {actual_version}"
 
           assert callable(pemulih_gambar.InferenceSession)
+          assert callable(pemulih_gambar.export_model)
           assert callable(pemulih_gambar.peek_model)
           assert callable(pemulih_gambar.hip_devices)
           assert callable(pemulih_gambar.hip_device_memory)
@@ -439,6 +441,7 @@ jobs:
               assert actual_version == expected_version, f"Expected wheel version {expected_version}, got {actual_version}"
 
           assert callable(pemulih_gambar.InferenceSession)
+          assert callable(pemulih_gambar.export_model)
           assert callable(pemulih_gambar.peek_model)
           assert callable(pemulih_gambar.vulkan_devices)
           assert pemulih_gambar.get_providers() == ["vulkan"]

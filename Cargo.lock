@@ -1167,6 +1167,7 @@ dependencies = [
  "half",
  "numpy",
  "pemulih-gambar-common",
+ "pemulih-gambar-export",
  "pemulih-gambar-rt",
  "pyo3",
 ]

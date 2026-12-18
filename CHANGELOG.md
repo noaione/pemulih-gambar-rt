@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- **Python bindings**: Added the `export_model()` function to export checkpoints to `.ummodel` packages directly from Python.
+
 ### Build
 
 - Bump `ash` (`262b731dca440eba411f2abd70cbfc3c7edec0d2`) and `zip` (9.10.0)

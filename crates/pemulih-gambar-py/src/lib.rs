@@ -6,7 +6,8 @@ use std::sync::{Mutex, MutexGuard};
 
 use model_info::{
     Dat2Model, EsrganModel, FdatModel, FiGSRModel, GFISRv2Model, GateRV2Model, GateRV3Model,
-    MoESRModel, MoSRModel, ModelInfo, ModelSection, SMoSRModel, SpanModel, peek_model, to_py_path,
+    MoESRModel, MoSRModel, ModelInfo, ModelSection, SMoSRModel, SpanModel, export_model,
+    peek_model, to_py_path,
 };
 use numpy::npyffi::PY_ARRAY_API;
 use numpy::{
@@ -1207,6 +1208,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(get_providers, m)?)?;
     m.add_function(wrap_pyfunction!(available_providers, m)?)?;
     m.add_function(wrap_pyfunction!(load_hip_libraries, m)?)?;
+    m.add_function(wrap_pyfunction!(export_model, m)?)?;
     m.add_function(wrap_pyfunction!(peek_model, m)?)?;
     m.add_function(wrap_pyfunction!(whole_page_tile, m)?)?;
     m.add_function(wrap_pyfunction!(vulkan_devices, m)?)?;

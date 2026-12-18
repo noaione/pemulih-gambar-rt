@@ -3,9 +3,10 @@ use std::path::{Path, PathBuf};
 use pemulih_gambar_common::{
     Dat2Metadata, EsrganMetadata, FdatMetadata, FiGSRMetadata, GFISRv2Metadata, GateRV2Metadata,
     GateRV3Metadata, InspectError, MoESRMetadata, MoSRMetadata, ModelPayload, ModelSectionInfo,
-    SMoSRMetadata, SpanMetadata, inspect_model,
+    PackageModelInfo, SMoSRMetadata, SpanMetadata, inspect_model,
 };
-use pyo3::exceptions::PyValueError;
+use pemulih_gambar_export::ExportError;
+use pyo3::exceptions::{PyFileNotFoundError, PyIsADirectoryError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyTuple};
 
@@ -620,12 +621,7 @@ fn convert_fdat(py: Python<'_>, m: FdatMetadata) -> PyResult<Py<PyAny>> {
     Ok(Py::new(py, obj)?.into_any())
 }
 
-#[pyfunction]
-pub(crate) fn peek_model(py: Python<'_>, path: PathBuf) -> PyResult<ModelInfo> {
-    let info = inspect_model(&path).map_err(|err| match err {
-        InspectError::Io(io_err) => PyErr::from(io_err),
-        InspectError::InvalidFormat(msg) => PyValueError::new_err(msg),
-    })?;
+fn convert_model_info(py: Python<'_>, info: PackageModelInfo) -> PyResult<ModelInfo> {
     let supported = info.supported();
     let py_path = to_py_path(py, &info.path)?;
     let mut section_objs = Vec::with_capacity(info.sections.len());
@@ -661,4 +657,39 @@ pub(crate) fn peek_model(py: Python<'_>, path: PathBuf) -> PyResult<ModelInfo> {
         problems,
         supported,
     })
+}
+
+#[pyfunction]
+pub(crate) fn peek_model(py: Python<'_>, path: PathBuf) -> PyResult<ModelInfo> {
+    let info = inspect_model(&path).map_err(|err| match err {
+        InspectError::Io(io_err) => PyErr::from(io_err),
+        InspectError::InvalidFormat(msg) => PyValueError::new_err(msg),
+    })?;
+    convert_model_info(py, info)
+}
+
+#[pyfunction]
+#[pyo3(signature = (checkpoint, output, kernel = None))]
+pub(crate) fn export_model(
+    py: Python<'_>,
+    checkpoint: PathBuf,
+    output: PathBuf,
+    kernel: Option<String>,
+) -> PyResult<ModelInfo> {
+    let info = py
+        .detach(|| pemulih_gambar_export::export_model(&checkpoint, &output, kernel.as_deref()))
+        .map_err(|err| match err {
+            ExportError::Io(io_err) => PyErr::from(io_err),
+            ExportError::Checkpoint(msg) if !checkpoint.exists() => {
+                PyFileNotFoundError::new_err(msg)
+            }
+            ExportError::Checkpoint(msg) if checkpoint.is_dir() => {
+                PyIsADirectoryError::new_err(msg)
+            }
+            ExportError::Checkpoint(msg) | ExportError::Unsupported(msg) => {
+                PyValueError::new_err(msg)
+            }
+            ExportError::Tensor(err) => PyValueError::new_err(err.to_string()),
+        })?;
+    convert_model_info(py, info)
 }

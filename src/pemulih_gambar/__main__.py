@@ -1,4 +1,4 @@
-"""Inspect pemulih-gambar model packages from the command line."""
+"""Inspect and export pemulih-gambar model packages from the command line."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ import json
 import sys
 from pathlib import Path
 
-from ._native import GateRV2Model, GateRV3Model, ModelInfo, MoESRModel, MoSRModel, peek_model
+from ._native import GateRV2Model, GateRV3Model, ModelInfo, MoESRModel, MoSRModel, export_model, peek_model
 
 
 def _bytes(count: int) -> str:
@@ -109,9 +109,21 @@ def _read(args: argparse.Namespace) -> int:
     return status
 
 
+def _export(args: argparse.Namespace) -> int:
+    try:
+        info = export_model(args.checkpoint, args.output, kernel=args.kernel)
+    except (OSError, ValueError) as error:
+        print(f"{args.checkpoint}: {error}", file=sys.stderr)
+        return 1
+    print(_summary(info))
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     """Run the requested model command and return its exit status."""
-    parser = argparse.ArgumentParser(prog="python -m pemulih_gambar", description="Inspect .ummodel packages.")
+    parser = argparse.ArgumentParser(
+        prog="python -m pemulih_gambar", description="Inspect and export .ummodel packages."
+    )
     commands = parser.add_subparsers(dest="command", required=True)
 
     read = commands.add_parser("read", help="inspect one or more .ummodel packages")
@@ -119,8 +131,17 @@ def main(argv: list[str] | None = None) -> int:
     read.add_argument("--json", action="store_true", help="print a JSON array instead of a summary")
     read.set_defaults(handler=_read)
 
+    export = commands.add_parser("export", help="convert a SafeTensors or PyTorch checkpoint into an .ummodel package")
+    export.add_argument("checkpoint", type=Path, help=".safetensors, .pth, .pt, or .ckpt state dictionary")
+    export.add_argument("-o", "--output", type=Path, required=True, help="destination .ummodel file")
+    export.add_argument(
+        "--kernel",
+        help="assert the detected native kernel family, such as gaterv3, gaterv2, or moesr",
+    )
+    export.set_defaults(handler=_export)
+
     arguments = list(sys.argv[1:] if argv is None else argv)
-    if arguments and arguments[0] not in ("read", "-h", "--help"):
+    if arguments and arguments[0] not in ("read", "export", "-h", "--help"):
         arguments.insert(0, "read")  # Preserve the original positional package reader.
     args = parser.parse_args(arguments)
     return args.handler(args)

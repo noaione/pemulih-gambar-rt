@@ -1,6 +1,6 @@
 # Export and inspect `.ummodel` packages
 
-Checkpoints are exported through the standalone `pemulih-gambar-cli` binary (`read`, `backends`, `export`, and `run`). `pemulih-gambar-cli backends` shows which GPU backends were compiled and which currently have a usable runtime and device. Both `pemulih-gambar-cli read` and `python -m pemulih_gambar read` inspect `.ummodel` metadata without initializing CUDA, and inference runs through `InferenceSession` as shown in the [quickstart](quickstart.md).
+Checkpoints can be exported either through the standalone `pemulih-gambar-cli` binary (`read`, `backends`, `export`, and `run`) or directly from Python via `pemulih_gambar.export_model()` / `python -m pemulih_gambar export`. `pemulih-gambar-cli backends` shows which GPU backends were compiled and which currently have a usable runtime and device. Both `pemulih-gambar-cli read` and `python -m pemulih_gambar read` inspect `.ummodel` metadata without initializing CUDA, and inference runs through `InferenceSession` as shown in the [quickstart](quickstart.md).
 
 ## Get `pemulih-gambar-cli`
 
@@ -15,6 +15,16 @@ cargo build --release -p pemulih-gambar-cli
 ```powershell
 pemulih-gambar-cli export --help
 pemulih-gambar-cli export CHECKPOINT -o MODEL.ummodel [--kernel FAMILY]
+python -m pemulih_gambar export CHECKPOINT -o MODEL.ummodel [--kernel FAMILY]
+```
+
+In Python, call `pemulih_gambar.export_model()`:
+
+```python
+import pemulih_gambar as pg
+
+info = pg.export_model("checkpoint.safetensors", "model.ummodel", kernel=None)
+print(info.family_name, info.supported, info.path)
 ```
 
 The exporter detects the architecture automatically on CPU (no PyTorch or CUDA runtime required); passing `--kernel` makes export fail if the detected family does not match. The output path must end in `.ummodel`. Packages are validated before replacing the destination file, embed the source checkpoint's SHA-256 digest, and produce byte-identical output on repeated runs.

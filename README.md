@@ -72,8 +72,9 @@ See [Installation and CUDA setup](docs/setup.md) for standalone library loading,
 Skip the export step if you already have a `.ummodel` file.
 
 ```powershell
-# Convert a supported checkpoint to .ummodel with pemulih-gambar-cli (runs on CPU)
+# Convert a supported checkpoint to .ummodel (runs on CPU; or call pg.export_model(...) in Python)
 pemulih-gambar-cli export checkpoint.safetensors -o model.ummodel
+python -m pemulih_gambar export checkpoint.safetensors -o model.ummodel
 
 # Inspect model metadata and validate the package without initializing CUDA
 pemulih-gambar-cli read model.ummodel

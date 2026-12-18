@@ -16,6 +16,7 @@ half.workspace = true
 numpy.workspace = true
 pyo3 = { workspace = true, features = ["extension-module"] }
 pemulih-gambar-common.workspace = true
+pemulih-gambar-export.workspace = true
 pemulih-gambar-rt = { workspace = true, default-features = false }
 
 [features]
