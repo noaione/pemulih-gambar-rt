@@ -1,37 +1,57 @@
 //! FiGSR kernel session: shared CUDA resources, construction, and the `KernelSession` implementation.
 
+#[cfg(feature = "cuda")]
 mod forward;
 #[cfg(feature = "hip")]
 pub(super) mod hip;
 mod memory;
 mod network;
+#[cfg(feature = "cuda")]
 mod plan;
+#[cfg(any(feature = "cuda", feature = "hip"))]
 mod weights;
 
+#[cfg(feature = "cuda")]
 use std::collections::{BTreeMap, HashMap};
+#[cfg(feature = "cuda")]
 use std::path::PathBuf;
+#[cfg(feature = "cuda")]
 use std::sync::Arc;
 
+#[cfg(feature = "cuda")]
 use pemulih_gambar_common::binary::BinaryReader;
+#[cfg(feature = "cuda")]
 use pemulih_gambar_common::model::{Dtype, IoDesc, TensorDesc};
+#[cfg(feature = "cuda")]
 use pemulih_gambar_common::{
     Digest, ModelFamily, ModelInfo, ModelPackage, Precision, Shape, TilingConstraints,
 };
+#[cfg(feature = "cuda")]
 use pemulih_gambar_cuda::kernels::kernel_images;
+#[cfg(feature = "cuda")]
 use pemulih_gambar_cuda::sys::cuda::{CUdeviceptr, CUfunction, CUstream};
+#[cfg(feature = "cuda")]
 use pemulih_gambar_cuda::sys::cufft::{CUFFT_C2R, CUFFT_R2C};
+#[cfg(feature = "cuda")]
 use pemulih_gambar_cuda::{
     CudaEvent, CudaGraphExec, CudaModule, CudaPlanCache, CudaRuntime, CudaStream, CudnnBackendPlan,
     CudnnDescriptor, CudnnHandleGuard, CufftPlan, DeviceBuffer, PlanCacheStatus, PlanKeyBuilder,
     PrimaryContext, device_vram_info, estimate_many_2d,
 };
 
+#[cfg(feature = "cuda")]
 use self::forward::KERNEL_NAMES;
+#[cfg(feature = "cuda")]
 use self::memory::{FigsrShape, checked_shape};
+#[cfg(feature = "cuda")]
 use self::network::Network;
+#[cfg(feature = "cuda")]
 use crate::error::{InferError, Result};
+#[cfg(feature = "cuda")]
 use crate::kernel::KernelSession;
+#[cfg(feature = "cuda")]
 use crate::kernels::drain_on_failure;
+#[cfg(feature = "cuda")]
 use crate::session::{CacheStatus, MemoryInfo, SessionInfo, SessionOptions};
 
 const SCALE: i32 = 2;
@@ -40,8 +60,11 @@ const FEATURES: i32 = 32;
 const HIDDEN: i32 = 80;
 const FOURIER: i32 = 8;
 const GROUP_BLOCKS: u32 = 12;
+#[cfg(feature = "cuda")]
 const COMPACT_EXPANSION: usize = 7 * (FOURIER as usize);
+#[cfg(feature = "cuda")]
 const PLAN_SCHEMA: u32 = 1;
+#[cfg(feature = "cuda")]
 const SAVED_PLAN_MARKER: u32 = 0x4647;
 const CONFIGURATION: [u32; 11] = [
     3,
@@ -57,6 +80,7 @@ const CONFIGURATION: [u32; 11] = [
     17,
 ];
 
+#[cfg(feature = "cuda")]
 struct SharedResources {
     primary: PrimaryContext,
     _module: CudaModule,
@@ -68,8 +92,10 @@ struct SharedResources {
 // SAFETY: only the cuDNN/cuBLASLt handles here are `!Sync`. They are used solely by
 // the session that created these resources; clones open their own handles, so no
 // two threads ever use a shared handle at once. Everything else here is `Sync`.
+#[cfg(feature = "cuda")]
 unsafe impl Sync for SharedResources {}
 
+#[cfg(feature = "cuda")]
 pub struct FigsrSession {
     shared: Arc<SharedResources>,
     cudnn: Option<CudnnHandleGuard>,
@@ -114,6 +140,7 @@ pub struct FigsrSession {
     variants: HashMap<[CUdeviceptr; 3], CudnnDescriptor>,
 }
 
+#[cfg(feature = "cuda")]
 impl FigsrSession {
     pub fn open(package: &ModelPackage, options: &SessionOptions) -> Result<Self> {
         if package.schema != 1 {
@@ -388,6 +415,7 @@ impl FigsrSession {
     }
 }
 
+#[cfg(feature = "cuda")]
 impl Drop for FigsrSession {
     fn drop(&mut self) {
         if self.shared.primary.scope().is_ok() {
@@ -400,6 +428,7 @@ impl Drop for FigsrSession {
     }
 }
 
+#[cfg(feature = "cuda")]
 impl FigsrSession {
     /// Uploads `input`, runs the prepared shape on the session stream, and
     /// downloads into `output`, returning once the copy back has finished.
@@ -424,6 +453,7 @@ impl FigsrSession {
     }
 }
 
+#[cfg(feature = "cuda")]
 impl KernelSession for FigsrSession {
     fn model_info(&self) -> ModelInfo {
         ModelInfo {

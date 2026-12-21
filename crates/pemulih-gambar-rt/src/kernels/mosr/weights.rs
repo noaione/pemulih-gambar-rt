@@ -1,9 +1,12 @@
 //! FP16 weight packing, including fused-gate layout and GPS folding.
 
 use super::network::Network;
+#[cfg(any(feature = "cuda", feature = "hip"))]
 use crate::error::{InferError, Result};
-use pemulih_gambar_cuda::float_to_half;
+#[cfg(any(feature = "cuda", feature = "hip"))]
+use pemulih_gambar_common::float_to_half;
 
+#[cfg(any(feature = "cuda", feature = "hip"))]
 fn checked_half(val: f32) -> Result<u16> {
     let h = float_to_half(val);
     if (h & 0x7fff) >= 0x7c00 {
@@ -24,11 +27,13 @@ fn write_f32(slice: &mut [u8], idx: usize, val: f32) {
     slice[off..off + 4].copy_from_slice(&val.to_le_bytes());
 }
 
+#[cfg(any(feature = "cuda", feature = "hip"))]
 fn write_u16(slice: &mut [u8], idx: usize, val: u16) {
     let off = idx * 2;
     slice[off..off + 2].copy_from_slice(&val.to_le_bytes());
 }
 
+#[cfg(any(feature = "cuda", feature = "hip"))]
 fn pack_fused_fc1(
     dst_w: &mut [u8],
     dst_b: &mut [u8],
@@ -90,6 +95,7 @@ fn pack_fused_fc1(
     Ok(())
 }
 
+#[cfg(any(feature = "cuda", feature = "hip"))]
 fn pack_fused_fc2(dst_w: &mut [u8], src_w: &[u8], dim: usize, hidden: usize) -> Result<()> {
     let ks_slices = hidden.div_ceil(16);
     let mut stage = 0usize;
@@ -149,6 +155,7 @@ pub(super) fn pack_f32_weights(src: &Network, raw: &[u8]) -> Vec<u8> {
     out
 }
 
+#[cfg(any(feature = "cuda", feature = "hip"))]
 pub(super) fn pack_half_weights(
     src: &Network,
     dst: &Network,

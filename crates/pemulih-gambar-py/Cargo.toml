@@ -20,7 +20,8 @@ pemulih-gambar-export.workspace = true
 pemulih-gambar-rt = { workspace = true, default-features = false }
 
 [features]
-default = ["vulkan"]
+default = ["cuda", "vulkan"]
+cuda = ["pemulih-gambar-rt/cuda"]
 vulkan = ["pemulih-gambar-rt/vulkan"]
 hip = ["pemulih-gambar-rt/hip"]
 

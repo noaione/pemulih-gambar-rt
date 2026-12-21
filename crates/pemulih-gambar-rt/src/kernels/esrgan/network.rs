@@ -1,6 +1,8 @@
 //! ESRGAN architecture metadata, device weight layout, and request shape checking.
 
-use super::{THREADS, lanes};
+#[cfg(any(feature = "cuda", feature = "vulkan"))]
+use super::THREADS;
+use super::lanes;
 use crate::error::{InferError, Result, narrow};
 use pemulih_gambar_common::Shape;
 use pemulih_gambar_common::binary::BinaryReader;
@@ -95,6 +97,7 @@ pub(super) struct EsrganShape {
     pub(super) wb: i32,
 }
 
+#[cfg(any(feature = "cuda", feature = "hip"))]
 impl EsrganShape {
     pub(super) const fn body_pixels_i32(self) -> i32 {
         self.n * self.hb * self.wb
@@ -125,9 +128,11 @@ impl EsrganShape {
     }
 }
 
+#[cfg(any(feature = "cuda", feature = "hip"))]
 /// Body rows on each side of a tail strip that the tail convolutions can reach.
 const STRIP_HALO: i32 = 2;
 
+#[cfg(any(feature = "cuda", feature = "hip"))]
 /// One pass of the tail over body rows `start..start + window`, emitting `from..to`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct TailStrip {
@@ -136,6 +141,7 @@ pub(super) struct TailStrip {
     pub(super) to: i32,
 }
 
+#[cfg(any(feature = "cuda", feature = "hip"))]
 /// Splits `rows` body rows into windows of equal height, so one convolution plan serves all.
 pub(super) fn tail_strips(rows: i32, window: i32) -> Vec<TailStrip> {
     debug_assert!(window == rows || window > 2 * STRIP_HALO);
@@ -159,9 +165,12 @@ pub(super) struct Filter {
     pub(super) cin: usize,
     pub(super) cout: usize,
     pub(super) weight: usize,
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub(super) winograd_weight: usize,
+    #[cfg_attr(not(any(feature = "cuda", feature = "hip")), allow(dead_code))]
     pub(super) tail_weight: usize,
     pub(super) bias: usize,
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub(super) bias_half: usize,
 }
 
@@ -178,9 +187,13 @@ pub(super) struct Rrdb {
 #[derive(Clone, Copy)]
 pub(super) struct NetworkEntry {
     pub(super) offset: usize,
+    #[cfg_attr(not(any(feature = "cuda", feature = "hip")), allow(dead_code))]
     pub(super) winograd_offset: usize,
+    #[cfg_attr(not(any(feature = "cuda", feature = "hip")), allow(dead_code))]
     pub(super) tail_offset: usize,
+    #[cfg_attr(not(any(feature = "cuda", feature = "hip")), allow(dead_code))]
     pub(super) half_offset: usize,
+    #[cfg_attr(not(any(feature = "cuda", feature = "hip")), allow(dead_code))]
     pub(super) tail_kind: u8,
     pub(super) count: usize,
     pub(super) is_conv: bool,
@@ -327,6 +340,7 @@ impl Network {
 }
 
 impl Architecture {
+    #[cfg(any(feature = "cuda", feature = "vulkan"))]
     pub(super) fn checked_shape(self, req: Shape) -> Result<EsrganShape> {
         let d = req.dimensions;
         let n = d[0];

@@ -1,9 +1,16 @@
+#[cfg(any(feature = "cuda", feature = "hip", feature = "vulkan"))]
 pub mod dat2;
+#[cfg(any(feature = "cuda", feature = "hip", feature = "vulkan"))]
 pub mod esrgan;
+#[cfg(any(feature = "cuda", feature = "hip", feature = "vulkan"))]
 pub mod fdat;
+#[cfg(any(feature = "cuda", feature = "hip", feature = "vulkan"))]
 pub mod figsr;
+#[cfg(any(feature = "cuda", feature = "hip", feature = "vulkan"))]
 pub mod gaterv2;
+#[cfg(any(feature = "cuda", feature = "hip", feature = "vulkan"))]
 pub mod gaterv3;
+#[cfg(any(feature = "cuda", feature = "hip", feature = "vulkan"))]
 pub mod gfisrv2;
 #[cfg(feature = "hip")]
 pub(crate) mod hip_common;
@@ -11,17 +18,26 @@ pub(crate) mod hip_common;
 pub(crate) mod hip_page;
 #[cfg(feature = "hip")]
 pub(crate) mod hip_staging;
+#[cfg(any(feature = "cuda", feature = "hip", feature = "vulkan"))]
 pub mod moesr;
+#[cfg(any(feature = "cuda", feature = "hip", feature = "vulkan"))]
 pub mod mosr;
+#[cfg(any(feature = "cuda", feature = "hip", feature = "vulkan"))]
 pub mod smosr;
+#[cfg(any(feature = "cuda", feature = "hip", feature = "vulkan"))]
 pub mod span;
 #[cfg(feature = "vulkan")]
 mod vulkan;
 
+#[cfg(feature = "cuda")]
 use std::path::{Path, PathBuf};
 
-use pemulih_gambar_common::{ModelFamily, ModelPackage};
+#[cfg(any(feature = "cuda", feature = "hip", feature = "vulkan"))]
+use pemulih_gambar_common::ModelFamily;
+use pemulih_gambar_common::ModelPackage;
+#[cfg(feature = "cuda")]
 use pemulih_gambar_cuda::sys::cuda::CUstream;
+#[cfg(feature = "cuda")]
 use pemulih_gambar_cuda::{
     DeviceBuffer, PrimaryContext, drain_failure, load_cuda_libraries, require_device_memory,
 };
@@ -57,6 +73,12 @@ pub(crate) fn open_auto<T>(
         return open(*backend).map(|kernel| (kernel, None));
     }
 
+    if BACKENDS.is_empty() {
+        return Err(InferError::InvalidArgument(
+            "This build of pemulih-gambar has no inference backends; rebuild with `cuda`, `hip`, or `vulkan`".into(),
+        ));
+    }
+
     let mut failures = Vec::new();
     for &(backend, name) in BACKENDS {
         match open(backend) {
@@ -73,6 +95,7 @@ pub(crate) fn open_auto<T>(
     )))
 }
 
+#[cfg(feature = "cuda")]
 fn open_cuda(package: &ModelPackage, options: &SessionOptions) -> Result<Box<dyn KernelSession>> {
     if !options.dll_dirs.is_empty() {
         let dirs: Vec<&Path> = options.dll_dirs.iter().map(PathBuf::as_path).collect();
@@ -91,6 +114,11 @@ fn open_cuda(package: &ModelPackage, options: &SessionOptions) -> Result<Box<dyn
         ModelFamily::SPAN => Ok(Box::new(span::SpanSession::open(package, options)?)),
         ModelFamily::FDAT => Ok(Box::new(fdat::FdatSession::open(package, options)?)),
     }
+}
+
+#[cfg(not(feature = "cuda"))]
+fn open_cuda(_: &ModelPackage, _: &SessionOptions) -> Result<Box<dyn KernelSession>> {
+    Err(crate::cuda_disabled())
 }
 
 #[cfg(feature = "hip")]
@@ -143,6 +171,7 @@ fn open_vulkan(_: &ModelPackage, _: &SessionOptions) -> Result<Box<dyn KernelSes
 }
 
 /// Spatial size and channel counts of one convolution in a kernel's forward pass.
+#[cfg(feature = "cuda")]
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ConvDims {
     pub h: i32,
@@ -152,6 +181,7 @@ pub(crate) struct ConvDims {
 }
 
 /// Reads a 0/1 kernel option; `prefix` starts the error text, e.g. "MoSR option".
+#[cfg(any(feature = "cuda", feature = "vulkan", test))]
 pub(crate) fn flag_option(prefix: &str, name: &str, value: i64) -> Result<bool> {
     match value {
         0 => Ok(false),
@@ -163,6 +193,7 @@ pub(crate) fn flag_option(prefix: &str, name: &str, value: i64) -> Result<bool> 
 }
 
 /// Reads a MiB kernel option in `0..=max` and returns it in bytes.
+#[cfg(any(feature = "cuda", test))]
 pub(crate) fn mib_option(prefix: &str, name: &str, value: i64, max: u64) -> Result<u64> {
     match u64::try_from(value) {
         Ok(mib) if mib <= max => Ok(mib << 20),
@@ -174,6 +205,7 @@ pub(crate) fn mib_option(prefix: &str, name: &str, value: i64, max: u64) -> Resu
 
 /// Allocates whichever host-transfer staging buffers are still empty.
 /// `labels` names the pair, the input, and the output for memory errors.
+#[cfg(feature = "cuda")]
 pub(crate) fn ensure_staging(
     primary: &PrimaryContext,
     input: &mut DeviceBuffer,
@@ -196,6 +228,7 @@ pub(crate) fn ensure_staging(
 
 /// Passes `res` through; after a failure, drains `stream` and records an
 /// asynchronous fault so the next call waits for the batch still in flight.
+#[cfg(feature = "cuda")]
 pub(crate) fn drain_on_failure(
     res: Result<()>,
     stream: CUstream,
@@ -215,7 +248,28 @@ pub(crate) fn drain_on_failure(
 mod tests {
     use super::*;
 
-    #[cfg(all(feature = "vulkan", not(target_os = "macos")))]
+    #[cfg(not(feature = "cuda"))]
+    #[test]
+    fn cuda_free_build_omits_provider_and_reports_disabled_loader() {
+        assert!(!crate::get_providers().contains(&Backend::Cuda));
+        assert_eq!(SessionOptions::default().backend, Backend::Auto);
+        assert!(matches!(
+            crate::load_cuda_libraries(&[], false),
+            Err(InferError::InvalidArgument(message)) if message.contains("`cuda` feature")
+        ));
+    }
+
+    #[cfg(not(any(feature = "cuda", feature = "hip", feature = "vulkan")))]
+    #[test]
+    fn auto_reports_a_build_without_backends() {
+        let result = open_auto::<()>(|_| panic!("attempted to open a disabled backend"));
+        assert!(matches!(
+            result,
+            Err(InferError::InvalidArgument(message)) if message.contains("no inference backends")
+        ));
+    }
+
+    #[cfg(all(feature = "cuda", feature = "vulkan", not(target_os = "macos")))]
     #[test]
     fn auto_tries_available_backends_in_order() {
         let mut attempted = Vec::new();

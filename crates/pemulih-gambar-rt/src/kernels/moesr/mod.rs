@@ -1,38 +1,60 @@
 //! MoESR CUDA session: shared resources, session state, and the `KernelSession` implementation.
 
+#[cfg(feature = "cuda")]
 mod forward;
 #[cfg(feature = "hip")]
 pub(super) mod hip;
 mod memory;
 mod network;
+#[cfg(feature = "cuda")]
 mod plan;
+#[cfg(any(feature = "cuda", feature = "hip"))]
 mod weights;
 
+#[cfg(feature = "cuda")]
 use std::collections::{BTreeMap, HashMap};
+#[cfg(feature = "cuda")]
 use std::path::PathBuf;
+#[cfg(feature = "cuda")]
 use std::sync::Arc;
 
+#[cfg(feature = "cuda")]
+use pemulih_gambar_common::Shape;
+#[cfg(feature = "cuda")]
 use pemulih_gambar_common::binary::BinaryReader;
+#[cfg(feature = "cuda")]
 use pemulih_gambar_common::model::{Dtype, IoDesc, TensorDesc};
+#[cfg(feature = "cuda")]
 use pemulih_gambar_common::{
-    Digest, ModelFamily, ModelInfo, ModelPackage, Precision, Shape, TilingConstraints,
+    Digest, ModelFamily, ModelInfo, ModelPackage, Precision, TilingConstraints,
 };
+#[cfg(feature = "cuda")]
 use pemulih_gambar_cuda::cudnn_set_stream;
+#[cfg(feature = "cuda")]
 use pemulih_gambar_cuda::kernels::kernel_images;
+#[cfg(feature = "cuda")]
 use pemulih_gambar_cuda::sys::cuda::{CUdeviceptr, CUfunction, CUstream};
+#[cfg(feature = "cuda")]
 use pemulih_gambar_cuda::{
     CudaEvent, CudaGraphExec, CudaModule, CudaPlanCache, CudaStream, CudnnBackendPlan,
     CudnnDescriptor, CudnnHandleGuard, DeviceBuffer, PlanCacheStatus, PlanShape, PrimaryContext,
     device_vram_info, set_func_max_dynamic_shared_size,
 };
 
+#[cfg(feature = "cuda")]
 use crate::error::{InferError, Result, narrow};
+#[cfg(feature = "cuda")]
 use crate::kernel::KernelSession;
+#[cfg(feature = "cuda")]
 use crate::kernels::{drain_on_failure, flag_option, mib_option};
+#[cfg(feature = "cuda")]
 use crate::session::{CacheStatus, MemoryInfo, SessionInfo, SessionOptions};
 
+#[cfg(feature = "cuda")]
 use self::memory::checked_shape;
+#[cfg(feature = "cuda")]
 use self::network::Network;
+#[cfg(feature = "cuda")]
 use self::weights::device_weights;
 
 // The architecture constants are defined as `u32` because the model file stores them as `u32`;
@@ -46,17 +68,29 @@ const FULL_HIDDEN: usize = FULL_HIDDEN_U32 as usize;
 const REDUCED_HIDDEN: usize = REDUCED_HIDDEN_U32 as usize;
 const THREADS: i32 = 256;
 const RGB_LANES: usize = 8;
+#[cfg(feature = "cuda")]
 const FUSED_ROWS: i32 = 8;
+#[cfg(feature = "cuda")]
 const FUSED_COLS: i32 = 16;
+#[cfg(feature = "cuda")]
 const HALO_HALVES: u32 = 180 * 64;
+#[cfg(feature = "cuda")]
 const FUSED_SHARED_FULL_F16: u32 = (HALO_HALVES + 2 * 192 * 32) * 2;
+#[cfg(feature = "cuda")]
 const FUSED_SHARED_FULL_F32: u32 = (HALO_HALVES + 3 * 88 * 32) * 2;
+#[cfg(feature = "cuda")]
 const FUSED_SHARED_REDUCED_F16: u32 = (HALO_HALVES + 2 * 192 * 32) * 2;
+#[cfg(feature = "cuda")]
 const FUSED_SHARED_REDUCED_F32: u32 = (HALO_HALVES + 3 * 96 * 32) * 2;
+#[cfg(feature = "cuda")]
 const PROJECT_SHARED_BYTES: u32 = (2 * 324 * 16 + 2 * 3 * 64 * 16) * 2;
+#[cfg(feature = "cuda")]
 const DEFAULT_WORKSPACE_MIB: u64 = 512;
+#[cfg(feature = "cuda")]
 const MAX_WORKSPACE_MIB: u64 = 4096;
+#[cfg(feature = "cuda")]
 const PLAN_SCHEMA: u32 = 7;
+#[cfg(feature = "cuda")]
 const SAVED_PLAN_MARKER: u32 = 0x4d42;
 const CONFIGURATION: [u32; 10] = [
     3,
@@ -71,11 +105,13 @@ const CONFIGURATION: [u32; 10] = [
     REDUCED_HIDDEN_U32,
 ];
 
+#[cfg(feature = "cuda")]
 /// Per-pixel element count as the `int` multiplier kernels expect.
 fn count_per_pixel(per_pixel: usize) -> Result<i32> {
     narrow(per_pixel, "MoESR per-pixel element count")
 }
 
+#[cfg(feature = "cuda")]
 fn saturating_i64(value: usize) -> i64 {
     i64::try_from(value).unwrap_or(i64::MAX)
 }
@@ -88,6 +124,7 @@ const fn expand_width(hidden: usize) -> usize {
     8 * hidden.div_ceil(4)
 }
 
+#[cfg(feature = "cuda")]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum KernelFn {
     PackF32 = 0,
@@ -119,6 +156,7 @@ enum KernelFn {
     ProjectReducedResF32 = 26,
 }
 
+#[cfg(feature = "cuda")]
 const KERNEL_NAMES: [&str; 27] = [
     "pack_rgb_f32",
     "pack_rgb_f16",
@@ -156,6 +194,7 @@ struct MoesrShape {
     w: i32,
 }
 
+#[cfg(any(feature = "cuda", feature = "hip"))]
 impl MoesrShape {
     const fn padded(self) -> Self {
         Self {
@@ -187,6 +226,7 @@ impl MoesrShape {
         self.rgb_len(fp16) as u64
     }
 
+    #[cfg(feature = "cuda")]
     const fn nchw(self) -> Shape {
         Shape::nchw(
             self.n.cast_unsigned(),
@@ -197,10 +237,12 @@ impl MoesrShape {
     }
 }
 
+#[cfg(feature = "cuda")]
 struct SharedWeightBuffer {
     _buf: DeviceBuffer,
 }
 
+#[cfg(feature = "cuda")]
 struct SharedResources {
     primary: PrimaryContext,
     _module: CudaModule,
@@ -212,8 +254,10 @@ struct SharedResources {
 // SAFETY: only the cuDNN/cuBLASLt handles here are `!Sync`. They are used solely by
 // the session that created these resources; clones open their own handles, so no
 // two threads ever use a shared handle at once. Everything else here is `Sync`.
+#[cfg(feature = "cuda")]
 unsafe impl Sync for SharedResources {}
 
+#[cfg(feature = "cuda")]
 pub struct MoesrSession {
     shared: Arc<SharedResources>,
     unfused_weights: Option<Arc<SharedWeightBuffer>>,
@@ -260,6 +304,7 @@ pub struct MoesrSession {
     variants: HashMap<[CUdeviceptr; 4], CudnnDescriptor>,
 }
 
+#[cfg(feature = "cuda")]
 impl MoesrSession {
     pub fn open(package: &ModelPackage, options: &SessionOptions) -> Result<Self> {
         if package.schema != 1 {
@@ -453,6 +498,7 @@ impl MoesrSession {
     }
 }
 
+#[cfg(feature = "cuda")]
 impl Drop for MoesrSession {
     fn drop(&mut self) {
         if self.shared.primary.scope().is_ok() {
@@ -465,6 +511,7 @@ impl Drop for MoesrSession {
     }
 }
 
+#[cfg(feature = "cuda")]
 impl MoesrSession {
     /// Uploads `input`, runs the prepared shape on the session stream, and
     /// downloads into `output`, returning once the copy back has finished.
@@ -489,6 +536,7 @@ impl MoesrSession {
     }
 }
 
+#[cfg(feature = "cuda")]
 impl KernelSession for MoesrSession {
     fn model_info(&self) -> ModelInfo {
         ModelInfo {

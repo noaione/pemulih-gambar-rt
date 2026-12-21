@@ -1,16 +1,20 @@
 //! Weight packing (swizzle/slot conversion), device weight layout, and the unfused weight fallback.
 
+#[cfg(feature = "cuda")]
 use std::sync::Arc;
 
+#[cfg(feature = "cuda")]
 use pemulih_gambar_common::ModelPackage;
+#[cfg(feature = "cuda")]
 use pemulih_gambar_cuda::DeviceBuffer;
+#[cfg(feature = "cuda")]
 use sha2::{Digest as Sha2Digest, Sha256};
 
 use super::network::{Block, Filter, Network};
-use super::{
-    CHANNELS, FULL_HIDDEN, MoesrSession, REDUCED_HIDDEN, RGB_LANES, SCALE, SharedWeightBuffer,
-    expand_width, lanes,
-};
+use super::{CHANNELS, FULL_HIDDEN, REDUCED_HIDDEN, RGB_LANES, SCALE, expand_width, lanes};
+#[cfg(feature = "cuda")]
+use super::{MoesrSession, SharedWeightBuffer};
+#[cfg(feature = "cuda")]
 use crate::error::{InferError, Result};
 
 fn copy_dense<FOut, FIn>(out: &mut [u8], src: &[u8], copy: &DenseCopy, out_slot: FOut, in_slot: FIn)
@@ -326,6 +330,7 @@ struct DenseCopy {
     to_cin: usize,
 }
 
+#[cfg(feature = "cuda")]
 impl MoesrSession {
     pub(super) fn disable_fused_gate(&mut self, reason: &str) -> Result<()> {
         let Some(path) = &self.model_path else {

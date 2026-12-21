@@ -156,12 +156,17 @@ pub(crate) struct PagePlan {
     pub source_size: usize,
     pub result_size: usize,
     pub num_pixels: usize,
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub accum_values: usize,
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub accum_pixels: usize,
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub max_input: usize,
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub max_output: usize,
     pub sum_size: usize,
     pub weight_size: usize,
+    #[cfg_attr(not(any(feature = "cuda", feature = "vulkan")), allow(dead_code))]
     pub raw: bool,
     /// The raw float result is normalized in place over the sums.
     pub reuse_sums: bool,

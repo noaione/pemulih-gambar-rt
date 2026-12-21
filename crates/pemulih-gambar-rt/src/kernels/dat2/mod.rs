@@ -1,24 +1,36 @@
 //! DAT2 kernel session.
 
+#[cfg(feature = "cuda")]
 mod forward;
 #[cfg(feature = "hip")]
 pub(super) mod hip;
 mod layout;
+#[cfg(feature = "cuda")]
 mod plan;
 #[cfg(feature = "vulkan")]
 pub(super) mod vulkan;
 
+#[cfg(feature = "cuda")]
 use std::collections::{BTreeMap, HashMap};
+#[cfg(feature = "cuda")]
 use std::path::PathBuf;
+#[cfg(feature = "cuda")]
 use std::sync::Arc;
+#[cfg(feature = "cuda")]
 use std::time::Instant;
 
+use pemulih_gambar_common::Shape;
+#[cfg(feature = "cuda")]
 use pemulih_gambar_common::model::{Dtype, IoDesc, TensorDesc};
+#[cfg(feature = "cuda")]
 use pemulih_gambar_common::{
-    Digest, ModelFamily, ModelInfo, ModelPackage, Precision, Shape, TilingConstraints,
+    Digest, ModelFamily, ModelInfo, ModelPackage, Precision, TilingConstraints,
 };
+#[cfg(feature = "cuda")]
 use pemulih_gambar_cuda::kernels::kernel_images;
+#[cfg(feature = "cuda")]
 use pemulih_gambar_cuda::sys::cuda::{CUdeviceptr, CUfunction, CUstream};
+#[cfg(feature = "cuda")]
 use pemulih_gambar_cuda::{
     CublasLtGemmPlan, CublasLtHandleGuard, CudaEvent, CudaGraphExec, CudaModule, CudaPlanCache,
     CudaStream, CudnnBackendPlan, CudnnDescriptor, CudnnHandleGuard, DeviceBuffer, PlanCacheStatus,
@@ -28,29 +40,44 @@ use pemulih_gambar_cuda::{
 };
 
 use crate::error::{InferError, Result};
+#[cfg(feature = "cuda")]
 use crate::kernel::KernelSession;
+#[cfg(feature = "cuda")]
 use crate::kernels::{drain_on_failure, mib_option};
+#[cfg(feature = "cuda")]
 use crate::session::{CacheStatus, MemoryInfo, SessionInfo, SessionOptions};
+#[cfg(feature = "cuda")]
 use layout::{NetworkLayout, PAD};
 
+#[cfg(feature = "cuda")]
 const DEFAULT_WORKSPACE_MIB: u64 = 512;
+#[cfg(feature = "cuda")]
 const MAX_WORKSPACE_MIB: u64 = 4096;
+#[cfg(feature = "cuda")]
 const PLAN_SCHEMA: u32 = 2;
 
+#[cfg(feature = "cuda")]
 const GATE_FLOAT_SMEM: usize = 100 * 192 * 4;
+#[cfg(feature = "cuda")]
 const SPATIAL_HALF_SMEM: usize = 2 * 256 * 32 * 2 + 945 * 4 + 256;
+#[cfg(feature = "cuda")]
 const SPATIAL_F32_SMEM: usize = 2 * 256 * 32 * 4 + 945 * 4 + 256;
 
+#[cfg(any(feature = "cuda", feature = "hip"))]
 /// Token ranges per channel Gram, `CA_SPLITS` in `kernels.cu`.
 const GRAM_SPLITS: u32 = 32;
 
+#[cfg(any(feature = "cuda", feature = "hip"))]
 /// The last two upsampler stages run in this many horizontal strips, which keeps
 /// their 64-channel full-resolution buffers below the trunk's peak.
 const UP_STRIPS: usize = 4;
+#[cfg(any(feature = "cuda", feature = "hip"))]
 /// Extra rows per strip side for the 3x3 convolutions before and after the last shuffle.
 const STRIP_HALO: usize = 2;
 
+#[cfg(feature = "cuda")]
 const KERNELS: usize = 53;
+#[cfg(feature = "cuda")]
 const KERNEL_NAMES: [&str; KERNELS] = [
     "pack_input_f32",
     "pack_input_f16",
@@ -107,6 +134,7 @@ const KERNEL_NAMES: [&str; KERNELS] = [
     "group_residual_fp16",
 ];
 
+#[cfg(feature = "cuda")]
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(usize)]
 pub(super) enum K {
@@ -165,6 +193,7 @@ pub(super) enum K {
     GroupResidualFp16 = 52,
 }
 
+#[cfg(feature = "cuda")]
 struct SharedResources {
     primary: PrimaryContext,
     _module: CudaModule,
@@ -173,6 +202,7 @@ struct SharedResources {
     cudnn_shared: Option<CudnnHandleGuard>,
 }
 
+#[cfg(feature = "cuda")]
 unsafe impl Sync for SharedResources {}
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
@@ -198,12 +228,15 @@ impl Dat2Shape {
             .map_err(|_| InferError::InvalidArgument("DAT2 width is too large".into()))?;
         Ok(Self { n, h, w })
     }
+    #[cfg(any(feature = "cuda", feature = "hip"))]
     pub const fn area(self) -> usize {
         (self.h as usize) * (self.w as usize)
     }
+    #[cfg(any(feature = "cuda", feature = "hip"))]
     pub const fn tokens(self) -> usize {
         (self.n as usize) * self.area()
     }
+    #[cfg(any(feature = "cuda", feature = "hip"))]
     /// Rows of an upsampler strip at twice the input height, without and with its halo.
     pub fn strip_rows(self) -> (usize, usize) {
         let rows = 2 * self.h as usize;
@@ -212,6 +245,7 @@ impl Dat2Shape {
     }
 }
 
+#[cfg(feature = "cuda")]
 /// Arena offsets. Names that share an offset are never live together.
 #[derive(Clone, Copy, Default)]
 pub(super) struct Buffers {
@@ -240,6 +274,7 @@ pub(super) struct Buffers {
     pub bytes: usize,
 }
 
+#[cfg(feature = "cuda")]
 impl Buffers {
     pub fn new(shape: Dat2Shape, precision: Precision) -> Self {
         let fp32 = precision == Precision::Fp32;
@@ -322,6 +357,7 @@ impl Buffers {
     }
 }
 
+#[cfg(feature = "cuda")]
 pub struct Dat2Session {
     shared: Arc<SharedResources>,
     layout: NetworkLayout,
@@ -361,6 +397,7 @@ pub struct Dat2Session {
     trace: std::cell::RefCell<Option<Vec<(String, CudaEvent)>>>,
 }
 
+#[cfg(feature = "cuda")]
 impl Dat2Session {
     pub fn open(package: &ModelPackage, options: &SessionOptions) -> Result<Self> {
         if package.schema != ModelFamily::DAT2.expected_schema() {
@@ -733,6 +770,7 @@ impl Dat2Session {
     }
 }
 
+#[cfg(feature = "cuda")]
 impl Drop for Dat2Session {
     fn drop(&mut self) {
         if self.shared.primary.scope().is_ok() {
@@ -745,6 +783,7 @@ impl Drop for Dat2Session {
     }
 }
 
+#[cfg(feature = "cuda")]
 impl KernelSession for Dat2Session {
     fn model_info(&self) -> ModelInfo {
         ModelInfo {
@@ -918,7 +957,7 @@ impl KernelSession for Dat2Session {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "cuda"))]
 mod tests {
     use super::*;
     use std::path::Path;

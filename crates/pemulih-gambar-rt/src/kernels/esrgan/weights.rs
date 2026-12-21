@@ -1,9 +1,12 @@
 //! FP16 OHWI weight packing for ESRGAN.
 
 use super::network::Network;
+#[cfg(any(feature = "cuda", feature = "hip"))]
 use crate::error::{InferError, Result};
-use pemulih_gambar_cuda::float_to_half;
+#[cfg(any(feature = "cuda", feature = "hip"))]
+use pemulih_gambar_common::float_to_half;
 
+#[cfg(any(feature = "cuda", feature = "hip"))]
 fn checked_half(val: f32) -> Result<u16> {
     let h = float_to_half(val);
     if (h & 0x7fff) >= 0x7c00 {
@@ -54,11 +57,13 @@ pub(super) fn pack_f32_weights(src: &Network, raw: &[u8]) -> Vec<u8> {
     out
 }
 
+#[cfg(any(feature = "cuda", feature = "hip"))]
 fn write_u16(slice: &mut [u8], idx: usize, val: u16) {
     let off = idx * 2;
     slice[off..off + 2].copy_from_slice(&val.to_le_bytes());
 }
 
+#[cfg(any(feature = "cuda", feature = "hip"))]
 pub(super) fn pack_half_weights(src: &Network, dst: &Network, raw: &[u8]) -> Result<Vec<u8>> {
     let mut out = vec![0u8; dst.bytes];
     for idx in 0..src.entries.len() {

@@ -1,36 +1,57 @@
 //! GFISRv2 kernel session.
 
+#[cfg(feature = "cuda")]
 mod forward;
+#[cfg(feature = "cuda")]
 mod forward_fp32;
+#[cfg(feature = "cuda")]
 mod forward_nhwc;
 mod memory;
 mod network;
+#[cfg(feature = "cuda")]
 mod plan;
 mod weights;
 
+#[cfg(feature = "cuda")]
 use crate::error::{InferError, Result, narrow};
+#[cfg(feature = "cuda")]
 use crate::kernel::KernelSession;
+#[cfg(feature = "cuda")]
 use crate::kernels::{ConvDims, drain_on_failure, flag_option, mib_option};
+#[cfg(feature = "cuda")]
 use crate::session::{CacheStatus, MemoryInfo, SessionInfo, SessionOptions};
+#[cfg(feature = "cuda")]
 use memory::{Gfisrv2Shape, checked_shape};
+#[cfg(feature = "cuda")]
 use network::Network;
+#[cfg(feature = "cuda")]
 use pemulih_gambar_common::binary::BinaryReader;
+#[cfg(feature = "cuda")]
 use pemulih_gambar_common::model::{Dtype, IoDesc, TensorDesc};
+#[cfg(feature = "cuda")]
 use pemulih_gambar_common::{
     Digest, ModelFamily, ModelInfo, ModelPackage, Precision, Shape, TilingConstraints,
 };
+#[cfg(feature = "cuda")]
 use pemulih_gambar_cuda::kernels::kernel_images;
+#[cfg(feature = "cuda")]
 use pemulih_gambar_cuda::sys::cuda::{CUdeviceptr, CUfunction, CUstream};
+#[cfg(feature = "cuda")]
 use pemulih_gambar_cuda::sys::cufft::{CUFFT_C2R, CUFFT_R2C};
+#[cfg(feature = "cuda")]
 use pemulih_gambar_cuda::{
     CudaEvent, CudaGraphExec, CudaModule, CudaPlanCache, CudaStream, CudnnBackendPlan,
     CudnnDescriptor, CudnnHandleGuard, CudnnLegacyConv, CufftPlan, DeviceBuffer, PlanCacheStatus,
     PlanKeyBuilder, PlanShape, PrimaryContext, cudnn_set_stream, cufft_version, device_vram_info,
     estimate_many_2d, set_func_max_dynamic_shared_size, set_func_max_shared_carveout,
 };
+#[cfg(feature = "cuda")]
 use std::collections::{BTreeMap, HashMap};
+#[cfg(feature = "cuda")]
 use std::path::PathBuf;
+#[cfg(feature = "cuda")]
 use std::sync::Arc;
+#[cfg(feature = "cuda")]
 use weights::build_device_weights;
 
 const CHANNELS: usize = 48;
@@ -44,7 +65,9 @@ const CHANNELS_I32: i32 = 48;
 const BLOCKS_I32: i32 = 24;
 const HIDDEN_I32: i32 = 128;
 const FOURIER_I32: i32 = 30;
+#[cfg(feature = "cuda")]
 const BAND_I32: i32 = 6;
+#[cfg(feature = "cuda")]
 const _: () = assert!(
     CHANNELS_I32 as usize == CHANNELS
         && BLOCKS_I32 as usize == BLOCKS
@@ -53,13 +76,21 @@ const _: () = assert!(
         && BAND_I32 as usize == BAND
 );
 const THREADS: i32 = 256;
+#[cfg(any(feature = "cuda", feature = "hip"))]
 const RGB_LANES: usize = 8;
+#[cfg(any(feature = "cuda", feature = "hip"))]
 const FREQ_LANES: usize = 64;
+#[cfg(feature = "cuda")]
 const EXPAND_SHARED_BYTES: usize = (2 * 324 * 16 + 2 * 3 * 64 * 16) * 2;
+#[cfg(feature = "cuda")]
 const PROJECT_SHARED_BYTES: usize = (2 * 324 * 16 + 2 * 3 * 48 * 16) * 2;
+#[cfg(feature = "cuda")]
 const DEFAULT_WORKSPACE_MIB: u64 = 512;
+#[cfg(feature = "cuda")]
 const MAX_WORKSPACE_MIB: u64 = 4096;
+#[cfg(feature = "cuda")]
 const PLAN_SCHEMA: u32 = 6;
+#[cfg(feature = "cuda")]
 const SAVED_PLAN_MARKER: u32 = 0x4742;
 const CONFIGURATION: [u32; 7] = [
     3,
@@ -71,6 +102,7 @@ const CONFIGURATION: [u32; 7] = [
     FOURIER_I32 as u32,
 ];
 
+#[cfg(feature = "cuda")]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum KernelFn {
     Rms = 0,
@@ -121,6 +153,7 @@ enum KernelFn {
     SpectralProjGeluUnpackF32 = 46,
 }
 
+#[cfg(feature = "cuda")]
 const KERNEL_NAMES: [&str; 47] = [
     "rms_norm",
     "depthwise",
@@ -171,10 +204,12 @@ const KERNEL_NAMES: [&str; 47] = [
     "spectral_proj_gelu_unpack_f32",
 ];
 
+#[cfg(feature = "cuda")]
 struct SharedWeightBuffer {
     _buf: DeviceBuffer,
 }
 
+#[cfg(feature = "cuda")]
 struct SharedResources {
     primary: PrimaryContext,
     _module: CudaModule,
@@ -186,8 +221,10 @@ struct SharedResources {
 // SAFETY: only the cuDNN/cuBLASLt handles here are `!Sync`. They are used solely by
 // the session that created these resources; clones open their own handles, so no
 // two threads ever use a shared handle at once. Everything else here is `Sync`.
+#[cfg(feature = "cuda")]
 unsafe impl Sync for SharedResources {}
 
+#[cfg(feature = "cuda")]
 struct FftPair {
     r2c_plan: CufftPlan,
     _r2c_ws: DeviceBuffer,
@@ -197,6 +234,7 @@ struct FftPair {
     c2r_bytes: usize,
 }
 
+#[cfg(feature = "cuda")]
 pub struct Gfisrv2Session {
     shared: Arc<SharedResources>,
     unfused_weights: Option<Arc<SharedWeightBuffer>>,
@@ -255,6 +293,7 @@ pub struct Gfisrv2Session {
     variants: HashMap<[CUdeviceptr; 4], CudnnDescriptor>,
 }
 
+#[cfg(feature = "cuda")]
 impl Gfisrv2Session {
     pub fn open(package: &ModelPackage, options: &SessionOptions) -> Result<Self> {
         if package.schema != 1 {
@@ -533,6 +572,7 @@ impl Gfisrv2Session {
     }
 }
 
+#[cfg(feature = "cuda")]
 impl Drop for Gfisrv2Session {
     fn drop(&mut self) {
         if self.shared.primary.scope().is_ok() {
@@ -545,6 +585,7 @@ impl Drop for Gfisrv2Session {
     }
 }
 
+#[cfg(feature = "cuda")]
 impl Gfisrv2Session {
     /// Uploads `input`, runs the prepared shape on the session stream, and
     /// downloads into `output`, returning once the copy back has finished.
@@ -569,11 +610,13 @@ impl Gfisrv2Session {
     }
 }
 
+#[cfg(feature = "cuda")]
 /// Diagnostics are plain `i64` values; a byte count never reaches `i64::MAX`.
 fn diagnostic_bytes(bytes: usize) -> i64 {
     i64::try_from(bytes).unwrap_or(i64::MAX)
 }
 
+#[cfg(feature = "cuda")]
 /// Channel counts of a convolution as the `int` values cuDNN takes.
 fn conv_channels(dims: ConvDims) -> Result<(i32, i32)> {
     Ok((
@@ -582,6 +625,7 @@ fn conv_channels(dims: ConvDims) -> Result<(i32, i32)> {
     ))
 }
 
+#[cfg(feature = "cuda")]
 impl KernelSession for Gfisrv2Session {
     fn model_info(&self) -> ModelInfo {
         ModelInfo {

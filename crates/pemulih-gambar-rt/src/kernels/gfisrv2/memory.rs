@@ -1,9 +1,15 @@
 //! Shape validation, activation buffer layout and per-shape buffer release.
 
-use super::{CHANNELS, FOURIER, FREQ_LANES, Gfisrv2Session, HIDDEN, PLAN_SCHEMA, SCALE, THREADS};
+#[cfg(feature = "cuda")]
+use super::{CHANNELS, FOURIER, FREQ_LANES, Gfisrv2Session, PLAN_SCHEMA, SCALE};
+use super::{HIDDEN, THREADS};
 use crate::error::{InferError, Result, narrow};
+#[cfg(feature = "cuda")]
 use crate::kernels::ensure_staging;
-use pemulih_gambar_common::{ModelFamily, Shape};
+#[cfg(feature = "cuda")]
+use pemulih_gambar_common::ModelFamily;
+use pemulih_gambar_common::Shape;
+#[cfg(feature = "cuda")]
 use pemulih_gambar_cuda::{CudaPlanCache, DeviceBuffer};
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -14,6 +20,7 @@ pub(super) struct Gfisrv2Shape {
 }
 
 // The dimensions are positive: `checked_shape` is the only way to build a non-default shape.
+#[cfg(any(feature = "cuda", feature = "hip"))]
 impl Gfisrv2Shape {
     pub(super) const fn batch(self) -> usize {
         self.n.unsigned_abs() as usize
@@ -45,10 +52,12 @@ impl Gfisrv2Shape {
         (self.batch() as u64) * (self.pixels() as u64) * 3 * (elem_bytes as u64)
     }
 
+    #[cfg(feature = "cuda")]
     pub(super) fn rgb_len(self, elem_bytes: usize) -> Result<usize> {
         narrow(self.rgb_bytes(elem_bytes), "GFISRv2 RGB buffer bytes")
     }
 
+    #[cfg(feature = "cuda")]
     pub(super) const fn nchw(self) -> Shape {
         Shape::nchw(
             self.n.unsigned_abs(),
@@ -91,6 +100,7 @@ pub(super) fn checked_shape(shape: Shape) -> Result<Gfisrv2Shape> {
     })
 }
 
+#[cfg(feature = "cuda")]
 #[derive(Default)]
 pub(super) struct ActivationLayout {
     pub(super) initial: usize,
@@ -105,6 +115,7 @@ pub(super) struct ActivationLayout {
     pub(super) freq_stride: usize,
 }
 
+#[cfg(feature = "cuda")]
 impl ActivationLayout {
     pub(super) const fn total(&self) -> usize {
         self.initial
@@ -119,6 +130,7 @@ impl ActivationLayout {
     }
 }
 
+#[cfg(feature = "cuda")]
 impl Gfisrv2Session {
     pub(super) fn release_shape(&mut self) {
         self.executable = None;

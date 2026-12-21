@@ -20,6 +20,7 @@ pub(super) struct TensorGeom {
     pub(super) h: i32,
     pub(super) w: i32,
     pub(super) c: i32,
+    #[cfg_attr(not(any(feature = "cuda", feature = "hip")), allow(dead_code))]
     pub(super) offset: i32,
 }
 
@@ -28,6 +29,7 @@ impl TensorGeom {
         self.h * self.w
     }
 
+    #[cfg(any(feature = "cuda", feature = "hip"))]
     pub(super) const fn elements(self) -> i32 {
         self.pixels() * self.c
     }
@@ -77,18 +79,24 @@ impl GateShape {
         }
     }
 
+    #[cfg(any(feature = "cuda", feature = "hip"))]
     pub(super) const fn rgb_bytes(self, fp16: bool) -> u64 {
         (self.n as u64) * (self.h as u64) * (self.w as u64) * 3 * if fp16 { 2 } else { 4 }
     }
 }
 
+#[cfg(any(feature = "cuda", feature = "hip"))]
 pub(super) struct ResolvedModel {
     pub(super) tensors: Vec<TensorGeom>,
     pub(super) arena_bytes: usize,
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub(super) alias_target: Vec<i32>,
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub(super) conv_ld_in: Vec<i32>,
     pub(super) fused_concat: Vec<bool>,
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub(super) inplace_inception: Vec<bool>,
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub(super) skip_alloc: Vec<bool>,
 }
 
@@ -96,6 +104,7 @@ pub(super) struct ModelFile {
     specs: Vec<TensorSpec>,
     last_use: Vec<usize>,
     padding_alignment: i32,
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub(super) content_digest: Digest,
     pub(super) weight_bytes: usize,
     pub(super) ops: Vec<Op>,
@@ -581,14 +590,17 @@ impl ModelFile {
         Ok(())
     }
 
+    #[cfg(feature = "cuda")]
     pub(super) fn resolve(&self, shape: GateShape) -> Result<ResolvedModel> {
         self.resolve_with(shape, 2, true, true)
     }
 
+    #[cfg(any(feature = "hip", feature = "vulkan"))]
     pub(super) fn channels(&self, tensor: i32) -> i32 {
         self.specs[tensor as usize].channels
     }
 
+    #[cfg(any(feature = "cuda", feature = "hip"))]
     /// Lays out the activation arena with `element_bytes` per value. `fuse` enables the
     /// concat→1×1 fusion; `inplace` additionally aliases Inception outputs over their
     /// inputs (CUDA only; other backends pass `false` for it).

@@ -370,7 +370,6 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 30
     env:
-      PGRT_SKIP_NVRTC: '1'
       MACOSX_DEPLOYMENT_TARGET: '11.0'
 
     steps:
@@ -401,11 +400,13 @@ jobs:
           python scripts/release_version.py set-pyproject "$WHEEL_VERSION"
 
       - name: Build arm64 wheel and standalone CLI
+        env:
+          MATURIN_PEP517_ARGS: --no-default-features --features vulkan
         run: |
           set -euo pipefail
           test "$(uname -m)" = arm64
           python -m pip wheel --no-deps --wheel-dir dist .
-          cargo build --release -p pemulih-gambar-cli
+          cargo build --release -p pemulih-gambar-cli --no-default-features --features vulkan
 
           mkdir -p dist/cli
           cp target/release/pemulih-gambar-cli dist/cli/pemulih-gambar-cli-macos-arm64
@@ -445,6 +446,13 @@ jobs:
           assert callable(pemulih_gambar.peek_model)
           assert callable(pemulih_gambar.vulkan_devices)
           assert pemulih_gambar.get_providers() == ["vulkan"]
+          assert pemulih_gambar.SessionOptions().backend == "auto"
+          try:
+              pemulih_gambar.load_cuda_libraries()
+          except RuntimeError as exc:
+              assert "rebuild with the `cuda` feature" in str(exc)
+          else:
+              raise AssertionError("Vulkan-only wheel accepted CUDA library loading")
           assert not hasattr(pemulih_gambar, "exporter")
           assert pemulih_gambar._native.__file__ is not None
           native_lib = Path(pemulih_gambar._native.__file__)

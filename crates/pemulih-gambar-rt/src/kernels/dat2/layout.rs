@@ -68,6 +68,7 @@ pub struct NetworkLayout {
     pub up1_b: usize,
     pub last_w: usize,
     pub last_b: usize,
+    #[cfg_attr(not(any(feature = "cuda", feature = "hip")), allow(dead_code))]
     /// Every tensor in package order.
     pub tensors: Vec<Tensor>,
     pub bytes: usize,
@@ -75,8 +76,11 @@ pub struct NetworkLayout {
 
 #[derive(Clone, Copy)]
 pub struct Tensor {
+    #[cfg_attr(not(any(feature = "cuda", feature = "hip")), allow(dead_code))]
     pub offset: usize,
+    #[cfg_attr(not(any(feature = "cuda", feature = "hip")), allow(dead_code))]
     pub floats: usize,
+    #[cfg_attr(not(any(feature = "cuda", feature = "hip")), allow(dead_code))]
     pub half: bool,
 }
 

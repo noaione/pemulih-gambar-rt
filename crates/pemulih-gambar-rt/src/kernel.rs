@@ -16,6 +16,7 @@ pub trait KernelSession: Send {
     fn estimate_memory(&self, shape: Shape) -> Result<MemoryInfo>;
     fn prepare_shape(&mut self, shape: Shape) -> Result<()>;
     fn run_host(&mut self, shape: Shape, input: &[u8], output: &mut [u8]) -> Result<()>;
+    #[cfg(feature = "cuda")]
     fn enqueue_device(
         &mut self,
         shape: Shape,

@@ -1,55 +1,80 @@
 //! MoSR kernel session: shared CUDA resources, session lifecycle, and the `KernelSession` implementation.
 
+#[cfg(feature = "cuda")]
 mod forward;
+#[cfg(feature = "cuda")]
 mod forward_fp32;
 #[cfg(feature = "hip")]
 pub(super) mod hip;
+#[cfg(feature = "cuda")]
 mod memory;
 mod network;
+#[cfg(feature = "cuda")]
 mod plan;
 mod weights;
 
+#[cfg(feature = "cuda")]
 use crate::error::{InferError, Result};
+#[cfg(feature = "cuda")]
 use crate::kernel::KernelSession;
+#[cfg(feature = "cuda")]
 use crate::kernels::{drain_on_failure, flag_option, mib_option};
+#[cfg(feature = "cuda")]
 use crate::session::{CacheStatus, MemoryInfo, SessionInfo, SessionOptions};
+#[cfg(feature = "cuda")]
 use network::{Architecture, MosrShape, Network, UpsamplerKind, parse_architecture};
+#[cfg(feature = "cuda")]
 use pemulih_gambar_common::model::{Dtype, IoDesc, TensorDesc};
+#[cfg(feature = "cuda")]
 use pemulih_gambar_common::{
     Digest, ModelFamily, ModelInfo, ModelPackage, Precision, Shape, TilingConstraints,
 };
+#[cfg(feature = "cuda")]
 use pemulih_gambar_cuda::kernels::kernel_images;
+#[cfg(feature = "cuda")]
 use pemulih_gambar_cuda::sys::cuda::{CUdeviceptr, CUfunction, CUstream};
+#[cfg(feature = "cuda")]
 use pemulih_gambar_cuda::{
     CudaEvent, CudaGraphExec, CudaModule, CudaPlanCache, CudaStream, CudnnBackendPlan,
     CudnnDescriptor, CudnnHandleGuard, DeviceBuffer, PlanCacheStatus, PlanKeyBuilder, PlanShape,
     PrimaryContext, cudnn_set_stream, device_vram_info, set_func_max_shared_carveout,
 };
+#[cfg(feature = "cuda")]
 use std::collections::{BTreeMap, HashMap};
+#[cfg(feature = "cuda")]
 use std::path::PathBuf;
+#[cfg(feature = "cuda")]
 use std::sync::Arc;
+#[cfg(feature = "cuda")]
 use weights::pack_half_weights;
 
 const RGB_LANES_I32: i32 = 8;
 const RGB_LANES: usize = RGB_LANES_I32.unsigned_abs() as usize;
+#[cfg(feature = "cuda")]
 const THREADS: i32 = 256;
+#[cfg(feature = "cuda")]
 const DEFAULT_WORKSPACE_MIB: u64 = 512;
+#[cfg(feature = "cuda")]
 const MAX_WORKSPACE_MIB: u64 = 4096;
+#[cfg(feature = "cuda")]
 const PLAN_SCHEMA: u32 = 5;
 
 const fn lanes(count: usize) -> usize {
     (count + 7) & !7
 }
 
+#[cfg(feature = "cuda")]
 const fn lanes_i32(count: i32) -> i32 {
     (count + 7) & !7
 }
 
+#[cfg(feature = "cuda")]
 /// Diagnostics are best-effort numbers, so an unrepresentable size is clamped, not an error.
 fn saturating_i64(bytes: usize) -> i64 {
     i64::try_from(bytes).unwrap_or(i64::MAX)
 }
 
+#[cfg(feature = "cuda")]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum KernelFn {
     CopyNchwF32 = 0,
@@ -103,6 +128,7 @@ enum KernelFn {
     MosrProjectResD48Mixed = 50,
 }
 
+#[cfg(feature = "cuda")]
 const KERNEL_NAMES: [&str; 51] = [
     "copy_nchw_f32",
     "layer_norm_nchw_f32",
@@ -157,6 +183,7 @@ const KERNEL_NAMES: [&str; 51] = [
     "mosr_project_res_d48_mixed",
 ];
 
+#[cfg(feature = "cuda")]
 struct SharedResources {
     primary: PrimaryContext,
     _module: CudaModule,
@@ -168,8 +195,10 @@ struct SharedResources {
 // SAFETY: only the cuDNN/cuBLASLt handles here are `!Sync`. They are used solely by
 // the session that created these resources; clones open their own handles, so no
 // two threads ever use a shared handle at once. Everything else here is `Sync`.
+#[cfg(feature = "cuda")]
 unsafe impl Sync for SharedResources {}
 
+#[cfg(feature = "cuda")]
 pub struct MosrSession {
     shared: Arc<SharedResources>,
     weights: CUdeviceptr,
@@ -220,6 +249,7 @@ pub struct MosrSession {
     variants: HashMap<[CUdeviceptr; 4], CudnnDescriptor>,
 }
 
+#[cfg(feature = "cuda")]
 impl MosrSession {
     pub fn open(package: &ModelPackage, options: &SessionOptions) -> Result<Self> {
         if package.schema != 1 {
@@ -453,6 +483,7 @@ impl MosrSession {
     }
 }
 
+#[cfg(feature = "cuda")]
 impl Drop for MosrSession {
     fn drop(&mut self) {
         if self.shared.primary.scope().is_ok() {
@@ -465,6 +496,7 @@ impl Drop for MosrSession {
     }
 }
 
+#[cfg(feature = "cuda")]
 impl MosrSession {
     /// Uploads `input`, runs the prepared shape on the session stream, and
     /// downloads into `output`, returning once the copy back has finished.
@@ -489,6 +521,7 @@ impl MosrSession {
     }
 }
 
+#[cfg(feature = "cuda")]
 impl KernelSession for MosrSession {
     fn model_info(&self) -> ModelInfo {
         ModelInfo {

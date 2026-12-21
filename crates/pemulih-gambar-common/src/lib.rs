@@ -7,6 +7,7 @@ pub mod plan_cache;
 pub mod schema;
 pub mod tiling;
 
+pub use binary::float_to_half;
 pub use error::{CommonError, Result};
 pub use inspect::{
     Dat2Metadata, EsrganMetadata, FdatMetadata, FiGSRMetadata, GFISRv2Metadata, GateRV2Metadata,

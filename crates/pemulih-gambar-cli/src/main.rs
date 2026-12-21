@@ -57,7 +57,7 @@ enum Command {
         #[arg(long, value_enum, default_value = "mixed", action = clap::ArgAction::Append)]
         precision: Vec<PrecisionArg>,
         /// Backend to test; repeat to test several backends
-        #[arg(long, value_enum, default_value = "cuda", action = clap::ArgAction::Append)]
+        #[arg(long, value_enum, default_value = default_backend_arg(), action = clap::ArgAction::Append)]
         backend: Vec<BackendArg>,
         /// Enable GPU page tiling with this tile edge in source pixels
         #[arg(long, value_name = "PIXELS")]
@@ -145,6 +145,13 @@ impl From<OverlapMethodArg> for OverlapMethod {
             OverlapMethodArg::Centered => Self::Centered,
             OverlapMethodArg::Linear => Self::Linear,
         }
+    }
+}
+
+fn default_backend_arg() -> &'static str {
+    match Backend::default() {
+        Backend::Cuda => "cuda",
+        _ => "auto",
     }
 }
 

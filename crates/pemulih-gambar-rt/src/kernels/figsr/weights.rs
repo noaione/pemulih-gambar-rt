@@ -1,6 +1,6 @@
 //! Weight conversion: FP16 packing and NCHW reordering of the packed parameters.
 
-use pemulih_gambar_cuda::float_to_half;
+use pemulih_gambar_common::float_to_half;
 
 use super::network::Network;
 use crate::error::{InferError, Result};
@@ -30,6 +30,7 @@ impl Network {
         Ok(packed)
     }
 
+    #[cfg(feature = "cuda")]
     pub(super) fn nchw_body_weights(&self, source: &[u8]) -> Vec<u8> {
         let mut packed = source.to_vec();
         for b in &self.blocks {

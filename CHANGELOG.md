@@ -13,6 +13,7 @@ Nothing yet!
 ### Build
 
 - Bump `ash` (`262b731dca440eba411f2abd70cbfc3c7edec0d2`) and `zip` (9.10.0)
+- Make each `pemulih-gambar-rt` backend a separate Cargo feature (`cuda`, `vulkan`, `hip`) so that the Python wheel can be built with only the desired backends. The `pemulih-gambar-cli` binary still builds all three backends by default.
 
 ## [0.2.0] - 2026-12-18
 

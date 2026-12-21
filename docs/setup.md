@@ -74,7 +74,7 @@ print(pg.available_providers())       # Backends with a working runtime and devi
 
 ## Building from source
 
-Requires a Rust toolchain and CUDA 13.2+ headers + NVRTC (from a toolkit or NVIDIA wheels via `PGRT_CUDA_ROOT`). On macOS, set `PGRT_SKIP_NVRTC=1` for a Vulkan-only build.
+The default build enables CUDA and Vulkan. It requires a Rust toolchain and CUDA 13.2+ headers and NVRTC (from a toolkit or NVIDIA wheels via `PGRT_CUDA_ROOT`).
 
 ```powershell
 # Install or build wheel
@@ -85,7 +85,16 @@ python -m maturin build --release -o dist
 cargo build --release -p pemulih-gambar-cli
 ```
 
-To enable AMD HIP, install the [ROCm 10.2 SDK](https://rocm.docs.amd.com/en/docs-10.2.0/install/rocm.html), set `PGRT_HIP_ROOT`, and pass `--features hip` (or `MATURIN_PEP517_ARGS="--features hip"` for `pip`).
+For a Vulkan-only build on macOS or any Vulkan-supported platform, use these commands.
+
+```sh
+python -m maturin build --release -o dist --no-default-features --features vulkan
+cargo build --release -p pemulih-gambar-cli --no-default-features --features vulkan
+```
+
+Replace `vulkan` with any comma-separated combination of `cuda`, `hip`, and `vulkan`. For `pip install .`, pass the same flags in `MATURIN_PEP517_ARGS`. Use `--no-default-features` by itself for inspection and export. Builds without CUDA default to `auto`.
+
+To enable AMD HIP, install the [ROCm 10.2 SDK](https://rocm.docs.amd.com/en/docs-10.2.0/install/rocm.html), set `PGRT_HIP_ROOT`, and include `hip` in the feature list.
 
 ### Build and loader environment variables
 
@@ -98,7 +107,7 @@ To enable AMD HIP, install the [ROCm 10.2 SDK](https://rocm.docs.amd.com/en/docs
 | `PGRT_CUDA_ROOT` | CUDA root for build (checked before `CUDA_PATH`, `CUDA_HOME`, `CUDA_ROOT`). |
 | `PGRT_NVRTC_ROOT` | Separate root for NVRTC. |
 | `PGRT_CRT_INCLUDE`, `PGRT_CCCL_INCLUDE` | Override CRT / CCCL include paths. |
-| `PGRT_SKIP_NVRTC` | Set to `1` to skip compiling CUDA kernels (Vulkan-only build). |
+| `PGRT_SKIP_NVRTC` | Set to `1` to use stub CUDA kernels when checking a build with the `cuda` feature. |
 | `PGRT_KERNEL_CACHE` | Directory for caching compiled CUDA kernels across builds. |
 | `PGRT_HIP_ARCHES` | Space/comma-separated HIP targets (`none` to skip). Default: `gfx11-generic gfx12-generic gfx10-generic`. |
 | `PGRT_HIP_ROOT` | ROCm root for build (checked before `ROCM_PATH`, `HIP_PATH`, `ROCM_HOME`; `HIPCXX` overrides `hipcc`). |

@@ -81,7 +81,7 @@ Image.fromarray(restored).save("output/restored-page.png")
 | Field | Default | What it does |
 | --- | --- | --- |
 | `precision` | `"mixed"` | `"mixed"`, `"fp16"`, or `"fp32"`. |
-| `backend` | `"cuda"` | `"cuda"`, `"hip"`, `"vulkan"`, or `"auto"` (tries `cuda` → `hip` → `vulkan`, skipping unavailable backends). |
+| `backend` | `"cuda"` when available in the build, otherwise `"auto"` | `"cuda"`, `"hip"`, `"vulkan"`, or `"auto"` (tries enabled backends in that order). |
 | `device_id` | `0` | GPU index for the selected backend (`hip_devices()` / `vulkan_devices()` list indices). |
 | `cache_dir` | `None` | Directory for saving tuned CUDA plans (`.umplan`) and Vulkan shader pipelines (`.umpipeline`). |
 | `enable_cuda_graph` | `True` | Captures and replays CUDA Graphs to reduce launch overhead. |

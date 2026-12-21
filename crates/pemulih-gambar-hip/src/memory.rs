@@ -335,37 +335,3 @@ impl Stream {
         })
     }
 }
-
-/// Converts an IEEE-754 f32 to IEEE-754 binary16 with round-to-nearest-even.
-pub fn float_to_half(value: f32) -> u16 {
-    let bits = value.to_bits();
-    let sign = ((bits >> 16) & 0x8000) as u16;
-    let magnitude = bits & 0x7fff_ffff;
-    if magnitude >= 0x7f80_0000 {
-        return sign | 0x7c00 | if magnitude > 0x7f80_0000 { 0x0200 } else { 0 };
-    }
-    if magnitude >= 0x477f_f000 {
-        return sign | 0x7c00;
-    }
-    if magnitude < 0x3880_0000 {
-        if magnitude < 0x3300_0000 {
-            return sign;
-        }
-        let exponent = magnitude >> 23;
-        let mantissa = (magnitude & 0x007f_ffff) | 0x0080_0000;
-        let shift = 126 - exponent;
-        let mut result = mantissa >> shift;
-        let rest = mantissa & ((1u32 << shift) - 1);
-        let halfway = 1u32 << (shift - 1);
-        if rest > halfway || (rest == halfway && (result & 1) != 0) {
-            result += 1;
-        }
-        return sign | u16::try_from(result).unwrap_or(0x7c00);
-    }
-    let mut result = (magnitude - 0x3800_0000) >> 13;
-    let rest = magnitude & 0x1fff;
-    if rest > 0x1000 || (rest == 0x1000 && (result & 1) != 0) {
-        result += 1;
-    }
-    sign | u16::try_from(result).unwrap_or(0x7c00)
-}

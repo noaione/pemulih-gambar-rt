@@ -1,6 +1,6 @@
 //! Weight layout conversion for the FP32 cuDNN path and the FP16 Tensor Core path.
 
-use pemulih_gambar_cuda::float_to_half;
+use pemulih_gambar_common::float_to_half;
 
 use super::FEATURES;
 use super::network::{Filter, Network};
@@ -14,6 +14,7 @@ impl Network {
             .chain([self.end, self.tail])
     }
 
+    #[cfg(feature = "cuda")]
     /// FP32 OIHW weights for cuDNN.
     pub(super) fn full_weights(&self, source: &Network, data: &[u8]) -> Vec<u8> {
         let mut result = vec![0u8; self.bytes];
@@ -83,6 +84,7 @@ impl Network {
         Ok(result)
     }
 
+    #[cfg(feature = "cuda")]
     /// FP16 weights for the Tensor Core kernels: OHWI for 1x1 filters, and
     /// `[tap][16 input channels][output channel][8 swizzled halves]` for 3x3 filters.
     pub(super) fn half_weights(

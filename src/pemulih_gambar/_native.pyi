@@ -36,7 +36,7 @@ class SessionOptions:
         enable_cuda_graph: bool = True,
         dll_dirs: Sequence[PathArg] = (),
         kernel_options: Mapping[str, int] = {},
-        backend: Literal["cuda", "vulkan", "hip", "auto"] = "cuda",
+        backend: Literal["cuda", "vulkan", "hip", "auto"] = ...,
     ) -> None: ...
 
 class InferenceSession:

@@ -7,6 +7,7 @@ use std::{collections::HashMap, time::Instant};
 
 use pemulih_gambar_common::model::{Dtype, IoDesc, TensorDesc};
 use pemulih_gambar_common::{ModelInfo, Precision, Shape, TilingConstraints, TilingOptions};
+#[cfg(feature = "cuda")]
 use pemulih_gambar_cuda::sys::cuda::CUstream;
 use pemulih_gambar_vulkan::ash::vk;
 use pemulih_gambar_vulkan::{Buffer, Check, Context, PipelineCacheLoad, VulkanError, shaders};
@@ -2364,6 +2365,7 @@ impl KernelSession for NhwcSession {
         tiler.run(&self.context, &page, &models, input, output)
     }
 
+    #[cfg(feature = "cuda")]
     fn enqueue_device(&mut self, _: Shape, _: u64, _: u64, _: CUstream) -> Result<()> {
         Err(InferError::Unimplemented(
             "CUDA device pointers on a Vulkan session; use host input",

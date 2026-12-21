@@ -1,56 +1,83 @@
 //! ESRGAN (RRDBNet) kernel session: shared CUDA resources, session lifecycle, and `KernelSession`.
 
+#[cfg(feature = "cuda")]
 mod forward;
+#[cfg(feature = "cuda")]
 mod forward_fp32;
 #[cfg(feature = "hip")]
 pub(super) mod hip;
+#[cfg(feature = "cuda")]
 mod memory;
 mod network;
+#[cfg(feature = "cuda")]
 mod plan;
 #[cfg(feature = "vulkan")]
 pub(super) mod vulkan;
 mod weights;
 
+#[cfg(feature = "cuda")]
 use crate::error::{InferError, Result};
+#[cfg(feature = "cuda")]
 use crate::kernel::KernelSession;
+#[cfg(feature = "cuda")]
 use crate::kernels::{drain_on_failure, mib_option};
+#[cfg(feature = "cuda")]
 use crate::session::{CacheStatus, MemoryInfo, SessionInfo, SessionOptions};
+#[cfg(feature = "cuda")]
 use memory::RdbPath;
+#[cfg(feature = "cuda")]
 use network::{Architecture, EsrganShape, Network, parse_architecture};
+#[cfg(feature = "cuda")]
 use pemulih_gambar_common::model::{Dtype, IoDesc, TensorDesc};
+#[cfg(feature = "cuda")]
 use pemulih_gambar_common::{
     Digest, ModelFamily, ModelInfo, ModelPackage, Precision, Shape, TilingConstraints,
 };
+#[cfg(feature = "cuda")]
 use pemulih_gambar_cuda::kernels::kernel_images;
+#[cfg(feature = "cuda")]
 use pemulih_gambar_cuda::sys::cuda::{CUdeviceptr, CUfunction, CUstream};
+#[cfg(feature = "cuda")]
 use pemulih_gambar_cuda::{
     CudaEvent, CudaGraphExec, CudaModule, CudaPlanCache, CudaStream, CudnnBackendPlan,
     CudnnDescriptor, CudnnHandleGuard, DeviceBuffer, PlanCacheStatus, PlanKeyBuilder, PlanShape,
     PrimaryContext, cudnn_set_stream, device_vram_info,
 };
+#[cfg(feature = "cuda")]
 use std::collections::{BTreeMap, HashMap};
+#[cfg(feature = "cuda")]
 use std::path::PathBuf;
+#[cfg(feature = "cuda")]
 use std::sync::Arc;
+#[cfg(feature = "cuda")]
 use weights::pack_half_weights;
 
+#[cfg(feature = "cuda")]
 const RGB_OUT_LANES_I32: i32 = 8;
+#[cfg(any(feature = "cuda", feature = "vulkan"))]
 const THREADS: i32 = 256;
+#[cfg(feature = "cuda")]
 const DEFAULT_WORKSPACE_MIB: u64 = 512;
+#[cfg(feature = "cuda")]
 const MAX_WORKSPACE_MIB: u64 = 4096;
+#[cfg(feature = "cuda")]
 const PLAN_SCHEMA: u32 = 6;
 
 const fn lanes(count: usize) -> usize {
     (count + 7) & !7
 }
 
+#[cfg(feature = "cuda")]
 const fn lanes_i32(count: i32) -> i32 {
     (count + 7) & !7
 }
 
+#[cfg(feature = "cuda")]
 fn saturating_i64(bytes: usize) -> i64 {
     i64::try_from(bytes).unwrap_or(i64::MAX)
 }
 
+#[cfg(feature = "cuda")]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum KernelFn {
     FillNoiseF16 = 0,
@@ -89,6 +116,7 @@ enum KernelFn {
     Conv64ResF16 = 33,
 }
 
+#[cfg(feature = "cuda")]
 const KERNEL_NAMES: [&str; 34] = [
     "fill_noise_f16",
     "fill_noise_f32",
@@ -126,6 +154,7 @@ const KERNEL_NAMES: [&str; 34] = [
     "conv64_res_f16",
 ];
 
+#[cfg(feature = "cuda")]
 struct SharedResources {
     primary: PrimaryContext,
     _module: CudaModule,
@@ -134,8 +163,10 @@ struct SharedResources {
     cudnn_shared: Option<CudnnHandleGuard>,
 }
 
+#[cfg(feature = "cuda")]
 unsafe impl Sync for SharedResources {}
 
+#[cfg(feature = "cuda")]
 pub struct EsrganSession {
     shared: Arc<SharedResources>,
     weights: CUdeviceptr,
@@ -193,6 +224,7 @@ pub struct EsrganSession {
     variants: HashMap<[CUdeviceptr; 4], CudnnDescriptor>,
 }
 
+#[cfg(feature = "cuda")]
 impl EsrganSession {
     pub fn open(package: &ModelPackage, options: &SessionOptions) -> Result<Self> {
         if package.schema != 1 {
@@ -505,6 +537,7 @@ impl EsrganSession {
     }
 }
 
+#[cfg(feature = "cuda")]
 impl Drop for EsrganSession {
     fn drop(&mut self) {
         if self.shared.primary.scope().is_ok() {
@@ -517,6 +550,7 @@ impl Drop for EsrganSession {
     }
 }
 
+#[cfg(feature = "cuda")]
 impl KernelSession for EsrganSession {
     fn model_info(&self) -> ModelInfo {
         ModelInfo {
@@ -797,7 +831,7 @@ impl KernelSession for EsrganSession {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "cuda"))]
 mod tests {
     use super::network::{TailStrip, tail_strips};
     use super::*;

@@ -1,6 +1,8 @@
 //! Network layout descriptors for the host and device weight blobs.
 
-use super::{BAND, BLOCKS, CHANNELS, FOURIER, FREQ_LANES, HIDDEN, RGB_LANES, SCALE};
+use super::{BAND, BLOCKS, CHANNELS, FOURIER, HIDDEN, SCALE};
+#[cfg(feature = "cuda")]
+use super::{FREQ_LANES, RGB_LANES};
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct Norm {
@@ -102,12 +104,14 @@ impl Network {
         }
     }
 
+    #[cfg(feature = "cuda")]
     fn take_bytes(bytes: &mut usize, count: usize) -> usize {
         let offset = (*bytes + 255) & !255;
         *bytes = offset + count;
         offset
     }
 
+    #[cfg(feature = "cuda")]
     fn dev_norm(bytes: &mut usize, c: usize) -> Norm {
         Norm {
             scale: Self::take_bytes(bytes, c * 4),
@@ -115,6 +119,7 @@ impl Network {
         }
     }
 
+    #[cfg(feature = "cuda")]
     fn dense_half(bytes: &mut usize, cin: usize, cout: usize, taps: usize) -> Filter {
         Filter {
             weight: Self::take_bytes(bytes, cin * cout * taps * 2),
@@ -122,6 +127,7 @@ impl Network {
         }
     }
 
+    #[cfg(feature = "cuda")]
     fn dense_float(bytes: &mut usize, cin: usize, cout: usize, taps: usize) -> Filter {
         Filter {
             weight: Self::take_bytes(bytes, cin * cout * taps * 4),
@@ -129,6 +135,7 @@ impl Network {
         }
     }
 
+    #[cfg(feature = "cuda")]
     pub(super) fn device(spectral_half: bool) -> Self {
         let mut bytes = 0usize;
         let first = Self::dense_half(&mut bytes, RGB_LANES, CHANNELS, 9);

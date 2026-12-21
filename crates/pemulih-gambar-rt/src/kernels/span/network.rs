@@ -1,7 +1,7 @@
 //! Filter descriptors and weight layouts for the SPAN architecture.
 
+use pemulih_gambar_common::float_to_half;
 use pemulih_gambar_common::schema::SPAN_FILTERS;
-use pemulih_gambar_cuda::float_to_half;
 
 use super::{BLOCKS, FEATURES};
 use crate::error::{InferError, Result};
@@ -42,6 +42,7 @@ impl Network {
         Self::new(4, 1, SPAN_FILTERS.map(|(cin, cout, k)| (cin, cout, k * k)))
     }
 
+    #[cfg(any(feature = "cuda", feature = "hip"))]
     /// Channels padded to the 16 lanes of a Tensor Core tile, with `conv_cat` merged into `conv_2`.
     pub(super) fn half() -> Self {
         let mut filters = SPAN_FILTERS.map(|(cin, cout, k)| (cin, cout, k * k));
@@ -71,6 +72,7 @@ impl Network {
         Self { filters, bytes }
     }
 
+    #[cfg(feature = "cuda")]
     /// OHWI package weights to the OIHW order of cuDNN and `mix_full`.
     pub(super) fn full_weights(&self, data: &[u8]) -> Vec<u8> {
         let mut result = data.to_vec();
@@ -165,6 +167,7 @@ impl Network {
         Ok(result)
     }
 
+    #[cfg(feature = "cuda")]
     /// FP16 weights for the Tensor Core kernels:
     /// `[tap][16 input channels][output channel][8 swizzled halves]`.
     pub(super) fn half_weights(&self, source: &Network, data: &[u8]) -> Result<Vec<u8>> {

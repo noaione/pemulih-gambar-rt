@@ -1,8 +1,8 @@
 //! Repacks the natural-order FP32 package weights for the kernels: attention heads padded to 32
 //! slots, transposed convolutions as 3x3 convolutions, and FP16 matrices in the half modes.
 
+use pemulih_gambar_common::float_to_half;
 use pemulih_gambar_common::schema::{FDAT_HEAD_DIM, FDAT_WINDOW, FdatLayoutSpec};
-use pemulih_gambar_cuda::float_to_half;
 
 use super::{RGB_LANES, UP1_LANES};
 use crate::error::{InferError, Result};

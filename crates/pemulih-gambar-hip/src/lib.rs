@@ -18,9 +18,10 @@ pub use error::{Error, Result};
 pub use fft::FftPlan;
 pub use loader::{HipRuntime, load_hip_libraries};
 pub use memory::{
-    DeviceBuffer, PinnedBuffer, VramInfo, device_used_bytes, device_vram_info, float_to_half,
+    DeviceBuffer, PinnedBuffer, VramInfo, device_used_bytes, device_vram_info,
     require_device_memory,
 };
+pub use pemulih_gambar_common::float_to_half;
 
 // Every RAII wrapper can move to another thread; only immutable or
 // driver-synchronized ones are also Sync. This stops compiling if a field

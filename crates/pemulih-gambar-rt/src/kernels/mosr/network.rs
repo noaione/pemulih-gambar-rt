@@ -1,7 +1,10 @@
 //! MoSR architecture metadata, device weight layout, and request shape checking.
 
-use super::{MosrSession, RGB_LANES, THREADS, lanes};
+#[cfg(feature = "cuda")]
+use super::{MosrSession, THREADS};
+use super::{RGB_LANES, lanes};
 use crate::error::{InferError, Result, narrow};
+#[cfg(feature = "cuda")]
 use pemulih_gambar_common::Shape;
 use pemulih_gambar_common::binary::BinaryReader;
 
@@ -110,6 +113,7 @@ pub(super) fn parse_architecture(section: &[u8]) -> Result<Architecture> {
     })
 }
 
+#[cfg(any(feature = "cuda", feature = "hip"))]
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct MosrShape {
     pub(super) n: i32,
@@ -117,6 +121,7 @@ pub(super) struct MosrShape {
     pub(super) w: i32,
 }
 
+#[cfg(any(feature = "cuda", feature = "hip"))]
 impl MosrShape {
     // `checked_shape` guarantees n, h, w > 0 and n * h * w * max_ch <= i32::MAX, so the
     // `i32` product cannot overflow and the sign-losing cast below is exact.
@@ -132,6 +137,7 @@ impl MosrShape {
         self.pixels() * 3 * if fp16 { 2 } else { 4 }
     }
 
+    #[cfg(feature = "cuda")]
     pub(super) const fn nchw(self) -> Shape {
         Shape::nchw(self.n as u32, 3, self.h as u32, self.w as u32)
     }
@@ -305,6 +311,7 @@ impl Network {
     }
 }
 
+#[cfg(feature = "cuda")]
 impl MosrSession {
     pub(super) fn checked_shape(&self, req: Shape) -> Result<MosrShape> {
         let d = req.dimensions;

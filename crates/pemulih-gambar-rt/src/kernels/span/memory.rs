@@ -1,17 +1,25 @@
 //! Shape validation, arena buffer layout and per-shape buffer sizing and release.
 
 use pemulih_gambar_common::Shape;
+#[cfg(feature = "cuda")]
 use pemulih_gambar_cuda::DeviceBuffer;
+#[cfg(feature = "cuda")]
 use pemulih_gambar_cuda::sys::cuda::CUdeviceptr;
 
-use super::{FEATURES, SCALE, SpanSession};
+use super::FEATURES;
+#[cfg(feature = "cuda")]
+use super::{SCALE, SpanSession};
 use crate::error::{InferError, Result};
+#[cfg(feature = "cuda")]
 use crate::kernels::ensure_staging;
 
+#[cfg(feature = "cuda")]
 /// Arena channels of the Tensor Core path. The FP32 path adds `Projection`.
 const HALF_CHANNELS: usize = 240;
+#[cfg(feature = "cuda")]
 const FULL_CHANNELS: usize = 288;
 
+#[cfg(feature = "cuda")]
 /// The first arena channel of each buffer.
 #[derive(Clone, Copy)]
 pub(super) enum Buffer {
@@ -33,6 +41,7 @@ pub(super) struct SpanShape {
     pub(super) w: i32,
 }
 
+#[cfg(any(feature = "cuda", feature = "hip"))]
 impl SpanShape {
     pub(super) const fn pixels(self) -> usize {
         (self.n as usize) * (self.h as usize) * (self.w as usize)
@@ -81,6 +90,7 @@ pub(super) fn checked_shape(input: Shape) -> Result<SpanShape> {
     })
 }
 
+#[cfg(feature = "cuda")]
 impl SpanSession {
     pub(super) const fn rgb_bytes(&self, shape: SpanShape) -> usize {
         shape.pixels() * 3 * if self.fp16 { 2 } else { 4 }

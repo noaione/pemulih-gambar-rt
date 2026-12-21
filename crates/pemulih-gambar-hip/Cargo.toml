@@ -8,10 +8,11 @@ repository.workspace = true
 description = "HIP execution backend for image restoration and upscaling models"
 
 [features]
-rocm = ["dep:libloading"]
+rocm = ["dep:libloading", "dep:pemulih-gambar-common"]
 
 [dependencies]
 libloading = { workspace = true, optional = true }
+pemulih-gambar-common = { workspace = true, optional = true }
 
 [lints]
 workspace = true

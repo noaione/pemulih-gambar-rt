@@ -169,7 +169,7 @@ impl SessionOptions {
         enable_cuda_graph = true,
         dll_dirs = Vec::new(),
         kernel_options = BTreeMap::new(),
-        backend = "cuda".to_string()
+        backend = backend_str(Backend::default()).to_string()
     ))]
     fn new(
         precision: String,
@@ -284,7 +284,7 @@ impl InferenceSession {
                 true,
                 Vec::new(),
                 BTreeMap::new(),
-                "cuda".to_string(),
+                backend_str(Backend::default()).to_string(),
             )
         });
         let backend = match opts.backend.as_str() {

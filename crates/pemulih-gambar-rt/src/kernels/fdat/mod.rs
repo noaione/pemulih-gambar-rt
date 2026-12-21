@@ -1,25 +1,38 @@
 //! FDAT kernel session. Every size comes from the package; head dim 30 and window 8 are fixed.
 
+#[cfg(feature = "cuda")]
 mod forward;
 #[cfg(feature = "hip")]
 pub(super) mod hip;
+#[cfg(any(feature = "cuda", feature = "hip"))]
 mod layout;
+#[cfg(feature = "cuda")]
 mod plan;
 #[cfg(feature = "vulkan")]
 pub(super) mod vulkan;
 
+#[cfg(feature = "cuda")]
 use std::collections::{BTreeMap, HashMap};
+#[cfg(feature = "cuda")]
 use std::path::PathBuf;
+#[cfg(feature = "cuda")]
 use std::sync::Arc;
+#[cfg(feature = "cuda")]
 use std::time::Instant;
 
+use pemulih_gambar_common::Shape;
+#[cfg(feature = "cuda")]
 use pemulih_gambar_common::model::{Dtype, IoDesc, TensorDesc};
 use pemulih_gambar_common::schema::FdatLayoutSpec;
+#[cfg(feature = "cuda")]
 use pemulih_gambar_common::{
-    Digest, ModelFamily, ModelInfo, ModelPackage, Precision, Shape, TilingConstraints,
+    Digest, ModelFamily, ModelInfo, ModelPackage, Precision, TilingConstraints,
 };
+#[cfg(feature = "cuda")]
 use pemulih_gambar_cuda::kernels::kernel_images;
+#[cfg(feature = "cuda")]
 use pemulih_gambar_cuda::sys::cuda::{CUdeviceptr, CUfunction, CUstream};
+#[cfg(feature = "cuda")]
 use pemulih_gambar_cuda::{
     CublasLtGemmPlan, CublasLtHandleGuard, CudaEvent, CudaGraphExec, CudaModule, CudaPlanCache,
     CudaStream, CudnnBackendPlan, CudnnDescriptor, CudnnHandleGuard, DeviceBuffer, PlanCacheStatus,
@@ -27,25 +40,37 @@ use pemulih_gambar_cuda::{
     device_vram_info,
 };
 
+#[cfg(feature = "cuda")]
 use self::forward::{K, KERNEL_NAMES, KERNELS, Strips};
+#[cfg(feature = "cuda")]
 use self::layout::Network;
 use crate::error::{InferError, Result};
+#[cfg(feature = "cuda")]
 use crate::kernel::KernelSession;
+#[cfg(feature = "cuda")]
 use crate::kernels::{drain_on_failure, mib_option};
+#[cfg(feature = "cuda")]
 use crate::session::{CacheStatus, MemoryInfo, SessionInfo, SessionOptions};
 
+#[cfg(feature = "cuda")]
 const DEFAULT_WORKSPACE_MIB: u64 = 512;
+#[cfg(feature = "cuda")]
 const MAX_WORKSPACE_MIB: u64 = 4096;
+#[cfg(feature = "cuda")]
 const PLAN_SCHEMA: u32 = 1;
 
 /// Head counts instantiated in `kernels.cu`: FDAT-M and FDAT-XL.
 const SUPPORTED_HEADS: [u32; 2] = [4, 6];
+#[cfg(any(feature = "cuda", feature = "hip"))]
 /// Partial sums per channel Gram, `CA_SPLITS` in `kernels.cu`.
 const GRAM_SPLITS: usize = 128;
+#[cfg(any(feature = "cuda", feature = "hip"))]
 /// Channels per phase of the last transposed convolution, and of the RGB features after it.
 const UP1_LANES: usize = 4;
+#[cfg(any(feature = "cuda", feature = "hip"))]
 const RGB_LANES: usize = 8;
 
+#[cfg(feature = "cuda")]
 struct SharedResources {
     primary: PrimaryContext,
     _module: CudaModule,
@@ -56,6 +81,7 @@ struct SharedResources {
 
 // SAFETY: only the cuDNN handle is `!Sync`, and only the session that created these resources
 // uses it. Everything else here is `Sync`.
+#[cfg(feature = "cuda")]
 unsafe impl Sync for SharedResources {}
 
 /// Input size; `fh` and `fw` are the size of the features after the pixel unshuffle.
@@ -90,13 +116,16 @@ impl FdatShape {
         let [n, h, w, fh, fw] = [d[0], d[2], d[3], fh, fw].map(|v| v as i32);
         Ok(Self { n, h, w, fh, fw })
     }
+    #[cfg(any(feature = "cuda", feature = "hip"))]
     /// Tokens per batch item.
     pub const fn area(self) -> usize {
         (self.fh as usize) * (self.fw as usize)
     }
+    #[cfg(any(feature = "cuda", feature = "hip"))]
     pub const fn tokens(self) -> usize {
         (self.n as usize) * self.area()
     }
+    #[cfg(any(feature = "cuda", feature = "hip"))]
     pub const fn pixels(self) -> usize {
         (self.n as usize) * (self.h as usize) * (self.w as usize)
     }
@@ -107,6 +136,7 @@ const fn minimum_size(spec: &FdatLayoutSpec) -> u32 {
     spec.unshuffle / 2 + 1
 }
 
+#[cfg(feature = "cuda")]
 /// Arena offsets. Names that share an offset are never live together.
 #[derive(Clone, Copy, Default)]
 pub(super) struct Buffers {
@@ -132,6 +162,7 @@ pub(super) struct Buffers {
     pub bytes: usize,
 }
 
+#[cfg(feature = "cuda")]
 impl Buffers {
     fn new(shape: FdatShape, net: &Network, precision: Precision) -> Self {
         let elem = if precision == Precision::Fp32 { 4 } else { 2 };
@@ -225,6 +256,7 @@ impl Buffers {
     }
 }
 
+#[cfg(feature = "cuda")]
 pub struct FdatSession {
     shared: Arc<SharedResources>,
     net: Network,
@@ -264,6 +296,7 @@ pub struct FdatSession {
     trace: std::cell::RefCell<Option<Vec<(String, CudaEvent)>>>,
 }
 
+#[cfg(feature = "cuda")]
 impl FdatSession {
     pub fn open(package: &ModelPackage, options: &SessionOptions) -> Result<Self> {
         if package.schema != ModelFamily::FDAT.expected_schema() {
@@ -606,6 +639,7 @@ impl FdatSession {
     }
 }
 
+#[cfg(feature = "cuda")]
 impl Drop for FdatSession {
     fn drop(&mut self) {
         if self.shared.primary.scope().is_ok() {
@@ -618,6 +652,7 @@ impl Drop for FdatSession {
     }
 }
 
+#[cfg(feature = "cuda")]
 impl KernelSession for FdatSession {
     fn model_info(&self) -> ModelInfo {
         ModelInfo {
@@ -792,10 +827,10 @@ impl KernelSession for FdatSession {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "cuda"))]
 mod tests {
     use super::*;
-    use pemulih_gambar_cuda::float_to_half;
+    use pemulih_gambar_common::float_to_half;
     use std::path::Path;
 
     const SIDE: u32 = 256;

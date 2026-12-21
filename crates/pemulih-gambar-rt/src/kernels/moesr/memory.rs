@@ -1,18 +1,25 @@
 //! Shape validation, activation buffer sizing, staging buffers, and per-shape preparation.
 
+#[cfg(feature = "cuda")]
 use std::time::Instant;
 
-use pemulih_gambar_common::{ModelFamily, Shape};
+#[cfg(feature = "cuda")]
+use pemulih_gambar_common::ModelFamily;
+use pemulih_gambar_common::Shape;
+#[cfg(feature = "cuda")]
 use pemulih_gambar_cuda::{
     CudaError, CudaGraphExec, CudaPlanCache, DeviceBuffer, device_used_bytes, memset_d8_async,
     require_device_memory,
 };
 
+#[cfg(feature = "cuda")]
 use super::{
-    CHANNELS, FULL_HIDDEN, KernelFn, MoesrSession, MoesrShape, PLAN_SCHEMA, REDUCED_HIDDEN,
-    RGB_LANES, SCALE, THREADS, count_per_pixel, expand_width, lanes,
+    CHANNELS, KernelFn, MoesrSession, PLAN_SCHEMA, REDUCED_HIDDEN, RGB_LANES, SCALE,
+    count_per_pixel, lanes,
 };
+use super::{FULL_HIDDEN, MoesrShape, THREADS, expand_width};
 use crate::error::{InferError, Result, narrow};
+#[cfg(feature = "cuda")]
 use crate::kernels::ensure_staging;
 
 pub(super) fn checked_shape(shape: Shape) -> Result<MoesrShape> {
@@ -56,6 +63,7 @@ pub(super) fn checked_shape(shape: Shape) -> Result<MoesrShape> {
     })
 }
 
+#[cfg(feature = "cuda")]
 impl MoesrSession {
     pub(super) fn release_shape(&mut self) {
         self.executable = None;

@@ -1,56 +1,89 @@
 //! GateRV3 CUDA kernel session: shared device resources, the public session and its `KernelSession` implementation.
 
+#[cfg(feature = "cuda")]
 use std::path::PathBuf;
+#[cfg(feature = "cuda")]
 use std::sync::Arc;
 
+#[cfg(feature = "cuda")]
 use pemulih_gambar_common::model::{Dtype, IoDesc, TensorDesc};
+#[cfg(feature = "cuda")]
 use pemulih_gambar_common::{
     Digest, ModelFamily, ModelInfo, ModelPackage, Precision, Shape, TilingConstraints,
 };
+#[cfg(feature = "cuda")]
 use pemulih_gambar_cuda::kernels::kernel_images;
+#[cfg(feature = "cuda")]
 use pemulih_gambar_cuda::sys::cuda::CUstream;
+#[cfg(feature = "cuda")]
 use pemulih_gambar_cuda::{
     CublasLtHandleGuard, CudaEvent, CudaModule, CudnnHandleGuard, DeviceBuffer, PlanCacheStatus,
     PrimaryContext, device_vram_info,
 };
+#[cfg(feature = "cuda")]
 use sha2::{Digest as Sha2Digest, Sha256};
 
+#[cfg(feature = "cuda")]
 use self::network::{GateShape, ModelFile, OpKind};
+#[cfg(feature = "cuda")]
 use self::options::{DEFAULT_WORKSPACE_BYTES, GateFeatures};
+#[cfg(feature = "cuda")]
 use self::runner::ActiveRunner;
+#[cfg(feature = "cuda")]
 use crate::error::{InferError, Result, narrow};
+#[cfg(feature = "cuda")]
 use crate::kernel::KernelSession;
+#[cfg(feature = "cuda")]
 use crate::kernels::drain_on_failure;
+#[cfg(feature = "cuda")]
 use crate::session::{CacheStatus, MemoryInfo, SessionInfo, SessionOptions};
 
+#[cfg(feature = "cuda")]
 mod forward;
+#[cfg(feature = "cuda")]
 mod fp32;
 #[cfg(feature = "hip")]
 pub(super) mod hip;
 mod network;
+#[cfg(feature = "cuda")]
 mod options;
+#[cfg(feature = "cuda")]
 mod plan;
+#[cfg(feature = "cuda")]
 mod runner;
 #[cfg(feature = "vulkan")]
 pub(super) mod vulkan;
 
+#[cfg(feature = "cuda")]
 const TILE: i32 = 128;
+#[cfg(feature = "cuda")]
 const THREADS: i32 = 256;
+#[cfg(feature = "cuda")]
 const GATE_POOL_CHUNK: i32 = 64;
+#[cfg(feature = "cuda")]
 const BAD_TIMING: f32 = 1e30;
+#[cfg(feature = "cuda")]
 const PLAN_SCHEMA: u32 = 1;
 
+#[cfg(feature = "cuda")]
 fn saturating_i64(value: usize) -> i64 {
     i64::try_from(value).unwrap_or(i64::MAX)
 }
 
+#[cfg(feature = "cuda")]
 const STAT_REPLAY_TUNED_SHAPES: usize = 0;
+#[cfg(feature = "cuda")]
 const STAT_FUSED_GATE_POOL_SITES: usize = 1;
+#[cfg(feature = "cuda")]
 const STAT_FP16_QKV_PROJECTIONS: usize = 2;
+#[cfg(feature = "cuda")]
 const STAT_SPLIT_GATE_REGISTERS: usize = 3;
+#[cfg(feature = "cuda")]
 const STAT_FUSED_GATE_REGISTERS: usize = 4;
+#[cfg(feature = "cuda")]
 const STAT_COUNT: usize = 5;
 
+#[cfg(feature = "cuda")]
 const GATE_STATS: [&str; 9] = [
     "replay_tuned_shapes",
     "fused_gate_pool_sites",
@@ -63,6 +96,7 @@ const GATE_STATS: [&str; 9] = [
     "peak_plan_workspace_bytes",
 ];
 
+#[cfg(feature = "cuda")]
 struct SharedResources {
     primary: PrimaryContext,
     module: CudaModule,
@@ -79,8 +113,10 @@ struct SharedResources {
 // SAFETY: only the cuDNN/cuBLASLt handles here are `!Sync`. They are used solely by
 // the session that created these resources; clones open their own handles, so no
 // two threads ever use a shared handle at once. Everything else here is `Sync`.
+#[cfg(feature = "cuda")]
 unsafe impl Sync for SharedResources {}
 
+#[cfg(feature = "cuda")]
 pub struct Gaterv3Session {
     shared: Arc<SharedResources>,
     clone_cudnn: Option<CudnnHandleGuard>,
@@ -91,6 +127,7 @@ pub struct Gaterv3Session {
     warnings: Vec<String>,
 }
 
+#[cfg(feature = "cuda")]
 impl Gaterv3Session {
     pub fn open(package: &ModelPackage, options: &SessionOptions) -> Result<Self> {
         let mut features = GateFeatures {
@@ -261,6 +298,7 @@ impl Gaterv3Session {
     }
 }
 
+#[cfg(feature = "cuda")]
 impl Drop for Gaterv3Session {
     fn drop(&mut self) {
         if self.shared.primary.scope().is_ok() {
@@ -272,6 +310,7 @@ impl Drop for Gaterv3Session {
     }
 }
 
+#[cfg(feature = "cuda")]
 impl Gaterv3Session {
     /// Orders `stream` after this session's previous batch, then enqueues the next one.
     fn enqueue_after_pending(
@@ -295,6 +334,7 @@ impl Gaterv3Session {
     }
 }
 
+#[cfg(feature = "cuda")]
 impl KernelSession for Gaterv3Session {
     fn model_info(&self) -> ModelInfo {
         ModelInfo {

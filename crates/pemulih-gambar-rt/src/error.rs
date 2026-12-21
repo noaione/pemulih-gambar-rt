@@ -1,4 +1,5 @@
 use pemulih_gambar_common::CommonError;
+#[cfg(feature = "cuda")]
 use pemulih_gambar_cuda::CudaError;
 #[cfg(feature = "vulkan")]
 use pemulih_gambar_vulkan::VulkanError;
@@ -11,6 +12,7 @@ pub enum InferError {
     #[error(transparent)]
     Common(#[from] CommonError),
 
+    #[cfg(feature = "cuda")]
     #[error("{0}")]
     Cuda(CudaError),
 
@@ -39,6 +41,7 @@ pub(crate) fn vk_err(err: VulkanError) -> InferError {
     }
 }
 
+#[cfg(any(feature = "cuda", feature = "hip", feature = "vulkan", test))]
 pub(crate) fn narrow<T, U>(value: T, what: &str) -> Result<U>
 where
     T: Copy + std::fmt::Display,
@@ -59,6 +62,7 @@ impl From<pemulih_gambar_hip::Error> for InferError {
     }
 }
 
+#[cfg(feature = "cuda")]
 impl From<CudaError> for InferError {
     fn from(err: CudaError) -> Self {
         match err {

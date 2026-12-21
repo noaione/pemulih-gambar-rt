@@ -1,18 +1,24 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+#[cfg(feature = "cuda")]
 use std::sync::Arc;
 use std::time::Instant;
 
+#[cfg(feature = "cuda")]
+use pemulih_gambar_common::Digest;
 use pemulih_gambar_common::model::IoDesc;
 use pemulih_gambar_common::{
-    Digest, ModelInfo, ModelPackage, Precision, Shape, TileLayout, TilingConstraints, TilingOptions,
+    ModelInfo, ModelPackage, Precision, Shape, TileLayout, TilingConstraints, TilingOptions,
 };
+#[cfg(feature = "cuda")]
 use pemulih_gambar_cuda::PrimaryContext;
 
 use crate::error::{InferError, Result};
 use crate::kernel::KernelSession;
 use crate::kernels::{open_auto, open_kernel};
-use crate::tiler::{PageBuffers, PageTiler, run_tiled as tiler_run};
+use crate::tiler::PageBuffers;
+#[cfg(feature = "cuda")]
+use crate::tiler::{PageTiler, run_tiled as tiler_run};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[repr(u32)]
@@ -46,7 +52,7 @@ pub struct MemoryInfo {
 /// only in builds with the `vulkan` feature.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Backend {
-    #[default]
+    #[cfg_attr(all(feature = "cuda", not(target_os = "macos")), default)]
     Cuda,
     Vulkan,
     Hip,
@@ -54,6 +60,7 @@ pub enum Backend {
     /// Skips backends disabled at build time. macOS opens Vulkan directly.
     /// Each backend interprets `device_id` as an index into its own devices.
     /// [`InferenceSession::backend`] tells which one opened.
+    #[cfg_attr(not(all(feature = "cuda", not(target_os = "macos"))), default)]
     Auto,
 }
 
@@ -72,7 +79,7 @@ pub struct SessionOptions {
 impl Default for SessionOptions {
     fn default() -> Self {
         Self {
-            backend: Backend::Cuda,
+            backend: Backend::default(),
             device_id: 0,
             precision: Precision::Mixed,
             enable_cuda_graph: true,
@@ -85,16 +92,20 @@ impl Default for SessionOptions {
 
 pub struct InferenceSession {
     kernel: Box<dyn KernelSession>,
+    #[cfg(feature = "cuda")]
     tiler: Option<PageTiler>,
     model_load_ms: f64,
     model_path: PathBuf,
+    #[cfg(feature = "cuda")]
     digest: Digest,
     options: SessionOptions,
     requested_backend: Backend,
     fallback: Option<String>,
+    #[cfg(feature = "cuda")]
     edge_package: Option<Arc<ModelPackage>>,
     /// Keeps the CUDA context alive until the fields above have freed their modules, streams and
     /// buffers, so it must stay the last field.
+    #[cfg(feature = "cuda")]
     _context: Option<PrimaryContext>,
 }
 
@@ -108,32 +119,42 @@ impl InferenceSession {
         let model_path = std::path::absolute(model_path)?;
         let start = Instant::now();
         let package = ModelPackage::open(&model_path)?;
+        #[cfg(feature = "cuda")]
         let digest = package.digest;
         let mut options = options;
         let requested_backend = options.backend;
         let mut open = |backend| {
             options.backend = backend;
             let kernel = open_kernel(&package, &options)?;
+            #[cfg(feature = "cuda")]
             let context = (backend == Backend::Cuda)
                 .then(|| PrimaryContext::retain(options.device_id))
                 .transpose()?;
-            Ok((kernel, context))
+            #[cfg(feature = "cuda")]
+            let kernel = (kernel, context);
+            Ok(kernel)
         };
-        let ((kernel, context), fallback) = match requested_backend {
+        let (kernel, fallback) = match requested_backend {
             Backend::Auto => open_auto(open)?,
             backend => (open(backend)?, None),
         };
+        #[cfg(feature = "cuda")]
+        let (kernel, context) = kernel;
         let model_load_ms = start.elapsed().as_secs_f64() * 1000.0;
         Ok(Self {
             kernel,
+            #[cfg(feature = "cuda")]
             tiler: None,
             model_load_ms,
             model_path,
+            #[cfg(feature = "cuda")]
             digest,
             options,
             requested_backend,
             fallback,
+            #[cfg(feature = "cuda")]
             edge_package: None,
+            #[cfg(feature = "cuda")]
             _context: context,
         })
     }
@@ -210,15 +231,26 @@ impl InferenceSession {
         variable: bool,
     ) -> Result<()> {
         let needs_edge = variable || options.layout != TileLayout::Default;
-        if matches!(self.options.backend, Backend::Vulkan | Backend::Hip) {
-            let page = PageBuffers {
-                height,
-                width,
-                input,
-                output,
-            };
-            return self.kernel.run_tiled_native(page, options, needs_edge);
+        let page = PageBuffers {
+            height,
+            width,
+            input,
+            output,
+        };
+        #[cfg(feature = "cuda")]
+        if self.options.backend == Backend::Cuda {
+            return self.run_tiled_cuda(page, options, needs_edge);
         }
+        self.kernel.run_tiled_native(page, options, needs_edge)
+    }
+
+    #[cfg(feature = "cuda")]
+    fn run_tiled_cuda(
+        &mut self,
+        page: PageBuffers<'_>,
+        options: TilingOptions,
+        needs_edge: bool,
+    ) -> Result<()> {
         if needs_edge {
             let kernel = &mut *self.kernel;
             let tiler = &mut self.tiler;
@@ -245,30 +277,13 @@ impl InferenceSession {
                 };
                 open_kernel(package, sess_options)
             };
-            tiler_run(
-                kernel,
-                tiler,
-                device_id,
-                PageBuffers {
-                    height,
-                    width,
-                    input,
-                    output,
-                },
-                options,
-                Some(edge_open),
-            )
+            tiler_run(kernel, tiler, device_id, page, options, Some(edge_open))
         } else {
             tiler_run::<fn(&dyn KernelSession) -> Result<Box<dyn KernelSession>>>(
                 &mut *self.kernel,
                 &mut self.tiler,
                 self.options.device_id,
-                PageBuffers {
-                    height,
-                    width,
-                    input,
-                    output,
-                },
+                page,
                 options,
                 None,
             )

@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use crate::{Backend, InferError, Result};
 
 pub(crate) const BACKENDS: &[(Backend, &str)] = &[
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(all(feature = "cuda", not(target_os = "macos")))]
     (Backend::Cuda, "CUDA"),
     #[cfg(all(feature = "hip", not(target_os = "macos")))]
     (Backend::Hip, "HIP"),
@@ -23,7 +23,7 @@ pub fn available_providers() -> Vec<Backend> {
     get_providers()
         .into_iter()
         .filter(|backend| match backend {
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(all(feature = "cuda", not(target_os = "macos")))]
             Backend::Cuda => cuda_available().unwrap_or(false),
             #[cfg(all(feature = "hip", not(target_os = "macos")))]
             Backend::Hip => pemulih_gambar_hip::has_supported_device().unwrap_or(false),
@@ -51,29 +51,30 @@ pub fn preload_dll_libraries(
             Ok(std::path::absolute(dir)?)
         })
         .collect::<Result<Vec<PathBuf>>>()?;
-    let paths: Vec<_> = paths.iter().map(PathBuf::as_path).collect();
+    let _paths: Vec<_> = paths.iter().map(PathBuf::as_path).collect();
+    #[allow(unused_mut)]
     let mut results = BTreeMap::new();
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(all(feature = "cuda", not(target_os = "macos")))]
     results.extend(
-        pemulih_gambar_cuda::CudaRuntime::preload(&paths)
+        pemulih_gambar_cuda::CudaRuntime::preload(&_paths)
             .map(|(name, result)| (name, result.err().map(|error| error.to_string()))),
     );
     #[cfg(all(feature = "hip", not(target_os = "macos")))]
     results.extend(
-        pemulih_gambar_hip::HipRuntime::preload(&paths)
+        pemulih_gambar_hip::HipRuntime::preload(&_paths)
             .map(|(name, result)| (name, result.err().map(|error| error.to_string()))),
     );
     #[cfg(feature = "vulkan")]
     results.insert(
         pemulih_gambar_vulkan::LOADER_LIB,
-        pemulih_gambar_vulkan::preload_loader(&paths)
+        pemulih_gambar_vulkan::preload_loader(&_paths)
             .err()
             .map(|error| error.to_string()),
     );
     Ok(results)
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(feature = "cuda", not(target_os = "macos")))]
 fn cuda_available() -> Result<bool> {
     use pemulih_gambar_cuda::{
         CublasLtHandleGuard, CudaRuntime, CudnnHandleGuard, PrimaryContext, check_cuda,

@@ -9,6 +9,7 @@ use pemulih_gambar_common::model::{Dtype, IoDesc, TensorDesc};
 use pemulih_gambar_common::{
     ModelInfo, ModelPackage, Precision, Shape, TilingConstraints, TilingOptions,
 };
+#[cfg(feature = "cuda")]
 use pemulih_gambar_cuda::sys::cuda::CUstream;
 use pemulih_gambar_hip::fft::{C2R, FftPlan, R2C};
 use pemulih_gambar_hip::{Device, DeviceBuffer, GraphExec, Kernel, Module, Stream};
@@ -1380,6 +1381,7 @@ impl KernelSession for FigsrHipSession {
         )
     }
 
+    #[cfg(feature = "cuda")]
     fn enqueue_device(&mut self, _: Shape, _: u64, _: u64, _: CUstream) -> Result<()> {
         Err(InferError::Unimplemented("CUDA stream enqueue on HIP"))
     }

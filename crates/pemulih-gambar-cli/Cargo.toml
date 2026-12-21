@@ -20,7 +20,8 @@ pemulih-gambar-rt = { workspace = true, default-features = false }
 png.workspace = true
 
 [features]
-default = ["vulkan"]
+default = ["cuda", "vulkan"]
+cuda = ["pemulih-gambar-rt/cuda"]
 vulkan = ["pemulih-gambar-rt/vulkan"]
 hip = ["pemulih-gambar-rt/hip"]
 

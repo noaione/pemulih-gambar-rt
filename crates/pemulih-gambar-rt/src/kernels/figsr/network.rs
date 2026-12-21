@@ -62,13 +62,17 @@ impl Default for Block {
 
 #[derive(Clone, Copy)]
 pub(super) struct Parameter {
+    #[cfg_attr(not(any(feature = "cuda", feature = "hip")), allow(dead_code))]
     pub(super) offset: usize,
+    #[cfg_attr(not(any(feature = "cuda", feature = "hip")), allow(dead_code))]
     pub(super) count: usize,
+    #[cfg_attr(not(any(feature = "cuda", feature = "hip")), allow(dead_code))]
     pub(super) is_filter: bool,
 }
 
 #[derive(Clone)]
 pub(super) struct Network {
+    #[cfg_attr(not(any(feature = "cuda", feature = "hip")), allow(dead_code))]
     pub(super) parameters: Vec<Parameter>,
     pub(super) bytes: usize,
     pub(super) rgb: usize,

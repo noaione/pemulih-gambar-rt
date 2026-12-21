@@ -1,51 +1,74 @@
 //! GateRV2 session: shared resources, `open`, and the `KernelSession` implementation.
 
+#[cfg(feature = "cuda")]
 mod forward;
 #[cfg(feature = "hip")]
 pub(super) mod hip;
 #[cfg(feature = "hip")]
 mod hip_weights;
+#[cfg(feature = "cuda")]
 mod layers;
+#[cfg(feature = "cuda")]
 mod memory;
 mod network;
+#[cfg(feature = "cuda")]
 mod options;
+#[cfg(feature = "cuda")]
 mod plan;
+#[cfg(feature = "cuda")]
 mod weights;
 
+#[cfg(feature = "cuda")]
 use std::collections::BTreeMap;
+#[cfg(feature = "cuda")]
 use std::path::PathBuf;
+#[cfg(feature = "cuda")]
 use std::sync::Arc;
 
+use pemulih_gambar_common::ModelPackage;
 use pemulih_gambar_common::binary::BinaryReader;
+#[cfg(feature = "cuda")]
 use pemulih_gambar_common::model::{Dtype, IoDesc, TensorDesc};
-use pemulih_gambar_common::{
-    Digest, ModelFamily, ModelInfo, ModelPackage, Precision, Shape, TilingConstraints,
-};
+#[cfg(feature = "cuda")]
+use pemulih_gambar_common::{Digest, ModelFamily, ModelInfo, Precision, Shape, TilingConstraints};
+#[cfg(feature = "cuda")]
 use pemulih_gambar_cuda::kernels::kernel_images;
+#[cfg(feature = "cuda")]
 use pemulih_gambar_cuda::sys::cuda::{CUdeviceptr, CUfunction, CUstream};
+#[cfg(feature = "cuda")]
 use pemulih_gambar_cuda::{
     CublasLtGemmPlan, CublasLtHandleGuard, CudaEvent, CudaGraphExec, CudaModule, CudaPlanCache,
     CudaStream, CudnnHandleGuard, CudnnLegacyConv, DeviceBuffer, PlanCacheStatus, PlanShape,
     PrimaryContext, device_vram_info,
 };
 
+#[cfg(feature = "cuda")]
 use self::network::{Architecture, Network, parse_architecture};
+#[cfg(feature = "cuda")]
 use self::weights::UploadedWeights;
 use crate::error::{InferError, Result, narrow};
+#[cfg(feature = "cuda")]
 use crate::kernel::KernelSession;
+#[cfg(feature = "cuda")]
 use crate::kernels::drain_on_failure;
+#[cfg(feature = "cuda")]
 use crate::session::{CacheStatus, MemoryInfo, SessionInfo, SessionOptions};
 
+#[cfg(feature = "cuda")]
 const THREADS: i32 = 256;
 const MAX_LEVELS: usize = 4;
+#[cfg(feature = "cuda")]
 const BAD_TIMING: f32 = 1e30;
+#[cfg(feature = "cuda")]
 const PLAN_SCHEMA: u32 = 1;
 
+#[cfg(feature = "cuda")]
 /// Diagnostic byte counts saturate instead of wrapping.
 fn gauge(bytes: usize) -> i64 {
     i64::try_from(bytes).unwrap_or(i64::MAX)
 }
 
+#[cfg(any(feature = "cuda", feature = "hip"))]
 /// Every field is positive: `checked` rejects zero and `padded` only rounds up,
 /// so `as u32`/`as u64`/`as usize` on them only drops a sign that is always clear.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -55,6 +78,7 @@ struct GaterShape {
     w: i32,
 }
 
+#[cfg(feature = "cuda")]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum KernelFn {
     InputF32 = 0,
@@ -80,6 +104,7 @@ enum KernelFn {
     ShuffleConcat = 21,
 }
 
+#[cfg(feature = "cuda")]
 const KERNEL_NAMES: [&str; 21] = [
     "input_conv_f32",
     "input_conv_f16",
@@ -104,6 +129,7 @@ const KERNEL_NAMES: [&str; 21] = [
     "shuffle_concat",
 ];
 
+#[cfg(feature = "cuda")]
 struct SharedResources {
     primary: PrimaryContext,
     _module: CudaModule,
@@ -117,8 +143,10 @@ struct SharedResources {
 // SAFETY: only the cuDNN/cuBLASLt handles here are `!Sync`. They are used solely by
 // the session that created these resources; clones open their own handles, so no
 // two threads ever use a shared handle at once. Everything else here is `Sync`.
+#[cfg(feature = "cuda")]
 unsafe impl Sync for SharedResources {}
 
+#[cfg(feature = "cuda")]
 pub struct Gaterv2Session {
     shared: Arc<SharedResources>,
     weights: CUdeviceptr,
@@ -181,6 +209,7 @@ pub struct Gaterv2Session {
     warnings: Vec<String>,
 }
 
+#[cfg(feature = "cuda")]
 impl Gaterv2Session {
     pub fn open(package: &ModelPackage, options: &SessionOptions) -> Result<Self> {
         if package.schema != 1 {
@@ -353,6 +382,7 @@ impl Gaterv2Session {
     }
 }
 
+#[cfg(feature = "cuda")]
 impl Drop for Gaterv2Session {
     fn drop(&mut self) {
         if self.shared.primary.scope().is_ok() {
@@ -365,6 +395,7 @@ impl Drop for Gaterv2Session {
     }
 }
 
+#[cfg(feature = "cuda")]
 impl Gaterv2Session {
     /// Uploads `input`, runs the prepared shape on the session stream, and
     /// downloads into `output`, returning once the copy back has finished.
@@ -400,6 +431,7 @@ impl Gaterv2Session {
     }
 }
 
+#[cfg(feature = "cuda")]
 impl KernelSession for Gaterv2Session {
     fn model_info(&self) -> ModelInfo {
         ModelInfo {

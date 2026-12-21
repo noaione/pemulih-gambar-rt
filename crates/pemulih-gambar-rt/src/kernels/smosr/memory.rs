@@ -1,13 +1,19 @@
 //! Shape validation, arena buffer layout and per-shape buffer sizing and release.
 
 use pemulih_gambar_common::Shape;
+#[cfg(feature = "cuda")]
 use pemulih_gambar_cuda::DeviceBuffer;
+#[cfg(feature = "cuda")]
 use pemulih_gambar_cuda::sys::cuda::CUdeviceptr;
 
-use super::{CONTEXT_PIXELS, FEATURES, SCALE, SmosrSession};
+use super::{CONTEXT_PIXELS, FEATURES};
+#[cfg(feature = "cuda")]
+use super::{SCALE, SmosrSession};
 use crate::error::{InferError, Result};
+#[cfg(feature = "cuda")]
 use crate::kernels::ensure_staging;
 
+#[cfg(feature = "cuda")]
 /// Arena channels of the FP32 path.
 const FULL_OFFSETS: [usize; 8] = [
     112, // RgbInput
@@ -19,11 +25,14 @@ const FULL_OFFSETS: [usize; 8] = [
     160, // Projection
     16,  // Joined
 ];
+#[cfg(feature = "cuda")]
 const FULL_CHANNELS: usize = 256;
 
+#[cfg(feature = "cuda")]
 /// The Tensor Core path fuses the projection and concatenation away.
 const HALF_CHANNELS: usize = 208;
 
+#[cfg(feature = "cuda")]
 #[derive(Clone, Copy)]
 pub(super) enum Buffer {
     RgbInput = 0,
@@ -43,6 +52,7 @@ pub(super) struct SmosrShape {
     pub(super) w: i32,
 }
 
+#[cfg(any(feature = "cuda", feature = "hip"))]
 impl SmosrShape {
     pub(super) const fn pixels(self) -> usize {
         (self.n as usize) * (self.h as usize) * (self.w as usize)
@@ -99,6 +109,7 @@ pub(super) fn checked_shape(input: Shape) -> Result<SmosrShape> {
     })
 }
 
+#[cfg(feature = "cuda")]
 impl SmosrSession {
     pub(super) const fn rgb_bytes(&self, shape: SmosrShape) -> usize {
         shape.pixels() * 3 * if self.fp16 { 2 } else { 4 }

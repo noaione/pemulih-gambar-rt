@@ -1,42 +1,60 @@
 //! SPAN kernel session: shared resources, session lifecycle and the `KernelSession` implementation.
 
+#[cfg(feature = "cuda")]
 mod forward;
 #[cfg(feature = "hip")]
 pub(super) mod hip;
 mod memory;
 mod network;
+#[cfg(feature = "cuda")]
 mod plan;
 #[cfg(feature = "vulkan")]
 pub(super) mod vulkan;
 
+#[cfg(feature = "cuda")]
 use std::collections::{BTreeMap, HashMap};
+#[cfg(feature = "cuda")]
 use std::sync::Arc;
 
+#[cfg(feature = "cuda")]
 use pemulih_gambar_common::binary::BinaryReader;
+#[cfg(feature = "cuda")]
 use pemulih_gambar_common::model::{Dtype, IoDesc, TensorDesc};
 use pemulih_gambar_common::schema::SPAN_CONFIG;
+#[cfg(feature = "cuda")]
 use pemulih_gambar_common::{
     ModelFamily, ModelInfo, ModelPackage, Precision, Shape, TilingConstraints,
 };
+#[cfg(feature = "cuda")]
 use pemulih_gambar_cuda::kernels::kernel_images;
+#[cfg(feature = "cuda")]
 use pemulih_gambar_cuda::sys::cuda::{CUdeviceptr, CUfunction, CUstream};
+#[cfg(feature = "cuda")]
 use pemulih_gambar_cuda::{
     CudaEvent, CudaGraphExec, CudaModule, CudaStream, CudnnBackendPlan, CudnnDescriptor,
     CudnnHandleGuard, DeviceBuffer, PrimaryContext, device_vram_info,
 };
 
+#[cfg(feature = "cuda")]
 use self::forward::{KERNEL_NAMES, KERNELS};
+#[cfg(feature = "cuda")]
 use self::memory::{SpanShape, checked_shape};
+#[cfg(feature = "cuda")]
 use self::network::Network;
+#[cfg(feature = "cuda")]
 use crate::error::{InferError, Result};
+#[cfg(feature = "cuda")]
 use crate::kernel::KernelSession;
+#[cfg(feature = "cuda")]
 use crate::kernels::drain_on_failure;
+#[cfg(feature = "cuda")]
 use crate::session::{CacheStatus, MemoryInfo, SessionInfo, SessionOptions};
 
 const SCALE: i32 = SPAN_CONFIG[2] as i32;
 const FEATURES: i32 = SPAN_CONFIG[3] as i32;
 const BLOCKS: usize = SPAN_CONFIG[4] as usize;
 
+#[cfg(feature = "cuda")]
 struct SharedResources {
     primary: PrimaryContext,
     _module: CudaModule,
@@ -49,8 +67,10 @@ struct SharedResources {
 // SAFETY: only the cuDNN/cuBLASLt handles here are `!Sync`. They are used solely by
 // the session that created these resources; clones open their own handles, so no
 // two threads ever use a shared handle at once. Everything else here is `Sync`.
+#[cfg(feature = "cuda")]
 unsafe impl Sync for SharedResources {}
 
+#[cfg(feature = "cuda")]
 pub struct SpanSession {
     shared: Arc<SharedResources>,
     cudnn: Option<CudnnHandleGuard>,
@@ -76,6 +96,7 @@ pub struct SpanSession {
     variants: HashMap<[CUdeviceptr; 3], CudnnDescriptor>,
 }
 
+#[cfg(feature = "cuda")]
 impl SpanSession {
     pub fn open(package: &ModelPackage, options: &SessionOptions) -> Result<Self> {
         if package.schema != 1 {
@@ -186,6 +207,7 @@ impl SpanSession {
     }
 }
 
+#[cfg(feature = "cuda")]
 impl Drop for SpanSession {
     fn drop(&mut self) {
         if self.shared.primary.scope().is_ok() {
@@ -198,6 +220,7 @@ impl Drop for SpanSession {
     }
 }
 
+#[cfg(feature = "cuda")]
 impl SpanSession {
     /// Uploads `input`, runs the prepared shape on the session stream, and
     /// downloads into `output`, returning once the copy back has finished.
@@ -222,6 +245,7 @@ impl SpanSession {
     }
 }
 
+#[cfg(feature = "cuda")]
 impl KernelSession for SpanSession {
     fn model_info(&self) -> ModelInfo {
         ModelInfo {
@@ -437,7 +461,7 @@ impl KernelSession for SpanSession {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "cuda"))]
 mod tests {
     use super::*;
     use std::path::Path;

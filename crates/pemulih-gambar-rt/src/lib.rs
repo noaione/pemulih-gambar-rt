@@ -1,12 +1,10 @@
-#[cfg(all(target_os = "macos", not(feature = "vulkan")))]
-compile_error!("macOS has no CUDA: the `vulkan` feature cannot be disabled there");
-
 pub mod error;
 pub mod kernel;
 pub mod kernels;
 mod providers;
 pub mod session;
 pub mod tiler;
+#[cfg(any(feature = "cuda", feature = "hip", feature = "vulkan"))]
 mod tiling;
 #[cfg(feature = "vulkan")]
 mod vulkan_tiler;
@@ -17,7 +15,14 @@ pub use pemulih_gambar_common::{
     ModelFamily, ModelInfo, OverlapMethod, PageFormat, Precision, Shape, TileLayout,
     TilingConstraints, TilingOptions,
 };
+#[cfg(feature = "cuda")]
 pub use pemulih_gambar_cuda::load_cuda_libraries;
+
+/// Reports that CUDA library loading is unavailable in this build.
+#[cfg(not(feature = "cuda"))]
+pub fn load_cuda_libraries(_: &[&std::path::Path], _: bool) -> Result<Vec<std::path::PathBuf>> {
+    Err(cuda_disabled())
+}
 #[cfg(feature = "hip")]
 pub use pemulih_gambar_hip::{DeviceInfo as HipAdapter, VramInfo as HipVramInfo};
 #[cfg(feature = "vulkan")]
@@ -46,6 +51,13 @@ pub fn load_hip_libraries(
                 .into(),
         ))
     }
+}
+
+#[cfg(not(feature = "cuda"))]
+fn cuda_disabled() -> InferError {
+    InferError::InvalidArgument(
+        "This build of pemulih-gambar has no CUDA backend; rebuild with the `cuda` feature".into(),
+    )
 }
 
 #[cfg(feature = "hip")]

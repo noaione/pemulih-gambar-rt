@@ -2,8 +2,13 @@
 
 use pemulih_gambar_common::Shape;
 
-use super::{BORDER, COMPACT_EXPANSION, FEATURES, FOURIER, FigsrSession, HIDDEN, SCALE};
+#[cfg(any(feature = "cuda", feature = "hip"))]
+use super::BORDER;
+use super::HIDDEN;
+#[cfg(feature = "cuda")]
+use super::{COMPACT_EXPANSION, FEATURES, FOURIER, FigsrSession, SCALE};
 use crate::error::{InferError, Result, narrow};
+#[cfg(feature = "cuda")]
 use crate::kernels::ensure_staging;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -13,6 +18,7 @@ pub(super) struct FigsrShape {
     pub(super) w: i32,
 }
 
+#[cfg(any(feature = "cuda", feature = "hip"))]
 impl FigsrShape {
     pub(super) const fn area(self) -> i32 {
         self.h * self.w
@@ -22,6 +28,7 @@ impl FigsrShape {
         (self.n as usize) * (self.area() as usize)
     }
 
+    #[cfg(feature = "cuda")]
     pub(super) const fn nchw(self) -> Shape {
         Shape::nchw(
             self.n.cast_unsigned(),
@@ -68,6 +75,7 @@ pub(super) fn checked_shape(shape: Shape) -> Result<FigsrShape> {
     })
 }
 
+#[cfg(feature = "cuda")]
 impl FigsrSession {
     pub(super) const fn rgb_bytes(&self, shape: FigsrShape) -> usize {
         shape.pixels() * 3 * if self.fp16 { 2 } else { 4 }

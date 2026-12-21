@@ -29,11 +29,11 @@ python scripts/compile_shaders.py --check  # no SDK; CI runs this to catch stale
 Both tools come from the LunarG Vulkan SDK; the script looks in `$VULKAN_SDK` and then `PATH`.
 Cargo does not compile shaders, so a shader edit has no effect until the script has run.
 
-The backend is the `vulkan` Cargo feature of `pemulih-gambar-rt`, `pemulih-gambar-py` and `pemulih-gambar-cli`, on by
-default. Build with `--no-default-features` (for maturin, `maturin build
---no-default-features`) to leave it out. Then `backend="vulkan"` raises an error, `"auto"` uses
-only CUDA, and `vulkan_devices()` returns an empty list. macOS has no CUDA, so disabling the
-feature there is a compile error.
+The `vulkan` Cargo feature is enabled by default alongside `cuda` in the runtime,
+Python bindings, and CLI. Use `--no-default-features --features vulkan` for a
+Vulkan-only build, including on macOS. Use `--no-default-features --features cuda`
+for CUDA only. Automatic selection considers the backends included in the build,
+and `vulkan_devices()` returns an empty list when Vulkan is disabled.
 
 ## Kernel layout
 

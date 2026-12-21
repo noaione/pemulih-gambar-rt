@@ -1,8 +1,12 @@
 //! Weight repacking from the package layout to the device layouts.
 
+#[cfg(feature = "cuda")]
 use super::network::{Filter, Network};
-use super::{BAND, BLOCKS, CHANNELS, FOURIER, FREQ_LANES, HIDDEN, RGB_LANES, SCALE};
-use pemulih_gambar_cuda::float_to_half;
+use super::{BAND, CHANNELS, FOURIER, HIDDEN};
+#[cfg(feature = "cuda")]
+use super::{BLOCKS, FREQ_LANES, RGB_LANES, SCALE};
+#[cfg(feature = "cuda")]
+use pemulih_gambar_common::float_to_half;
 
 pub(super) fn block_canon(block_index: usize) -> [usize; HIDDEN] {
     let mut map = [0usize; HIDDEN];
@@ -28,21 +32,25 @@ pub(super) fn block_canon(block_index: usize) -> [usize; HIDDEN] {
     map
 }
 
+#[cfg(feature = "cuda")]
 fn read_f32(slice: &[u8], idx: usize) -> f32 {
     let off = idx * 4;
     f32::from_le_bytes(std::array::from_fn(|i| slice[off + i]))
 }
 
+#[cfg(feature = "cuda")]
 fn write_f32(slice: &mut [u8], idx: usize, val: f32) {
     let off = idx * 4;
     slice[off..off + 4].copy_from_slice(&val.to_le_bytes());
 }
 
+#[cfg(feature = "cuda")]
 fn write_u16(slice: &mut [u8], idx: usize, val: u16) {
     let off = idx * 2;
     slice[off..off + 2].copy_from_slice(&val.to_le_bytes());
 }
 
+#[cfg(feature = "cuda")]
 fn pack_oihw_to_krsc_half<FOut, FIn>(
     dst_w: &mut [u8],
     dst_b: &mut [u8],
@@ -81,6 +89,7 @@ fn pack_oihw_to_krsc_half<FOut, FIn>(
     }
 }
 
+#[cfg(feature = "cuda")]
 fn pack_oihw_to_krsc_float(dst_w: &mut [u8], dst_b: &mut [u8], src: &[u8], pack: &KrscPack) {
     let KrscPack {
         from,
@@ -103,6 +112,7 @@ fn pack_oihw_to_krsc_float(dst_w: &mut [u8], dst_b: &mut [u8], src: &[u8], pack:
     }
 }
 
+#[cfg(feature = "cuda")]
 fn pack_swizzle16_expand(dst: &mut [u8], logical: &[u8]) {
     let ntile = 64usize;
     let mut stage = 0usize;
@@ -129,6 +139,7 @@ fn pack_swizzle16_expand(dst: &mut [u8], logical: &[u8]) {
     }
 }
 
+#[cfg(feature = "cuda")]
 fn pack_swizzle16_project(dst: &mut [u8], logical: &[u8]) {
     let mut stage = 0usize;
     for ks in 0..(HIDDEN / 16) {
@@ -151,6 +162,7 @@ fn pack_swizzle16_project(dst: &mut [u8], logical: &[u8]) {
     }
 }
 
+#[cfg(feature = "cuda")]
 fn pack_swizzle16_spectral_f16(dst: &mut [u8], logical: &[u8]) {
     for ks in 0..4 {
         let slice_base = ks * (FREQ_LANES * 16);
@@ -165,6 +177,7 @@ fn pack_swizzle16_spectral_f16(dst: &mut [u8], logical: &[u8]) {
     }
 }
 
+#[cfg(feature = "cuda")]
 pub(super) fn build_device_weights(
     from: &Network,
     to: &Network,
@@ -375,6 +388,7 @@ pub(super) fn build_device_weights(
     out
 }
 
+#[cfg(feature = "cuda")]
 /// Source filter and channel layout for repacking OIHW weights to KRSC.
 #[derive(Clone, Copy)]
 struct KrscPack {

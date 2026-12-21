@@ -1,6 +1,6 @@
 //! CPU weight packing for the GateRV2 HIP session.
 
-use pemulih_gambar_cuda::float_to_half;
+use pemulih_gambar_common::float_to_half;
 
 use super::network::{Level, Meta, Network};
 use crate::error::{InferError, Result, narrow};
