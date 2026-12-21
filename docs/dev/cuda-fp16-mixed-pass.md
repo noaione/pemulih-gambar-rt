@@ -31,7 +31,10 @@ workspaces and the FiGSR cap bug, the item 6 VRAM part), then the rest.
 | 4 FP16 fidelity: GateRV3 | **Landed** (phase 3) | FP32 output gamma + FP32-accumulated RGB bookends: +2.3 to +6.7 dB FP16 PSNR |
 | 4 FP16 fidelity: GateRV3 RMSNorm, pooling, attention, 1x1 GEMMs in FP32 | **Rejected** (phase 3) | Measured <= 0.03 dB each |
 | 4 FP16 fidelity: GateRV3 `fp16_conv_accum=1` validation | Open | Opt-in; not re-measured |
-| 4 FP16 fidelity: DAT2, FDAT, MoESR, SPAN, FiGSR, MoSR, GateRV2, GFISRv2 | Open, phase 3 | |
+| GateRV3 `fuse_gate_pool=1` | Opt-in, keep | Its FP16 pooling dropped the checkerboard case 69.3 -> 65.4 dB; re-measure fidelity before ever making it default |
+| 4 FP16 fidelity: DAT2 | **Landed** (phase 3) | FP32 compute on `before_up`, `up0`/`up1`, `last_w`: +6.4 dB for +1.8% batch-1 |
+| DAT2 body convs (192->192) in FP32 | **Rejected** (phase 3) | +0.7 dB more for +3.6 to +4.4%; not worth an option |
+| 4 FP16 fidelity: FDAT, MoESR, SPAN, FiGSR, MoSR, GateRV2, GFISRv2 | Open, phase 3 | Plan-only changes must bump `PLAN_SCHEMA` or key the compute type |
 | 6a FDAT upsample strip balance (`[23, 9]` -> `[16, 16]`), batch-adaptive `gram_splits` | Open, phase 1 follow-up | VRAM, measurable here: backlog claims -14 to -21 MiB and -35 MiB at batch 16 |
 | 6b SM-adaptive Gram width (128 -> 256) | Open, not measurable here | Speed claim is for `sm_89`/`sm_120`; this host is `sm_86` |
 | §2.5 L2 persistence, `sm_120` `stmatrix` | Open, not measurable here | Ada/Blackwell only |
@@ -373,3 +376,71 @@ change does not touch. Plan tuning, not the fix, is the batch-1 variance
 between builds; it deserves its own look (stable tie-breaking, item §2.5). The
 batch-16 gain is inside the drift and not claimed. Some runs failed to load
 while another program held ~2.7 GiB of the 4 GiB GPU; they were re-run.
+
+### DAT2
+
+Workload: `scripts/benchmark_dat2.py` (`samples/4x-test`, 4 images, 96
+white-padded 256 px tiles at batch 1, each tile its own synchronized call);
+reference Torch CUDA FP32 (`output/cuda-fp16-mixed/dat2/batch-1/fp32`). Valid
+reports are the `*-ok` folders; the `native-*-p3c` / `native-*-d2c` folders
+without `-ok` both ran the candidate (see the note at the end).
+
+**Where the error was.** FP16 sessions ran every cuDNN 3x3 convolution with
+FP16 compute (`plan.rs`). A diagnostic build (not committed) switched each
+convolution class to FP32 compute; raw pooled PSNR (dB), one run each with a
+fresh plan cache:
+
+| FP32 compute on | Pooled | 001 / 002 / 004 / 005 |
+|---|---:|---|
+| Nothing (current FP16) | 62.770 | 63.088 / 62.302 / 62.574 / 63.175 |
+| `conv_first` (8->192) | 62.269 | 62.858 / 61.415 / 62.223 / 62.735 |
+| body: 6 group convs + `conv_after` (192->192) | 62.855 | 63.204 / 62.383 / 62.569 / 63.340 |
+| `before_up` (192->64) | 64.319 | 64.552 / 64.172 / 63.836 / 64.776 |
+| `up0`, `up1` (64->256) | 62.917 | 63.218 / 62.484 / 62.736 / 63.282 |
+| `last_w` (64->8) | 65.162 | 65.454 / 64.794 / 64.866 / 65.588 |
+| `before_up` + `last_w` | 68.012 | 68.522 / 68.155 / 66.920 / 68.679 |
+| `before_up` + up + `last_w` | **69.171** | 69.653 / 69.668 / 68.061 / 69.524 |
+| all but `conv_first` | 69.853 | 70.148 / 70.094 / 69.021 / 70.270 |
+| all | 69.016 | 69.164 / 69.168 / 68.489 / 69.292 |
+| (mixed, for scale) | 73.484 | 73.445 / 73.749 / 72.918 / 73.887 |
+
+The errors add, so single classes understate their share. FP32 compute on
+`conv_first` lowers PSNR on all four images, alone and combined, so it stays
+FP16. The backlog's `group_conv` suspicion: the body convs give +0.7 dB only
+once the tail is fixed.
+
+Cost (sum of 96 batch-1 calls, 3 interleaved rounds, against "nothing"):
+`before_up` + `last_w` +0.2 to +0.6%; + up convs +1.6 / +1.6 / +1.6%;
++ body convs +5.3 / +5.4 / +5.4%.
+
+**Landed.** FP16 sessions use FP32 compute on `before_up`, `up0`/`up1` and
+`last_w` (default; under the 1-2% bar). `conv_first` and the 192-channel body
+convs keep FP16 compute. `PLAN_SCHEMA` 2 -> 3: the change is plan-only, so the
+kernel image hash would not invalidate old FP16-compute plans.
+
+**Rejected:** FP32 compute on the body convs too (tested as a `fp32_accum`
+kernel option): +0.68 dB pooled for +3.6 to +4.4% batch-1 time, not worth an
+option.
+
+| | FP16 before | FP16 after | FP16 + body convs FP32 (rejected) | Mixed |
+|---|---:|---:|---:|---:|
+| Raw PSNR, pooled (dB) | 62.763 | **69.174** | 69.855 | 73.477 |
+| Raw PSNR 001 / 002 / 004 / 005 | 63.088 / 62.289 / 62.563 / 63.176 | 69.664 / 69.677 / 68.054 / 69.525 | 70.159 / 70.086 / 69.029 / 70.270 | 73.454 / 73.729 / 72.905 / 73.885 |
+| SSIMULACRA2 mean / min | 87.196 / 86.177 | 87.324 / 86.323 | - | 87.542 / 86.539 |
+| SSIMULACRA2 001 / 002 / 004 / 005 | 87.51 / 88.82 / 86.28 / 86.18 | 87.68 / 88.85 / 86.45 / 86.32 | - | 87.88 / 89.13 / 86.61 / 86.54 |
+| Batch-1 tile latency, mean / median (ms) | 226.66 / 225.67 | 230.76 / 229.58 | +3.6 to +4.4% over "after" | 280.10 / 278.78 |
+| Input MPx/s, all / per image | 0.2234 / 0.2235, 0.2231, 0.2231, 0.2237 | 0.2194 / 0.2198, 0.2196, 0.2190, 0.2192 | - | 0.1807 |
+| VRAM above background (MiB) | 158 | 158 | - | 206 |
+
+(Rejected column: `d2abl.py`-style run with the same tiling, 3 interleaved
+rounds; PSNR is the same computation.) Mixed with the candidate: 73.482 dB,
+87.506 / 86.525, i.e. unchanged within DAT2's run-to-run noise; mixed code
+paths are untouched. FP16 is still 18% faster than mixed per tile.
+
+`run_tiled` (128 px, batch 2, overlap 16, image_001): runs; candidate pages
+differ from baseline by at most 1 u8 level on 2.55% of values (two baseline
+runs: identical); page time 5557 / 5573 -> 5655 ms.
+
+Note: `scripts/benchmark_dat2.py` imports `scripts/benchmark.py`, which puts
+the repo's `src/` first on `sys.path`, so `PYTHONPATH` does not select the
+build. The baseline was run by swapping `src/pemulih_gambar/_native.pyd`.

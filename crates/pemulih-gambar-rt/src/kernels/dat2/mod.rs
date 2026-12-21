@@ -54,7 +54,7 @@ const DEFAULT_WORKSPACE_MIB: u64 = 512;
 #[cfg(feature = "cuda")]
 const MAX_WORKSPACE_MIB: u64 = 4096;
 #[cfg(feature = "cuda")]
-const PLAN_SCHEMA: u32 = 2;
+const PLAN_SCHEMA: u32 = 3;
 
 #[cfg(feature = "cuda")]
 const GATE_FLOAT_SMEM: usize = 100 * 192 * 4;

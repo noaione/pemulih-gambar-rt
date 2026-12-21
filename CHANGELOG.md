@@ -9,6 +9,7 @@
 ### Changed
 
 - **CUDA `run_tiled()`** writes tiles straight into the model's CUDA graph buffers instead of copying them in and out each batch. Peak VRAM during a page drops by the two tile buffers (3 MiB for 1× batch-16 128 px tiles, about 25 MiB for 4×); output is unchanged.
+- **DAT2 CUDA FP16** output is closer to FP32: the upsampling and output convolutions accumulate in FP32. Page PSNR against FP32 rises from 62.8 to 69.2 dB for about 2% more time per tile; old plan caches are rebuilt.
 - **GateRV3 CUDA FP16** output is closer to FP32: the output scale is applied in FP32 and the RGB input and output convolutions accumulate in FP32. Page PSNR against FP32 rises by 2.3 to 6.7 dB; mixed and FP32 output is unchanged.
 - **GateRV3 CUDA** runs its four level-0 48→32 1×1 convolutions with the dedicated strided kernel again (dropped in the Rust port) instead of cuBLASLt. Output is unchanged; FP16 batch-1 tile latency is about 1.5% lower on an RTX 3050.
 

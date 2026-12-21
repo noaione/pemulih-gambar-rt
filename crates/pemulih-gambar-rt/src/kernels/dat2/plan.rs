@@ -11,6 +11,7 @@ use pemulih_gambar_cuda::{
 use sha2::{Digest as Sha2Digest, Sha256};
 
 use super::Dat2Session;
+use super::layout::PAD;
 use crate::error::{InferError, Result, narrow};
 
 const SAVED_PLAN_MARKER: u32 = 0x4453;
@@ -90,7 +91,10 @@ impl Dat2Session {
         } else {
             CUDNN_DATA_HALF
         };
-        let half_compute = self.fp16;
+        // FP16 sessions use FP32 compute on before_up, up0/up1 and last_w: +6.4 dB raw PSNR
+        // for +1.8% time on an RTX 3050. conv_first stays FP16 (FP32 measured lower PSNR), and
+        // so do the 192-channel body convs (FP32: +0.7 dB more for +4%).
+        let half_compute = self.fp16 && (cin == 8 || (cin == PAD as i32 && cout == PAD as i32));
         let make_graph = |fp16_comp: bool| -> Result<CudnnConvGraph> {
             Ok(CudnnConvGraph::new(
                 cudnn,
