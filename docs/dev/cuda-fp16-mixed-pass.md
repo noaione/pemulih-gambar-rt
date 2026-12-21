@@ -40,7 +40,7 @@ workspaces and the FiGSR cap bug, the item 6 VRAM part), then the rest.
 | 4 FP16 fidelity: FiGSR | **Landed** (phase 3) | FP32 compute on the RGB head and tail: +0.6 dB, ~0.2% GPU time; RMSNorm and pointwise `round_half` removal rejected (<= +0.2 dB) |
 | 4 FP16 fidelity: MoSR | **Landed** (phase 3) | FP16 folds the GPS tail by default and runs it with FP32 compute: +0.75 dB, -2.9% batch-1 time, -40 MiB peak |
 | 4 FP16 fidelity: GateRV2 | **Landed** (phase 3) | FP32 compute on the full-resolution decoder skip-fusion GEMM: +0.64 dB, batch-16 +0.6%, batch-1 -0.4% |
-| 4 FP16 fidelity: GFISRv2 | Open, phase 3 | Plan-only changes must bump `PLAN_SCHEMA` or key the compute type |
+| 4 FP16 fidelity: GFISRv2 | Not landed | `fp32_project_accum` +2.5 dB for +10%; needs item 8 |
 | 6a FDAT upsample strip balance (`[23, 9]` -> `[16, 16]`), batch-adaptive `gram_splits` | Open, phase 1 follow-up | VRAM, measurable here: backlog claims -14 to -21 MiB and -35 MiB at batch 16 |
 | 6b SM-adaptive Gram width (128 -> 256) | Open, not measurable here | Speed claim is for `sm_89`/`sm_120`; this host is `sm_86` |
 | §2.5 L2 persistence, `sm_120` `stmatrix` | Open, not measurable here | Ada/Blackwell only |
@@ -759,3 +759,26 @@ SSIMULACRA2 moves -0.06 on page 1 and +0.01 on page 2 (mean -0.03); raw
 PSNR rises on both. Mixed with the candidate: 77.922 dB (unchanged).
 `run_tiled` (128 px, batch 16, first halftone page): 752 -> 755 ms, at most 1
 level on 2.1% of values. `device_io` GPU contract test passes.
+
+### GFISRv2
+
+Workload: `scripts/benchmark_architectures.py gfisrv2` (`samples/mscale`, 3
+pages, 256 px tiles, batch 2, overlap 32); reference Torch CUDA FP32
+(`output/cuda-fp16-mixed/gfisrv2/gfisrv2/batch-2/fp32`).
+
+No plan change is open: the RGB stem, the tail and both tail-side cuDNN convs
+already use FP32 compute in FP16 sessions, and the body convs only go through
+cuDNN with `fused_conv=0`. The FP16 loss sits in the default fused
+tensor-core kernels, whose FP32 accumulation is the existing opt-ins:
+
+| FP16 option | Raw PSNR (dB) | Per page (dB) | SSIMULACRA2 mean / min | Batch-2 (s) | Batch-1 mean / median (ms) |
+|---|---:|---|---:|---:|---:|
+| default | 57.693 | 61.58 / 55.52 / 57.95 | 86.273 / 85.278 | 3.322 | 47.22 / 47.23 |
+| `fp32_project_accum=1` | 60.207 | 64.03 / 58.43 / 59.87 | 86.425 / 85.447 | 3.654 (+10%) | 51.82 / 51.84 (+9.7%) |
+| `fp32_accum=1` | 63.394 | 67.00 / 62.52 / 62.12 | 86.588 / 85.643 | 4.396 (+32%) | 61.91 / 61.84 (+31%) |
+| (mixed) | 65.544 | 70.50 / 65.19 / 63.51 | 86.668 / 85.694 | 5.056 | 71.29 / 71.15 |
+
+**Not landed:** both are far past the ~2% bar. The backlog's route is item 8
+(fix the `project_res_norm_f16_acc32` register spills and `cp_async_wait<0>`
+stall so `fp32_project_accum` gets cheap), a kernel rewrite after phase 3;
+re-measure the default then.
