@@ -35,7 +35,8 @@ workspaces and the FiGSR cap bug, the item 6 VRAM part), then the rest.
 | 4 FP16 fidelity: DAT2 | **Landed** (phase 3) | FP32 compute on `before_up`, `up0`/`up1`, `last_w`: +6.4 dB for +1.8% batch-1 |
 | DAT2 body convs (192->192) in FP32 | **Rejected** (phase 3) | +0.7 dB more for +3.6 to +4.4%; not worth an option |
 | 4 FP16 fidelity: FDAT | **Landed** (phase 3) | FP32 compute on `conv_first`: +1.6 dB, no measurable cost; body convs rejected (+0.2 dB for 3-4%) |
-| 4 FP16 fidelity: MoESR, SPAN, FiGSR, MoSR, GateRV2, GFISRv2 | Open, phase 3 | Plan-only changes must bump `PLAN_SCHEMA` or key the compute type |
+| 4 FP16 fidelity: MoESR | **Landed** (phase 3) | FP32 compute on the RGB stem and tail: +4.7 dB, +0.3% time; single-rounding residual add rejected (+0.001 dB) |
+| 4 FP16 fidelity: SPAN, FiGSR, MoSR, GateRV2, GFISRv2 | Open, phase 3 | Plan-only changes must bump `PLAN_SCHEMA` or key the compute type |
 | 6a FDAT upsample strip balance (`[23, 9]` -> `[16, 16]`), batch-adaptive `gram_splits` | Open, phase 1 follow-up | VRAM, measurable here: backlog claims -14 to -21 MiB and -35 MiB at batch 16 |
 | 6b SM-adaptive Gram width (128 -> 256) | Open, not measurable here | Speed claim is for `sm_89`/`sm_120`; this host is `sm_86` |
 | §2.5 L2 persistence, `sm_120` `stmatrix` | Open, not measurable here | Ada/Blackwell only |
@@ -490,3 +491,49 @@ Mixed and FP32 sessions do not reach the changed line. `run_tiled` (256 px,
 overlap 32, first 2x-test image): runs; pages differ from baseline by up to 3
 u8 levels on 5.0% of values. Only FDAT-M 2x was measured; 4x packages
 (`in_lanes = 8`) take the same path.
+
+### MoESR
+
+Workload: `scripts/benchmark_architectures.py moesr` (`samples/mscale`, 3 pages,
+256 px tiles, batch 2; batch-1 latency per tile in its own call); reference
+Torch CUDA FP32 (`output/cuda-fp16-mixed/moesr/moesr/batch-2/fp32`). Builds
+swapped through `src/pemulih_gambar/_native.pyd`.
+
+With the default `fused_gate=1`, FP16 sessions have four cuDNN convolutions,
+all with FP16 compute: `first` (8 RGB lanes -> 64), `reduce` (64 -> 16),
+`expand` (64 -> 256, half resolution) and `last` (64 -> 48). Diagnostic build:
+
+| FP32 compute on | Raw PSNR (dB) | SSIMULACRA2 mean / min | Batch-1 mean (ms) |
+|---|---:|---:|---:|
+| Nothing (current) | 60.254 | 86.237 / 85.616 | 91.31 |
+| `first` | 60.370 | 86.238 / 85.485 | 91.19 |
+| `reduce` | 60.279 | 86.262 / 85.649 | 91.18 |
+| `expand` | 60.271 | 86.317 / 85.711 | 92.42 |
+| `last` | 64.524 | 87.223 / 86.978 | 91.22 |
+| `first` + `last` | **64.946** | 87.202 / 87.019 | 91.45 |
+| all four | 65.070 | 87.221 / 87.097 | 92.88 |
+| (mixed) | 68.215 | 87.287 | 146.95 |
+
+**Landed:** FP32 compute on `first` and `last` in FP16 sessions; `PLAN_SCHEMA`
+7 -> 8. Timing, 3 interleaved `--timing-only` pairs (batch-2 s; batch-1 mean
+ms): 6.339 / 90.98 -> 6.399 / 91.51; 6.435 / 91.35 -> 6.407 / 91.68;
+6.400 / 91.70 -> 6.414 / 91.70. About +0.3%.
+
+**Rejected:** `reduce` + `expand` in FP32 too (+0.12 dB for +1.6%); a single
+FP32 rounding in `expand_residual_add_nhwc` instead of `__hadd` after a rounded
+sum (the backlog's double rounding): +0.001 dB FP16, +0.012 dB mixed, and it
+would also change mixed and HIP output.
+
+| | FP16 before | FP16 after | Mixed |
+|---|---:|---:|---:|
+| Raw PSNR, pooled (dB) | 60.254 | **64.946** | 68.215 |
+| Raw PSNR page 003 / 004 / 005 | 60.89 / 59.64 / 60.33 | 66.39 / 63.67 / 65.21 | - |
+| SSIMULACRA2 mean / min | 86.237 / 85.616 | 87.202 / 87.019 | 87.287 |
+| SSIMULACRA2 page 003 / 004 / 005 | 86.62 / 86.48 / 85.62 | 87.41 / 87.02 / 87.18 | - |
+
+Mixed with the candidate: 68.214 dB (code path untouched). FP16 is still ~38%
+faster per tile than mixed. `run_tiled` (256 px, batch 2, image_001): runs;
+4.2% of values change, almost all by 1 level. A 70x80 input-pixel patch of
+high-contrast noise texture differs by up to 255 in every precision pair
+(baseline, candidate and mixed all render it chaotically); against mixed, the
+candidate has fewer values off by 16+ (0.034% vs 0.038% for the baseline).

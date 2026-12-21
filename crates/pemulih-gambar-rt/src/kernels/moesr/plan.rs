@@ -9,7 +9,7 @@ use pemulih_gambar_cuda::{
 };
 use sha2::{Digest as Sha2Digest, Sha256};
 
-use super::{MoesrSession, PLAN_SCHEMA, SAVED_PLAN_MARKER};
+use super::{MoesrSession, PLAN_SCHEMA, RGB_LANES, SAVED_PLAN_MARKER, SCALE};
 use crate::error::{InferError, Result, narrow};
 
 impl MoesrSession {
@@ -117,7 +117,11 @@ impl MoesrSession {
                 },
                 groups: 1,
                 io_type: CUDNN_DATA_HALF,
-                fp16_compute: self.accumulate_fp16,
+                // The RGB stem and 48-channel tail keep FP32 compute: +4.7 dB raw PSNR in FP16
+                // for no measurable time.
+                fp16_compute: self.accumulate_fp16
+                    && key[3] != RGB_LANES as i32
+                    && key[4] != 3 * SCALE * SCALE,
                 layout: CUDNN_TENSOR_NHWC,
                 silu: SiluFusion::None,
             },

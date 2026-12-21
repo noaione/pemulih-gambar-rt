@@ -9,6 +9,7 @@
 ### Changed
 
 - **CUDA `run_tiled()`** writes tiles straight into the model's CUDA graph buffers instead of copying them in and out each batch. Peak VRAM during a page drops by the two tile buffers (3 MiB for 1× batch-16 128 px tiles, about 25 MiB for 4×); output is unchanged.
+- **MoESR CUDA FP16** output is closer to FP32: the first and last convolutions accumulate in FP32. Page PSNR against FP32 rises from 60.3 to 64.9 dB (SSIMULACRA2 +1.0) for about 0.3% more time; old plan caches are rebuilt.
 - **FDAT CUDA FP16** output is closer to FP32: the first convolution accumulates in FP32. Page PSNR against FP32 rises by 1.6 dB (FDAT-M 2×) at no measurable cost; old plan caches are rebuilt.
 - **DAT2 CUDA FP16** output is closer to FP32: the upsampling and output convolutions accumulate in FP32. Page PSNR against FP32 rises from 62.8 to 69.2 dB for about 2% more time per tile; old plan caches are rebuilt.
 - **GateRV3 CUDA FP16** output is closer to FP32: the output scale is applied in FP32 and the RGB input and output convolutions accumulate in FP32. Page PSNR against FP32 rises by 2.3 to 6.7 dB; mixed and FP32 output is unchanged.
