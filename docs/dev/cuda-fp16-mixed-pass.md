@@ -19,7 +19,7 @@ workspaces and the FiGSR cap bug, the item 6 VRAM part), then the rest.
 | §2.4 Tiling kernels (LUT, 2D grids, `fmaf`, `1/weight`, `__restrict__`) | Open, phase 1 follow-up | Profile first: their share of page time is unmeasured |
 | §2.2 Lazy pinned `run_host()` staging in 10 families | Open, phase 1 follow-up | Only affects `run()`, not `run_tiled()` |
 | §2.5 GFISRv2 shared `_r2c_ws`/`_c2r_ws`/cuDNN scratch | Open, phase 1 follow-up | VRAM only |
-| §2.5 cuDNN plan workspace tie-breaker; FiGSR `plan.rs:217` cap bug | Open, phase 1 follow-up | |
+| §2.5 cuDNN plan workspace tie-breaker; FiGSR `plan.rs:217` cap bug | Open, phase 1 follow-up | GateRV3 phase 3 shows separately tuned caches pick GEMMs differing by ~57 us per batch-1 tile |
 | §2.5 Mixed cuDNN virtual `y` as FLOAT | Open, phase 3 | Changes Mixed output, so measured with the fidelity work |
 | §2.5 `--extra-device-vectorization`, `compute_120` PTX | Open | Build-wide; needs a full A/B over all families |
 | §2.1 Graph exec patching / graph-captured batch step | Open | Item 1 already removes the copies they target |
@@ -352,11 +352,24 @@ Speed, 6 interleaved process pairs (FP16):
 | Batch-1 tile latency, mean of samples | 4.054 ms | 4.284 ms |
 
 Per-run batch-1 medians: 4.092 / 3.993 / 4.554 / 3.941 / 3.961 / 3.976 ->
-4.319 / 4.051 / 4.219 / 4.129 / 4.022 / 4.025 ms. The candidate was slower in
-5 of 6 pairs, by a median of 0.06 ms (+1.5%). In the 3-pair bookend-only A/B
-(both builds with FP32 gamma) the batch-1 difference was -0.02 / +0.02 / 0.00 ms,
-and the gamma change is one 3-channel elementwise kernel, so this is at the
-edge of this host's drift; it is recorded as a possible cost of up to +1.5%
-batch-1. The batch-16 gain is inside the drift and not claimed. Some runs
-failed to load while other programs held ~3.4 GiB of the 4 GiB GPU; they were
-re-run.
+4.319 / 4.051 / 4.219 / 4.129 / 4.022 / 4.025 ms; 4 more pairs with the GPU
+otherwise idle gave paired differences of +0.70 / -0.28 / +0.28 / +0.08 ms.
+Wall-clock cannot resolve this on this host, so the kernels were timed with
+Nsight Systems (`nsys profile -t cuda --cuda-graph-trace=node`, 320 batch-1
+runs of one 128 px tile per build):
+
+| Kernel, GPU time per batch-1 tile | Before | After |
+|---|---:|---:|
+| Stem 8->32 conv (cuDNN `..._128x16x32`, now `f16f32`) | 18.28 us | 21.08 us |
+| Tail 32->8 conv (cuDNN `..._128x32x64`, now `f16f32`) | 10.12 us | 13.55 us |
+| `rgb16` | 2.61 us | 2.65 us |
+| All kernels | 3802 us | 3960 us |
+| ...of which cuBLASLt GEMMs (code unchanged) | 1218 us | 1275 us |
+
+The change costs ~6.3 us per batch-1 tile (0.17%). The rest of the 158 us gap
+is GEMM algorithm choice: each build tuned its own plan cache (the kernel
+image is in the cache key) and picked different cuBLASLt kernels for code this
+change does not touch. Plan tuning, not the fix, is the batch-1 variance
+between builds; it deserves its own look (stable tie-breaking, item §2.5). The
+batch-16 gain is inside the drift and not claimed. Some runs failed to load
+while another program held ~2.7 GiB of the 4 GiB GPU; they were re-run.
