@@ -57,7 +57,7 @@ const DEFAULT_WORKSPACE_MIB: u64 = 512;
 #[cfg(feature = "cuda")]
 const MAX_WORKSPACE_MIB: u64 = 4096;
 #[cfg(feature = "cuda")]
-const PLAN_SCHEMA: u32 = 1;
+const PLAN_SCHEMA: u32 = 2;
 
 /// Head counts instantiated in `kernels.cu`: FDAT-M and FDAT-XL.
 const SUPPORTED_HEADS: [u32; 2] = [4, 6];

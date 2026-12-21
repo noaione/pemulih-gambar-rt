@@ -34,7 +34,8 @@ workspaces and the FiGSR cap bug, the item 6 VRAM part), then the rest.
 | GateRV3 `fuse_gate_pool=1` | Opt-in, keep | Its FP16 pooling dropped the checkerboard case 69.3 -> 65.4 dB; re-measure fidelity before ever making it default |
 | 4 FP16 fidelity: DAT2 | **Landed** (phase 3) | FP32 compute on `before_up`, `up0`/`up1`, `last_w`: +6.4 dB for +1.8% batch-1 |
 | DAT2 body convs (192->192) in FP32 | **Rejected** (phase 3) | +0.7 dB more for +3.6 to +4.4%; not worth an option |
-| 4 FP16 fidelity: FDAT, MoESR, SPAN, FiGSR, MoSR, GateRV2, GFISRv2 | Open, phase 3 | Plan-only changes must bump `PLAN_SCHEMA` or key the compute type |
+| 4 FP16 fidelity: FDAT | **Landed** (phase 3) | FP32 compute on `conv_first`: +1.6 dB, no measurable cost; body convs rejected (+0.2 dB for 3-4%) |
+| 4 FP16 fidelity: MoESR, SPAN, FiGSR, MoSR, GateRV2, GFISRv2 | Open, phase 3 | Plan-only changes must bump `PLAN_SCHEMA` or key the compute type |
 | 6a FDAT upsample strip balance (`[23, 9]` -> `[16, 16]`), batch-adaptive `gram_splits` | Open, phase 1 follow-up | VRAM, measurable here: backlog claims -14 to -21 MiB and -35 MiB at batch 16 |
 | 6b SM-adaptive Gram width (128 -> 256) | Open, not measurable here | Speed claim is for `sm_89`/`sm_120`; this host is `sm_86` |
 | §2.5 L2 persistence, `sm_120` `stmatrix` | Open, not measurable here | Ada/Blackwell only |
@@ -444,3 +445,48 @@ runs: identical); page time 5557 / 5573 -> 5655 ms.
 Note: `scripts/benchmark_dat2.py` imports `scripts/benchmark.py`, which puts
 the repo's `src/` first on `sys.path`, so `PYTHONPATH` does not select the
 build. The baseline was run by swapping `src/pemulih_gambar/_native.pyd`.
+
+### FDAT
+
+Workload: `scripts/benchmark_esrgan.py fdat-m-2x` (`samples/2x-test`, 3 images,
+256 px tiles at batch 1, overlap 32, even tiling, centered blending; each tile
+its own synchronized call); reference Torch CUDA FP32
+(`output/cuda-fp16-mixed/fdat/fdat-m-2x/batch-1/fp32`). Builds were swapped
+through `src/pemulih_gambar/_native.pyd` (the script imports `src/` first).
+
+FP16 sessions already ran the RGB tail (`cout <= 8`) with FP32 compute; the
+other two cuDNN convolutions, `conv_first` (16 packed lanes -> slots) and the
+body (slots -> slots: group convs and `conv_after`), used FP16 compute. The
+upsampler is custom kernels in FP16/mixed. Diagnostic build, raw pooled PSNR:
+
+| FP32 compute on | Raw PSNR (dB) | SSIMULACRA2 mean / min | Batch-1 mean (ms) |
+|---|---:|---:|---:|
+| Tail only (current) | 68.748 | 88.942 / 87.629 | 19.92 |
+| + `conv_first` | 70.381 | 88.993 / 87.809 | 19.72 |
+| + body | 68.909 | 88.976 / 87.788 | 20.43 |
+| + both | 70.617 | 89.012 / 87.819 | 20.54 |
+| (mixed) | 74.620 | 89.157 | 23.52 |
+
+Unlike DAT2, FP32 compute on `conv_first` helps here. Timing, current vs
+`+ conv_first`, 3 interleaved `--timing-only` pairs (batch-1 mean / median ms):
+19.723 / 19.424 vs 19.645 / 19.367; 19.801 / 19.515 vs 19.745 / 19.436;
+19.882 / 19.629 vs 19.827 / 19.490. No cost (-0.3%, inside drift).
+
+**Landed:** FP16 sessions use FP32 compute on convolutions with `cin <= 16`
+(only `conv_first`: `in_lanes` is the input channels rounded up to 8, i.e. 8 or
+16; the body has `32 x heads` slots). `PLAN_SCHEMA` 1 -> 2 (plan-only change).
+**Rejected:** body convs in FP32 (+0.24 dB on top for +4%).
+
+| | Baseline run 1 | Baseline run 2 | Candidate run 1 | Candidate run 2 |
+|---|---:|---:|---:|---:|
+| Raw PSNR, pooled (dB) | 68.749 | 68.751 | **70.381** | 70.381 |
+| Raw PSNR per image (dB) | 68.40 / 69.86 / 68.20 | 68.40 / 69.86 / 68.20 | 69.92 / 71.41 / 69.99 | 69.92 / 71.41 / 69.99 |
+| SSIMULACRA2 mean / min | 88.952 / 87.715 | 88.891 / 87.662 | 89.006 / 87.800 | 88.948 / 87.767 |
+| Batch-1 tile latency mean / median (ms) | 20.00 / 19.41 | 19.67 / 19.41 | 19.95 / 19.57 | 19.77 / 19.41 |
+| Input MPx/s | 2.382 | 2.423 | 2.388 | 2.411 |
+
+SSIMULACRA2 moves +0.06, the size of the baseline's own run-to-run spread.
+Mixed and FP32 sessions do not reach the changed line. `run_tiled` (256 px,
+overlap 32, first 2x-test image): runs; pages differ from baseline by up to 3
+u8 levels on 5.0% of values. Only FDAT-M 2x was measured; 4x packages
+(`in_lanes = 8`) take the same path.

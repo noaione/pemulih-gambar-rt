@@ -91,7 +91,9 @@ impl FdatSession {
             CUDNN_DATA_HALF
         };
         // FP32 sums in the RGB tail gain 4 dB in `fp16` for little time; `upsample_rgb` has them too.
-        let half_compute = self.fp16 && cout > RGB_LANES as i32;
+        // conv_first (8 or 16 packed input lanes) too: +1.6 dB on FDAT-M 2x at no measurable cost.
+        // The body convs stay FP16: FP32 there adds 0.2 dB for 3-4% more time.
+        let half_compute = self.fp16 && cin > 16 && cout > RGB_LANES as i32;
         let make_graph = |fp16_comp: bool| -> Result<CudnnConvGraph> {
             Ok(CudnnConvGraph::new(
                 cudnn,
