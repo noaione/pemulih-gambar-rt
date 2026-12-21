@@ -1,6 +1,6 @@
 //! cuDNN convolution plan selection, tuning, and `.umplan` cache handling.
 
-use super::MosrSession;
+use super::{MosrSession, lanes};
 use crate::error::{InferError, Result, narrow};
 use crate::kernels::ConvDims;
 use pemulih_gambar_cuda::sys::cuda::CUdeviceptr;
@@ -119,7 +119,14 @@ impl MosrSession {
         } else {
             CUDNN_TENSOR_NHWC
         };
-        let mut half_compute = self.fp16;
+        // The folded GPS tail keeps FP32 compute: folding the 8 heads loses their cancellation of
+        // FP16 rounding (-3.5 dB in FP16). In FP32 it takes 1.5 ms per 512 px tile on an RTX 3050,
+        // against 4.7 ms for the unfolded FP16 tail.
+        let s = self.arch.s();
+        let folded_tail =
+            self.fold_gps && k == 3 && cin == self.arch.d() && cout == lanes(3 * s * s);
+        let wants_half = self.fp16 && !folded_tail;
+        let mut half_compute = wants_half;
         let mut graph = CudnnConvGraph::new(
             cudnn,
             &ConvGraphSpec {
@@ -196,7 +203,7 @@ impl MosrSession {
         if let Some(json) = CudnnConvGraph::plan_json(&plan)
             && !json.is_empty()
         {
-            let marker = if half_compute == self.fp16 {
+            let marker = if half_compute == wants_half {
                 SAVED_PLAN_MARKER
             } else {
                 SAVED_FALLBACK_MARKER

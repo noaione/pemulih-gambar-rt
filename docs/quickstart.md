@@ -168,7 +168,7 @@ The options below apply to the **CUDA** backend (`0` or `1` unless a range is sh
 | --- | ---: | --- | --- |
 | `fused_gate` | `1` | `"mixed"`, `"fp16"` | Fused tensor-core gating and depthwise kernels (supported widths). |
 | `dw_fp16` | `1` | `"fp16"` | Packed `half2` depthwise arithmetic when `fused_gate=1` (`0` uses FP32 depthwise accumulation). |
-| `fold_gps` | `0` | `"mixed"`, `"fp16"` | Pre-average 8× GPS tail to save VRAM (~44 MiB at 512×512) at a ~3 dB FP16 tail PSNR cost. |
+| `fold_gps` | `1` in `"fp16"`, `0` in `"mixed"` | `"mixed"`, `"fp16"` | Pre-average the 8× GPS tail: faster and ~44 MiB less VRAM at 512×512. |
 | `workspace_mib` | `512` | All | Max cuDNN tuning workspace in MiB (`0`–`4096`). |
 
 ### ESRGAN

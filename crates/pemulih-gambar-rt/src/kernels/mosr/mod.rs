@@ -57,7 +57,7 @@ const DEFAULT_WORKSPACE_MIB: u64 = 512;
 #[cfg(feature = "cuda")]
 const MAX_WORKSPACE_MIB: u64 = 4096;
 #[cfg(feature = "cuda")]
-const PLAN_SCHEMA: u32 = 5;
+const PLAN_SCHEMA: u32 = 6;
 
 const fn lanes(count: usize) -> usize {
     (count + 7) & !7
@@ -274,7 +274,9 @@ impl MosrSession {
         let mut workspace_limit = DEFAULT_WORKSPACE_MIB << 20;
         let mut fused_gate_option = true;
         let mut dw_fp16_option = true;
-        let mut fold_gps_option = false;
+        // FP16 folds the GPS tail by default; its FP32 compute (plan.rs) makes that faster and
+        // closer to FP32 than the unfolded FP16 tail.
+        let mut fold_gps_option = fp16;
         for (name, &value) in &options.kernel_options {
             match name.as_str() {
                 "workspace_mib" => {

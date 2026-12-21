@@ -38,7 +38,8 @@ workspaces and the FiGSR cap bug, the item 6 VRAM part), then the rest.
 | 4 FP16 fidelity: MoESR | **Landed** (phase 3) | FP32 compute on the RGB stem and tail: +4.7 dB, +0.3% time; single-rounding residual add rejected (+0.001 dB) |
 | 4 FP16 fidelity: SPAN | **Not landed** (phase 3) | FP32 `conv_mix` accumulation: +2.1 dB for +2.7% GPU time, over the ~2% bar; left for a decision |
 | 4 FP16 fidelity: FiGSR | **Landed** (phase 3) | FP32 compute on the RGB head and tail: +0.6 dB, ~0.2% GPU time; RMSNorm and pointwise `round_half` removal rejected (<= +0.2 dB) |
-| 4 FP16 fidelity: MoSR, GateRV2, GFISRv2 | Open, phase 3 | Plan-only changes must bump `PLAN_SCHEMA` or key the compute type |
+| 4 FP16 fidelity: MoSR | **Landed** (phase 3) | FP16 folds the GPS tail by default and runs it with FP32 compute: +0.75 dB, -2.9% batch-1 time, -40 MiB peak |
+| 4 FP16 fidelity: GateRV2, GFISRv2 | Open, phase 3 | Plan-only changes must bump `PLAN_SCHEMA` or key the compute type |
 | 6a FDAT upsample strip balance (`[23, 9]` -> `[16, 16]`), batch-adaptive `gram_splits` | Open, phase 1 follow-up | VRAM, measurable here: backlog claims -14 to -21 MiB and -35 MiB at batch 16 |
 | 6b SM-adaptive Gram width (128 -> 256) | Open, not measurable here | Speed claim is for `sm_89`/`sm_120`; this host is `sm_86` |
 | §2.5 L2 persistence, `sm_120` `stmatrix` | Open, not measurable here | Ada/Blackwell only |
@@ -640,3 +641,67 @@ Mixed with the candidate: 68.055 dB (unchanged). `run_tiled` (256 px, overlap
 32, first 2x-test image): runs, 4225 vs 4229 ms; 7.9% of values change, 99.3%
 of those by one level, 0.001% by 8+. `tune_convolutions=1`: first session
 misses and writes the cache, second hits.
+
+### MoSR
+
+Workload: `scripts/benchmark_architectures.py mosr` (`samples/4x-test`, 4
+images, 512 px tiles, batch 1); reference Torch CUDA FP32
+(`output/cuda-fp16-mixed/mosr/mosr/batch-1/fp32`). Each build kept its own
+tuned plan cache across its runs.
+
+FP16 sessions planned every cuDNN convolution with FP16 compute: stem
+`8:64:3`, RGB shortcut `8:64:1`, block `64:128:3`, `128:64:3`, `64:64:1`,
+post-body `64:64:3`, and the GPS tail `64:384:3` (8 ensemble heads x 48
+lanes, averaged afterwards). Diagnostic build (`cin:cout:k` forced to FP32):
+
+| FP32 compute on | Raw PSNR (dB) | Per image (dB) | SSIMULACRA2 mean / min | Batch-1 mean (ms) |
+|---|---:|---|---:|---:|
+| Nothing (current) | 64.582 | 65.67 / 65.11 / 62.59 / 65.82 | 87.208 / 86.045 | 147.98 |
+| stem `8:64:3` | 64.720 | | 87.189 / 86.001 | 149.06 |
+| shortcut `8:64:1` | 64.582 | | 87.245 / 86.176 | 148.91 |
+| tail `64:384:3` | 65.734 | 67.00 / 66.47 / 63.25 / 67.68 | 87.256 / 86.109 | 151.89 |
+| post-body `64:64:3` | 64.664 | | 87.231 / 86.145 | 149.04 |
+| block convs | 64.779 | | 87.258 / 86.031 | 150.78 |
+| stem + shortcut + tail | 65.928 | | 87.254 / 86.066 | 151.73 |
+| all | 66.511 | | 87.239 / 86.091 | 155.23 |
+| (mixed) | 69.853 | | 87.288 | 227.08 |
+
+Nsight Systems (120 batch-1 512 px tiles, warm caches, two repeats): the FP32
+`64:384:3` tail is 9.0 ms vs 4.8 ms per tile, **+2.95%** of GPU time. Over the
+bar, like SPAN.
+
+`fold_gps=1` (opt-in, saves ~44 MiB) pre-averages the 8 heads into one
+`64:48:3` tail. The MoSR handoff measured it at -3 to -3.9 dB in FP16, because
+the 8 heads cancel FP16 rounding noise; here, 61.124 dB. With FP32 compute on
+the folded tail it is 65.321 dB, faster than the unfolded FP16 tail and closer
+to FP32 than the current default.
+
+**Landed:** FP16 sessions default to `fold_gps=1` (mixed stays `0`; FP32 never
+folds), and the folded tail (`k = 3`, `cin = d`, `cout = lanes(3 s^2)`) keeps
+FP32 compute. The saved-plan fallback marker compares against the intended
+compute type, so the FP32 tail is not counted in `fp16_fallback_plans` (0 on
+cache miss and hit). `PLAN_SCHEMA` 5 -> 6: existing `fold_gps=1` FP16 caches
+hold an FP16-compute tail plan. On 4x models with `d = 48` the folded tail
+shape equals the post-body `48:48:3` conv, which then also runs FP32
+(not measured; no such package here).
+
+| | Baseline run 1 | Baseline run 2 | Candidate run 1 | Candidate run 2 |
+|---|---:|---:|---:|---:|
+| Raw PSNR, pooled (dB) | 64.576 | 64.576 | **65.321** | 65.321 |
+| Raw PSNR per image (dB) | 65.63 / 65.08 / 62.57 / 65.90 | same | 66.48 / 65.94 / 63.01 / 67.09 | same |
+| SSIMULACRA2 mean / min | 87.229 / 86.112 | same | 87.211 / 85.981 | same |
+| SSIMULACRA2 per image | 87.53 / 88.69 / 86.11 / 86.59 | same | 87.53 / 88.74 / 85.98 / 86.60 | same |
+| Batch-1 tile latency mean / median (ms) | 145.81 / 143.16 | 144.87 / 141.91 | **141.60 / 138.66** | 140.68 / 138.34 |
+| Input MPx/s | 1.3888 | 1.3978 | 1.4301 | 1.4395 |
+| Peak page VRAM above background (MiB) | 266 | 262 | **224** | 222 |
+
+Nsight, same workload: tail 4681.6 us (FP16 `64:384:3`) -> 1493.2 us (FP32
+`64:48:3`) per tile; total GPU time -2.28%.
+
+SSIMULACRA2 moves -0.13 on image 3 and +0.05 on image 2. That is inside the
+spread plan choice alone causes: two mixed runs of the same code with separately
+tuned caches differ only in the fourth decimal of raw PSNR (69.85299 vs
+69.85298) but by +0.07 to +0.21 SSIMULACRA2 per image. Checks: mixed with the
+candidate 69.853 dB; FP16 with explicit `fold_gps=0` reproduces the baseline
+(64.576 dB); `run_tiled` (512 px, image_001) 711 -> 693 ms, at most 1 level on
+1.2% of values; the `device_io` GPU contract test passes for all families.
