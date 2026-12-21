@@ -36,7 +36,8 @@ workspaces and the FiGSR cap bug, the item 6 VRAM part), then the rest.
 | DAT2 body convs (192->192) in FP32 | **Rejected** (phase 3) | +0.7 dB more for +3.6 to +4.4%; not worth an option |
 | 4 FP16 fidelity: FDAT | **Landed** (phase 3) | FP32 compute on `conv_first`: +1.6 dB, no measurable cost; body convs rejected (+0.2 dB for 3-4%) |
 | 4 FP16 fidelity: MoESR | **Landed** (phase 3) | FP32 compute on the RGB stem and tail: +4.7 dB, +0.3% time; single-rounding residual add rejected (+0.001 dB) |
-| 4 FP16 fidelity: SPAN, FiGSR, MoSR, GateRV2, GFISRv2 | Open, phase 3 | Plan-only changes must bump `PLAN_SCHEMA` or key the compute type |
+| 4 FP16 fidelity: SPAN | **Not landed** (phase 3) | FP32 `conv_mix` accumulation: +2.1 dB for +2.7% GPU time, over the ~2% bar; left for a decision |
+| 4 FP16 fidelity: FiGSR, MoSR, GateRV2, GFISRv2 | Open, phase 3 | Plan-only changes must bump `PLAN_SCHEMA` or key the compute type |
 | 6a FDAT upsample strip balance (`[23, 9]` -> `[16, 16]`), batch-adaptive `gram_splits` | Open, phase 1 follow-up | VRAM, measurable here: backlog claims -14 to -21 MiB and -35 MiB at batch 16 |
 | 6b SM-adaptive Gram width (128 -> 256) | Open, not measurable here | Speed claim is for `sm_89`/`sm_120`; this host is `sm_86` |
 | §2.5 L2 persistence, `sm_120` `stmatrix` | Open, not measurable here | Ada/Blackwell only |
@@ -537,3 +538,40 @@ faster per tile than mixed. `run_tiled` (256 px, batch 2, image_001): runs;
 high-contrast noise texture differs by up to 255 in every precision pair
 (baseline, candidate and mixed all render it chaotically); against mixed, the
 candidate has fewer values off by 16+ (0.034% vs 0.038% for the baseline).
+
+### SPAN
+
+Workload: `scripts/benchmark_esrgan.py span-2x` (`samples/2x-test`, 3 images,
+256 px tiles, batch 1, overlap 32); reference Torch CUDA FP32
+(`output/cuda-fp16-mixed/span/span-2x/batch-1/fp32`).
+
+SPAN runs custom convolution kernels, not cuDNN, so there is no plan to key.
+`conv_rgb` and the tail already accumulate in FP32 in every session. In FP16
+sessions `conv_silu`, `conv_gate` and `conv_mix` (the 3x3 `conv_2` plus the
+three 1x1 `conv_cat` inputs, right before the tail) accumulate in FP16. Each
+has an FP32-accumulating variant used by mixed sessions; the diagnostic build
+swapped them one at a time:
+
+| FP32 accumulation on | Raw PSNR (dB) | Per image (dB) | SSIMULACRA2 mean / min | Batch-1 mean / median (ms) |
+|---|---:|---|---:|---:|
+| Nothing (current) | 69.517 | 69.97 / 70.70 / 68.30 | 89.035 / 87.897 | 3.982 / 3.945 |
+| `conv_mix` | 71.627 | 71.61 / 72.29 / 71.09 | 89.108 / 87.968 | 4.125 / 4.092 |
+| `conv_silu` | 70.355 | 70.93 / 71.26 / 69.22 | 89.038 / 87.936 | 5.117 / 4.936 |
+| `conv_gate` | 69.823 | 70.13 / 70.97 / 68.73 | 89.065 / 87.914 | 4.404 / 4.232 |
+| `conv_silu` + `conv_gate` | 70.566 | 71.19 / 71.55 / 69.35 | 89.020 / 87.881 | 5.328 / 5.067 |
+| all three | 73.185 | 73.34 / 73.59 / 72.70 | 89.119 / 88.005 | 5.572 / 5.149 |
+| (mixed) | 75.773 | | 89.174 | 5.89 |
+
+`conv_mix` is the only cheap candidate. Interleaved `--timing-only` pairs
+(batch-1 mean / median ms, MPx/s): 3.821 / 3.698 / 12.471 vs 3.883 / 3.739 /
+12.271; 3.867 / 3.749 / 12.321 vs 3.950 / 3.817 / 12.062; 3.821 / 3.714 /
+12.469 vs 3.917 / 3.770 / 12.165. That is +1.6 to +2.5% latency, -1.6 to -2.4%
+throughput. Nsight Systems, 320 batch-1 256 px tiles: `conv_mix_f16` 232.8 us
+vs `conv_mix_f32` 315.4 us per tile, +82.6 us = **+2.7%** of the 3049 us GPU
+time per tile.
+
+**Not landed:** +2.1 dB (SSIMULACRA2 +0.07) for +2.7% is past the ~1-2%
+default bar used for DAT2 (+6.4 dB, +1.8%) and MoESR (+4.7 dB, +0.3%). If
+wanted, it is one line: select `KernelFn::ConvMixF32` in `forward_half` for
+FP16 too (custom kernel, no plan-cache change). **Rejected:** `conv_silu`
+(+0.8 dB, +28%) and `conv_gate` (+0.3 dB, +11%).
