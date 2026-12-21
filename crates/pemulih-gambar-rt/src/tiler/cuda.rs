@@ -538,9 +538,11 @@ where
 
         // Later batches write rows below `page_rows.end + strip_height`; a 2-strip ring wraps
         // those onto strips that started more than a strip before `page_rows.end`.
-        if ring_rows > 0 {
+        // After the page's last rows nothing writes the ring again; drain_all takes the rest.
+        let out_height = grid.height * grid.scale;
+        if ring_rows > 0 && page_rows.end < out_height {
             // Rows are only written again if the ring wraps.
-            let clear = grid.overlap != 0 && ring_rows < grid.height * grid.scale;
+            let clear = grid.overlap != 0 && ring_rows < out_height;
             while self
                 .strips
                 .front()
