@@ -37,7 +37,8 @@ workspaces and the FiGSR cap bug, the item 6 VRAM part), then the rest.
 | 4 FP16 fidelity: FDAT | **Landed** (phase 3) | FP32 compute on `conv_first`: +1.6 dB, no measurable cost; body convs rejected (+0.2 dB for 3-4%) |
 | 4 FP16 fidelity: MoESR | **Landed** (phase 3) | FP32 compute on the RGB stem and tail: +4.7 dB, +0.3% time; single-rounding residual add rejected (+0.001 dB) |
 | 4 FP16 fidelity: SPAN | **Not landed** (phase 3) | FP32 `conv_mix` accumulation: +2.1 dB for +2.7% GPU time, over the ~2% bar; left for a decision |
-| 4 FP16 fidelity: FiGSR, MoSR, GateRV2, GFISRv2 | Open, phase 3 | Plan-only changes must bump `PLAN_SCHEMA` or key the compute type |
+| 4 FP16 fidelity: FiGSR | **Landed** (phase 3) | FP32 compute on the RGB head and tail: +0.6 dB, ~0.2% GPU time; RMSNorm and pointwise `round_half` removal rejected (<= +0.2 dB) |
+| 4 FP16 fidelity: MoSR, GateRV2, GFISRv2 | Open, phase 3 | Plan-only changes must bump `PLAN_SCHEMA` or key the compute type |
 | 6a FDAT upsample strip balance (`[23, 9]` -> `[16, 16]`), batch-adaptive `gram_splits` | Open, phase 1 follow-up | VRAM, measurable here: backlog claims -14 to -21 MiB and -35 MiB at batch 16 |
 | 6b SM-adaptive Gram width (128 -> 256) | Open, not measurable here | Speed claim is for `sm_89`/`sm_120`; this host is `sm_86` |
 | §2.5 L2 persistence, `sm_120` `stmatrix` | Open, not measurable here | Ada/Blackwell only |
@@ -575,3 +576,67 @@ default bar used for DAT2 (+6.4 dB, +1.8%) and MoESR (+4.7 dB, +0.3%). If
 wanted, it is one line: select `KernelFn::ConvMixF32` in `forward_half` for
 FP16 too (custom kernel, no plan-cache change). **Rejected:** `conv_silu`
 (+0.8 dB, +28%) and `conv_gate` (+0.3 dB, +11%).
+
+### FiGSR
+
+Workload: `scripts/benchmark_architectures.py figsr` (`samples/2x-test`, 3
+images, 256 px tiles, batch 1); reference Torch CUDA FP32
+(`output/cuda-fp16-mixed/figsr/figsr/batch-1/fp32`). FiGSR does not tune or
+cache plans by default (`tune_convolutions=0`), so every run picks plans from
+cuDNN heuristics and repeated runs are bit-identical.
+
+Default FiGSR (no fusion options) runs every convolution through cuDNN, with
+FP16 compute in FP16 sessions. Its custom kernels also round each pointwise
+step to FP16 when `fp16` is set (`round_half(..., fp16)`), and pass FP32 sums
+otherwise. Diagnostic builds:
+
+| FP32 compute on | Raw PSNR (dB) | Per image (dB) | SSIMULACRA2 mean / min |
+|---|---:|---|---:|
+| Nothing (current) | 62.862 | 62.28 / 63.26 / 63.10 | 88.311 / 87.056 |
+| `head` (8 -> 32) | 62.947 | 62.44 / 63.34 / 63.11 | 88.296 / 87.135 |
+| `tail` (32 -> 16) | 63.353 | 62.74 / 63.72 / 63.66 | 88.316 / 87.155 |
+| `end` (32 -> 32) | 62.865 | | 88.329 / 87.100 |
+| `combine` (96 -> 32, 1x1) | 62.872 | | 88.366 / 87.190 |
+| body `expand` (32 -> 160) | 64.271 | 64.06 / 64.60 / 64.17 | 88.401 / 87.201 |
+| spatial (13x13, 1x17, 17x1) | 62.824 | | 88.306 / 87.042 |
+| body `project` (80 -> 32) | 63.117 | 62.50 / 63.51 / 63.40 | 88.395 / 87.166 |
+| spectral `fpe`/`fdc` | 62.772 | | 88.298 / 87.009 |
+| `head` + `tail` | **63.449** | 62.92 / 63.81 / 63.67 | 88.332 / 87.147 |
+| `head` + `tail` + `project` | 63.705 | 63.07 / 64.06 / 64.04 | 88.388 / 87.176 |
+| all convolutions | 65.791 | 65.64 / 66.02 / 65.73 | 88.423 / 87.302 |
+| (mixed) | 68.055 | | 88.761 |
+
+Kernel changes, tested on top of the same build:
+
+| Change | Alone (dB) | With FP32 `head` + `tail` (dB) |
+|---|---:|---:|
+| `normalize` without intermediate `round_half` (backlog item) | 62.901 | 63.564 |
+| every custom kernel except pack/shuffle given `fp16 = 0` (mixed pointwise math) | 62.939 | 63.635 |
+
+The rounding the backlog points at is worth <= 0.2 dB. The gap to mixed is
+mostly cuDNN FP16 compute in the body (`expand` +1.4 dB), plus FP16 I/O.
+
+Cost, Nsight Systems (320 batch-1 256 px tiles, two repeats; totals drift
+~1.5% between repeats, so the cost is the sum over kernels whose launch count
+changed): `head` + `tail` **+32 / +136 us** of 44,500 us per tile
+(+0.07% / +0.31%); adding `project` +446 / +450 us (+1.0%). Batch-1 latency
+with the diagnostic build: `expand` +15%, spatial +13%, all +31%.
+
+**Landed:** FP32 compute on `head` and `tail` in FP16 sessions; `PLAN_SCHEMA`
+1 -> 2 (affects `tune_convolutions=1` caches). **Rejected:** `project` (+0.26
+dB for +1.0%), `expand` (+1.4 dB for +15%), the `normalize` and pointwise
+rounding removals (<= +0.2 dB).
+
+| | Baseline run 1 | Baseline run 2 | Candidate run 1 | Candidate run 2 |
+|---|---:|---:|---:|---:|
+| Raw PSNR, pooled (dB) | 62.862 | 62.862 | **63.449** | 63.449 |
+| Raw PSNR per image (dB) | 62.28 / 63.26 / 63.10 | same | 62.92 / 63.81 / 63.67 | same |
+| SSIMULACRA2 mean / min | 88.311 / 87.056 | same | 88.332 / 87.147 | same |
+| SSIMULACRA2 per image | 87.06 / 89.04 / 88.84 | same | 87.15 / 89.03 / 88.82 | same |
+| Batch-1 tile latency mean / median (ms) | 44.49 / 44.22 | 44.41 / 44.19 | 44.58 / 44.22 | 44.44 / 44.32 |
+| Input MPx/s | 1.2746 | 1.2767 | 1.2721 | 1.2759 |
+
+Mixed with the candidate: 68.055 dB (unchanged). `run_tiled` (256 px, overlap
+32, first 2x-test image): runs, 4225 vs 4229 ms; 7.9% of values change, 99.3%
+of those by one level, 0.001% by 8+. `tune_convolutions=1`: first session
+misses and writes the cache, second hits.
