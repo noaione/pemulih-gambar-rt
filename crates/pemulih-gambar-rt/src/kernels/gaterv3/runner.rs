@@ -452,6 +452,19 @@ impl ActiveRunner {
         Ok(())
     }
 
+    /// The graph's own RGB buffers, when `shape` needs no padding.
+    pub(super) fn device_io(
+        &mut self,
+        device: i32,
+        shape: GateShape,
+    ) -> Result<Option<(CUdeviceptr, CUdeviceptr)>> {
+        if self.executable.is_none() || shape.h != self.height || shape.w != self.width {
+            return Ok(None);
+        }
+        self.ensure_device_staging(device)?;
+        Ok(Some((self.addresses[0], self.output_address())))
+    }
+
     pub(super) fn run_device(
         &mut self,
         device: i32,
@@ -464,9 +477,13 @@ impl ActiveRunner {
             if self.executable.is_some() {
                 self.ensure_device_staging(device)?;
                 let total = (self.batch as usize) * self.io_bytes;
-                memcpy_d_to_d_async(self.addresses[0], pixels, total, target)?;
+                if pixels != self.addresses[0] {
+                    memcpy_d_to_d_async(self.addresses[0], pixels, total, target)?;
+                }
                 self.enqueue(target)?;
-                memcpy_d_to_d_async(restored, self.output_address(), total, target)?;
+                if restored != self.output_address() {
+                    memcpy_d_to_d_async(restored, self.output_address(), total, target)?;
+                }
             } else {
                 let saved_in = self.addresses[0];
                 let saved_out = self.output_address();

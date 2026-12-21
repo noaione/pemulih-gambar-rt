@@ -35,6 +35,9 @@ pub struct PageTiler {
     finish: CUfunction,
     finish_strip: CUfunction,
     staging: PinnedBuffer,
+    /// Tile input and output for sessions without their own graph buffers,
+    /// allocated on first use and freed when the page is done.
+    tile_io: DeviceBuffer,
     edges: Vec<EdgeEntry>,
 }
 
@@ -51,6 +54,7 @@ impl PageTiler {
         let finish_strip = module.function("finish_strip")?;
         let stream = CudaStream::new_non_blocking(primary.context)?;
         let downloads = CudaStream::new_non_blocking(primary.context)?;
+        let context = primary.context;
         Ok(Self {
             primary,
             _module: module,
@@ -62,6 +66,7 @@ impl PageTiler {
             finish,
             finish_strip,
             staging: PinnedBuffer::alloc(0)?,
+            tile_io: DeviceBuffer::empty(context),
             edges: Vec::new(),
         })
     }
@@ -173,8 +178,6 @@ fn launch_1d(
 struct PageLaunch {
     stream: pemulih_gambar_cuda::sys::cuda::CUstream,
     page: CUdeviceptr,
-    tile_input: CUdeviceptr,
-    tile_output: CUdeviceptr,
     sums: CUdeviceptr,
     weights: CUdeviceptr,
     destination: CUdeviceptr,
@@ -186,6 +189,11 @@ struct CudaOps<'a, F> {
     tiler: &'a mut PageTiler,
     open_edge: Option<F>,
     launch: PageLaunch,
+    /// Input and output tiles of the current group's model.
+    tile_input: CUdeviceptr,
+    tile_output: CUdeviceptr,
+    /// Bytes of the largest group's input and output tiles.
+    tile_bytes: (usize, usize),
     pixels: usize,
     /// The current group runs on `kernel`, else on the newest edge session.
     base: bool,
@@ -212,11 +220,9 @@ where
         mut real: i32,
     ) -> Result<()> {
         let PageLaunch {
-            stream,
-            mut page,
-            mut tile_input,
-            ..
+            stream, mut page, ..
         } = self.launch;
+        let mut tile_input = self.tile_input;
         let plane = grid.input_plane()?;
         let batch: u32 = narrow(grid.batch, "GPU tiling batch size")?;
         let mut grid = *grid;
@@ -246,6 +252,35 @@ where
             self.tiler
                 .edge_runner(&*self.kernel, group.shape, open_edge)?;
         }
+        let model: &mut dyn KernelSession = if base {
+            &mut *self.kernel
+        } else {
+            self.tiler.newest_edge()
+        };
+        // Tiles go straight into the graph's own buffers when it has them.
+        let (input, output) = match model.device_io(group.shape)? {
+            Some(io) => io,
+            None => {
+                let (in_bytes, out_bytes) = self.tile_bytes;
+                let offset = (in_bytes + 255) & !255;
+                let tiler = &mut *self.tiler;
+                if tiler.tile_io.len() < offset + out_bytes {
+                    // Wait for the batches still using the old buffer before freeing it.
+                    tiler.stream.synchronize()?;
+                    tiler.tile_io = DeviceBuffer::empty(tiler.primary.context);
+                    tiler.tile_io = DeviceBuffer::alloc(
+                        tiler.primary.context,
+                        tiler.primary.device,
+                        offset + out_bytes,
+                        "GPU tiling tile buffers",
+                    )?;
+                }
+                let base = tiler.tile_io.as_ptr();
+                (base, base + offset as u64)
+            }
+        };
+        self.tile_input = input;
+        self.tile_output = output;
         Ok(())
     }
 
@@ -255,13 +290,12 @@ where
         } else {
             self.tiler.newest_edge()
         };
-        let PageLaunch {
-            stream,
-            tile_input,
-            tile_output,
-            ..
-        } = self.launch;
-        model.enqueue_device(group.shape, tile_input, tile_output, stream)
+        model.enqueue_device(
+            group.shape,
+            self.tile_input,
+            self.tile_output,
+            self.launch.stream,
+        )
     }
 
     fn copy(
@@ -273,10 +307,10 @@ where
     ) -> Result<()> {
         let PageLaunch {
             stream,
-            mut tile_output,
             mut destination,
             ..
         } = self.launch;
+        let mut tile_output = self.tile_output;
         let plane = grid.output_plane()?;
         let tiles: u32 = narrow(real, "GPU tiling batch size")?;
         let mut grid = *grid;
@@ -299,12 +333,12 @@ where
     fn blend(&mut self, grid: &TileGrid, region: BlendRegion) -> Result<()> {
         let PageLaunch {
             stream,
-            mut tile_output,
             mut sums,
             mut weights,
             mut destination,
             ..
         } = self.launch;
+        let mut tile_output = self.tile_output;
         let BlendRegion {
             mut first,
             mut real,
@@ -478,8 +512,6 @@ where
         Ok(offset)
     };
     let page_offset = reserve(page.source_size)?;
-    let input_offset = reserve(page.max_input)?;
-    let output_offset = reserve(page.max_output)?;
     let sums_offset = reserve(page.sum_size)?;
     let weights_offset = reserve(page.weight_size)?;
     let result_offset = if page.reuse_sums {
@@ -513,8 +545,6 @@ where
     let launch = PageLaunch {
         stream: tiler.stream.raw(),
         page: base + page_offset as u64,
-        tile_input: base + input_offset as u64,
-        tile_output: base + output_offset as u64,
         sums: base + sums_offset as u64,
         weights: base + weights_offset as u64,
         destination: base + result_offset as u64,
@@ -539,6 +569,9 @@ where
             tiler: &mut *tiler,
             open_edge,
             launch,
+            tile_input: 0,
+            tile_output: 0,
+            tile_bytes: (page.max_input, page.max_output),
             pixels: page.num_pixels,
             base: true,
             host: &mut host.as_mut_slice()[..page.result_size],
@@ -565,10 +598,11 @@ where
     };
     let run = run_page();
 
-    if run.is_err() {
+    if run.is_err() || !tiler.tile_io.is_empty() {
         // Copies may still be in flight; wait before `host` is reused or freed.
         let _ = tiler.stream.synchronize();
         let _ = tiler.downloads.synchronize();
+        tiler.tile_io = DeviceBuffer::empty(ctx);
     }
     if !page.raw {
         tiler.staging = host;

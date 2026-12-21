@@ -459,6 +459,17 @@ impl KernelSession for Gaterv3Session {
         drain_on_failure(res, stream, &mut self.pending, &mut self.warnings)
     }
 
+    fn device_io(&mut self, shape: Shape) -> Result<Option<(u64, u64)>> {
+        let concrete = Self::checked_shape(shape)?;
+        let _scope = self.shared.primary.scope()?;
+        self.prepare(concrete)?;
+        let dev = self.shared.primary.device;
+        self.active
+            .as_mut()
+            .expect("prepare() activates a runner")
+            .device_io(dev, concrete)
+    }
+
     fn session_info(&self) -> SessionInfo {
         let mut info = SessionInfo {
             cache_status: CacheStatus::Disabled,

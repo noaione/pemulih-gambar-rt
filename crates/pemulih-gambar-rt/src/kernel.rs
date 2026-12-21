@@ -24,6 +24,14 @@ pub trait KernelSession: Send {
         output: u64,
         stream: pemulih_gambar_cuda::sys::cuda::CUstream,
     ) -> Result<()>;
+    /// The device input and output buffers that the CUDA graph prepared for
+    /// `shape` reads and writes, if there is one. Passing them to
+    /// [`Self::enqueue_device`] skips its staging copies; they stay valid until
+    /// the session is prepared for another shape.
+    #[cfg(feature = "cuda")]
+    fn device_io(&mut self, _shape: Shape) -> Result<Option<(u64, u64)>> {
+        Ok(None)
+    }
     fn session_info(&self) -> SessionInfo;
     fn cache_message(&self) -> &str {
         ""

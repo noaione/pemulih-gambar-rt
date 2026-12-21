@@ -548,6 +548,12 @@ impl KernelSession for Gaterv2Session {
         drain_on_failure(res, stream, &mut self.pending, &mut self.warnings)
     }
 
+    fn device_io(&mut self, shape: Shape) -> Result<Option<(u64, u64)>> {
+        let concrete = self.checked(shape)?;
+        Ok((self.executable.is_some() && concrete == self.request)
+            .then(|| (self.stage_in.as_ptr(), self.stage_out.as_ptr())))
+    }
+
     fn session_info(&self) -> SessionInfo {
         let status = match self.plan_cache.status {
             PlanCacheStatus::Disabled => CacheStatus::Disabled,
