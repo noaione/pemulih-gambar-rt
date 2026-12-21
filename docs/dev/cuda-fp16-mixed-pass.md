@@ -28,7 +28,10 @@ workspaces and the FiGSR cap bug, the item 6 VRAM part), then the rest.
 | 5b GateRV3 skip fused conv3x3 output slots | **Rejected** (phase 2) | Measured 0 MiB saved at every shape |
 | 5c GateRV3 L1-L3 in-place inception | Open, low priority | Do only if a lifetime-peak dump shows L1-L3 near the arena peak; the peak is the L0 96-channel inception (5b) |
 | GateRV2 CUDA launch failure (found in phase 1) | **Fixed** | Kernel table off by one since v0.2.0; see below |
-| 4 FP16 fidelity fixes per family | Open, phase 3 | |
+| 4 FP16 fidelity: GateRV3 | **Landed** (phase 3) | FP32 output gamma + FP32-accumulated RGB bookends: +2.3 to +6.7 dB FP16 PSNR |
+| 4 FP16 fidelity: GateRV3 RMSNorm, pooling, attention, 1x1 GEMMs in FP32 | **Rejected** (phase 3) | Measured <= 0.03 dB each |
+| 4 FP16 fidelity: GateRV3 `fp16_conv_accum=1` validation | Open | Opt-in; not re-measured |
+| 4 FP16 fidelity: DAT2, FDAT, MoESR, SPAN, FiGSR, MoSR, GateRV2, GFISRv2 | Open, phase 3 | |
 | 6a FDAT upsample strip balance (`[23, 9]` -> `[16, 16]`), batch-adaptive `gram_splits` | Open, phase 1 follow-up | VRAM, measurable here: backlog claims -14 to -21 MiB and -35 MiB at batch 16 |
 | 6b SM-adaptive Gram width (128 -> 256) | Open, not measurable here | Speed claim is for `sm_89`/`sm_120`; this host is `sm_86` |
 | §2.5 L2 persistence, `sm_120` `stmatrix` | Open, not measurable here | Ada/Blackwell only |
@@ -276,3 +279,84 @@ identical page hashes for even, variable and no-graph tiling. Batch 1 and 4
 differ from batch 16 by at most 1 u8 level on 1.3-2.0% of values, while two
 batch-16 runs are identical: per-shape plan choice, not a launch error.
 
+## Phase 3: FP16 fidelity
+
+### GateRV3
+
+Same workload and harness as phase 2. FP16 sessions take and return `float16`,
+so their ceiling is not the mixed result. Running the mixed session with its
+input and output rounded to FP16 gives that ceiling:
+
+| Page | FP16 before | FP16 after | Mixed with FP16 I/O | Mixed | FP32 reference rounded to FP16 |
+|---|---:|---:|---:|---:|---:|
+| page-001 | 71.826 | **74.097** | 74.215 | 76.257 | 79.523 |
+| page-005 | 71.760 | **78.495** | 78.555 | 87.208 | 79.780 |
+| page-009 | 71.204 | **74.724** | 74.779 | 81.372 | 77.283 |
+
+(Raw-float PSNR in dB against Torch CUDA FP32, peak 1.) The FP16 result is now
+within 0.12 dB of that ceiling on every page.
+
+**Where the error was.** A diagnostic build (not committed) switched one
+category at a time to its mixed kernel inside an FP16 session. Before the
+gamma fix, every category moved PSNR by at most 0.3 dB, and all of them
+together (mask 255) only reached 72.07 / 71.97 / 71.55 dB. The remaining term
+was the output tail: `rgb16` computed `gamma * input + residual` with gamma
+rounded to FP16. This checkpoint's gamma is 1.00223 / 1.00023 / 1.00094, where
+an FP16 step is 2^-10, so rounding moves it by -2.77e-4 / -2.30e-4 / +3.8e-5.
+On white pixels (input ~1) that is a constant colour offset, a 73.7 dB ceiling
+by itself. With FP32 gamma, the categories measured:
+
+| Switched to the mixed path (FP32 gamma in all rows) | page-001 | page-005 | page-009 |
+|---|---:|---:|---:|
+| Nothing | 73.839 | 77.940 | 74.125 |
+| cuBLASLt 1x1 GEMMs: FP32 compute | +0.024 | +0.016 | +0.005 |
+| cuDNN convolutions: FP32 compute | +0.286 | +0.565 | +0.606 |
+| ...only the 8-channel RGB stem and tail | +0.258 | +0.555 | +0.599 |
+| RMSNorm (`rms16`, `*_norm16`) | +0.010 | +0.014 | +0.014 |
+| Spatial pooling (`mean_partial16`, `mean_project16_split`, FP16 partials) | -0.003 | 0.000 | 0.000 |
+| Local gate / inception | +0.019 | +0.015 | 0.000 |
+| 64-token attention (`attend<float>`) | 0.000 | 0.000 | 0.000 |
+| Elementwise (bias, skips, SiLU, span gate, depthwise, gate, add) | +0.001 | +0.001 | -0.003 |
+| Custom concat / strided 1x1 (`_16`, half accumulation) | -0.005 | +0.010 | +0.006 |
+| All of the above | +0.376 | +0.615 | +0.654 |
+
+The backlog's GateRV3 causes (FP16 RMSNorm, pooling, attention) measure under
+0.03 dB each and stay FP16.
+
+**Landed (default on, FP16 sessions only):**
+
+- `rgb16` reads the FP32 gamma the schedule already stores (mixed's `rgb` used
+  it) and does the FMA in FP32.
+- The two cuDNN bookend convolutions (8->32 stem, 32->8 tail) use FP32 compute.
+  The other cuDNN convolutions keep FP16 compute: all of them in FP32 cost +4.0%
+  batch-16 for +0.007 to +0.028 dB over the bookends alone.
+
+Mixed output is bit-identical (same PNGs). FP32 sessions do not reach either
+changed line (`fp16` is false there; not re-run). `run_tiled` FP16 pages hash
+the same for even, variable and no-graph tiling; overlap 16 and 120 px (padded)
+batch-4 tiling run. The kernel image changed, so old plan caches do not match.
+
+| Page | SSIMULACRA2 before | after | mixed |
+|---|---:|---:|---:|
+| page-001 | 94.107 | 94.241 | 94.385 |
+| page-005 | 90.759 | 90.736 | 91.038 |
+| page-009 | 90.929 | 91.217 | 91.407 |
+
+Speed, 6 interleaved process pairs (FP16):
+
+| | Before | After |
+|---|---:|---:|
+| Batch-16, 528 tiles, median of runs | 1646 ms (321 tiles/s) | 1575 ms (335 tiles/s) |
+| Batch-16 per image, MPx/s (001 / 005 / 009) | 5.136 / 5.162 / 5.051 | 5.349 / 5.332 / 5.339 |
+| Batch-1 tile latency, median of samples | 3.984 ms | 4.090 ms |
+| Batch-1 tile latency, mean of samples | 4.054 ms | 4.284 ms |
+
+Per-run batch-1 medians: 4.092 / 3.993 / 4.554 / 3.941 / 3.961 / 3.976 ->
+4.319 / 4.051 / 4.219 / 4.129 / 4.022 / 4.025 ms. The candidate was slower in
+5 of 6 pairs, by a median of 0.06 ms (+1.5%). In the 3-pair bookend-only A/B
+(both builds with FP32 gamma) the batch-1 difference was -0.02 / +0.02 / 0.00 ms,
+and the gamma change is one 3-channel elementwise kernel, so this is at the
+edge of this host's drift; it is recorded as a possible cost of up to +1.5%
+batch-1. The batch-16 gain is inside the drift and not claimed. Some runs
+failed to load while other programs held ~3.4 GiB of the 4 GiB GPU; they were
+re-run.

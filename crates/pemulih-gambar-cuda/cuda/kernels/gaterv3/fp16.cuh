@@ -30,13 +30,16 @@ extern "C" __global__ void pack16(half* out, const half* in, int pixels, int tot
     out[i] = channel < 3 ? in[(image * 3 + channel) * pixels + p] : __float2half(0);
 }
 
+// FP32 gamma: it is ~1.001, where an FP16 step is 2^-10, so a rounded gamma shifts
+// bright pixels by up to 2.8e-4 (a 73.7 dB ceiling on white pages).
 extern "C" __global__ void rgb16(half* out, const half* residual, const half* in,
-                                  const half* gamma, int pixels, int total) {
+                                  const float* gamma, int pixels, int total) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= total) return;
     int image_channel = i / pixels, p = i % pixels;
     int c = image_channel % 3, image = image_channel / 3;
-    out[i] = __hfma(gamma[c], in[i], residual[(image * pixels + p) * 8 + c]);
+    out[i] = __float2half(fmaf(gamma[c], __half2float(in[i]),
+                               __half2float(residual[(image * pixels + p) * 8 + c])));
 }
 
 template<int C, class ReadPair>

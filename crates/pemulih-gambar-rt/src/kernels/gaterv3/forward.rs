@@ -760,7 +760,7 @@ impl ActiveRunner {
                     )?;
                 }
                 OpKind::Rgb => {
-                    let mut gamma = if self.fp16 { w1 } else { w0 };
+                    let mut gamma = w0;
                     let mut params: [*mut c_void; 6] = [
                         (&mut y as *mut u64).cast(),
                         (&mut a as *mut u64).cast(),

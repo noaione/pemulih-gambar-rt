@@ -444,7 +444,10 @@ impl ActiveRunner {
     ) -> Result<()> {
         let key: PlanShape = [in_t.h, in_t.w, in_t.c, out_t.c, op.x];
         if !self.convolutions.contains_key(&key) {
-            let compute_type = if self.fp16 {
+            // The 8-channel RGB stem and tail accumulate in FP32 even in FP16 sessions:
+            // +0.3 to +0.6 dB page PSNR for under 1% of batch-16 time.
+            let rgb_bookend = in_t.c == 8 || out_t.c == 8;
+            let compute_type = if self.fp16 && !rgb_bookend {
                 CUDNN_DATA_HALF
             } else {
                 CUDNN_DATA_FLOAT
