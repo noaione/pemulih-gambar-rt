@@ -34,11 +34,11 @@ workspaces and the FiGSR cap bug, the item 6 VRAM part), then the rest.
 | GateRV3 `fuse_gate_pool=1` | Opt-in, keep | Its FP16 pooling dropped the checkerboard case 69.3 -> 65.4 dB; re-measure fidelity before ever making it default |
 | 4 FP16 fidelity: DAT2 | **Landed** (phase 3) | FP32 compute on `before_up`, `up0`/`up1`, `last_w`: +6.4 dB for +1.8% batch-1 |
 | DAT2 body convs (192->192) in FP32 | **Rejected** (phase 3) | +0.7 dB more for +3.6 to +4.4%; not worth an option |
-| 4 FP16 fidelity: FDAT | **Landed** (phase 3) | FP32 compute on `conv_first`: +1.6 dB, no measurable cost; body convs rejected (+0.2 dB for 3-4%) |
+| 4 FP16 fidelity: FDAT | **Landed** (phase 3) | FP32 compute on `conv_first`: +1.6 dB (M 2x), +0.8 dB (M 4x), no measurable cost; body convs rejected (+0.2 dB for 3-4%) |
 | 4 FP16 fidelity: MoESR | **Landed** (phase 3) | FP32 compute on the RGB stem and tail: +4.7 dB, +0.3% time; single-rounding residual add rejected (+0.001 dB) |
 | 4 FP16 fidelity: SPAN | **Not landed** (phase 3) | FP32 `conv_mix` accumulation: +2.1 dB for +2.7% GPU time, over the ~2% bar; left for a decision |
 | 4 FP16 fidelity: FiGSR | **Landed** (phase 3) | FP32 compute on the RGB head and tail: +0.6 dB, ~0.2% GPU time; RMSNorm and pointwise `round_half` removal rejected (<= +0.2 dB) |
-| 4 FP16 fidelity: MoSR | **Landed** (phase 3) | FP16 folds the GPS tail by default and runs it with FP32 compute: +0.75 dB, -2.9% batch-1 time, -40 MiB peak |
+| 4 FP16 fidelity: MoSR | **Landed** (phase 3) | FP16 folds the GPS tail by default and runs it with FP32 compute: +0.75 dB, -2.9% batch-1 time, -40 MiB peak; mixed keeps `fold_gps=0` (folding there: -0.6 dB for -3%) |
 | 4 FP16 fidelity: GateRV2 | **Landed** (phase 3) | FP32 compute on the full-resolution decoder skip-fusion GEMM: +0.64 dB, batch-16 +0.6%, batch-1 -0.4% |
 | 4 FP16 fidelity: ESRGAN | **Landed** (phase 3) | FP32 compute on `conv_first`: +0.7 dB (4x), +0.9 dB (2x), no measurable cost; `hr_conv0` rejected (+0.13 dB for +2.8%) |
 | 4 FP16 fidelity: GFISRv2 | Not landed | `fp32_project_accum` +2.5 dB for +10%; needs item 8 |
@@ -494,8 +494,23 @@ Unlike DAT2, FP32 compute on `conv_first` helps here. Timing, current vs
 SSIMULACRA2 moves +0.06, the size of the baseline's own run-to-run spread.
 Mixed and FP32 sessions do not reach the changed line. `run_tiled` (256 px,
 overlap 32, first 2x-test image): runs; pages differ from baseline by up to 3
-u8 levels on 5.0% of values. Only FDAT-M 2x was measured; 4x packages
-(`in_lanes = 8`) take the same path.
+u8 levels on 5.0% of values.
+
+FDAT-M 4x (`fdat-m-4x`, IllustrationJaNai V3detail, `samples/4x-test`, 4
+images, 256 px batch 1, overlap 32; `in_lanes = 8`), build before the fix vs
+after, each on its own fresh plan cache:
+
+| | Before | After |
+|---|---:|---:|
+| Raw PSNR, pooled (dB) | 66.272 | **67.086** |
+| Raw PSNR per image (dB) | 67.31 / 67.64 / 63.75 / 67.86 | 68.53 / 68.52 / 64.58 / 68.14 |
+| SSIMULACRA2 mean / min | 87.368 / 86.201 | 87.350 / 86.082 |
+| SSIMULACRA2 per image | 87.69 / 88.98 / 86.20 / 86.60 | 87.68 / 88.98 / 86.08 / 86.66 |
+| Batch-1 tile latency mean (ms), per round | 76.98 / 76.23 / 76.32 | 76.96 / 76.30 / 76.42 |
+| Peak page VRAM above background (MiB) | 100 | 100 |
+
+PSNR rises on every image; SSIMULACRA2 moves -0.12 on image 3, inside the
+separately-tuned-cache spread measured under MoSR.
 
 ### MoESR
 
@@ -707,6 +722,23 @@ tuned caches differ only in the fourth decimal of raw PSNR (69.85299 vs
 candidate 69.853 dB; FP16 with explicit `fold_gps=0` reproduces the baseline
 (64.576 dB); `run_tiled` (512 px, image_001) 711 -> 693 ms, at most 1 level on
 1.2% of values; the `device_io` GPU contract test passes for all families.
+
+**Mixed `fold_gps=1`, not adopted.** Same workload, current build, one shared
+plan cache, alternating 3 rounds:
+
+| Mixed | `fold_gps=0` (default) | `fold_gps=1` |
+|---|---:|---:|
+| Raw PSNR, pooled (dB) | **69.853** | 69.238 |
+| Raw PSNR per image (dB) | 72.25 / 73.72 / 65.88 / 72.74 | 71.33 / 72.34 / 65.61 / 71.55 |
+| SSIMULACRA2 mean / min | 87.288 / 86.116 | 87.373 / 86.163 |
+| Batch-1 tile latency mean (ms), per round | 227.62 / 221.99 / 222.35 | 219.22 / 215.25 / 215.38 |
+| Peak page VRAM above background (MiB), rounds 2-3 | 296 | 246 |
+
+Folding costs 0.6 dB in mixed for -3% time and -50 MiB. Mixed already
+computes the unfolded tail in FP32, so the 8 FP16-stored heads average out part
+of their output rounding; the folded tail rounds once. That is the opposite of
+FP16, where folding also removes FP16 compute. Mixed is the fidelity mode, so
+it keeps `0`; `fold_gps=1` stays available.
 
 ### GateRV2
 
