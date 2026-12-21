@@ -36,7 +36,7 @@ workspaces and the FiGSR cap bug, the item 6 VRAM part), then the rest.
 | DAT2 body convs (192->192) in FP32 | **Rejected** (phase 3) | +0.7 dB more for +3.6 to +4.4%; not worth an option |
 | 4 FP16 fidelity: FDAT | **Landed** (phase 3) | FP32 compute on `conv_first`: +1.6 dB (M 2x), +0.8 dB (M 4x), no measurable cost; body convs rejected (+0.2 dB for 3-4%) |
 | 4 FP16 fidelity: MoESR | **Landed** (phase 3) | FP32 compute on the RGB stem and tail: +4.7 dB, +0.3% time; single-rounding residual add rejected (+0.001 dB) |
-| 4 FP16 fidelity: SPAN | **Not landed** (phase 3) | FP32 `conv_mix` accumulation: +2.1 dB for +2.7% GPU time, over the ~2% bar; left for a decision |
+| 4 FP16 fidelity: SPAN | **Rejected** (phase 3) | FP32 `conv_mix` accumulation: +2.1 dB for +2.7% GPU time, over the ~2% bar |
 | 4 FP16 fidelity: FiGSR | **Landed** (phase 3) | FP32 compute on the RGB head and tail: +0.6 dB, ~0.2% GPU time; RMSNorm and pointwise `round_half` removal rejected (<= +0.2 dB) |
 | 4 FP16 fidelity: MoSR | **Landed** (phase 3) | FP16 folds the GPS tail by default and runs it with FP32 compute: +0.75 dB, -2.9% batch-1 time, -40 MiB peak; mixed keeps `fold_gps=0` (folding there: -0.6 dB for -3%) |
 | 4 FP16 fidelity: GateRV2 | **Landed** (phase 3) | FP32 compute on the full-resolution decoder skip-fusion GEMM: +0.64 dB, batch-16 +0.6%, batch-1 -0.4% |
@@ -589,10 +589,10 @@ throughput. Nsight Systems, 320 batch-1 256 px tiles: `conv_mix_f16` 232.8 us
 vs `conv_mix_f32` 315.4 us per tile, +82.6 us = **+2.7%** of the 3049 us GPU
 time per tile.
 
-**Not landed:** +2.1 dB (SSIMULACRA2 +0.07) for +2.7% is past the ~1-2%
-default bar used for DAT2 (+6.4 dB, +1.8%) and MoESR (+4.7 dB, +0.3%). If
-wanted, it is one line: select `KernelFn::ConvMixF32` in `forward_half` for
-FP16 too (custom kernel, no plan-cache change). **Rejected:** `conv_silu`
+**Rejected:** +2.1 dB (SSIMULACRA2 +0.07) for +2.7% is past the ~1-2%
+default bar used for DAT2 (+6.4 dB, +1.8%) and MoESR (+4.7 dB, +0.3%), and
+too small to justify an opt-in. (It would be one line: select
+`KernelFn::ConvMixF32` in `forward_half` for FP16 too.) Also rejected: `conv_silu`
 (+0.8 dB, +28%) and `conv_gate` (+0.3 dB, +11%).
 
 ### FiGSR
