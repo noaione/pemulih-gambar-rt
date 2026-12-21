@@ -7,6 +7,8 @@ Every claim below is measured on the host below or marked as computed.
 ## Tracker
 
 Status of every backlog item (numbers are the backlog table, `§` its sections).
+Return order after phase 3: the VRAM follow-ups first (3, 15, §2.5 GFISRv2
+workspaces and the FiGSR cap bug, the item 6 VRAM part), then the rest.
 
 | Item | Status | Notes |
 |---|---|---|
@@ -24,9 +26,11 @@ Status of every backlog item (numbers are the backlog table, `§` its sections).
 | §2.5 `CUDNN_HEUR_MODE_B`, cuBLASLt GELU epilogues, shared GEMM tuner | Open | |
 | 5a GateRV3 strided 1x1 dispatch | **Landed** (phase 2) | Bit-identical; FP16 batch-1 tile latency -1.5% |
 | 5b GateRV3 skip fused conv3x3 output slots | **Rejected** (phase 2) | Measured 0 MiB saved at every shape |
+| 5c GateRV3 L1-L3 in-place inception | Open, low priority | Do only if a lifetime-peak dump shows L1-L3 near the arena peak; the peak is the L0 96-channel inception (5b) |
 | GateRV2 CUDA launch failure (found in phase 1) | **Fixed** | Kernel table off by one since v0.2.0; see below |
 | 4 FP16 fidelity fixes per family | Open, phase 3 | |
-| 6 DAT2/FDAT SM-adaptive `gram_splits`, strip balance | Open, not measurable here | Claimed win is on `sm_89`/`sm_120`; this host is `sm_86` |
+| 6a FDAT upsample strip balance (`[23, 9]` -> `[16, 16]`), batch-adaptive `gram_splits` | Open, phase 1 follow-up | VRAM, measurable here: backlog claims -14 to -21 MiB and -35 MiB at batch 16 |
+| 6b SM-adaptive Gram width (128 -> 256) | Open, not measurable here | Speed claim is for `sm_89`/`sm_120`; this host is `sm_86` |
 | §2.5 L2 persistence, `sm_120` `stmatrix` | Open, not measurable here | Ada/Blackwell only |
 | 7-14 Per-family kernel rewrites | Open, after phase 3 | DAT2/FDAT epilogue, GFISRv2, FiGSR, MoESR, GateRV2, GateRV3, MoSR, ESRGAN |
 | §2.5 FP16 cuFFT, custom FFT, Winograd | Open, experimental | |
@@ -100,7 +104,10 @@ tiler's own `tile_input`/`tile_output`.
   every package in `output/cuda-fp16-mixed/models` and checks `None` before
   prepare, `Some` for the prepared shape, `None` for another shape, and no
   change after a query. Passes for dat2, esrgan, fdat, figsr, gaterv3, gfisrv2,
-  moesr, mosr, smosr, span, and gaterv2 after its fix below.
+  moesr, mosr, smosr, span, and gaterv2 after its fix below. It also checks
+  `None` for every family opened with `enable_cuda_graph=False`, and for a
+  padded GateRV3 shape (120 px, run as 128). Removing GateRV3's shape check
+  makes it fail.
 
 ```powershell
 $env:PEMULIH_TEST_DLL_DIRS = "C:\Python314\Lib\site-packages\nvidia\cudnn\bin;C:\Python314\Lib\site-packages\nvidia\cu13\bin\x86_64"
@@ -192,10 +199,27 @@ Speed, medians over 3 interleaved process pairs (each pair: 3 batch-16 rounds,
 
 | | Baseline | Candidate | Change |
 |---|---:|---:|---:|
-| FP16 batch-1 tile latency, median | 4.031 ms | 3.970 ms | -1.5% |
+| FP16 batch-1 tile latency, median of samples | 4.031 ms | 3.970 ms | -1.5% |
+| FP16 batch-1 tile latency, mean of samples | 4.324 ms | 4.090 ms | -5.4% |
 | FP16 batch-16, 528 tiles | 1635 ms (323 tiles/s) | 1618 ms (326 tiles/s) | -1.0% |
-| Mixed batch-1 tile latency, median | 4.428 ms | 4.406 ms | -0.5% |
+| Mixed batch-1 tile latency, median of samples | 4.428 ms | 4.406 ms | -0.5% |
+| Mixed batch-1 tile latency, mean of samples | 4.552 ms | 4.548 ms | -0.1% |
 | Mixed batch-16, 528 tiles | 1875 ms (282 tiles/s) | 1841 ms (287 tiles/s) | -1.8% |
+
+Per-run batch-1 means: FP16 4.324 / 4.144 / 4.350 -> 4.090 / 4.296 / 4.084 ms,
+mixed 5.206 / 4.531 / 4.552 -> 5.015 / 4.458 / 4.548 ms. The means swing with a
+few slow outlier tiles per run, so the -5.4% is not a claim; the median is.
+
+Batch-16 per image (each 2000x1404 = 2.808 MPx, 176 tiles; median of runs):
+
+| Precision | Image | Baseline ms (MPx/s) | Candidate ms (MPx/s) |
+|---|---|---:|---:|
+| FP16 | page-001 | 547 (5.135) | 536 (5.243) |
+| FP16 | page-005 | 542 (5.177) | 537 (5.228) |
+| FP16 | page-009 | 546 (5.141) | 536 (5.237) |
+| Mixed | page-001 | 626 (4.484) | 618 (4.547) |
+| Mixed | page-005 | 632 (4.447) | 612 (4.586) |
+| Mixed | page-009 | 625 (4.491) | 613 (4.580) |
 
 The FP16 batch-1 median was lower in all 5 pairs run (two earlier pairs: 4.018,
 4.019 vs 3.978, 3.971 ms); the other rows are inside the host's drift. Four
@@ -216,6 +240,11 @@ every shape tried:
 The arena peak is set elsewhere (the 96-channel inception tensors); the
 one-op-lived conv outputs already sat in gaps. The backlog's -16 to -24 MiB does
 not happen for this checkpoint, so the extra lifetime rule was reverted.
+
+Latent: `strided_conv1x1_48_32_impl` (`kernels.cu:960`) indexes `x + p * ld_in`
+in 32-bit `int`, like `concat_conv1x1_32_impl`. With `ld_in = 96` it overflows
+past ~22.4M pixels per launch (batch x height x width), far above any tile batch.
+Cast to `size_t` when the kernel is next edited.
 
 ## GateRV2 CUDA launch fix
 

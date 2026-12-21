@@ -361,6 +361,21 @@ mod tests {
                 io,
                 "{name}: unchanged after query"
             );
+            if kernel.model_info().kernel == "gaterv3" {
+                // Runs padded to 128 through the pad/crop kernels, so not the graph's buffers.
+                let padded = Shape::nchw(1, 3, 120, 120);
+                kernel.prepare_shape(padded)?;
+                assert_eq!(kernel.device_io(padded)?, None, "{name}: padded shape");
+            }
+            let mut kernel = open_kernel(
+                &package,
+                &SessionOptions {
+                    enable_cuda_graph: false,
+                    ..options
+                },
+            )?;
+            kernel.prepare_shape(prepared)?;
+            assert_eq!(kernel.device_io(prepared)?, None, "{name}: no CUDA graph");
             checked.push(kernel.model_info().kernel);
         }
         assert!(!checked.is_empty(), "no packages in {}", root.display());
