@@ -15,7 +15,8 @@ workspaces and the FiGSR cap bug, the item 6 VRAM part), then the rest.
 | 1 Zero-copy graph I/O | **Landed** (phase 1) | Measured -2 to -28 MiB in-page VRAM, output identical |
 | 2 Cache arena, staging, events, NVML handle | **Rejected** (phase 1) | Measured costs too small for the VRAM held; see below |
 | 3 2-strip output ring + async D2H (also `overlap=0`) | **Landed** (phase 1 follow-up) | CUDA 8-bit pages: -166 MiB device and pinned on a 6932x10400 page, output identical, time unchanged |
-| 15 `clone_shared()` for DAT2/FDAT + shared edge arenas | Open, phase 1 follow-up | Variable tiling still duplicates weights (DAT2/FDAT) and arenas (all) |
+| 15 `clone_shared()` for DAT2/FDAT | **Landed** (phase 1 follow-up) | Variable tiling: -32 MiB (FDAT-M-2x), -80 MiB (DAT2-4x), output within run-to-run spread |
+| 15 Shared edge-session arenas | Open | Needs graph recapture when the shared arena grows; edge arenas are smaller than the base one |
 | §2.4 Tiling kernels (LUT, 2D grids, `fmaf`, `1/weight`, `__restrict__`) | Open, phase 1 follow-up | Profile first: their share of page time is unmeasured |
 | §2.2 Lazy pinned `run_host()` staging in 10 families | Open, phase 1 follow-up | Only affects `run()`, not `run_tiled()` |
 | §2.5 GFISRv2 shared `_r2c_ws`/`_c2r_ws`/cuDNN scratch | Open, phase 1 follow-up | VRAM only |
@@ -215,6 +216,38 @@ allocator, so they move more than that. Smaller pages save less:
 -4 to -6 MiB for GateRV3 1x pages, -14 to -36 MiB for 2x/4x 4x-test and 2x-test
 images. Page times match within 0.3% (SPAN variable: 297.5 / 298.1 vs 297.4 /
 297.9 ms over 5 rounds).
+
+### Landed: `clone_shared()` for DAT2 and FDAT (item 15, first half)
+
+Variable tiling opens up to three edge sessions for the edge tile shapes. The
+other nine CUDA families build them with `clone_shared()`, which shares the
+weights and kernel module. DAT2 and FDAT had none, so each edge session
+reopened the package: it uploaded a second copy of the weights and loaded the
+module again. Both already kept the module, functions, weights and a cuDNN
+handle in `Arc<SharedResources>`. Their `clone_shared()` shares that and gives
+the edge session its own cuDNN and cuBLASLt handles, stream, events, arenas and
+plans, as ESRGAN's does. The shared cuDNN handle therefore stays exclusive to
+the base session, which the existing `Sync` note relies on.
+
+| Variable tiling, fp16 | In-page device memory (MiB) | Resident after pages (MiB) | First page (s) | Page median (ms) |
+|---|---:|---:|---:|---:|
+| FDAT-M-2x 256 b2 ov32, 2x-test page: before | 1066 / 1064 | 192 / 190 | 3.20 / 1.90 | 1805 / 1720 |
+| after | **1032 / 1032** | **158 / 158** | 1.90 / 1.90 | 1718 / 1725 |
+| DAT2-4x 128 b1 ov0, 900x1350: before | 1048 / 1046 | 242 / 240 | 7.96 / 4.94 | 4572 / 4608 |
+| after | **966 / 966** | **160 / 160** | 4.81 / 5.18 | 4584 / 4605 |
+
+Two runs per build. The DAT2 medians are from 5-round runs; the first-page
+times include plan-cache loads and vary. DAT2 at 128 b1 ov16 on the same image
+plans no edge shape and is unchanged (902 MiB). Output (DAT2 and FDAT are not
+deterministic): baseline vs baseline differs by 1 level on 0.957% (DAT2) and
+2.668% (FDAT) of values; baseline vs candidate on 0.954 to 0.956% and 2.661 to
+2.665%.
+
+Not done: one activation/scratch arena shared by the base and edge sessions
+(the rest of item 15). Captured graphs hold arena pointers, so a shared arena
+that grows would recapture every session's graph; the edge arenas are smaller
+than the base one (smaller tiles), so the saving is less than the 2-4x the
+backlog claims.
 
 ### Rejected (item 2)
 

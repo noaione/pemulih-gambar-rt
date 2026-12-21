@@ -961,6 +961,52 @@ impl KernelSession for Dat2Session {
             ("peak_workspace_bytes", self.peak_workspace_bytes as i64),
         ]
     }
+
+    fn clone_shared(&self) -> Option<Box<dyn KernelSession>> {
+        // Edge tiles share the weights and module; plans, arenas, streams and handles are their own.
+        let _scope = self.shared.primary.scope().ok()?;
+        let ctx = self.shared.primary.context;
+        Some(Box::new(Self {
+            shared: Arc::clone(&self.shared),
+            layout: self.layout.clone(),
+            weights: self.weights,
+            cudnn_owned: Some(CudnnHandleGuard::create().ok()?),
+            blas: CublasLtHandleGuard::create().ok()?,
+            stream: CudaStream::new_non_blocking(ctx).ok()?,
+            complete: CudaEvent::new(ctx, true).ok()?,
+            timing: [
+                CudaEvent::new(ctx, false).ok()?,
+                CudaEvent::new(ctx, false).ok()?,
+            ],
+            fp16: self.fp16,
+            fp32: self.fp32,
+            graph: self.graph,
+            pending: false,
+            workspace_limit: self.workspace_limit,
+            executable: None,
+            scratch: DeviceBuffer::empty(ctx),
+            arena: DeviceBuffer::empty(ctx),
+            buffers: Buffers::default(),
+            shape: Dat2Shape::default(),
+            activation_bytes: 0,
+            workspace_bytes: 0,
+            peak_workspace_bytes: 0,
+            timed_plans: 0,
+            setup_ms: [0.0; 4],
+            device_used: [0; 4],
+            cache_dir: self.cache_dir.clone(),
+            cache_environment: self.cache_environment,
+            plan_key: [0u8; 32],
+            cache_environment_error: self.cache_environment_error.clone(),
+            plan_cache: CudaPlanCache::new(ModelFamily::DAT2.id(), PLAN_SCHEMA, true),
+            warnings: self.warnings.clone(),
+            plans: BTreeMap::new(),
+            variants: HashMap::new(),
+            gemms: BTreeMap::new(),
+            #[cfg(test)]
+            trace: std::cell::RefCell::new(None),
+        }))
+    }
 }
 
 #[cfg(all(test, feature = "cuda"))]
