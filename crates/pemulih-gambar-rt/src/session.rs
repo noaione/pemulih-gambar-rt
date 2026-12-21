@@ -305,6 +305,13 @@ impl InferenceSession {
     }
 
     pub fn diagnostics(&self) -> Vec<(&'static str, i64)> {
-        self.kernel.diagnostics()
+        #[allow(unused_mut)]
+        let mut stats = self.kernel.diagnostics();
+        #[cfg(feature = "cuda")]
+        if let Some(tiler) = &self.tiler {
+            let used = i64::try_from(tiler.page_device_used()).unwrap_or(i64::MAX);
+            stats.push(("tiler_page_device_used_bytes", used));
+        }
+        stats
     }
 }

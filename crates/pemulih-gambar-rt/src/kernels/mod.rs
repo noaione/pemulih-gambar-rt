@@ -313,4 +313,62 @@ mod tests {
             "{err}"
         );
     }
+
+    /// `device_io` hands out graph buffers only for the exact prepared shape, and never
+    /// prepares. Runs every package in `output/cuda-fp16-mixed/models`; cuDNN and other
+    /// DLL folders come from `PEMULIH_TEST_DLL_DIRS` (`;`-separated).
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "needs a CUDA device and packages in output/cuda-fp16-mixed/models"]
+    fn device_io_only_matches_the_prepared_shape() -> Result<()> {
+        use pemulih_gambar_common::Shape;
+
+        let root =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../output/cuda-fp16-mixed/models");
+        let dll_dirs: Vec<PathBuf> = std::env::var("PEMULIH_TEST_DLL_DIRS")
+            .map(|v| v.split(';').map(PathBuf::from).collect())
+            .unwrap_or_default();
+        let mut checked = Vec::new();
+        for entry in
+            std::fs::read_dir(&root).map_err(|e| InferError::InvalidArgument(e.to_string()))?
+        {
+            let path = entry
+                .map_err(|e| InferError::InvalidArgument(e.to_string()))?
+                .path();
+            if path.extension().is_none_or(|e| e != "ummodel") {
+                continue;
+            }
+            let package = ModelPackage::open(&path)?;
+            let options = SessionOptions {
+                backend: Backend::Cuda,
+                precision: pemulih_gambar_common::Precision::Fp16,
+                dll_dirs: dll_dirs.clone(),
+                ..Default::default()
+            };
+            let mut kernel = open_kernel(&package, &options)?;
+            // shortcut: GateRV2 fails every CUDA launch on this host (see cuda-fp16-mixed-pass.md).
+            if kernel.model_info().kernel == "gaterv2" {
+                continue;
+            }
+            let (prepared, other) = (Shape::nchw(1, 3, 128, 128), Shape::nchw(2, 3, 128, 128));
+            let name = path.display();
+            assert_eq!(kernel.device_io(prepared)?, None, "{name}: unprepared");
+            kernel.prepare_shape(prepared)?;
+            let io = kernel.device_io(prepared)?;
+            assert!(
+                io.is_some_and(|(i, o)| i != 0 && o != 0),
+                "{name}: prepared"
+            );
+            assert_eq!(kernel.device_io(other)?, None, "{name}: other shape");
+            assert_eq!(
+                kernel.device_io(prepared)?,
+                io,
+                "{name}: unchanged after query"
+            );
+            checked.push(kernel.model_info().kernel);
+        }
+        assert!(!checked.is_empty(), "no packages in {}", root.display());
+        println!("checked {checked:?}");
+        Ok(())
+    }
 }

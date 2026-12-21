@@ -642,11 +642,10 @@ impl KernelSession for MosrSession {
         drain_on_failure(res, stream, &mut self.pending, &mut self.warnings)
     }
 
-    fn device_io(&mut self, _: Shape) -> Result<Option<(u64, u64)>> {
-        Ok(self
-            .executable
-            .as_ref()
-            .map(|_| (self.stage_in.as_ptr(), self.stage_out.as_ptr())))
+    fn device_io(&self, request: Shape) -> Result<Option<(u64, u64)>> {
+        let shape = self.checked_shape(request)?;
+        Ok((self.executable.is_some() && self.shape == shape)
+            .then(|| (self.stage_in.as_ptr(), self.stage_out.as_ptr())))
     }
 
     fn session_info(&self) -> SessionInfo {

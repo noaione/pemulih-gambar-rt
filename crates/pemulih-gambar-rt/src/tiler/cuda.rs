@@ -7,7 +7,8 @@ use pemulih_gambar_cuda::kernels::tiling_images;
 use pemulih_gambar_cuda::sys::cuda::{CUdeviceptr, CUfunction};
 use pemulih_gambar_cuda::{
     CudaError, CudaEvent, CudaModule, CudaStream, DeviceBuffer, PinnedBuffer, PrimaryContext,
-    launch_kernel, memcpy_d_to_h_async, memcpy_h_to_d_async, memset_d8_async, memset_d32_async,
+    device_used_bytes, launch_kernel, memcpy_d_to_h_async, memcpy_h_to_d_async, memset_d8_async,
+    memset_d32_async,
 };
 
 use super::PageBuffers;
@@ -39,6 +40,8 @@ pub struct PageTiler {
     /// allocated on first use and freed when the page is done.
     tile_io: DeviceBuffer,
     edges: Vec<EdgeEntry>,
+    /// Device memory in use after the last page's allocations (`cuMemGetInfo`).
+    page_device_used: u64,
 }
 
 impl PageTiler {
@@ -68,7 +71,14 @@ impl PageTiler {
             staging: PinnedBuffer::alloc(0)?,
             tile_io: DeviceBuffer::empty(context),
             edges: Vec::new(),
+            page_device_used: 0,
         })
+    }
+
+    /// Device memory in use at the last page's peak: measured after its arena,
+    /// edge sessions and tile buffers were allocated, which is when it peaks.
+    pub fn page_device_used(&self) -> u64 {
+        self.page_device_used
     }
 
     /// Lends out the reusable pinned page buffer, grown to at least `bytes`.
@@ -192,8 +202,6 @@ struct CudaOps<'a, F> {
     /// Input and output tiles of the current group's model.
     tile_input: CUdeviceptr,
     tile_output: CUdeviceptr,
-    /// Bytes of the largest group's input and output tiles.
-    tile_bytes: (usize, usize),
     pixels: usize,
     /// The current group runs on `kernel`, else on the newest edge session.
     base: bool,
@@ -261,19 +269,31 @@ where
         let (input, output) = match model.device_io(group.shape)? {
             Some(io) => io,
             None => {
-                let (in_bytes, out_bytes) = self.tile_bytes;
+                let in_bytes: usize = narrow(group.io.input.bytes, "GPU tiling tile size")?;
+                let out_bytes: usize = narrow(group.io.output.bytes, "GPU tiling tile size")?;
                 let offset = (in_bytes + 255) & !255;
+                let bytes = offset + out_bytes;
                 let tiler = &mut *self.tiler;
-                if tiler.tile_io.len() < offset + out_bytes {
+                if tiler.tile_io.len() < bytes {
                     // Wait for the batches still using the old buffer before freeing it.
                     tiler.stream.synchronize()?;
-                    tiler.tile_io = DeviceBuffer::empty(tiler.primary.context);
-                    tiler.tile_io = DeviceBuffer::alloc(
-                        tiler.primary.context,
-                        tiler.primary.device,
-                        offset + out_bytes,
-                        "GPU tiling tile buffers",
-                    )?;
+                    let (ctx, dev) = (tiler.primary.context, tiler.primary.device);
+                    tiler.tile_io = DeviceBuffer::empty(ctx);
+                    let what = "GPU tiling tile buffers";
+                    tiler.tile_io = match DeviceBuffer::alloc(ctx, dev, bytes, what) {
+                        Ok(buf) => buf,
+                        Err(err @ CudaError::OutOfMemory { .. }) => {
+                            // Evict the older edge sessions, never the one about to run.
+                            let keep = usize::from(!base);
+                            if tiler.edges.len() <= keep {
+                                return Err(err.into());
+                            }
+                            let evict = tiler.edges.len() - keep;
+                            tiler.edges.drain(..evict);
+                            DeviceBuffer::alloc(ctx, dev, bytes, what)?
+                        }
+                        Err(err) => return Err(err.into()),
+                    };
                 }
                 let base = tiler.tile_io.as_ptr();
                 (base, base + offset as u64)
@@ -281,6 +301,8 @@ where
         };
         self.tile_input = input;
         self.tile_output = output;
+        let used = device_used_bytes()?;
+        self.tiler.page_device_used = self.tiler.page_device_used.max(used);
         Ok(())
     }
 
@@ -534,6 +556,7 @@ where
         Err(err) => return Err(err.into()),
     };
     let base = arena.as_ptr();
+    tiler.page_device_used = device_used_bytes()?;
 
     let mut host = if page.raw {
         PinnedBuffer::alloc(host_size)?
@@ -571,7 +594,6 @@ where
             launch,
             tile_input: 0,
             tile_output: 0,
-            tile_bytes: (page.max_input, page.max_output),
             pixels: page.num_pixels,
             base: true,
             host: &mut host.as_mut_slice()[..page.result_size],

@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- **`get_session_info()["diagnostics"]["tiler_page_device_used_bytes"]`** reports the device memory in use at the last CUDA `run_tiled()` page's peak.
+
 ### Changed
 
 - **CUDA `run_tiled()`** writes tiles straight into the model's CUDA graph buffers instead of copying them in and out each batch. Peak VRAM during a page drops by the two tile buffers (3 MiB for 1× batch-16 128 px tiles, about 25 MiB for 4×); output is unchanged.

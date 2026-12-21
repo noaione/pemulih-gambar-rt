@@ -160,10 +160,6 @@ pub(crate) struct PagePlan {
     pub accum_values: usize,
     #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub accum_pixels: usize,
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
-    pub max_input: usize,
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
-    pub max_output: usize,
     pub sum_size: usize,
     pub weight_size: usize,
     #[cfg_attr(not(any(feature = "cuda", feature = "vulkan")), allow(dead_code))]
@@ -269,8 +265,6 @@ pub(crate) fn plan_page(
     let channels_i: i32 = narrow(channels, "GPU tiling channel count")?;
     let output_channels_i: i32 = narrow(output_channels, "GPU tiling channel count")?;
 
-    let mut max_input = 0usize;
-    let mut max_output = 0usize;
     for group in &plan.groups {
         let dims = group.shape.dimensions;
         let out_t = &group.io.output;
@@ -307,8 +301,6 @@ pub(crate) fn plan_page(
                 "GPU tiling requires contiguous model I/O".into(),
             ));
         }
-        max_input = max_input.max(in_sz);
-        max_output = max_output.max(out_sz);
     }
 
     let out_width = width_i * scale_i;
@@ -398,8 +390,6 @@ pub(crate) fn plan_page(
         num_pixels,
         accum_values,
         accum_pixels,
-        max_input,
-        max_output,
         sum_size,
         weight_size,
         raw,

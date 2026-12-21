@@ -452,17 +452,10 @@ impl ActiveRunner {
         Ok(())
     }
 
-    /// The graph's own RGB buffers, when `shape` needs no padding.
-    pub(super) fn device_io(
-        &mut self,
-        device: i32,
-        shape: GateShape,
-    ) -> Result<Option<(CUdeviceptr, CUdeviceptr)>> {
-        if self.executable.is_none() || shape.h != self.height || shape.w != self.width {
-            return Ok(None);
-        }
-        self.ensure_device_staging(device)?;
-        Ok(Some((self.addresses[0], self.output_address())))
+    /// The RGB buffers the captured graph reads and writes; capture allocates them first.
+    pub(super) fn device_io(&self) -> Option<(CUdeviceptr, CUdeviceptr)> {
+        (self.executable.is_some() && self.stage_in.as_ptr() != 0 && self.stage_out.as_ptr() != 0)
+            .then(|| (self.addresses[0], self.output_address()))
     }
 
     pub(super) fn run_device(
