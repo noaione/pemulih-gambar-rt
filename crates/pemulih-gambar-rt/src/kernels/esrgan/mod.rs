@@ -61,7 +61,7 @@ const DEFAULT_WORKSPACE_MIB: u64 = 512;
 #[cfg(feature = "cuda")]
 const MAX_WORKSPACE_MIB: u64 = 4096;
 #[cfg(feature = "cuda")]
-const PLAN_SCHEMA: u32 = 6;
+const PLAN_SCHEMA: u32 = 7;
 
 const fn lanes(count: usize) -> usize {
     (count + 7) & !7

@@ -1,6 +1,6 @@
 //! cuDNN convolution plan selection, tuning, and `.umplan` cache handling for ESRGAN.
 
-use super::EsrganSession;
+use super::{EsrganSession, lanes_i32};
 use crate::error::{InferError, Result, narrow};
 use crate::kernels::ConvDims;
 use pemulih_gambar_cuda::sys::cuda::CUdeviceptr;
@@ -180,7 +180,10 @@ impl EsrganSession {
             SiluFusion::None
         };
 
-        let mut half_compute = self.fp16;
+        // conv_first keeps FP32 compute in FP16 sessions: +0.7 dB raw PSNR for about 0.2% more
+        // batch-1 time on an RTX 3050 (4x model).
+        let stem = cin_i32 == lanes_i32(self.arch.in_nc_internal() as i32);
+        let mut half_compute = self.fp16 && !stem;
         let make_graph = |fp16_comp: bool| -> Result<CudnnConvGraph> {
             Ok(CudnnConvGraph::new_strided(
                 cudnn,
@@ -248,7 +251,7 @@ impl EsrganSession {
         if let Some(json) = CudnnConvGraph::plan_json(&plan)
             && !json.is_empty()
         {
-            let marker = if half_compute == self.fp16 {
+            let marker = if half_compute == (self.fp16 && !stem) {
                 SAVED_PLAN_MARKER
             } else {
                 SAVED_FALLBACK_MARKER

@@ -20,7 +20,7 @@ workspaces and the FiGSR cap bug, the item 6 VRAM part), then the rest.
 | §2.2 Lazy pinned `run_host()` staging in 10 families | Open, phase 1 follow-up | Only affects `run()`, not `run_tiled()` |
 | §2.5 GFISRv2 shared `_r2c_ws`/`_c2r_ws`/cuDNN scratch | Open, phase 1 follow-up | VRAM only |
 | §2.5 cuDNN plan workspace tie-breaker; FiGSR `plan.rs:217` cap bug | Open, phase 1 follow-up | GateRV3 phase 3 shows separately tuned caches pick GEMMs differing by ~57 us per batch-1 tile |
-| §2.5 Mixed cuDNN virtual `y` as FLOAT | Open, phase 3 | Changes Mixed output, so measured with the fidelity work |
+| §2.5 Mixed cuDNN virtual `y` as FLOAT | **Rejected** (phase 3) | ESRGAN-4x mixed +0.005 dB; only ESRGAN (and opt-in GateRV3 `fuse_silu`) builds such graphs |
 | §2.5 `--extra-device-vectorization`, `compute_120` PTX | Open | Build-wide; needs a full A/B over all families |
 | §2.1 Graph exec patching / graph-captured batch step | Open | Item 1 already removes the copies they target |
 | §2.5 `CUDNN_HEUR_MODE_B`, cuBLASLt GELU epilogues, shared GEMM tuner | Open | |
@@ -40,6 +40,7 @@ workspaces and the FiGSR cap bug, the item 6 VRAM part), then the rest.
 | 4 FP16 fidelity: FiGSR | **Landed** (phase 3) | FP32 compute on the RGB head and tail: +0.6 dB, ~0.2% GPU time; RMSNorm and pointwise `round_half` removal rejected (<= +0.2 dB) |
 | 4 FP16 fidelity: MoSR | **Landed** (phase 3) | FP16 folds the GPS tail by default and runs it with FP32 compute: +0.75 dB, -2.9% batch-1 time, -40 MiB peak |
 | 4 FP16 fidelity: GateRV2 | **Landed** (phase 3) | FP32 compute on the full-resolution decoder skip-fusion GEMM: +0.64 dB, batch-16 +0.6%, batch-1 -0.4% |
+| 4 FP16 fidelity: ESRGAN | **Landed** (phase 3) | FP32 compute on `conv_first`: +0.7 dB (4x), +0.9 dB (2x), no measurable cost; `hr_conv0` rejected (+0.13 dB for +2.8%) |
 | 4 FP16 fidelity: GFISRv2 | Not landed | `fp32_project_accum` +2.5 dB for +10%; needs item 8 |
 | 6a FDAT upsample strip balance (`[23, 9]` -> `[16, 16]`), batch-adaptive `gram_splits` | Open, phase 1 follow-up | VRAM, measurable here: backlog claims -14 to -21 MiB and -35 MiB at batch 16 |
 | 6b SM-adaptive Gram width (128 -> 256) | Open, not measurable here | Speed claim is for `sm_89`/`sm_120`; this host is `sm_86` |
@@ -782,3 +783,57 @@ tensor-core kernels, whose FP32 accumulation is the existing opt-ins:
 (fix the `project_res_norm_f16_acc32` register spills and `cp_async_wait<0>`
 stall so `fp32_project_accum` gets cheap), a kernel rewrite after phase 3;
 re-measure the default then.
+
+### ESRGAN and Mixed cuDNN virtual `y`
+
+Workload: `scripts/benchmark_esrgan.py 4x-1300` and `2x-1300` (MangaJaNai
+1300p, `samples/mscale`, 3 pages, 256 px tiles at batch 1, overlap
+48); reference Torch CUDA FP32 (`output/cuda-fp16-mixed/esrgan/<model>/batch-1/fp32`).
+
+With the default direct RDB and fast tail, FP16 sends two convolutions through
+cuDNN, both with FP16 compute: `conv_first` (RGB lanes -> 64) and the
+`hr_conv0` strip (64 -> 64 at output resolution). Diagnostic build (4x, fresh
+plan caches):
+
+| FP32 compute on | Raw PSNR (dB) | SSIMULACRA2 mean / min | Batch-1 mean (ms) |
+|---|---:|---:|---:|
+| none (current) | 53.037 | 86.334 / 85.781 | 103.81 |
+| `conv_first` | 53.737 | 86.607 / 85.951 | 104.01 |
+| `hr_conv0` | 53.163 | 86.320 / 85.741 | 106.73 |
+| both | 54.007 | 86.651 / 85.950 | 106.93 |
+
+**Landed:** FP32 compute for `conv_first` (matched by its input lanes, so 1x
+and 2x pixel-unshuffle stems are included); `PLAN_SCHEMA` 6 -> 7.
+**Rejected:** `hr_conv0` (+0.13 dB alone, +0.27 dB on top, for +2.8%).
+
+| | 4x base | 4x fix | 2x base | 2x fix |
+|---|---:|---:|---:|---:|
+| Raw PSNR, pooled (dB) | 53.037 | **53.737** | 58.243 | **59.176** |
+| Raw PSNR per page (dB) | 58.48 / 50.15 / 54.17 | 59.32 / 50.90 / 54.69 | 61.09 / 57.35 / 57.27 | 61.76 / 58.51 / 58.09 |
+| SSIMULACRA2 mean / min | 86.334 / 85.781 | 86.607 / 85.951 | 89.876 / 89.505 | 89.898 / 89.555 |
+| SSIMULACRA2 per page | 87.25 / 85.78 / 85.96 | 87.44 / 85.95 / 86.43 | 90.60 / 89.53 / 89.50 | 90.44 / 89.70 / 89.55 |
+| Batch-1 tile latency mean (ms), per round | 104.11 / 104.50 / 104.77 | 104.20 / 104.42 / 104.59 | 29.69 / 29.42 | 29.68 / 29.55 |
+| Input MPx/s (round 1) | 0.3346 | 0.3331 | 1.169 | 1.170 |
+| Peak page VRAM above background (MiB) | 82 | 82 | 54 | 54 |
+
+The 4x rounds alternate base and fix; the means differ by 0.06 ms of ~104.
+2x SSIMULACRA2 drops 0.16 on page 1 and rises on the other two. Mixed with
+the fix on a fresh cache: hashes identical to the baseline. `run_tiled` (4x,
+256 px, overlap 48, first 2x-test page): pages differ from the baseline by up
+to 255 levels on 37% of values, but the fix is closer to a native FP32
+`run_tiled` page (28.22 vs 27.62 dB u8 PSNR). That page is unstable in every
+reduced precision: mixed is 33.78 dB from FP32 with 0.12% of values more than
+128 levels off. `device_io` GPU contract test passes.
+
+**Mixed virtual `y` (§2.5), rejected.** Only ESRGAN's fused conv+bias+LeakyReLU
+graphs (and GateRV3's opt-in `fuse_silu`) have a virtual `y`. Typing it, and
+the biased virtual tensor, as FLOAT when compute is FLOAT changed ESRGAN-4x
+mixed from 59.321 to 59.326 dB (SSIMULACRA2 87.051 -> 87.002) at +0.3 to
++0.4% batch-1 time; FP16 output was bit-identical (its graphs compute in
+FP16). The rounding it removes is one FP16 step on a value that is stored in
+FP16 right after.
+
+Method note: a diagnostic build that shares the candidate's `PLAN_SCHEMA`
+also shares its plan-cache file name (the key does not hash Rust code), so
+the first clean 4x run restored the diagnostic's FP16 `conv_first` plan and
+showed no change. Diagnostic builds now use their own cache directory.
