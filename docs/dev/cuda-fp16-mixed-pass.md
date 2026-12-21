@@ -22,7 +22,8 @@ Status of every backlog item (numbers are the backlog table, `§` its sections).
 | §2.5 `--extra-device-vectorization`, `compute_120` PTX | Open | Build-wide; needs a full A/B over all families |
 | §2.1 Graph exec patching / graph-captured batch step | Open | Item 1 already removes the copies they target |
 | §2.5 `CUDNN_HEUR_MODE_B`, cuBLASLt GELU epilogues, shared GEMM tuner | Open | |
-| 5 GateRV3 strided 1x1 + skip fused conv3x3 slots | **In progress** (phase 2) | Code written, not measured; stashed as `phase2 gaterv3 wip` |
+| 5a GateRV3 strided 1x1 dispatch | **Landed** (phase 2) | Bit-identical; FP16 batch-1 tile latency -1.5% |
+| 5b GateRV3 skip fused conv3x3 output slots | **Rejected** (phase 2) | Measured 0 MiB saved at every shape |
 | 4 FP16 fidelity fixes per family | Open, phase 3 | GateRV2 blocked by its CUDA launch failure |
 | 6 DAT2/FDAT SM-adaptive `gram_splits`, strip balance | Open, not measurable here | Claimed win is on `sm_89`/`sm_120`; this host is `sm_86` |
 | §2.5 L2 persistence, `sm_120` `stmatrix` | Open, not measurable here | Ada/Blackwell only |
@@ -154,3 +155,65 @@ claimed.
   of u8 values).
 - `estimate_tiled_memory` still counts the tile buffers, so for graph sessions
   it overestimates by the amounts above (safe direction).
+
+## Phase 2: GateRV3 quick fixes (item 5)
+
+Workload (AGENTS.md baseline): `samples/input/page-00{1,5,9}.png`, 128 px tiles
+without overlap (176 per page, 528 total), batch 16, replicate-padded edges as
+in `scripts/benchmark.py`. Reference: Torch CUDA FP32 on the same tiles. Batch-16
+time is `run()` wall time per page summed over the 3 pages, including host
+copies. Batch-1 latency times all 528 tiles, each in its own synchronized
+`run()` on a separate batch-1 session. Per-image results, per-tile latencies
+with coordinates, and renders: `output/cuda-fp16-mixed/phase2/`.
+
+### Landed: strided 48->32 1x1 dispatch (5a)
+
+The C++ runtime ran the level-0 `fc2` 1x1 convolutions (48->32, reading 48 of the
+96 channels per pixel of the in-place inception buffer, `ld_in = 96`) with
+`strided_conv1x1_48_32[_16]`; the Rust port kept the kernels and their launch
+code but dropped the selection, so they went to cuBLASLt. `plan.rs` selects them
+again under the C++ condition. A debug build confirmed 4 sites (ops 49, 59, 385,
+395). FP32 sessions resolve without in-place inception, so `ld_in` is never 96
+there.
+
+Output is bit-identical to the cuBLASLt path in FP16 and mixed: identical PNGs
+and raw-float values, and identical `run_tiled` page hashes for even, overlap
+16, variable, mixed, and 256 px batch 4 tiling.
+
+| Precision | Image | PSNR vs FP32 (dB) | SSIMULACRA2 |
+|---|---|---:|---:|
+| FP16 | page-001 / 005 / 009 | 71.826 / 71.760 / 71.204 | 94.107 / 90.759 / 90.929 |
+| Mixed | page-001 / 005 / 009 | 76.257 / 87.208 / 81.372 | 94.385 / 91.038 / 91.407 |
+
+(Same values in both builds.)
+
+Speed, medians over 3 interleaved process pairs (each pair: 3 batch-16 rounds,
+528 batch-1 tiles):
+
+| | Baseline | Candidate | Change |
+|---|---:|---:|---:|
+| FP16 batch-1 tile latency, median | 4.031 ms | 3.970 ms | -1.5% |
+| FP16 batch-16, 528 tiles | 1635 ms (323 tiles/s) | 1618 ms (326 tiles/s) | -1.0% |
+| Mixed batch-1 tile latency, median | 4.428 ms | 4.406 ms | -0.5% |
+| Mixed batch-16, 528 tiles | 1875 ms (282 tiles/s) | 1841 ms (287 tiles/s) | -1.8% |
+
+The FP16 batch-1 median was lower in all 5 pairs run (two earlier pairs: 4.018,
+4.019 vs 3.978, 3.971 ms); the other rows are inside the host's drift. Four
+small convolutions out of ~140, so a ~1% effect is the expected size. Plan
+setup time is unchanged with a warm plan cache.
+
+### Rejected: skipping fused conv3x3 output slots (5b)
+
+Implemented in `resolve_with`: the 18 level-0 32-channel 3x3 convs fused with
+SiLU/Span never write their output, so their arena slots were skipped (input
+lifetime extended through the fused op). The arena stayed the same size at
+every shape tried:
+
+| Shape (n x tile) | 1x128 | 4x128 | 16x128 | 1x256 | 4x256 | 1x512 | 1x1024 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Activations, both builds (MiB) | 6 | 24 | 96 | 24 | 96 | 96 | 384 |
+
+The arena peak is set elsewhere (the 96-channel inception tensors); the
+one-op-lived conv outputs already sat in gaps. The backlog's -16 to -24 MiB does
+not happen for this checkpoint, so the extra lifetime rule was reverted.
+

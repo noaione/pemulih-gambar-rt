@@ -715,6 +715,14 @@ impl ActiveRunner {
                         } else {
                             self.prepare_concat_matmul(i, cat, in_t, out, &op)?;
                         }
+                    } else if self.conv_ld_in[i] == 96 && in_t.c == 48 && out.c == 32 && op.y == 0 {
+                        // L0 fc2 reads 48 of the 96 channels per pixel of the in-place inception buffer.
+                        let k = self.lookup(if self.fp16 {
+                            "strided_conv1x1_48_32_16"
+                        } else {
+                            "strided_conv1x1_48_32"
+                        })?;
+                        self.kernel_by_op[i] = Some(k);
                     } else {
                         self.prepare_matmul(i, in_t, out, &op)?;
                     }

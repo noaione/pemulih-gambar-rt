@@ -9,6 +9,11 @@
 ### Changed
 
 - **CUDA `run_tiled()`** writes tiles straight into the model's CUDA graph buffers instead of copying them in and out each batch. Peak VRAM during a page drops by the two tile buffers (3 MiB for 1× batch-16 128 px tiles, about 25 MiB for 4×); output is unchanged.
+- **GateRV3 CUDA** runs its four level-0 48→32 1×1 convolutions with the dedicated strided kernel again (dropped in the Rust port) instead of cuBLASLt. Output is unchanged; FP16 batch-1 tile latency is about 1.5% lower on an RTX 3050.
+
+### Build
+
+- Make each `pemulih-gambar-rt` backend a separate Cargo feature (`cuda`, `vulkan`, `hip`) so that the Python wheel can be built with only the desired backends. The `pemulih-gambar-cli` binary still builds all three backends by default.
 
 ## [0.2.1] - 2026-12-18
 
@@ -19,7 +24,6 @@
 ### Build
 
 - Bump `ash` (`262b731dca440eba411f2abd70cbfc3c7edec0d2`) and `zip` (9.10.0)
-- Make each `pemulih-gambar-rt` backend a separate Cargo feature (`cuda`, `vulkan`, `hip`) so that the Python wheel can be built with only the desired backends. The `pemulih-gambar-cli` binary still builds all three backends by default.
 
 ## [0.2.0] - 2026-12-18
 
