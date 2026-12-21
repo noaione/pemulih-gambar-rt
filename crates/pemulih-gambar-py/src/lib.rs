@@ -855,7 +855,7 @@ impl InferenceSession {
         let destination_size = if raw && eff_overlap > 0 {
             0
         } else if cuda && strip_h > 0 {
-            out_width * u64::from(out_height.min(2 * strip_h) as u32) * out_channels_n
+            out_width * u64::from(out_height.min(strip_h.saturating_mul(2)) as u32) * out_channels_n
         } else {
             result_size
         };

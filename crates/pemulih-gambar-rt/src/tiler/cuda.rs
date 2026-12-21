@@ -247,9 +247,9 @@ impl<F> CudaOps<'_, F> {
         )
     }
 
-    /// Waits for the oldest strip, moves it from the pinned ring to the page and, with overlap,
-    /// clears its ring rows on `stream` for the rows that wrap onto them.
-    fn drain_strip(&mut self, grid: &TileGrid) -> Result<()> {
+    /// Waits for the oldest strip and moves it from the pinned ring to the page. `clear` also zeroes
+    /// its ring rows on `stream` for the rows that wrap onto them.
+    fn drain_strip(&mut self, grid: &TileGrid, clear: bool) -> Result<()> {
         let Some(Strip { ready, rows }) = self.strips.pop_front() else {
             return Ok(());
         };
@@ -266,7 +266,7 @@ impl<F> CudaOps<'_, F> {
             let from = narrow::<_, usize>(ring_y, "GPU tiling row")? * row_bytes;
             let len = narrow::<_, usize>(count, "GPU tiling row count")? * row_bytes;
             self.output[to..to + len].copy_from_slice(&self.host[from..from + len]);
-            if grid.overlap != 0 && ring_rows > 0 {
+            if clear {
                 // blend_tiles and finish_strip leave uncovered pixels as they find them.
                 memset_d8_async(destination + from as u64, 0, len, stream)?;
             }
@@ -274,10 +274,11 @@ impl<F> CudaOps<'_, F> {
         Ok(())
     }
 
-    /// Drains every strip still in flight.
+    /// Drains every strip still in flight. It queues no more work: once the last strip is ready,
+    /// `stream` and `downloads` are done with the arena and the pinned ring.
     fn drain_all(&mut self, grid: &TileGrid) -> Result<()> {
         while !self.strips.is_empty() {
-            self.drain_strip(grid)?;
+            self.drain_strip(grid, false)?;
         }
         Ok(())
     }
@@ -538,12 +539,14 @@ where
         // Later batches write rows below `page_rows.end + strip_height`; a 2-strip ring wraps
         // those onto strips that started more than a strip before `page_rows.end`.
         if ring_rows > 0 {
+            // Rows are only written again if the ring wraps.
+            let clear = grid.overlap != 0 && ring_rows < grid.height * grid.scale;
             while self
                 .strips
                 .front()
                 .is_some_and(|strip| strip.rows.start < page_rows.end - grid.strip_height)
             {
-                self.drain_strip(grid)?;
+                self.drain_strip(grid, clear)?;
             }
         }
         Ok(())
@@ -603,7 +606,8 @@ where
     // 8-bit pages keep two strips of output rows on the device and in pinned memory: finished
     // rows download while later ones are written.
     let ring_rows = if page.ring_strip {
-        page.out_height.min(2 * page.grid.strip_height)
+        page.out_height
+            .min(page.grid.strip_height.saturating_mul(2))
     } else {
         0
     };
