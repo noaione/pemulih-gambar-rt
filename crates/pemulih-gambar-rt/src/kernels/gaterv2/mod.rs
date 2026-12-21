@@ -60,7 +60,7 @@ const MAX_LEVELS: usize = 4;
 #[cfg(feature = "cuda")]
 const BAD_TIMING: f32 = 1e30;
 #[cfg(feature = "cuda")]
-const PLAN_SCHEMA: u32 = 1;
+const PLAN_SCHEMA: u32 = 2;
 
 #[cfg(feature = "cuda")]
 /// Diagnostic byte counts saturate instead of wrapping.

@@ -39,7 +39,8 @@ workspaces and the FiGSR cap bug, the item 6 VRAM part), then the rest.
 | 4 FP16 fidelity: SPAN | **Not landed** (phase 3) | FP32 `conv_mix` accumulation: +2.1 dB for +2.7% GPU time, over the ~2% bar; left for a decision |
 | 4 FP16 fidelity: FiGSR | **Landed** (phase 3) | FP32 compute on the RGB head and tail: +0.6 dB, ~0.2% GPU time; RMSNorm and pointwise `round_half` removal rejected (<= +0.2 dB) |
 | 4 FP16 fidelity: MoSR | **Landed** (phase 3) | FP16 folds the GPS tail by default and runs it with FP32 compute: +0.75 dB, -2.9% batch-1 time, -40 MiB peak |
-| 4 FP16 fidelity: GateRV2, GFISRv2 | Open, phase 3 | Plan-only changes must bump `PLAN_SCHEMA` or key the compute type |
+| 4 FP16 fidelity: GateRV2 | **Landed** (phase 3) | FP32 compute on the full-resolution decoder skip-fusion GEMM: +0.64 dB, batch-16 +0.6%, batch-1 -0.4% |
+| 4 FP16 fidelity: GFISRv2 | Open, phase 3 | Plan-only changes must bump `PLAN_SCHEMA` or key the compute type |
 | 6a FDAT upsample strip balance (`[23, 9]` -> `[16, 16]`), batch-adaptive `gram_splits` | Open, phase 1 follow-up | VRAM, measurable here: backlog claims -14 to -21 MiB and -35 MiB at batch 16 |
 | 6b SM-adaptive Gram width (128 -> 256) | Open, not measurable here | Speed claim is for `sm_89`/`sm_120`; this host is `sm_86` |
 | §2.5 L2 persistence, `sm_120` `stmatrix` | Open, not measurable here | Ada/Blackwell only |
@@ -705,3 +706,56 @@ tuned caches differ only in the fourth decimal of raw PSNR (69.85299 vs
 candidate 69.853 dB; FP16 with explicit `fold_gps=0` reproduces the baseline
 (64.576 dB); `run_tiled` (512 px, image_001) 711 -> 693 ms, at most 1 level on
 1.2% of values; the `device_io` GPU contract test passes for all families.
+
+### GateRV2
+
+Workload: `scripts/benchmark_architectures.py gaterv2` (`samples/halftone`, 2
+pages, 128 px tiles, batch 16; batch-1 latency per tile in its own call);
+reference Torch CUDA FP32 (`output/cuda-fp16-mixed/gaterv2/gaterv2/batch-16/fp32`).
+
+GateRV2's RGB stem and tail are custom kernels. FP16 sessions use FP16 compute
+in the U-Net's legacy cuDNN 3x3 convs (down/up sampling, 8 shapes) and in
+every cuBLASLt projection except the attention `qkv` (already FP32 output).
+Diagnostic build:
+
+| FP32 compute on | Raw PSNR (dB) | Per page (dB) | SSIMULACRA2 mean / min | Batch-16 (s) | Batch-1 mean (ms) |
+|---|---:|---|---:|---:|---:|
+| Nothing (current) | 73.846 | 73.55 / 74.17 | 90.436 / 90.131 | 1.556 | 3.527 |
+| all 3x3 convs | 74.080 | 73.78 / 74.40 | 90.494 / 90.266 | 1.605 | 3.523 |
+| all GEMMs | 74.643 | 74.35 / 74.96 | 90.467 / 90.196 | 1.636 | 3.674 |
+| convs + GEMMs | 74.923 | 74.64 / 75.23 | 90.489 / 90.150 | 1.696 | 3.686 |
+| level-0 GEMMs (`32:64`, `32:96`, `48:32`, `64:32`) | 74.561 | 74.26 / 74.88 | 90.451 / 90.171 | 1.564 | 3.473 |
+| level-1 GEMMs | 73.890 | | 90.532 / 90.292 | 1.570 | 3.526 |
+| deeper GEMMs | 73.874 | | 90.434 / 90.181 | 1.641 | 3.643 |
+| `64:32` only (level-0 `shor_w`) | **74.483** | 74.20 / 74.79 | 90.410 / 90.145 | 1.561 | 3.516 |
+| `48:32` only (level-0 `fc2`) | 73.861 | | 90.490 / 90.171 | 1.561 | 3.474 |
+| (mixed) | 77.922 | | 90.569 | 1.717 | 3.721 |
+
+`64:32` is the decoder's skip fusion at full resolution (concat(up, skip) ->
+half), the last projection before the output path; it carries 0.64 of the
+0.80 dB all GEMMs give. Nsight Systems (320 batch-1 128 px tiles, 2 repeats):
+cuBLASLt and cuDNN tune in every session here, so totals include tuning and
+are not comparable; the steady-state swap is ~306 launches of
+`ampere_h16816gemm_64x64_ldg8_relu_tn` at 30.6-31.9 us each (from the kernel's
+total before and after) replaced by one FP32 GEMM per tile at 19.9-20.8 us.
+
+**Landed:** `Projection` gains `fp32_compute` (in the GEMM plan key), set only
+for the level-0 `shor_w` projection; `PLAN_SCHEMA` 1 -> 2. **Rejected:** the
+3x3 convs (+0.23 dB for +3% batch 16) and the other GEMMs (+0.16 dB more for
++4%).
+
+| | Baseline run 1 | Baseline run 2 | Candidate run 1 | Candidate run 2 |
+|---|---:|---:|---:|---:|
+| Raw PSNR, pooled (dB) | 73.846 | 73.846 | **74.483** | 74.483 |
+| Raw PSNR per page (dB) | 73.55 / 74.17 | same | 74.20 / 74.79 | same |
+| SSIMULACRA2 mean / min | 90.436 / 90.131 | same | 90.410 / 90.145 | same |
+| SSIMULACRA2 per page | 90.74 / 90.13 | same | 90.68 / 90.14 | same |
+| Batch-16 inference (s) | 1.557 | 1.552 | 1.565 | 1.565 |
+| Batch-16 input MPx/s | 5.931 | 5.948 | 5.899 | 5.899 |
+| Batch-1 tile latency mean / median (ms) | 3.502 / 3.473 | 3.508 / 3.476 | **3.480 / 3.458** | 3.497 / 3.465 |
+| Peak page VRAM above background (MiB) | 238 | 238 | 242 | 242 |
+
+SSIMULACRA2 moves -0.06 on page 1 and +0.01 on page 2 (mean -0.03); raw
+PSNR rises on both. Mixed with the candidate: 77.922 dB (unchanged).
+`run_tiled` (128 px, batch 16, first halftone page): 752 -> 755 ms, at most 1
+level on 2.1% of values. `device_io` GPU contract test passes.

@@ -182,6 +182,7 @@ impl Gaterv2Session {
                 weight_idx: m.expand_w,
                 bias_idx: m.expand_b,
                 fp32_output: false,
+                fp32_compute: false,
             },
         )?;
 
@@ -275,6 +276,7 @@ impl Gaterv2Session {
                 weight_idx: m.fc1_w,
                 bias_idx: m.fc1_b,
                 fp32_output: false,
+                fp32_compute: false,
             },
         )?;
 
@@ -375,6 +377,7 @@ impl Gaterv2Session {
                 weight_idx: m.fc2_w,
                 bias_idx: m.fc2_b,
                 fp32_output: false,
+                fp32_compute: false,
             },
         )?;
         let finish = if full_tile {
@@ -427,6 +430,7 @@ impl Gaterv2Session {
                 weight_idx: block.fc1_w,
                 bias_idx: block.fc1_b,
                 fp32_output: false,
+                fp32_compute: false,
             },
         )?;
         self.gemm(
@@ -441,6 +445,7 @@ impl Gaterv2Session {
                 weight_idx: block.qkv_w,
                 bias_idx: block.qkv_b,
                 fp32_output: true,
+                fp32_compute: false,
             },
         )?;
 
@@ -572,6 +577,7 @@ impl Gaterv2Session {
                 weight_idx: block.fc2_w,
                 bias_idx: block.fc2_b,
                 fp32_output: false,
+                fp32_compute: false,
             },
         )?;
         self.pixel_norm(
@@ -809,6 +815,9 @@ impl Gaterv2Session {
                     weight_idx: item.shor_w,
                     bias_idx: item.shor_b,
                     fp32_output: false,
+                    // The full-resolution skip fusion feeds the output: +0.6 dB raw PSNR in FP16,
+                    // and its FP32 GEMM was ~10 us faster per 128 px tile on an RTX 3050.
+                    fp32_compute: level == 0,
                 },
             )?;
             let first = Self::first_norm(&item);

@@ -63,9 +63,11 @@ impl Gaterv2Session {
             weight_idx,
             bias_idx,
             fp32_output,
+            fp32_compute,
         } = *proj;
 
-        let key: PlanShape = [cin, cout, rows, input_stride, i32::from(fp32_output)];
+        let modes = i32::from(fp32_output) | i32::from(fp32_compute) << 1;
+        let key: PlanShape = [cin, cout, rows, input_stride, modes];
         let bias_ptr = if fp32_output {
             self.param(bias_idx)?
         } else {
@@ -82,7 +84,7 @@ impl Gaterv2Session {
         };
 
         if !self.gemms.contains_key(&key) {
-            let half_compute = self.fp16 && !fp32_output;
+            let half_compute = self.fp16 && !fp32_output && !fp32_compute;
             let bias_type = if fp32_output { CUDA_R_32F } else { CUDA_R_16F };
             let out_type = if fp32_output { CUDA_R_32F } else { CUDA_R_16F };
             let mut plan = CublasLtGemmPlan::new(&GemmDesc {
@@ -424,6 +426,8 @@ pub(super) struct Projection {
     pub(super) bias_idx: usize,
     /// Writes FP32 output with an FP32 bias instead of FP16.
     pub(super) fp32_output: bool,
+    /// Accumulates in FP32 even in FP16 sessions.
+    pub(super) fp32_compute: bool,
 }
 
 /// Operands and extents of one fused per-pixel normalization launch.
