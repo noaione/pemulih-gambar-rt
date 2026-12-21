@@ -700,7 +700,9 @@ compute type, so the FP32 tail is not counted in `fp16_fallback_plans` (0 on
 cache miss and hit). `PLAN_SCHEMA` 5 -> 6: existing `fold_gps=1` FP16 caches
 hold an FP16-compute tail plan. On 4x models with `d = 48` the folded tail
 shape equals the post-body `48:48:3` conv, which then also runs FP32
-(not measured; no such package here).
+(not measured: the local 4x MoSR checkpoints are d = 64 GPS, and the d = 48
+MoSR-T is 2x DySample, where `fold_gps` never applies). An extra FP32 3x3 at
+d = 48 only costs time, not fidelity.
 
 | | Baseline run 1 | Baseline run 2 | Candidate run 1 | Candidate run 2 |
 |---|---:|---:|---:|---:|
