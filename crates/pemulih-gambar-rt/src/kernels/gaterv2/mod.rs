@@ -80,28 +80,29 @@ struct GaterShape {
 
 #[cfg(feature = "cuda")]
 #[derive(Clone, Copy, PartialEq, Eq)]
+/// Indexes `KERNEL_NAMES`, so variants stay in its order with default discriminants.
 enum KernelFn {
-    InputF32 = 0,
-    InputF16 = 1,
-    OutputF32 = 2,
-    OutputF16 = 3,
-    NormCopy = 5,
-    NormUnshuffle = 6,
-    NormMish = 7,
-    NormScaled = 8,
-    Mish32 = 9,
-    NormMish32 = 10,
-    NormScaled32 = 11,
-    LocalGate = 12,
-    LocalGate32 = 13,
-    PoolProject = 14,
-    InceptionGate = 15,
-    InceptionAligned = 16,
-    InceptionGate32 = 17,
-    AttentionPrepare = 18,
-    AttentionReduce = 19,
-    AttentionGate = 20,
-    ShuffleConcat = 21,
+    InputF32,
+    InputF16,
+    OutputF32,
+    OutputF16,
+    NormCopy,
+    NormUnshuffle,
+    NormMish,
+    NormScaled,
+    Mish32,
+    NormMish32,
+    NormScaled32,
+    LocalGate,
+    LocalGate32,
+    PoolProject,
+    InceptionGate,
+    InceptionAligned,
+    InceptionGate32,
+    AttentionPrepare,
+    AttentionReduce,
+    AttentionGate,
+    ShuffleConcat,
 }
 
 #[cfg(feature = "cuda")]
@@ -130,10 +131,13 @@ const KERNEL_NAMES: [&str; 21] = [
 ];
 
 #[cfg(feature = "cuda")]
+const _: () = assert!(KernelFn::ShuffleConcat as usize + 1 == KERNEL_NAMES.len());
+
+#[cfg(feature = "cuda")]
 struct SharedResources {
     primary: PrimaryContext,
     _module: CudaModule,
-    functions: [CUfunction; 22],
+    functions: [CUfunction; KERNEL_NAMES.len()],
     _weights32: DeviceBuffer,
     _weights16: DeviceBuffer,
     cudnn_shared: Option<CudnnHandleGuard>,
@@ -232,7 +236,7 @@ impl Gaterv2Session {
         let _scope = primary.scope()?;
         let (cubins, ptx) = kernel_images(ModelFamily::GateRV2);
         let (module, image) = primary.load_kernel_module(cubins, ptx)?;
-        let mut functions = [CUfunction::NULL; 22];
+        let mut functions = [CUfunction::NULL; KERNEL_NAMES.len()];
         for (i, name) in KERNEL_NAMES.iter().enumerate() {
             functions[i] = module.function(name)?;
         }

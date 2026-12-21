@@ -24,7 +24,8 @@ Status of every backlog item (numbers are the backlog table, `§` its sections).
 | §2.5 `CUDNN_HEUR_MODE_B`, cuBLASLt GELU epilogues, shared GEMM tuner | Open | |
 | 5a GateRV3 strided 1x1 dispatch | **Landed** (phase 2) | Bit-identical; FP16 batch-1 tile latency -1.5% |
 | 5b GateRV3 skip fused conv3x3 output slots | **Rejected** (phase 2) | Measured 0 MiB saved at every shape |
-| 4 FP16 fidelity fixes per family | Open, phase 3 | GateRV2 blocked by its CUDA launch failure |
+| GateRV2 CUDA launch failure (found in phase 1) | **Fixed** | Kernel table off by one since v0.2.0; see below |
+| 4 FP16 fidelity fixes per family | Open, phase 3 | |
 | 6 DAT2/FDAT SM-adaptive `gram_splits`, strip balance | Open, not measurable here | Claimed win is on `sm_89`/`sm_120`; this host is `sm_86` |
 | §2.5 L2 persistence, `sm_120` `stmatrix` | Open, not measurable here | Ada/Blackwell only |
 | 7-14 Per-family kernel rewrites | Open, after phase 3 | DAT2/FDAT epilogue, GFISRv2, FiGSR, MoESR, GateRV2, GateRV3, MoSR, ESRGAN |
@@ -99,7 +100,7 @@ tiler's own `tile_input`/`tile_output`.
   every package in `output/cuda-fp16-mixed/models` and checks `None` before
   prepare, `Some` for the prepared shape, `None` for another shape, and no
   change after a query. Passes for dat2, esrgan, fdat, figsr, gaterv3, gfisrv2,
-  moesr, mosr, smosr, span (GateRV2 skipped, see below).
+  moesr, mosr, smosr, span, and gaterv2 after its fix below.
 
 ```powershell
 $env:PEMULIH_TEST_DLL_DIRS = "C:\Python314\Lib\site-packages\nvidia\cudnn\bin;C:\Python314\Lib\site-packages\nvidia\cu13\bin\x86_64"
@@ -148,9 +149,8 @@ claimed.
 
 ### Other findings
 
-- GateRV2 CUDA fails with `cuLaunchKernel: invalid argument` for `run` and
-  `run_tiled` (fp16 and mixed, batch 1-16, with or without graphs). The
-  installed 0.2.1 release fails the same way, so it predates this pass.
+- GateRV2 CUDA failed every `run` and `run_tiled` with `cuLaunchKernel:
+  invalid argument`, in 0.2.0 and 0.2.1 too. Fixed; see the next section.
 - DAT2 and FDAT CUDA FP16 are not deterministic run to run (±1 LSB on 0.9-2.4%
   of u8 values).
 - `estimate_tiled_memory` still counts the tile buffers, so for graph sessions
@@ -216,4 +216,34 @@ every shape tried:
 The arena peak is set elsewhere (the 96-channel inception tensors); the
 one-op-lived conv outputs already sat in gaps. The backlog's -16 to -24 MiB does
 not happen for this checkpoint, so the extra lifetime rule was reverted.
+
+## GateRV2 CUDA launch fix
+
+**Cause.** `KernelFn` indexes `KERNEL_NAMES` (the loaded `CUfunction`s), but
+`10a95df` (before v0.2.0) removed `weights_to_half` (index 4) from the table
+and left the enum's explicit discriminants, which still skip 4. Every kernel
+from `NormCopy` on launched the next table entry: the first mismatch to fail,
+`PoolProject`, launched `inception_gate` with `pool_project`'s 8 parameters,
+and `ShuffleConcat` (21) had a null handle. Found by logging the failing call
+site, grid and block (`(n, 4, 1)` x 256 = `pool_project`).
+
+**Fix.** Default discriminants (the variants were already in table order), the
+function array sized by `KERNEL_NAMES.len()`, and a compile-time assert that the
+last variant is the table's last entry. HIP and Vulkan look kernels up by name
+and were unaffected.
+
+**Check.** `scripts/benchmark_architectures.py gaterv2` (Watanare pages 085 and
+086, 128 px, batch 16, 630 tiles; reference eager CUDA FP32; results in
+`output/cuda-fp16-mixed/gaterv2-fix/`):
+
+| Precision | Raw PSNR (dB) | SSIMULACRA2 mean / min | Batch-16 s | Mean batch-1 tile ms | Last working CUDA run (`handoff-gaterv2.md`) |
+|---|---:|---:|---:|---:|---|
+| FP16 | 73.846 | 90.436 / 90.131 | 1.751 | 4.165 | 73.845 dB, 90.411 / 90.164 |
+| Mixed | 77.922 | 90.569 / 90.374 | 1.997 | 4.313 | 77.920 dB, 90.541 / 90.285 |
+
+PSNR is within 0.002 dB of the last working build; the stress cases
+(rectangular 65x79 and 128x160 tiles, distinct-batch) pass. `run_tiled` gives
+identical page hashes for even, variable and no-graph tiling. Batch 1 and 4
+differ from batch 16 by at most 1 u8 level on 1.3-2.0% of values, while two
+batch-16 runs are identical: per-shape plan choice, not a launch error.
 
