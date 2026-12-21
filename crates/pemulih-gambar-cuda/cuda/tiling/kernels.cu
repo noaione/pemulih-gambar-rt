@@ -111,8 +111,12 @@ __device__ float load_tile(const void* tiles, Index index, bool half) {
     return half ? __half2float(static_cast<const __half*>(tiles)[index]) : static_cast<const float*>(tiles)[index];
 }
 
-extern "C" __global__ void copy_tiles(TileGrid grid, const void* tiles, void* output,
-                                      int first_column, int first_row, int real) {
+// `ring_rows` > 0 keeps the 8-bit output in a ring of that many rows (CUDA's page tiler); 0 is the
+// whole page.
+__device__ int output_row(int y, int ring_rows) { return ring_rows ? y % ring_rows : y; }
+
+__device__ void copy_tiles_impl(const TileGrid& grid, const void* tiles, void* output,
+                                int first_column, int first_row, int real, int ring_rows) {
     const int width = grid.width * grid.scale, height = grid.height * grid.scale;
     const int core_w = (grid.tile_w - 2 * grid.context) * grid.scale;
     const int core_h = (grid.tile_h - 2 * grid.context) * grid.scale;
@@ -126,13 +130,23 @@ extern "C" __global__ void copy_tiles(TileGrid grid, const void* tiles, void* ou
             const int x = pixel % core_w, y = pixel / core_w;
             if (x >= valid_width || y >= valid_height) continue;
             const Index source = slot * grid.output_channels * plane + pixel;
-            const Index target = (Index(top + y) * width + left + x) * grid.output_channels;
+            const Index target = (Index(output_row(top + y, ring_rows)) * width + left + x) * grid.output_channels;
             for (int channel = 0; channel < grid.output_channels; ++channel) {
                 const float value = load_tile(tiles, source + channel * plane, grid.output_half);
                 store_pixel(output, target + channel, value, grid.raw);
             }
         }
     }
+}
+
+extern "C" __global__ void copy_tiles(TileGrid grid, const void* tiles, void* output,
+                                      int first_column, int first_row, int real) {
+    copy_tiles_impl(grid, tiles, output, first_column, first_row, real, 0);
+}
+
+extern "C" __global__ void copy_tiles_ring(TileGrid grid, const void* tiles, void* output,
+                                           int first_column, int first_row, int real, int ring_rows) {
+    copy_tiles_impl(grid, tiles, output, first_column, first_row, real, ring_rows);
 }
 
 // Rows per blend_tiles block; `blend` in tiler.rs sizes its grid with this. A thread waits on memory
@@ -170,9 +184,9 @@ __device__ AxisWeight axis_weight(const TileGrid& grid, int position, int tile, 
 
 // Adds a batch to the weighted sums. 8-bit pages (`strip_height`) get their unshared pixels straight
 // in `output`, and finish_strip fills in the rest.
-extern "C" __global__ void blend_tiles(TileGrid grid, const void* tiles, float* sums, float* weights, void* output,
-                                      Index first, int real, int left, int top,
-                                      int region_width, int region_height) {
+__device__ void blend_tiles_impl(const TileGrid& grid, const void* tiles, float* sums, float* weights, void* output,
+                                 Index first, int real, int left, int top,
+                                 int region_width, int region_height, int ring_rows) {
     const int width = grid.width * grid.scale, height = grid.height * grid.scale;
     const int core_w = (grid.tile_w - 2 * grid.context) * grid.scale;
     const int core_h = (grid.tile_h - 2 * grid.context) * grid.scale;
@@ -213,7 +227,8 @@ extern "C" __global__ void blend_tiles(TileGrid grid, const void* tiles, float* 
             const float weight = wy.weight * wx.weight;
             if (weight == 0.f) continue;
             const bool direct = grid.strip_height && wx.alone && wy.alone;
-            const Index pixel = Index(grid.strip_height && !direct ? y % grid.strip_height : y) * width + x;
+            const Index pixel = Index(direct ? output_row(y, ring_rows)
+                                             : grid.strip_height ? y % grid.strip_height : y) * width + x;
             const Index source = slot * grid.output_channels * plane + Index(wy.offset) * core_w + wx.offset;
             for (int channel = 0; channel < grid.output_channels; ++channel) {
                 const float value = load_tile(tiles, source + plane * channel, grid.output_half);
@@ -224,6 +239,19 @@ extern "C" __global__ void blend_tiles(TileGrid grid, const void* tiles, float* 
             if (!direct) weights[pixel] += weight;
         }
     }
+}
+
+extern "C" __global__ void blend_tiles(TileGrid grid, const void* tiles, float* sums, float* weights, void* output,
+                                      Index first, int real, int left, int top,
+                                      int region_width, int region_height) {
+    blend_tiles_impl(grid, tiles, sums, weights, output, first, real, left, top, region_width, region_height, 0);
+}
+
+extern "C" __global__ void blend_tiles_ring(TileGrid grid, const void* tiles, float* sums, float* weights,
+                                           void* output, Index first, int real, int left, int top,
+                                           int region_width, int region_height, int ring_rows) {
+    blend_tiles_impl(grid, tiles, sums, weights, output, first, real, left, top, region_width, region_height,
+                     ring_rows);
 }
 
 extern "C" __global__ void finish_page(TileGrid grid, const float* sums, const float* weights, void* output) {
@@ -237,8 +265,8 @@ extern "C" __global__ void finish_page(TileGrid grid, const float* sums, const f
     }
 }
 
-extern "C" __global__ void finish_strip(TileGrid grid, float* sums, float* weights, void* output,
-                                        int y_start, int rows) {
+__device__ void finish_strip_impl(const TileGrid& grid, float* sums, float* weights, void* output,
+                                  int y_start, int rows, int ring_rows) {
     const int width = grid.width * grid.scale;
     const int x0 = int(blockIdx.x) * blockDim.x + threadIdx.x;
     const int x_stride = int(gridDim.x) * blockDim.x;
@@ -246,7 +274,7 @@ extern "C" __global__ void finish_strip(TileGrid grid, float* sums, float* weigh
         const int y = y_start + local_y;
         const int ring_y = grid.strip_height ? (y % grid.strip_height) : y;
         const Index ring_row = Index(ring_y) * width;
-        const Index out_row = Index(y) * width;
+        const Index out_row = Index(output_row(y, ring_rows)) * width;
         for (int x = x0; x < width; x += x_stride) {
             const Index ring_pixel = ring_row + x;
             const Index out_pixel = out_row + x;
@@ -260,6 +288,16 @@ extern "C" __global__ void finish_strip(TileGrid grid, float* sums, float* weigh
             }
         }
     }
+}
+
+extern "C" __global__ void finish_strip(TileGrid grid, float* sums, float* weights, void* output,
+                                        int y_start, int rows) {
+    finish_strip_impl(grid, sums, weights, output, y_start, rows, 0);
+}
+
+extern "C" __global__ void finish_strip_ring(TileGrid grid, float* sums, float* weights, void* output,
+                                             int y_start, int rows, int ring_rows) {
+    finish_strip_impl(grid, sums, weights, output, y_start, rows, ring_rows);
 }
 
 #ifdef __HIPCC__

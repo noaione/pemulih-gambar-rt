@@ -829,16 +829,19 @@ impl InferenceSession {
             u64::from(width_i as u32) * u64::from(height_i as u32) * u64::from(channels);
         let result_size = num_pixels * out_channels_n * if raw { 4 } else { 1 };
 
-        let (sum_size, weight_size) = if eff_overlap > 0 {
+        // CUDA flushes 8-bit pages strip by strip with or without overlap; the others only
+        // with overlap.
+        let cuda = sess.backend() == Backend::Cuda;
+        let strip_h = if !raw && (eff_overlap > 0 || cuda) {
             let tile_h = i32::try_from(tile_shape.dimensions[2]).map_err(|_| invalid_tiling())?;
             let core_h = (if even { tile_h } else { tile_i }) - 2 * context_i;
             let output_step = 1.max(core_h - eff_overlap) * scale_i;
-            let strip_h = if !raw {
-                plan.strip_height(out_height, core_h, output_step, context_i, scale_i)
-                    .map_err(|_| invalid_tiling())?
-            } else {
-                0
-            };
+            plan.strip_height(out_height, core_h, output_step, context_i, scale_i)
+                .map_err(|_| invalid_tiling())?
+        } else {
+            0
+        };
+        let (sum_size, weight_size) = if eff_overlap > 0 {
             let accum_pixels = if !raw && strip_h > 0 {
                 out_width * u64::from(strip_h as u32)
             } else {
@@ -848,6 +851,14 @@ impl InferenceSession {
         } else {
             (0, 0)
         };
+        // CUDA keeps 8-bit output in a ring of two strips.
+        let destination_size = if raw && eff_overlap > 0 {
+            0
+        } else if cuda && strip_h > 0 {
+            out_width * u64::from(out_height.min(2 * strip_h) as u32) * out_channels_n
+        } else {
+            result_size
+        };
 
         let mut arena_bytes = 0u64;
         for sz in [
@@ -856,11 +867,7 @@ impl InferenceSession {
             max_output,
             sum_size,
             weight_size,
-            if raw && eff_overlap > 0 {
-                0
-            } else {
-                result_size
-            },
+            destination_size,
         ] {
             if sz > 0 {
                 arena_bytes += sz.next_multiple_of(256);

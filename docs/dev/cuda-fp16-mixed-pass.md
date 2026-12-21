@@ -14,7 +14,7 @@ workspaces and the FiGSR cap bug, the item 6 VRAM part), then the rest.
 |---|---|---|
 | 1 Zero-copy graph I/O | **Landed** (phase 1) | Measured -2 to -28 MiB in-page VRAM, output identical |
 | 2 Cache arena, staging, events, NVML handle | **Rejected** (phase 1) | Measured costs too small for the VRAM held; see below |
-| 3 2-strip output ring + async D2H (also `overlap=0`) | Open, phase 1 follow-up | Biggest tiler VRAM item: full-page `destination` + pinned `staging` remain |
+| 3 2-strip output ring + async D2H (also `overlap=0`) | **Landed** (phase 1 follow-up) | CUDA 8-bit pages: -166 MiB device and pinned on a 6932x10400 page, output identical, time unchanged |
 | 15 `clone_shared()` for DAT2/FDAT + shared edge arenas | Open, phase 1 follow-up | Variable tiling still duplicates weights (DAT2/FDAT) and arenas (all) |
 | §2.4 Tiling kernels (LUT, 2D grids, `fmaf`, `1/weight`, `__restrict__`) | Open, phase 1 follow-up | Profile first: their share of page time is unmeasured |
 | §2.2 Lazy pinned `run_host()` staging in 10 families | Open, phase 1 follow-up | Only affects `run()`, not `run_tiled()` |
@@ -154,6 +154,67 @@ copies removed are ~66 MiB (GateRV3) and ~165 MiB (SPAN 2x b16) of DRAM traffic
 per 2000x1404 page, ~0.1% and ~0.25% of page time. The A/B medians (GateRV3 1750
 vs 1750 ms, SPAN 465 vs 456 ms) are within the host's drift; no speed gain is
 claimed.
+
+### Landed: two-strip output ring (item 3)
+
+**Before:** with overlap, `sums`/`weights` were already a ring of
+`strip_height` rows, but the 8-bit `destination` and the pinned staging buffer
+held the whole output page. Without overlap (the Python default), tiles were
+copied into that full page and it was downloaded once at the end.
+
+**Change (CUDA only):**
+- `destination` and pinned staging hold `min(out_height, 2 x strip_height)`
+  rows, indexed `y % ring_rows`. The tiling kernels' bodies gain a `ring_rows`
+  argument through new `copy_tiles_ring`, `blend_tiles_ring` and
+  `finish_strip_ring` entry points. The old entry points pass 0, so HIP, which
+  compiles the same `kernels.cu` (and cannot be built on this host), runs the
+  same code as before.
+- Each flush downloads its rows on the `downloads` stream into the matching
+  pinned ring rows, split in two at the wrap. After the flush, the CPU drains
+  every strip that started more than one strip above the flushed end: it waits
+  for the strip, copies it into the page and, with overlap, clears those ring
+  rows on the tiler stream. Why this is safe: `PageWalk` already refuses any
+  batch that writes more than `strip_height` rows past the flushed end, and a
+  flush covers at most `strip_height` rows (now checked). So with a two-strip
+  ring, no row still being written or flushed wraps onto a strip in flight.
+- 8-bit pages without overlap get the same strip height and flushes
+  (`PagePlan::strip_copies`, called only by the CUDA tiler); `finish_strip`
+  then only downloads. Raw FP32 output keeps the full page.
+- `estimate_tiled_memory` counts the ring instead of the page for CUDA 8-bit
+  output: -165.6 MiB for the page below, matching the measurement.
+
+**Output:** identical page hashes against the previous build for:
+- GateRV3 128 b16 (`overlap` 0 fixed and variable, 16 fixed and even; 120 px
+  padded tiles without CUDA graphs);
+- GateRV2 128 b16 ov0;
+- SPAN-2x 256 b4 ov32 variable;
+- ESRGAN-4x 256 b1 (ov0 fixed, ov48 even and variable, ov48 variable without
+  CUDA graphs);
+- MoESR-4x 256 b2 ov0 variable;
+- the 6932x10400 page below;
+- raw FP32 SPAN-2x ov0 and ov32;
+- Vulkan SPAN-2x ov0 and ov32, fixed and variable.
+
+FDAT-M-2x 256 b2 (ov0, ov32): two baseline runs differ by up to 2 levels on
+2.72% of values (63.78 dB u8 PSNR). The ring build is 63.77 dB from either
+baseline (ov0); ov32 gives 2.66 to 2.67% in both comparisons.
+
+**Memory and time,** ESRGAN-4x on a 1733x2600 page (output 6932x10400, 206
+MiB; 256 px, batch 1, 2 rounds per build):
+
+| | ov0 base | ov0 ring | ov48 base | ov48 ring |
+|---|---:|---:|---:|---:|
+| In-page device memory in use (MiB) | 1098 | **932** | 1206 | **1040** |
+| Process private bytes after pages (MiB) | 2245 | 1911 | 2222 | 2020 |
+| Page time (ms), per round | 9468 / 9545 | 9489 / 9501 | 14392 / 14443 | 14428 / 14468 |
+
+The device saving equals the computed one: 206 MiB of page against 2 x 1024
+rows x 6932 x 3 B = 41 MiB of ring. Pinned staging shrinks by the same amount
+(computed). Private bytes also include the output arrays and Python's
+allocator, so they move more than that. Smaller pages save less:
+-4 to -6 MiB for GateRV3 1x pages, -14 to -36 MiB for 2x/4x 4x-test and 2x-test
+images. Page times match within 0.3% (SPAN variable: 297.5 / 298.1 vs 297.4 /
+297.9 ms over 5 rounds).
 
 ### Rejected (item 2)
 

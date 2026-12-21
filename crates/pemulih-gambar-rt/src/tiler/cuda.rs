@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::ops::Range;
 
@@ -51,10 +52,10 @@ impl PageTiler {
         let (cubins, ptx) = tiling_images();
         let (module, _) = primary.load_kernel_module(cubins, ptx)?;
         let extract = module.function("extract_tiles")?;
-        let copy = module.function("copy_tiles")?;
-        let blend = module.function("blend_tiles")?;
+        let copy = module.function("copy_tiles_ring")?;
+        let blend = module.function("blend_tiles_ring")?;
         let finish = module.function("finish_page")?;
-        let finish_strip = module.function("finish_strip")?;
+        let finish_strip = module.function("finish_strip_ring")?;
         let stream = CudaStream::new_non_blocking(primary.context)?;
         let downloads = CudaStream::new_non_blocking(primary.context)?;
         let context = primary.context;
@@ -191,6 +192,8 @@ struct PageLaunch {
     sums: CUdeviceptr,
     weights: CUdeviceptr,
     destination: CUdeviceptr,
+    /// Rows in the `destination` ring (0: the whole page).
+    ring_rows: i32,
 }
 
 /// [`TileOps`] on CUDA: launches each step on the tiler's stream.
@@ -205,15 +208,79 @@ struct CudaOps<'a, F> {
     pixels: usize,
     /// The current group runs on `kernel`, else on the newest edge session.
     base: bool,
-    /// Pinned result page that finished strips are downloaded to.
+    /// Pinned ring, laid out like the `destination` ring, that finished strips are downloaded to.
     host: &'a mut [u8],
-    strips: Vec<Strip>,
+    output: &'a mut [u8],
+    strips: VecDeque<Strip>,
 }
 
-/// Result bytes on their way to the host, which hold once `ready` completes.
+/// Output rows on their way to the pinned ring, which hold once `ready` completes.
 struct Strip {
     ready: CudaEvent,
-    bytes: Range<usize>,
+    rows: Range<i32>,
+}
+
+/// The ring parts holding page rows `rows`: (first page row, first ring row, row count).
+fn ring_parts(rows: Range<i32>, ring_rows: i32) -> impl Iterator<Item = (i32, i32, i32)> {
+    let mut y = rows.start;
+    std::iter::from_fn(move || {
+        if y >= rows.end {
+            return None;
+        }
+        let ring_y = if ring_rows > 0 { y % ring_rows } else { y };
+        let count = if ring_rows > 0 {
+            (rows.end - y).min(ring_rows - ring_y)
+        } else {
+            rows.end - y
+        };
+        let part = (y, ring_y, count);
+        y += count;
+        Some(part)
+    })
+}
+
+impl<F> CudaOps<'_, F> {
+    fn row_bytes(grid: &TileGrid) -> Result<usize> {
+        narrow(
+            grid.width * grid.scale * grid.output_channels,
+            "GPU tiling row size",
+        )
+    }
+
+    /// Waits for the oldest strip, moves it from the pinned ring to the page and, with overlap,
+    /// clears its ring rows on `stream` for the rows that wrap onto them.
+    fn drain_strip(&mut self, grid: &TileGrid) -> Result<()> {
+        let Some(Strip { ready, rows }) = self.strips.pop_front() else {
+            return Ok(());
+        };
+        ready.synchronize()?;
+        let row_bytes = Self::row_bytes(grid)?;
+        let PageLaunch {
+            stream,
+            destination,
+            ring_rows,
+            ..
+        } = self.launch;
+        for (y, ring_y, count) in ring_parts(rows, ring_rows) {
+            let to = narrow::<_, usize>(y, "GPU tiling row")? * row_bytes;
+            let from = narrow::<_, usize>(ring_y, "GPU tiling row")? * row_bytes;
+            let len = narrow::<_, usize>(count, "GPU tiling row count")? * row_bytes;
+            self.output[to..to + len].copy_from_slice(&self.host[from..from + len]);
+            if grid.overlap != 0 && ring_rows > 0 {
+                // blend_tiles and finish_strip leave uncovered pixels as they find them.
+                memset_d8_async(destination + from as u64, 0, len, stream)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Drains every strip still in flight.
+    fn drain_all(&mut self, grid: &TileGrid) -> Result<()> {
+        while !self.strips.is_empty() {
+            self.drain_strip(grid)?;
+        }
+        Ok(())
+    }
 }
 
 impl<F> TileOps for CudaOps<'_, F>
@@ -330,6 +397,7 @@ where
         let PageLaunch {
             stream,
             mut destination,
+            mut ring_rows,
             ..
         } = self.launch;
         let mut tile_output = self.tile_output;
@@ -347,6 +415,7 @@ where
                 (&mut first_column as *mut i32).cast(),
                 (&mut first_row as *mut i32).cast(),
                 (&mut real as *mut i32).cast(),
+                (&mut ring_rows as *mut i32).cast(),
             ],
             tiles,
         )
@@ -358,6 +427,7 @@ where
             mut sums,
             mut weights,
             mut destination,
+            mut ring_rows,
             ..
         } = self.launch;
         let mut tile_output = self.tile_output;
@@ -393,6 +463,7 @@ where
                 (&mut top as *mut i32).cast(),
                 (&mut region_width as *mut i32).cast(),
                 (&mut region_height as *mut i32).cast(),
+                (&mut ring_rows as *mut i32).cast(),
             ],
         )?;
         Ok(())
@@ -404,48 +475,77 @@ where
             mut sums,
             mut weights,
             mut destination,
+            mut ring_rows,
             ..
         } = self.launch;
-        let out_width = grid.width * grid.scale;
-        let bx = narrow(
-            (1 + (out_width - 1) / 256).min(65535),
-            "GPU tiling output width",
-        )?;
-        let by = narrow(rows.min(65535), "GPU tiling row count")?;
-        let mut grid = *grid;
-        launch_kernel(
-            self.tiler.finish_strip,
-            stream,
-            (bx, by, 1),
-            (256, 1, 1),
-            0,
-            &mut [
-                (&mut grid as *mut TileGrid).cast(),
-                (&mut sums as *mut CUdeviceptr).cast(),
-                (&mut weights as *mut CUdeviceptr).cast(),
-                (&mut destination as *mut CUdeviceptr).cast(),
-                (&mut y_start as *mut i32).cast(),
-                (&mut rows as *mut i32).cast(),
-            ],
-        )?;
+        let page_rows = y_start..y_start + rows;
+        if ring_rows > 0 && rows > grid.strip_height {
+            return Err(InferError::InvalidArgument(format!(
+                "GPU tiling flush of {rows} rows exceeds the {}-row strip",
+                grid.strip_height
+            )));
+        }
+        // Without overlap the tiles were copied in final form.
+        if grid.overlap != 0 {
+            let out_width = grid.width * grid.scale;
+            let bx = narrow(
+                (1 + (out_width - 1) / 256).min(65535),
+                "GPU tiling output width",
+            )?;
+            let by = narrow(rows.min(65535), "GPU tiling row count")?;
+            let mut grid = *grid;
+            launch_kernel(
+                self.tiler.finish_strip,
+                stream,
+                (bx, by, 1),
+                (256, 1, 1),
+                0,
+                &mut [
+                    (&mut grid as *mut TileGrid).cast(),
+                    (&mut sums as *mut CUdeviceptr).cast(),
+                    (&mut weights as *mut CUdeviceptr).cast(),
+                    (&mut destination as *mut CUdeviceptr).cast(),
+                    (&mut y_start as *mut i32).cast(),
+                    (&mut rows as *mut i32).cast(),
+                    (&mut ring_rows as *mut i32).cast(),
+                ],
+            )?;
+        }
 
-        let row_bytes: usize = narrow(out_width * grid.output_channels, "GPU tiling row size")?;
-        let start = narrow::<_, usize>(y_start, "GPU tiling row")? * row_bytes;
-        let bytes = start..start + narrow::<_, usize>(rows, "GPU tiling row count")? * row_bytes;
+        let row_bytes = Self::row_bytes(grid)?;
         let downloads = self.tiler.downloads.raw();
         let context = self.tiler.primary.context;
         let finished = CudaEvent::new(context, true)?;
         finished.record(stream)?;
         finished.wait_in(downloads)?;
-        memcpy_d_to_h_async(
-            &mut self.host[bytes.clone()],
-            destination + start as u64,
-            downloads,
-        )
-        .map_err(|e| e.with_operation("Download result strip"))?;
+        for (_, ring_y, count) in ring_parts(page_rows.clone(), ring_rows) {
+            let start = narrow::<_, usize>(ring_y, "GPU tiling row")? * row_bytes;
+            let len = narrow::<_, usize>(count, "GPU tiling row count")? * row_bytes;
+            memcpy_d_to_h_async(
+                &mut self.host[start..start + len],
+                destination + start as u64,
+                downloads,
+            )
+            .map_err(|e| e.with_operation("Download result strip"))?;
+        }
         let ready = CudaEvent::new(context, true)?;
         ready.record(downloads)?;
-        self.strips.push(Strip { ready, bytes });
+        self.strips.push_back(Strip {
+            ready,
+            rows: page_rows.clone(),
+        });
+
+        // Later batches write rows below `page_rows.end + strip_height`; a 2-strip ring wraps
+        // those onto strips that started more than a strip before `page_rows.end`.
+        if ring_rows > 0 {
+            while self
+                .strips
+                .front()
+                .is_some_and(|strip| strip.rows.start < page_rows.end - grid.strip_height)
+            {
+                self.drain_strip(grid)?;
+            }
+        }
         Ok(())
     }
 
@@ -490,7 +590,7 @@ where
         input,
         output,
     } = page_buffers;
-    let page = plan_page(
+    let mut page = plan_page(
         &*kernel,
         height,
         width,
@@ -499,6 +599,21 @@ where
         options,
         open_edge.is_some(),
     )?;
+    page.strip_copies()?;
+    // 8-bit pages keep two strips of output rows on the device and in pinned memory: finished
+    // rows download while later ones are written.
+    let ring_rows = if page.ring_strip {
+        page.out_height.min(2 * page.grid.strip_height)
+    } else {
+        0
+    };
+    let result_bytes = if ring_rows > 0 {
+        let row_bytes =
+            page.result_size / narrow::<_, usize>(page.out_height, "GPU tiling output height")?;
+        row_bytes * narrow::<_, usize>(ring_rows, "GPU tiling ring rows")?
+    } else {
+        page.result_size
+    };
 
     let tiler = match tiler_slot {
         Some(tiler) => tiler,
@@ -519,7 +634,7 @@ where
         Err(err) => return Err(err),
     }
 
-    let host_size = page.source_size.max(page.result_size);
+    let host_size = page.source_size.max(result_bytes);
     let mut arena_bytes = 0usize;
     let mut reserve = |bytes: usize| -> Result<usize> {
         let alignment = 256usize;
@@ -539,7 +654,7 @@ where
     let result_offset = if page.reuse_sums {
         sums_offset
     } else {
-        reserve(page.result_size)?
+        reserve(result_bytes)?
     };
 
     let ctx = tiler.primary.context;
@@ -571,6 +686,7 @@ where
         sums: base + sums_offset as u64,
         weights: base + weights_offset as u64,
         destination: base + result_offset as u64,
+        ring_rows,
     };
     let run_page = || -> Result<()> {
         memcpy_h_to_d_async(
@@ -583,10 +699,11 @@ where
             memset_d32_async(launch.sums, 0, page.accum_values, launch.stream)?;
             memset_d32_async(launch.weights, 0, page.accum_pixels, launch.stream)?;
         }
-        if page.ring_strip {
+        if page.ring_strip && page.grid.overlap != 0 {
             // Neither blending nor finish_strip writes uncovered pixels.
-            memset_d8_async(launch.destination, 0, page.result_size, launch.stream)?;
+            memset_d8_async(launch.destination, 0, result_bytes, launch.stream)?;
         }
+        let ring = page.ring_strip;
         let mut ops = CudaOps {
             kernel,
             tiler: &mut *tiler,
@@ -596,17 +713,21 @@ where
             tile_output: 0,
             pixels: page.num_pixels,
             base: true,
-            host: &mut host.as_mut_slice()[..page.result_size],
-            strips: Vec::new(),
+            host: if ring {
+                &mut host.as_mut_slice()[..result_bytes]
+            } else {
+                &mut []
+            },
+            output: if ring {
+                &mut output[..page.result_size]
+            } else {
+                &mut []
+            },
+            strips: VecDeque::new(),
         };
         PageWalk::new(&page).run(&mut ops)?;
-        if page.ring_strip {
-            // Copy each strip out while the GPU works on the later ones.
-            for Strip { ready, bytes } in ops.strips {
-                ready.synchronize()?;
-                output[bytes.clone()].copy_from_slice(&ops.host[bytes]);
-            }
-            return Ok(());
+        if ring {
+            return ops.drain_all(&page.grid);
         }
         memcpy_d_to_h_async(
             &mut host.as_mut_slice()[..page.result_size],
@@ -630,4 +751,18 @@ where
         tiler.staging = host;
     }
     run
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ring_parts;
+
+    #[test]
+    fn ring_parts_split_at_the_wrap() {
+        let parts = |start, end, ring| ring_parts(start..end, ring).collect::<Vec<_>>();
+        assert_eq!(parts(5, 12, 8), [(5, 5, 3), (8, 0, 4)]);
+        assert_eq!(parts(16, 20, 8), [(16, 0, 4)]);
+        assert_eq!(parts(3, 9, 0), [(3, 3, 6)]);
+        assert!(parts(4, 4, 8).is_empty());
+    }
 }

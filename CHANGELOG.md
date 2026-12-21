@@ -8,6 +8,7 @@
 
 ### Changed
 
+- **CUDA `run_tiled()`** keeps only two strips of the 8-bit output page in VRAM and pinned memory, downloading finished strips while later tiles run, with or without `overlap`. A 4× upscale to 6932×10400 uses 166 MiB less VRAM and pinned RAM; output and speed are unchanged. `estimate_tiled_memory()` counts the smaller buffer.
 - **CUDA `run_tiled()`** writes tiles straight into the model's CUDA graph buffers instead of copying them in and out each batch. Peak VRAM during a page drops by the two tile buffers (3 MiB for 1× batch-16 128 px tiles, about 25 MiB for 4×); output is unchanged.
 - **ESRGAN CUDA FP16** output is closer to FP32: the first convolution accumulates in FP32. Page PSNR against FP32 rises by 0.7 dB (4×) and 0.9 dB (2×) at no measurable cost; old plan caches are rebuilt.
 - **GateRV2 CUDA FP16** output is closer to FP32: the full-resolution skip-fusion projection accumulates in FP32. Page PSNR against FP32 rises from 73.8 to 74.5 dB for under 1% more batch time; old plan caches are rebuilt.

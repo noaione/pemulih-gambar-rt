@@ -403,7 +403,30 @@ pub(crate) fn plan_page(
     })
 }
 
-/// Called after each overlapping batch with the next batch's first tile row (-1 at the
+impl PagePlan {
+    /// Gives 8-bit pages without overlap a strip height too, so their rows are flushed strip by
+    /// strip like overlapping pages. Only for tilers whose `finish_strip` skips normalization
+    /// when there is no overlap (CUDA's).
+    #[cfg(feature = "cuda")]
+    pub fn strip_copies(&mut self) -> Result<()> {
+        if self.raw || self.grid.overlap != 0 {
+            return Ok(());
+        }
+        let scale = self.grid.scale;
+        let strip_h = self.plan.strip_height(
+            self.out_height,
+            self.tile_out_h / scale,
+            self.output_step,
+            self.grid.context,
+            scale,
+        )?;
+        self.grid.strip_height = strip_h;
+        self.ring_strip = strip_h > 0;
+        Ok(())
+    }
+}
+
+/// Called after each batch with the next batch's first tile row (-1 at the
 /// end of the range) and the first output row not yet normalized.
 type OnBatch<'b> = dyn FnMut(&mut dyn TileOps, i32, &mut i32) -> Result<()> + 'b;
 
@@ -505,12 +528,6 @@ impl<'a> PageWalk<'a> {
             ops.extract(&grid, first_column, first_row, real)?;
             ops.model(group)?;
 
-            if grid.overlap == 0 {
-                ops.copy(&grid, first_column, first_row, real)?;
-                first += u64::from(batch);
-                continue;
-            }
-
             let last = first + u64::from(real_count) - 1;
             let last_row: i32 = narrow(last / columns, "GPU tiling tile row")?;
             let one_row = first_row == last_row;
@@ -534,17 +551,21 @@ impl<'a> PageWalk<'a> {
                     top + region_height - self.committed_y
                 )));
             }
-            ops.blend(
-                &grid,
-                BlendRegion {
-                    first,
-                    real,
-                    left,
-                    top,
-                    width: region_width,
-                    height: region_height,
-                },
-            )?;
+            if grid.overlap == 0 {
+                ops.copy(&grid, first_column, first_row, real)?;
+            } else {
+                ops.blend(
+                    &grid,
+                    BlendRegion {
+                        first,
+                        real,
+                        left,
+                        top,
+                        width: region_width,
+                        height: region_height,
+                    },
+                )?;
+            }
 
             let next_row = if first + u64::from(real_count) < end {
                 narrow(
