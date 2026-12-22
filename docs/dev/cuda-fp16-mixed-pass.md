@@ -62,6 +62,7 @@ workspaces and the FiGSR cap bug, the item 6 VRAM part), then the rest.
 | 9 FiGSR `expand_gate` split by accumulation type | **Landed** (phase 4) | 2 -> 3 blocks/SM in both modes: kernel -12.5% fp16, -6.1% mixed; pages ~-2%; bit-identical |
 | 9 FiGSR spatial branches in one launch | **Landed** (phase 4) | 13x13, 1x17, 17x1 kernels -44%; pages -10.3% fp16, -7.4% mixed; +2 MiB; bit-identical |
 | 9 FiGSR projection + residual + norm in one kernel | **Landed** (phase 4) | Replaces cuDNN and `residual_norm`: pages -14.9% fp16, -6.8% mixed; PSNR +0.02 / -0.05 dB |
+| 9 FiGSR Fourier filter in one FP32 kernel, FFT buffers aliased | **Landed** (phase 4) | Pages -6.4% fp16, -5.1% mixed; -12 / -10 MiB; page PSNR flat |
 | 9 FiGSR `expand_gate` 8-row tile, reordered weights | Rejected (phase 4) | At most -4.5% of the fp16 kernel, within run-to-run spread |
 | 7-14 Per-family kernel rewrites | **Phase 4, in progress** | Re-ranked after the roofline check; see "Roofline summary" |
 | §2.5 FP16 cuFFT, custom FFT, Winograd | Open, experimental | |
@@ -1648,3 +1649,37 @@ Each 4x16 tile reads the whole 92 KB filter from L2, about 103 MB per launch at
 
 The best case is 4.5% of the fp16 kernel, inside the spread of the landed
 kernel's own runs (385.0 and 406.0 us), for 2.2 MB more weights.
+
+### Landed: FiGSR Fourier filter in one kernel (item 9)
+
+Between the two FFTs the half modes ran five kernels per block:
+`spectrum_norm`, a cuDNN depthwise 3x3, `bias_residual`, a cuDNN 1x1 and
+`spectrum_gelu`. The arithmetic is small (about 400 multiply-adds per
+frequency bin); the time was memory passes. `spectral_mix` does all of it in one
+launch, one thread per bin, in FP32 on the CUDA cores. `fp32` keeps the old
+chain.
+
+It writes to a second buffer, because the 3x3 needs its neighbours' input.
+`Normalized` holds nothing between the expansion and the projection, so the
+half modes now alternate between it and `Fourier`: R2C into `Normalized`, filter
+into `Fourier`, C2R into `Normalized`. `Complex`, `Spectral` and `SpectralWork`
+are no longer allocated (64 of 624 bytes per padded pixel, computed).
+
+GPU time, 40 forwards of 1x256x256, one adjacent pair per mode:
+
+| | The five kernels (ms) | Total (ms) | Launches |
+|---|---:|---:|---:|
+| fp16 | ~134 -> 51.1 | 1124.7 -> 1048.9 (-6.7%) | 13000 -> 9160 |
+| mixed | not summed -> 48.8 | 1341.5 -> 1262.8 (-5.9%) | 13000 -> 9160 |
+
+Benchmark, means of two alternating runs per build:
+
+| | Batch (s) | Batch-1 tile latency (ms) | PSNR (dB) | SSIMULACRA2 mean / min | Peak (MiB) |
+|---|---:|---:|---:|---:|---:|
+| fp16 | 7.013 -> 6.565 (-6.4%) | 28.98 -> 27.13 (-6.4%) | 63.447 -> 63.431 | 88.272 / 87.149 -> 88.221 / 87.156 | 1245.4 -> 1233.4 |
+| mixed | 8.524 -> 8.090 (-5.1%) | 35.22 -> 33.43 (-5.1%) | 68.062 -> 68.073 | 88.741 / 87.461 -> 88.739 / 87.443 | 1249.4 -> 1239.4 |
+
+Dropping the FP16 rounding inside the chain raises PSNR on all five
+random-input shapes (+0.66 to +1.86 dB fp16, +0.64 to +2.14 dB mixed) but not on
+the pages, so this counts as neutral for quality. FP32 output is bit-identical,
+and all four fusion combinations stay finite.

@@ -363,6 +363,12 @@ impl FigsrSession {
             self.activation_bytes += sz;
             self.buffers.push(buf);
         }
+        if !self.fp32 {
+            // Nothing holds `Normalized` between the expansion and the projection.
+            let normalized = self.buffer_ptrs[Buffer::Normalized as usize];
+            self.buffer_ptrs[Buffer::Complex as usize] = normalized;
+            self.buffer_ptrs[Buffer::Spectral as usize] = normalized;
+        }
         if self.fuse_expand_gate {
             self.buffer_ptrs[Buffer::Values as usize] =
                 self.buffer_ptrs[Buffer::Expanded as usize] + (COMPACT_EXPANSION * image) as u64;
@@ -401,8 +407,10 @@ impl FigsrSession {
                 self.prepare_conv(padded, filter, cap, true)?;
             }
         }
-        self.prepare_conv(freq, body.fpe, cap, true)?;
-        self.prepare_conv(freq, body.fdc, cap, true)?;
+        if self.fp32 {
+            self.prepare_conv(freq, body.fpe, cap, true)?;
+            self.prepare_conv(freq, body.fdc, cap, true)?;
+        }
 
         if self.conv_bytes > 0 {
             self.conv_workspace =

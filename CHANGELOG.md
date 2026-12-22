@@ -30,6 +30,7 @@
   - **FiGSR** (`fp16`, `mixed`): the fused expansion kernel fits three blocks per SM instead of two (~2% faster, output unchanged).
   - **FiGSR** (`fp16`, `mixed`): runs the three spatial branches in one kernel launch (10% faster in `fp16`, 7% in `mixed`, output unchanged, +2 MiB VRAM).
   - **FiGSR** (`fp16`, `mixed`): runs the block projection, residual and next norm in one tensor-core kernel instead of cuDNN (15% faster in `fp16`, 7% in `mixed`; PSNR within 0.05 dB).
+  - **FiGSR** (`fp16`, `mixed`): runs the Fourier filter in one FP32 kernel and reuses its buffers (6% faster in `fp16`, 5% in `mixed`, 10-12 MiB less VRAM).
   - **GateRV3**: restores the dedicated strided 48→32 1×1 kernel (dropped in the Rust port), cutting FP16 batch-1 tile latency by ~1.5% on an RTX 3050.
 
 ### Fixed

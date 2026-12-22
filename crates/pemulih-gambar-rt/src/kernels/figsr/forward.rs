@@ -57,9 +57,10 @@ pub(super) enum KernelFn {
     SpatialBranches,
     ProjectResidualF16,
     ProjectResidualF32,
+    SpectralMix,
 }
 
-pub(super) const KERNEL_NAMES: [&str; 27] = [
+pub(super) const KERNEL_NAMES: [&str; 28] = [
     "pack_rgb",
     "bias_residual",
     "rms_norm",
@@ -87,9 +88,10 @@ pub(super) const KERNEL_NAMES: [&str; 27] = [
     "spatial_branches",
     "project_residual_f16",
     "project_residual_f32",
+    "spectral_mix",
 ];
 
-const _: () = assert!(KernelFn::ProjectResidualF32 as usize + 1 == KERNEL_NAMES.len());
+const _: () = assert!(KernelFn::SpectralMix as usize + 1 == KERNEL_NAMES.len());
 
 impl FigsrSession {
     /// R2C and C2R plans; `prepare_inner` creates them before any forward pass.
@@ -391,62 +393,93 @@ impl FigsrSession {
             self.fft_plans()[0].exec_r2c(b_fourier, b_complex)?;
 
             let mut spec_norm = w_base + block.spectral_norm as u64;
-            let spec_count = 2 * FOURIER * freq_pixels;
-            self.launch(
-                target,
-                KernelFn::Spectrum,
-                spec_count,
-                &mut [
-                    (&mut b_spec as *mut CUdeviceptr).cast(),
-                    (&mut b_complex as *mut CUdeviceptr).cast(),
-                    (&mut spec_norm as *mut CUdeviceptr).cast(),
-                    (&mut bins as *mut i32).cast(),
-                    (&mut freq_pixels as *mut i32).cast(),
-                    (&mut ortho as *mut f32).cast(),
-                    (&mut fp16_flag as *mut i32).cast(),
-                    (&mut fp32_flag as *mut i32).cast(),
-                ],
-            )?;
-
-            self.conv(b_spec_work, b_spec, block.fpe, freq)?;
-            let mut spec_elems = freq_pixels * 2 * FOURIER;
             let mut fpe_bias = w_base + block.fpe.bias as u64;
-            let mut f2 = 2 * FOURIER;
-            self.launch(
-                target,
-                KernelFn::Bias,
-                spec_elems,
-                &mut [
-                    (&mut b_spec_work as *mut CUdeviceptr).cast(),
-                    (&mut b_spec_work as *mut CUdeviceptr).cast(),
-                    (&mut fpe_bias as *mut CUdeviceptr).cast(),
-                    (&mut b_spec as *mut CUdeviceptr).cast(),
-                    (&mut f2 as *mut i32).cast(),
-                    (&mut spec_elems as *mut i32).cast(),
-                    (&mut fp16_flag as *mut i32).cast(),
-                    (&mut fp32_flag as *mut i32).cast(),
-                ],
-            )?;
-
-            self.conv(b_spec, b_spec_work, block.fdc, freq)?;
-            let mut gelu_count = freq_pixels * FOURIER;
             let mut fdc_bias = w_base + block.fdc.bias as u64;
-            self.launch(
-                target,
-                KernelFn::Gelu,
-                gelu_count,
-                &mut [
-                    (&mut b_complex as *mut CUdeviceptr).cast(),
-                    (&mut b_spec as *mut CUdeviceptr).cast(),
-                    (&mut fdc_bias as *mut CUdeviceptr).cast(),
-                    (&mut bins as *mut i32).cast(),
-                    (&mut gelu_count as *mut i32).cast(),
-                    (&mut fp16_flag as *mut i32).cast(),
-                    (&mut fp32_flag as *mut i32).cast(),
-                ],
-            )?;
+            if self.fp32 {
+                let spec_count = 2 * FOURIER * freq_pixels;
+                self.launch(
+                    target,
+                    KernelFn::Spectrum,
+                    spec_count,
+                    &mut [
+                        (&mut b_spec as *mut CUdeviceptr).cast(),
+                        (&mut b_complex as *mut CUdeviceptr).cast(),
+                        (&mut spec_norm as *mut CUdeviceptr).cast(),
+                        (&mut bins as *mut i32).cast(),
+                        (&mut freq_pixels as *mut i32).cast(),
+                        (&mut ortho as *mut f32).cast(),
+                        (&mut fp16_flag as *mut i32).cast(),
+                        (&mut fp32_flag as *mut i32).cast(),
+                    ],
+                )?;
 
-            self.fft_plans()[1].exec_c2r(b_complex, b_fourier)?;
+                self.conv(b_spec_work, b_spec, block.fpe, freq)?;
+                let mut spec_elems = freq_pixels * 2 * FOURIER;
+                let mut f2 = 2 * FOURIER;
+                self.launch(
+                    target,
+                    KernelFn::Bias,
+                    spec_elems,
+                    &mut [
+                        (&mut b_spec_work as *mut CUdeviceptr).cast(),
+                        (&mut b_spec_work as *mut CUdeviceptr).cast(),
+                        (&mut fpe_bias as *mut CUdeviceptr).cast(),
+                        (&mut b_spec as *mut CUdeviceptr).cast(),
+                        (&mut f2 as *mut i32).cast(),
+                        (&mut spec_elems as *mut i32).cast(),
+                        (&mut fp16_flag as *mut i32).cast(),
+                        (&mut fp32_flag as *mut i32).cast(),
+                    ],
+                )?;
+
+                self.conv(b_spec, b_spec_work, block.fdc, freq)?;
+                let mut gelu_count = freq_pixels * FOURIER;
+                self.launch(
+                    target,
+                    KernelFn::Gelu,
+                    gelu_count,
+                    &mut [
+                        (&mut b_complex as *mut CUdeviceptr).cast(),
+                        (&mut b_spec as *mut CUdeviceptr).cast(),
+                        (&mut fdc_bias as *mut CUdeviceptr).cast(),
+                        (&mut bins as *mut i32).cast(),
+                        (&mut gelu_count as *mut i32).cast(),
+                        (&mut fp16_flag as *mut i32).cast(),
+                        (&mut fp32_flag as *mut i32).cast(),
+                    ],
+                )?;
+
+                self.fft_plans()[1].exec_c2r(b_complex, b_fourier)?;
+            } else {
+                let mut fpe_w = w_base + block.fpe.weight as u64;
+                let mut fdc_w = w_base + block.fdc.weight as u64;
+                let mut bins_w = freq.w;
+                launch_kernel(
+                    self.shared.functions[KernelFn::SpectralMix as usize],
+                    target,
+                    (
+                        freq.w.cast_unsigned().div_ceil(16),
+                        freq.h.cast_unsigned().div_ceil(16),
+                        freq.n.cast_unsigned(),
+                    ),
+                    (256, 1, 1),
+                    0,
+                    &mut [
+                        (&mut b_fourier as *mut CUdeviceptr).cast(),
+                        (&mut b_complex as *mut CUdeviceptr).cast(),
+                        (&mut spec_norm as *mut CUdeviceptr).cast(),
+                        (&mut fpe_w as *mut CUdeviceptr).cast(),
+                        (&mut fpe_bias as *mut CUdeviceptr).cast(),
+                        (&mut fdc_w as *mut CUdeviceptr).cast(),
+                        (&mut fdc_bias as *mut CUdeviceptr).cast(),
+                        (&mut pad_h as *mut i32).cast(),
+                        (&mut bins_w as *mut i32).cast(),
+                        (&mut ortho as *mut f32).cast(),
+                    ],
+                )?;
+                self.fft_plans()[1].exec_c2r(b_fourier, b_complex)?;
+            }
+            let mut b_inverse = if self.fp32 { b_fourier } else { b_complex };
 
             let mut inv_norm = w_base + block.inverse_norm as u64;
             if self.fp32_nchw {
@@ -456,7 +489,7 @@ impl FigsrSession {
                     fourier_count,
                     &mut [
                         (&mut b_vals as *mut CUdeviceptr).cast(),
-                        (&mut b_fourier as *mut CUdeviceptr).cast(),
+                        (&mut b_inverse as *mut CUdeviceptr).cast(),
                         (&mut inv_norm as *mut CUdeviceptr).cast(),
                         (&mut b_exp as *mut CUdeviceptr).cast(),
                         (&mut expand_bias as *mut CUdeviceptr).cast(),
@@ -472,7 +505,7 @@ impl FigsrSession {
                     fourier_count,
                     &mut [
                         (&mut b_vals as *mut CUdeviceptr).cast(),
-                        (&mut b_fourier as *mut CUdeviceptr).cast(),
+                        (&mut b_inverse as *mut CUdeviceptr).cast(),
                         (&mut inv_norm as *mut CUdeviceptr).cast(),
                         (&mut b_exp as *mut CUdeviceptr).cast(),
                         (&mut expand_bias as *mut CUdeviceptr).cast(),

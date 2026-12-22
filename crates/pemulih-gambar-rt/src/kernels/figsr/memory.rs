@@ -95,6 +95,11 @@ impl FigsrSession {
         let spectrum = freq.pixels() * self.element_bytes();
         let fft_input = padded.pixels() * (FOURIER as usize) * 4;
         let fft_output = freq.pixels() * (FOURIER as usize) * 8;
+        let fp32_spectral = if self.fp32 {
+            2 * (FOURIER as usize) * spectrum
+        } else {
+            0
+        };
         [
             (FEATURES as usize) * image,
             (FEATURES as usize) * image,
@@ -110,10 +115,15 @@ impl FigsrSession {
             } else {
                 (HIDDEN as usize) * image
             },
-            fft_input,
-            fft_output,
-            2 * (FOURIER as usize) * spectrum,
-            2 * (FOURIER as usize) * spectrum,
+            if self.fp32 {
+                fft_input
+            } else {
+                fft_input.max(fft_output)
+            },
+            // The half modes alias `Complex` and `Spectral` to `Normalized`.
+            if self.fp32 { fft_output } else { 0 },
+            fp32_spectral,
+            fp32_spectral,
         ]
     }
 

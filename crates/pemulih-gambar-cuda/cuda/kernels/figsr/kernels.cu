@@ -555,6 +555,75 @@ __device__ void project_residual(half* state, half* normalized, const half* sour
 FIGSR_PROJECT_RESIDUAL(project_residual_f16, true)
 FIGSR_PROJECT_RESIDUAL(project_residual_f32, false)
 
+// The learned filter between the FFTs: RMSNorm, depthwise 3x3 with residual, 1x1 and GELU, all in FP32.
+// Each thread takes one bin of a 16x16 tile. Channels are the eight real parts, then the eight imaginary
+// parts; the output pairs adjacent channels.
+extern "C" __global__ void __launch_bounds__(256) spectral_mix(
+    float2* out, const float2* source, const float* norm, const half* depth_weight, const float* depth_bias,
+    const half* point_weight, const float* point_bias, int h, int bins, float ortho) {
+    constexpr int tile = 16, halo = tile + 2, channels = 2 * fourier, taps = 9;
+    __shared__ __align__(16) float values[halo * halo][channels];
+    __shared__ __align__(16) float depth[taps][channels];
+    __shared__ __align__(16) float point[channels][channels];
+    const int thread = threadIdx.x, x0 = blockIdx.x * tile, y0 = blockIdx.y * tile;
+    const size_t area = size_t(h) * bins, image = size_t(blockIdx.z) * fourier * area;
+
+    point[thread / channels][thread % channels] = __half2float(point_weight[thread]);
+    if (thread < taps * channels) depth[thread % taps][thread / taps] = __half2float(depth_weight[thread]);
+    for (int i = thread; i < halo * halo; i += 256) {
+        const int y = y0 - 1 + i / halo, x = x0 - 1 + i % halo;
+        const bool valid = unsigned(y) < unsigned(h) && unsigned(x) < unsigned(bins);
+        float v[channels] = {}, squared = 0.f;
+        if (valid) {
+            #pragma unroll
+            for (int c = 0; c < fourier; ++c) {
+                const float2 bin = source[image + c * area + size_t(y) * bins + x];
+                v[c] = bin.x * ortho;
+                v[fourier + c] = bin.y * ortho;
+                squared = fmaf(v[c], v[c], fmaf(v[fourier + c], v[fourier + c], squared));
+            }
+            const float inverse = 1.f / fmaf(sqrtf(squared), norm[2 * channels + 1], norm[2 * channels]);
+            #pragma unroll
+            for (int c = 0; c < channels; ++c) v[c] = fmaf(v[c] * inverse, norm[c], norm[channels + c]);
+        }
+        #pragma unroll
+        for (int c = 0; c < channels; c += 4)
+            *reinterpret_cast<float4*>(&values[i][c]) = make_float4(v[c], v[c + 1], v[c + 2], v[c + 3]);
+    }
+    __syncthreads();
+
+    const int row = thread / tile, column = thread % tile, y = y0 + row, x = x0 + column;
+    if (y >= h || x >= bins) return;
+    float mixed[channels];
+    #pragma unroll
+    for (int c = 0; c < channels; ++c)
+        mixed[c] = depth_bias[c] + values[(row + 1) * halo + column + 1][c];
+    #pragma unroll
+    for (int tap = 0; tap < taps; ++tap) {
+        const float* pixel = values[(row + tap / 3) * halo + column + tap % 3];
+        #pragma unroll
+        for (int c = 0; c < channels; c += 4) {
+            const float4 a = *reinterpret_cast<const float4*>(pixel + c);
+            const float4 b = *reinterpret_cast<const float4*>(&depth[tap][c]);
+            mixed[c] = fmaf(a.x, b.x, mixed[c]);
+            mixed[c + 1] = fmaf(a.y, b.y, mixed[c + 1]);
+            mixed[c + 2] = fmaf(a.z, b.z, mixed[c + 2]);
+            mixed[c + 3] = fmaf(a.w, b.w, mixed[c + 3]);
+        }
+    }
+    const auto project = [&](int channel) {
+        float sum = point_bias[channel];
+        #pragma unroll
+        for (int c = 0; c < channels; c += 4) {
+            const float4 b = *reinterpret_cast<const float4*>(&point[channel][c]);
+            sum = fmaf(mixed[c], b.x, fmaf(mixed[c + 1], b.y, fmaf(mixed[c + 2], b.z, fmaf(mixed[c + 3], b.w, sum))));
+        }
+        return sum * 0.5f * (1.f + erff(sum * 0.7071067811865475f));
+    };
+    for (int c = 0; c < fourier; ++c)
+        out[image + c * area + size_t(y) * bins + x] = make_float2(project(2 * c), project(2 * c + 1));
+}
+
 extern "C" __global__ void spectrum_norm(void* dst, const float2* source, const float* parameters,
                                          int bins, int pixels, float ortho, bool fp16, bool fp32) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;

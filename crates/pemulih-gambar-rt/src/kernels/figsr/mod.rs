@@ -280,6 +280,7 @@ impl FigsrSession {
             KernelFn::SpatialBranches,
             KernelFn::ProjectResidualF16,
             KernelFn::ProjectResidualF32,
+            KernelFn::SpectralMix,
         ] {
             set_func_max_shared_carveout(functions[kernel as usize])?;
         }
