@@ -8,7 +8,7 @@
 
 ### Changed
 
-- **FDAT CUDA FP16 and mixed** batches of several tiles are faster and use less VRAM: the channel attention splits its sums by batch size. FDAT-M batch 16 at 128 px uses 28 MiB less and runs 12–18% faster; batch-1 output and speed are unchanged.
+- **FDAT CUDA FP16 and mixed** batches of several tiles are faster and use less VRAM: the channel attention splits its sums by batch size. FDAT-M batch 16 at 128 px uses 28 MiB less; 2× runs 12–18% faster and 4× about 4%. Batch 1 is unchanged.
 - **GFISRv2 CUDA** uses one cuFFT work area for its forward and inverse FFTs: half the cuFFT VRAM on tile sizes that need one (91 to 46 MiB at 512×389). Output is unchanged.
 - **DAT2 and FDAT CUDA** `run_tiled(tiling="variable")` shares the model weights with its edge-tile sessions instead of loading the model again: 32 MiB (FDAT-M 2×) to 80 MiB (DAT2 4×) less VRAM.
 - **CUDA `run_tiled()`** keeps only two strips of the 8-bit output page in VRAM and pinned memory, downloading finished strips while later tiles run, with or without `overlap`. A 4× upscale to 6932×10400 uses 166 MiB less VRAM and pinned RAM; output and speed are unchanged. `estimate_tiled_memory()` counts the smaller buffer.
