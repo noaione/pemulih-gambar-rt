@@ -4,33 +4,36 @@
 
 ### Added
 
-- **`get_session_info()["diagnostics"]["tiler_page_device_used_bytes"]`** reports the device memory in use at the last CUDA `run_tiled()` page's peak.
+- `get_session_info()["diagnostics"]["tiler_page_device_used_bytes"]` reports peak device memory in use during the last CUDA `run_tiled()` call.
 
 ### Changed
 
-- **FDAT CUDA FP16 and mixed** batches of several tiles are faster and use less VRAM: the channel attention splits its sums by batch size. FDAT-M batch 16 at 128 px uses 28 MiB less; 2× runs 12–18% faster and 4× about 4%. Batch 1 is unchanged.
-- **GFISRv2 CUDA** uses one cuFFT work area for its forward and inverse FFTs: half the cuFFT VRAM on tile sizes that need one (91 to 46 MiB at 512×389). Output is unchanged.
-- **DAT2 and FDAT CUDA** `run_tiled(tiling="variable")` shares the model weights with its edge-tile sessions instead of loading the model again: 32 MiB (FDAT-M 2×) to 80 MiB (DAT2 4×) less VRAM.
-- **CUDA `run_tiled()`** keeps only two strips of the 8-bit output page in VRAM and pinned memory, downloading finished strips while later tiles run, with or without `overlap`. A 4× upscale to 6932×10400 uses 166 MiB less VRAM and pinned RAM; output and speed are unchanged. `estimate_tiled_memory()` counts the smaller buffer.
-- **CUDA `run_tiled()`** writes tiles straight into the model's CUDA graph buffers instead of copying them in and out each batch. Peak VRAM during a page drops by the two tile buffers (3 MiB for 1× batch-16 128 px tiles, about 25 MiB for 4×); output is unchanged.
-- **ESRGAN CUDA FP16** output is closer to FP32: the first convolution accumulates in FP32. Page PSNR against FP32 rises by 0.7 dB (4×) and 0.9 dB (2×) at no measurable cost; old plan caches are rebuilt.
-- **GateRV2 CUDA FP16** output is closer to FP32: the full-resolution skip-fusion projection accumulates in FP32. Page PSNR against FP32 rises from 73.8 to 74.5 dB for under 1% more batch time; old plan caches are rebuilt.
-- **MoSR CUDA FP16** is faster, uses less VRAM and is closer to FP32: `fold_gps` now defaults to `1` in FP16, and the folded tail accumulates in FP32. Page PSNR against FP32 rises from 64.6 to 65.3 dB, tile time drops about 3% and peak VRAM about 40 MiB at 512×512. Set `fold_gps=0` for the previous output; old plan caches are rebuilt.
-- **FiGSR CUDA FP16** output is closer to FP32: the RGB head and tail convolutions accumulate in FP32. Page PSNR against FP32 rises from 62.9 to 63.4 dB at no measurable cost; old tuned plan caches are rebuilt.
-- **MoESR CUDA FP16** output is closer to FP32: the first and last convolutions accumulate in FP32. Page PSNR against FP32 rises from 60.3 to 64.9 dB (SSIMULACRA2 +1.0) for about 0.3% more time; old plan caches are rebuilt.
-- **FDAT CUDA FP16** output is closer to FP32: the first convolution accumulates in FP32. Page PSNR against FP32 rises by 1.6 dB (FDAT-M 2×) and 0.8 dB (FDAT-M 4×) at no measurable cost; old plan caches are rebuilt.
-- **DAT2 CUDA FP16** output is closer to FP32: the upsampling and output convolutions accumulate in FP32. Page PSNR against FP32 rises from 62.8 to 69.2 dB for about 2% more time per tile; old plan caches are rebuilt.
-- **GateRV3 CUDA FP16** output is closer to FP32: the output scale is applied in FP32 and the RGB input and output convolutions accumulate in FP32. Page PSNR against FP32 rises by 2.3 to 6.7 dB; mixed and FP32 output is unchanged.
-- **GateRV3 CUDA** runs its four level-0 48→32 1×1 convolutions with the dedicated strided kernel again (dropped in the Rust port) instead of cuBLASLt. Output is unchanged; FP16 batch-1 tile latency is about 1.5% lower on an RTX 3050.
+- **Lower CUDA `run_tiled()` VRAM usage** with unchanged output:
+  - Writes tiles directly into each session's CUDA graph buffers instead of copying through separate tile buffers (-3 MiB at 1× batch-16 128 px; ~25 MiB at 4×).
+  - Keeps only two strips of 8-bit output pages in VRAM and pinned memory (with or without `overlap`), downloading finished strips while later tiles render (-166 MiB VRAM and pinned RAM on a 6932×10400 4× page). `estimate_tiled_memory()` reflects the smaller ring.
+  - DAT2 and FDAT `tiling="variable"` edge sessions now share model weights instead of reloading them (-32 MiB on FDAT-M 2×, -80 MiB on DAT2 4×).
+- **Higher CUDA FP16 accuracy** (accumulating sensitive bookend/projection layers in FP32; existing plan caches for these families are rebuilt once):
+  - **GateRV3**: FP32 output gamma and RGB input/output convolutions (+2.3 to +6.7 dB raw PSNR).
+  - **DAT2**: FP32 upsampling and output convolutions (+6.4 dB, ~2% slower).
+  - **MoESR**: FP32 first and last convolutions (+4.7 dB, +1.0 SSIMULACRA2, ~0.3% slower).
+  - **FDAT**: FP32 first convolution (+1.6 dB on FDAT-M 2×, +0.8 dB on 4×).
+  - **ESRGAN**: FP32 first convolution (+0.7 dB at 4×, +0.9 dB at 2×).
+  - **GateRV2**: FP32 full-resolution skip-fusion projection (+0.6 dB).
+  - **FiGSR**: FP32 RGB head and tail convolutions (+0.6 dB).
+  - **MoSR**: `fold_gps` now defaults to `1` in `fp16` with FP32 tail accumulation (+0.7 dB over unfolded, ~3% faster, ~40 MiB less VRAM at 512×512). Pass `fold_gps=0` for the previous behavior.
+- **Faster and leaner CUDA kernels**:
+  - **FDAT** (`fp16`, `mixed`): scales channel-attention Gram splits by batch size (-28 MiB VRAM at batch 16; 12–18% faster on 2× and ~4% on 4×; batch 1 unchanged).
+  - **GFISRv2**: shares one cuFFT work area between forward and inverse FFTs (halves cuFFT workspace on non-smooth sizes, e.g. 91 → 46 MiB at 512×389).
+  - **GateRV3**: restores the dedicated strided 48→32 1×1 kernel (dropped in the Rust port), cutting FP16 batch-1 tile latency by ~1.5% on an RTX 3050.
 
 ### Fixed
 
-- **FiGSR CUDA** `tune_convolutions=1` now searches the full tuning workspace limit instead of only plans that fit the untuned workspace. FiGSR-2× mixed 512×512 runs about 1.3% faster for 16.5 MiB more workspace; untuned sessions are unchanged.
-- **GateRV2 CUDA** sessions no longer fail every run with `cuLaunchKernel: invalid argument` (broken since 0.2.0).
+- **GateRV2 CUDA** sessions no longer fail with `cuLaunchKernel: invalid argument` (broken since 0.2.0).
+- **FiGSR CUDA** `tune_convolutions=1` now searches up to the full workspace cap instead of being limited to the untuned heuristic workspace (~1.3% faster on 512×512 `mixed` for +16.5 MiB workspace).
 
 ### Build
 
-- Make each `pemulih-gambar-rt` backend a separate Cargo feature (`cuda`, `vulkan`, `hip`) so that the Python wheel can be built with only the desired backends. The `pemulih-gambar-cli` binary still builds all three backends by default.
+- Split `pemulih-gambar-rt` backends into separate Cargo features (`cuda`, `vulkan`, `hip`) so Python wheels can include only the desired backends; `pemulih-gambar-cli` still enables all three by default.
 
 ## [0.2.1] - 2026-12-18
 
