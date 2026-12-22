@@ -1553,7 +1553,8 @@ __device__ void mosr_project_res_norm_impl(half* state, half* norm_out, const ha
     }
 }
 
-extern "C" __global__ void mosr_project_res_norm_fp16(half* state, half* norm_out, const half* gated_planar,
+// FP16 accumulation needs 138 registers unbounded, which leaves one 8-warp block per SM; two fit at 128.
+extern "C" __global__ void __launch_bounds__(256, 2) mosr_project_res_norm_fp16(half* state, half* norm_out, const half* gated_planar,
                                                       const half* packed_weight, const float* fc2_bias,
                                                       const float* norm_weight, const float* norm_bias, int h, int w,
                                                       int tiles_x, int tiles_y, int total_pixels) {
@@ -1561,7 +1562,7 @@ extern "C" __global__ void mosr_project_res_norm_fp16(half* state, half* norm_ou
                                                    norm_bias, h, w, tiles_x, tiles_y, total_pixels);
 }
 
-extern "C" __global__ void mosr_project_res_fp16(half* state, half* norm_out, const half* gated_planar,
+extern "C" __global__ void __launch_bounds__(256, 2) mosr_project_res_fp16(half* state, half* norm_out, const half* gated_planar,
                                                  const half* packed_weight, const float* fc2_bias,
                                                  const float* norm_weight, const float* norm_bias, int h, int w,
                                                  int tiles_x, int tiles_y, int total_pixels) {
@@ -1585,7 +1586,7 @@ extern "C" __global__ void mosr_project_res_mixed(half* state, half* norm_out, c
                                                      norm_weight, norm_bias, h, w, tiles_x, tiles_y, total_pixels);
 }
 
-extern "C" __global__ void mosr_project_res_norm_d48_fp16(half* state, half* norm_out, const half* gated_planar,
+extern "C" __global__ void __launch_bounds__(256, 2) mosr_project_res_norm_d48_fp16(half* state, half* norm_out, const half* gated_planar,
                                                           const half* packed_weight, const float* fc2_bias,
                                                           const float* norm_weight, const float* norm_bias, int h,
                                                           int w, int tiles_x, int tiles_y, int total_pixels) {
@@ -1593,7 +1594,7 @@ extern "C" __global__ void mosr_project_res_norm_d48_fp16(half* state, half* nor
                                                    norm_bias, h, w, tiles_x, tiles_y, total_pixels);
 }
 
-extern "C" __global__ void mosr_project_res_d48_fp16(half* state, half* norm_out, const half* gated_planar,
+extern "C" __global__ void __launch_bounds__(256, 2) mosr_project_res_d48_fp16(half* state, half* norm_out, const half* gated_planar,
                                                      const half* packed_weight, const float* fc2_bias,
                                                      const float* norm_weight, const float* norm_bias, int h, int w,
                                                      int tiles_x, int tiles_y, int total_pixels) {

@@ -52,6 +52,7 @@ workspaces and the FiGSR cap bug, the item 6 VRAM part), then the rest.
 | Decouple HIP from the CUDA sources | Open, for the next HIP session | HIP builds `cuda/kernels/gaterv3`, `cuda/common/resize_rgb.cuh` and `cuda/tiling` from the CUDA tree. Give HIP its own copies (rewritten on the HIP side) so CUDA changes stop reaching it |
 | 8 GFISRv2 `cp.async` wait split, `a_frag` spill fix | **Rejected** (phase 4) | No change measured; no spills exist; both kernels run at 75-94% of tensor-core peak |
 | 8 GFISRv2 mixed spectral projection loads | **Landed** (phase 4) | 16-byte loads: kernel -16%, mixed GPU time -1.3%, bit-identical |
+| 13 MoSR fp16 `project_res_norm` occupancy | **Landed** (phase 4) | `__launch_bounds__(256, 2)`: kernel -24.5%, batch-1 tile latency -6.3%, PSNR unchanged |
 | 7-14 Per-family kernel rewrites | **Phase 4, in progress** | See "Phase 4: per-family kernels" for order and steps |
 | §2.5 FP16 cuFFT, custom FFT, Winograd | Open, experimental | |
 
@@ -1250,3 +1251,53 @@ blocks per SM. fp16 kernels are untouched.
 
 What is left in GFISRv2: cuFFT (13-20%, backlog's experimental custom FFT) and
 five small kernels at 2-5% each.
+
+### MoSR and MoESR profiles (step 2)
+
+GPU time per forward: MoSR-4x 512 px batch 1, 20 forwards: fp16 139.7 ms,
+mixed 212.3 ms. MoESR-4x 256 px batch 2, 40 forwards: fp16 174.5 ms, mixed
+276.0 ms. All four big kernels are 3x3 convolutions; rates are computed from
+their FLOPs.
+
+| Kernel | Shape | fp16 share, rate | mixed share, rate |
+|---|---|---:|---:|
+| MoSR `expand_gate` | 64->192, 512^2 | 44.2%, 81% of peak | 56.5%, 84% |
+| MoSR `project_res_norm` | 96->64, 512^2 | 35.7%, **48%** | 24.2%, 94% |
+| MoSR `dw_gate_planar_k7` | depthwise | 10.4% | 8.4% |
+| MoESR `expand_gate_full` | 64->344, 2x256^2 | 54.1%, 71% | 55.5%, 88% |
+| MoESR `project_full_norm` | 176->64, 2x256^2 | 18.6%, 80% | 20.5%, 92% |
+
+### Landed: MoSR fp16 `project_res_norm` occupancy
+
+The fp16 `project_res_norm` ran no faster than mixed, which runs half-rate
+MMAs. It had no launch bounds and compiled to 138 registers. At 256 threads
+that is 35,328 registers per block, so one 8-warp block fits per SM; mixed, at
+128 registers, fits two. `__launch_bounds__(256, 2)` on the four fp16 project
+kernels (`d=64` and `d=48`, with and without the next norm) caps them at 128:
+they use 122, 120 and 106 registers, with 0 bytes of local memory.
+
+| MoSR-4x fp16, 20 forwards, 3 alternating pairs | Before | After |
+|---|---:|---:|
+| `mosr_project_res_norm_fp16` (ms) | 983.8 / 973.6 / 977.5 | **737.1 / 738.2 / 739.3** (-24.5%) |
+| `mosr_expand_gate_fp16` (ms), unchanged code | 1236.9 / 1244.2 / 1248.4 | 1271.8 / 1273.7 / 1278.7 (+2.5%) |
+| All kernels (ms) | 2768.3 / 2769.4 / 2777.9 | **2557.0 / 2556.6 / 2561.5** (-7.7%) |
+
+The untouched `expand_gate` slows by 2.5% in every pair. The likely causes are
+the 75 W cap lowering clocks under the higher load, or the two kernels
+contending for memory; the profile does not separate them.
+
+`benchmark_architectures.py mosr native-fp16`, 4 pages of `4x-test`:
+
+| | Before | After |
+|---|---:|---:|
+| Average batch-1 tile latency (ms) | 144.28 | **135.25** (-6.3%) |
+| Batch inference, all pages (s) | 3.463 | **3.246** (-6.3%) |
+| PSNR vs FP32 (dB) | 65.299 | 65.321 |
+| SSIMULACRA2 mean / min | 87.238 / 86.066 | 87.243 / 86.010 |
+| Peak in-page device memory (MiB) | 1383.2 | 1390.1 |
+
+Output is not bit-identical; each build is deterministic run to run.
+`__launch_bounds__` also steers the compiler's unrolling, which can change how
+operations fuse; the only arithmetic difference allowed is rounding, and PSNR
+and SSIMULACRA2 match. The 7 MiB peak difference is unexplained: register
+limits do not change allocations. Mixed is unchanged.
