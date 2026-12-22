@@ -49,6 +49,7 @@ workspaces and the FiGSR cap bug, the item 6 VRAM part), then the rest.
 | 6a FDAT upsample strips `[23, 9]` -> `[16, 16]` | **Rejected** | Arena unchanged (the trunk sets the peak); mixed b16 about 1.5% slower |
 | 6b SM-adaptive Gram width (128 -> 256) | Open, not measurable here | Speed claim is for `sm_89`/`sm_120`; this host is `sm_86` |
 | §2.5 L2 persistence, `sm_120` `stmatrix` | Open, not measurable here | Ada/Blackwell only |
+| Decouple HIP from the CUDA sources | Open, for the next HIP session | HIP builds `cuda/kernels/gaterv3`, `cuda/common/resize_rgb.cuh` and `cuda/tiling` from the CUDA tree. Give HIP its own copies (rewritten on the HIP side) so CUDA changes stop reaching it |
 | 7-14 Per-family kernel rewrites | **Phase 4, planned** | See "Phase 4: per-family kernels" for order and steps |
 | §2.5 FP16 cuFFT, custom FFT, Winograd | Open, experimental | |
 
@@ -1088,8 +1089,10 @@ are its claims until step 4.0 checks them.
   counts computed, and are marked as unmeasured on wide GPUs.
 - HIP compiles `cuda/kernels/gaterv3`, `cuda/common/resize_rgb.cuh` and
   `cuda/tiling` (`pemulih-gambar-hip/build.rs:200-202`). GateRV3 kernel changes
-  therefore reach HIP and cannot be built here (no hipcc). The other families'
-  CUDA kernels are CUDA-only. Vulkan is unaffected.
+  therefore reach HIP and cannot be built here (no hipcc). They may break the
+  HIP build; that is accepted and fixed later on HIP hardware. Each such commit
+  says so in the doc. The other families' CUDA kernels are CUDA-only. Vulkan is
+  unaffected.
 - Respect the backlog's "Known Dead Ends" list (section 6).
 
 ### 4.0 Baseline profile
@@ -1155,8 +1158,8 @@ first.
    - Port GateRV2's register-weight `local_gate` and all-level `gate_pool`.
    - Branch-grouped `inception`.
 
-   These reach HIP (see Rules). Report against the GateRV3 baseline
-   configuration (128 px, batch 16).
+   These reach HIP and may break it (see Rules). Report against the GateRV3
+   baseline configuration (128 px, batch 16).
 9. **ESRGAN (item 14).**
    - Batch the tail strips, `HalfAccum` template for `upconv_nearest2x_leaky`,
      coalesced epilogues.
