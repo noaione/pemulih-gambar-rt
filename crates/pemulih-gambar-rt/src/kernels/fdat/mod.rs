@@ -61,9 +61,17 @@ const PLAN_SCHEMA: u32 = 2;
 
 /// Head counts instantiated in `kernels.cu`: FDAT-M and FDAT-XL.
 const SUPPORTED_HEADS: [u32; 2] = [4, 6];
-#[cfg(any(feature = "cuda", feature = "hip"))]
-/// Partial sums per channel Gram, `CA_SPLITS` in `kernels.cu`.
+#[cfg(feature = "hip")]
+/// Partial sums per channel Gram, `CA_SPLITS` in the HIP kernels.
 const GRAM_SPLITS: usize = 128;
+/// Partial sums per channel Gram on CUDA. In the half modes they are also the Gram blocks per batch
+/// item, about 128 in all; FP32 runs a separate Gram kernel that is slower with fewer.
+// shortcut: tuned on 16 SMs, a big GPU at batch 16 may want more than 128 blocks; scale by SM count then.
+#[cfg(feature = "cuda")]
+const fn gram_splits(n: usize, fp32: bool) -> usize {
+    let splits = if fp32 { 128 } else { 128 / n };
+    if splits < 8 { 8 } else { splits }
+}
 #[cfg(any(feature = "cuda", feature = "hip"))]
 /// Channels per phase of the last transposed convolution, and of the RGB features after it.
 const UP1_LANES: usize = 4;
@@ -182,7 +190,10 @@ impl Buffers {
         let in_packed = place(&mut end, tokens * net.in_lanes * elem);
         let sums = place(&mut end, n * net.slots * 4);
         let cmap = place(&mut end, n * net.slots * 4);
-        let gram = place(&mut end, n * heads * GRAM_SPLITS * 960 * 4);
+        let gram = place(
+            &mut end,
+            n * heads * gram_splits(n, precision == Precision::Fp32) * 960 * 4,
+        );
         let attn = place(&mut end, n * heads * 900 * 4);
         let x = place(&mut end, tokens * net.slots * wide);
         let res = place(&mut end, tokens * net.slots * wide);

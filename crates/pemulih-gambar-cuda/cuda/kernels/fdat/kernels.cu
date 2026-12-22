@@ -347,12 +347,10 @@ __device__ __forceinline__ void residual_f32_impl(float* x, const float* x_in, c
 // Channel attention: Q^T K over every token of a tile, FP32 sums
 // -----------------------------------------------------------------------------
 
-// Partial sums per Gram matrix, GRAM_SPLITS in the session. Also the blocks per batch item of the half
-// modes' kernel, so it must be large enough to fill a big GPU.
-constexpr int CA_SPLITS = 128;
-
+// `splits` is the number of partial sums per Gram matrix, `gram_splits` in the session. It is also the
+// blocks per batch item of the half modes' kernel.
 template<int H>
-__device__ __forceinline__ void gram_f32_impl(float* partial, const float* qkv, int n, int area) {
+__device__ __forceinline__ void gram_f32_impl(float* partial, const float* qkv, int n, int area, int splits) {
     constexpr int S = 32 * H;
     __shared__ float sq[64 * 32];
     __shared__ float sk[64 * 32];
@@ -360,8 +358,8 @@ __device__ __forceinline__ void gram_f32_impl(float* partial, const float* qkv, 
     const int head = blockIdx.y;
     const int batch = blockIdx.z;
     const int tid = threadIdx.x;
-    const int start = int((long long)split * area / CA_SPLITS);
-    const int end = int((long long)(split + 1) * area / CA_SPLITS);
+    const int start = int((long long)split * area / splits);
+    const int end = int((long long)(split + 1) * area / splits);
     const float* q_src = qkv + size_t(batch) * area * S + head * 32;
     const float* k_src = q_src + size_t(n) * area * S;
     float acc[4] = {}, qn = 0.0f, kn = 0.0f;
@@ -386,7 +384,7 @@ __device__ __forceinline__ void gram_f32_impl(float* partial, const float* qkv, 
         }
         __syncthreads();
     }
-    float* dst = partial + ((batch * H + head) * CA_SPLITS + split) * 960;
+    float* dst = partial + ((batch * H + head) * splits + split) * 960;
     if (tid < 30) {
         dst[900 + tid] = qn;
         dst[930 + tid] = kn;
@@ -403,14 +401,15 @@ __device__ __forceinline__ float square_sum(unsigned packed) {
 
 // One row of one head's attention matrix per block of 32 threads.
 template<int H>
-__device__ __forceinline__ void channel_softmax_impl(float* attn, const float* partial, const float* temperature) {
+__device__ __forceinline__ void channel_softmax_impl(float* attn, const float* partial, const float* temperature,
+                                                     int splits) {
     const int head = blockIdx.x / 30;
     const int i = blockIdx.x % 30;
     const int batch = blockIdx.y;
     const int lane = threadIdx.x;
     float g = 0.0f, qn = 0.0f, kn = 0.0f;
-    const float* p = partial + (batch * H + head) * CA_SPLITS * 960;
-    for (int s = 0; s < CA_SPLITS; ++s, p += 960) {
+    const float* p = partial + (batch * H + head) * splits * 960;
+    for (int s = 0; s < splits; ++s, p += 960) {
         qn += p[900 + i];
         if (lane < 30) {
             kn += p[930 + lane];
@@ -1194,32 +1193,32 @@ __device__ __forceinline__ void fc2_impl(R* x, __half* out, __half* norm, const 
                                  fc2_w, gamma, beta, qkv_w, table, n, ring);
 }
 
-// A block handles every CA_SPLITS-th of `count` windows and adds the sum of their Gram matrices to
+// A block handles every `splits`-th of `count` windows and adds the sum of their Gram matrices to
 // `partial`, which the first strip clears. Q and K never leave the block.
 template<int H, bool HalfAcc, typename R>
 __device__ __forceinline__ void fc2_gram_impl(R* x, __half* out, __half* norm, const __half* hidden, float* partial,
                                               const float* smix_w, const __half* fc2_w, const float* gamma,
                                               const float* beta, const __half* qkv_w, int n, int h, int w, int first,
-                                              int ring, int count) {
+                                              int ring, int count, int splits) {
     // Six heads leave no shared memory for the sums, which then go to `partial` after every window.
     constexpr bool SHARED = (Lin<H>::A + Lin<H>::B) * sizeof(__half) + H * 960 * sizeof(float) <= 49152;
     __shared__ __align__(16) __half smem[Lin<H>::A + Lin<H>::B];
     __shared__ __align__(16) float sums[SHARED ? H * 960 : 1];
-    float* base = partial + (size_t(blockIdx.y) * H * CA_SPLITS + blockIdx.x) * 960;
-    auto total = [&](int idx) -> float& { return base[idx / 960 * CA_SPLITS * 960 + idx % 960]; };
+    float* base = partial + (size_t(blockIdx.y) * H * splits + blockIdx.x) * 960;
+    auto total = [&](int idx) -> float& { return base[idx / 960 * splits * 960 + idx % 960]; };
     for (int idx = threadIdx.x; idx < H * 960; idx += Lin<H>::THREADS) {
         if constexpr (SHARED) sums[idx] = 0.0f;
         else if (first == 0) total(idx) = 0.0f;
     }
     __syncthreads();
     auto add_windows = [&](float* gram, int stride) {
-        for (int index = blockIdx.x; index < count; index += CA_SPLITS)
+        for (int index = blockIdx.x; index < count; index += splits)
             fc2_window<H, HalfAcc, Next::Gram>(smem, gram, stride, Window(h, w, first + index), x, out, norm, hidden,
                                                smix_w, fc2_w, gamma, beta, qkv_w, nullptr, n, ring);
     };
     // A select between the pointers would hide from the compiler that the sums are in shared memory.
     if constexpr (!SHARED) {
-        add_windows(base, CA_SPLITS * 960);
+        add_windows(base, splits * 960);
     } else {
         add_windows(sums, 960);
         __syncthreads();
@@ -1405,8 +1404,9 @@ __device__ __forceinline__ void upsample_rgb_impl(__half* out, const __half* in,
                                        int hidden_dim) {                                                             \
         channel_map_impl<H, T>(cmap, sums, w1, w2, area, hidden_dim);                                                \
     }                                                                                                                \
-    KERNEL void channel_softmax_h##H##_##P(float* attn, const float* partial, const float* temperature) {            \
-        channel_softmax_impl<H>(attn, partial, temperature);                                                         \
+    KERNEL void channel_softmax_h##H##_##P(float* attn, const float* partial, const float* temperature,              \
+                                           int splits) {                                                             \
+        channel_softmax_impl<H>(attn, partial, temperature, splits);                                                 \
     }
 
 #define FDAT_F32(H)                                                                                                  \
@@ -1436,8 +1436,8 @@ __device__ __forceinline__ void upsample_rgb_impl(__half* out, const __half* in,
                                             const float* beta, int tokens, int area) {                               \
         residual_f32_impl<H, false>(x, x_in, proj, proj_b, cv, gate, out, gamma, beta, tokens, area);                \
     }                                                                                                                \
-    KERNEL void gram_h##H##_f32(float* partial, const float* qkv, int n, int area) {                                 \
-        gram_f32_impl<H>(partial, qkv, n, area);                                                                     \
+    KERNEL void gram_h##H##_f32(float* partial, const float* qkv, int n, int area, int splits) {                     \
+        gram_f32_impl<H>(partial, qkv, n, area, splits);                                                             \
     }                                                                                                                \
     KERNEL void channel_apply_h##H##_f32(float* qkv, const float* attn, int n, int area) {                           \
         channel_apply_impl<H>(qkv, attn, n, area);                                                                   \
@@ -1482,9 +1482,9 @@ __device__ __forceinline__ void upsample_rgb_impl(__half* out, const __half* in,
     }                                                                                                                \
     LIN_KERNEL(H) void fc2_gram_h##H##_##P(R* x, __half* out, __half* norm, const __half* hidden, float*             \
             partial, const float* smix_w, const __half* fc2_w, const float* gamma, const float* beta, const          \
-            __half* qkv_w, int n, int h, int w, int first, int ring, int count) {                                    \
+            __half* qkv_w, int n, int h, int w, int first, int ring, int count, int splits) {                        \
         fc2_gram_impl<H, HALF_ACC>(x, out, norm, hidden, partial, smix_w, fc2_w, gamma, beta, qkv_w, n, h, w,        \
-                first, ring, count);                                                                                 \
+                first, ring, count, splits);                                                                         \
     }                                                                                                                \
     LIN_KERNEL(H) void fc2_attn_h##H##_##P(R* x, __half* out, __half* norm, const __half* hidden, const float*       \
             smix_w, const __half* fc2_w, const float* gamma, const float* beta, const __half* qkv_w, const           \

@@ -11,7 +11,7 @@ use pemulih_gambar_cuda::{
 };
 
 use super::layout::Block;
-use super::{FdatSession, FdatShape, GRAM_SPLITS, RGB_LANES, UP1_LANES};
+use super::{FdatSession, FdatShape, RGB_LANES, UP1_LANES, gram_splits};
 use crate::error::{InferError, Result};
 
 /// Kernel names without their `_h{heads}_{precision}` suffix, and whether FP32 and the half modes
@@ -250,8 +250,9 @@ impl FdatSession {
         let mut blocks = columns * rows.len() as u32;
         args.extend([c.n, c.h, c.w, (columns * rows.start) as i32, ring as i32].map(I32));
         if matches!(k, K::Fc2Gram) {
-            args.push(I32(blocks as i32));
-            blocks = GRAM_SPLITS as u32;
+            let splits = gram_splits(c.n as usize, self.fp32);
+            args.extend([I32(blocks as i32), I32(splits as i32)]);
+            blocks = splits as u32;
         }
         let heads = if matches!(k, K::UpsampleRgb) {
             4
@@ -328,12 +329,14 @@ impl FdatSession {
             let gram = self.arena_ptr(self.buffers.gram);
             let attn = self.arena_ptr(self.buffers.attn);
             let size = [I32(c.n), I32(c.area as i32)];
+            let splits = gram_splits(c.n as usize, self.fp32) as i32;
             if self.fp32 {
-                let grid = (GRAM_SPLITS as u32, heads, n);
-                let args = [&[Ptr(gram), Ptr(c.qkv)], &size[..]].concat();
+                let grid = (splits as u32, heads, n);
+                let args = [&[Ptr(gram), Ptr(c.qkv)], &size[..], &[I32(splits)]].concat();
                 self.launch(K::Gram, c.stream, grid, 256, args)?;
             }
-            let args = [attn, gram, table].map(Ptr).to_vec();
+            let mut args = [attn, gram, table].map(Ptr).to_vec();
+            args.push(I32(splits));
             self.launch(K::ChannelSoftmax, c.stream, (30 * heads, n, 1), 32, args)?;
             if self.fp32 {
                 let grid = (cdiv(c.area, 128), heads, n);

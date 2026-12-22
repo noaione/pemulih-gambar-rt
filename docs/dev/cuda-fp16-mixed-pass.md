@@ -44,7 +44,8 @@ workspaces and the FiGSR cap bug, the item 6 VRAM part), then the rest.
 | 4 FP16 fidelity: GateRV2 | **Landed** (phase 3) | FP32 compute on the full-resolution decoder skip-fusion GEMM: +0.64 dB, batch-16 +0.6%, batch-1 -0.4% |
 | 4 FP16 fidelity: ESRGAN | **Landed** (phase 3) | FP32 compute on `conv_first`: +0.7 dB (4x), +0.9 dB (2x), no measurable cost; `hr_conv0` rejected (+0.13 dB for +2.8%) |
 | 4 FP16 fidelity: GFISRv2 | Not landed | `fp32_project_accum` +2.5 dB for +10%; needs item 8 |
-| 6a FDAT upsample strip balance (`[23, 9]` -> `[16, 16]`), batch-adaptive `gram_splits` | Open, phase 1 follow-up | VRAM, measurable here: backlog claims -14 to -21 MiB and -35 MiB at batch 16 |
+| 6a FDAT batch-adaptive `gram_splits` (half modes) | Landed | FDAT-M b16 128 px: -28 MiB arena, fp16 -18% and mixed -12% batch time; batch 1 unchanged |
+| 6a FDAT upsample strips `[23, 9]` -> `[16, 16]` | **Rejected** | Arena unchanged (the trunk sets the peak); mixed b16 about 1.5% slower |
 | 6b SM-adaptive Gram width (128 -> 256) | Open, not measurable here | Speed claim is for `sm_89`/`sm_120`; this host is `sm_86` |
 | §2.5 L2 persistence, `sm_120` `stmatrix` | Open, not measurable here | Ada/Blackwell only |
 | 7-14 Per-family kernel rewrites | Open, after phase 3 | DAT2/FDAT epilogue, GFISRv2, FiGSR, MoESR, GateRV2, GateRV3, MoSR, ESRGAN |
@@ -295,6 +296,55 @@ hash-identical. Mixed 512 picks the same plan set on every tuning in each build:
 before (c643...) and after (31fd...). Timed from saved caches, the new set is
 1.3% faster in all four pairs, for 16.5 MiB more workspace. Tuning itself can
 now touch up to `cap` while it times candidates, a peak during setup only.
+
+### Landed: batch-adaptive FDAT Gram splits (6a)
+
+Each FDAT channel Gram was summed in 128 partial sums per batch item, so the
+fp16 and mixed `fc2_gram` kernel ran 128 blocks per item. At batch 16 that is
+2048 blocks with about two windows each. The kernel reads and writes the 30 MiB
+partial buffer (16 x 4 heads x 128 x 960 floats, computed) once per FFN strip,
+and `channel_softmax` reduces 128 partials per row. The split count is now a
+kernel argument: `128 / n`, at least 8. That keeps about 128 Gram blocks in all,
+the batch-1 count. FP32 keeps 128 splits: its separate Gram kernel went from
+about 293 to 305 ms per batch-16 run with 8.
+
+| FDAT-M fp16/mixed, 16x3x128x128 | Before | After |
+|---|---:|---:|
+| Arena, 2x fp16 / mixed (MiB) | 112.2 / 144.2 | **84.1 / 116.1** |
+| Arena, 4x fp16 / mixed (MiB) | 354.2 / 482.2 | **326.1 / 454.1** |
+| Batch-16 run, 2x fp16 / mixed (ms) | 97.2 / 112.8 | **79.2 / 99.5** |
+| Page, 2x fp16 128 b16 (ms, 2 runs) | 1051 / 1056 | **890 / 861** |
+| Page, 2x mixed 128 b16 (ms) | 1205 / 1211 | **1019 / 1005** |
+| Page, 4x fp16 128 b16 (ms) | 3499 / 3483 | **3377 / 3334** |
+| In-page device memory, 2x fp16 / 4x fp16 (MiB) | 942 / 1220 | **914 / 1192** |
+
+Batch 2 saves 1.9 MiB. Batch 1 runs exactly as before (128 splits). A sweep on
+FDAT-M-2x fp16 found no better rule:
+- Batch 16 pages take 840 to 851 ms with 2 to 8 splits, and 866 to 905 ms with
+  16 or 32.
+- Batch-1 128 px tiles are fastest at 128 splits: 5.54 ms, against 5.95 ms at
+  32.
+- Batch 2 and 4 are flat across 32 to 64 and 8 to 32 splits.
+
+The backlog called the change bit-exact. It is not: the FP32 sums run in a
+different order. Raw-float PSNR against FP32 on 16 page tiles stays inside the
+run-to-run spread:
+
+| PSNR vs FP32 (dB), 2 runs | Before | After |
+|---|---:|---:|
+| FDAT-M-2x fp16 / mixed | 72.291, 72.299 / 76.315, 76.319 | 72.255, 72.312 / 76.328, 76.329 |
+| FDAT-M-4x fp16 / mixed | 69.650, 69.534 / 74.833, 74.825 | 69.578, 69.570 / 74.860, 74.835 |
+
+HIP and Vulkan keep 128 splits in their own kernels. Not measured: GPUs with
+more SMs, where 128 blocks at batch 16 may be too few. The code carries a
+`shortcut:` note to scale by SM count there.
+
+**Balanced upsample strips, rejected.** `[16, 16]` instead of `[23, 9]` shrinks
+the upsample ring, but the arena is unchanged at every measured shape (1x256,
+2x256, 1x512, 16x128, 16x256): the trunk sets the peak. Tile times, alternating
+builds three times:
+- fp16 at batch 1 and batch 16: no difference.
+- mixed at batch 16: 95.3 to 96.0 ms before, 96.8 to 97.9 ms after.
 
 ### Rejected (item 2)
 
