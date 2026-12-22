@@ -1,7 +1,8 @@
 # CUDA FP16 and mixed pass
 
-Work through the backlog in `sandbox/cuda-fp16-mixed-ideas.md`. Agreed scope
-for now: phases 1-3 (shared runtime, GateRV3 quick fixes, FP16 fidelity).
+Work through the backlog in `sandbox/cuda-fp16-mixed-ideas.md`. Phases 1-3
+(shared runtime, GateRV3 quick fixes, FP16 fidelity) and their follow-ups are
+done. Phase 4 (per-family kernels, items 7-14) is planned at the end.
 Every claim below is measured on the host below or marked as computed.
 
 ## Tracker
@@ -48,7 +49,7 @@ workspaces and the FiGSR cap bug, the item 6 VRAM part), then the rest.
 | 6a FDAT upsample strips `[23, 9]` -> `[16, 16]` | **Rejected** | Arena unchanged (the trunk sets the peak); mixed b16 about 1.5% slower |
 | 6b SM-adaptive Gram width (128 -> 256) | Open, not measurable here | Speed claim is for `sm_89`/`sm_120`; this host is `sm_86` |
 | §2.5 L2 persistence, `sm_120` `stmatrix` | Open, not measurable here | Ada/Blackwell only |
-| 7-14 Per-family kernel rewrites | Open, after phase 3 | DAT2/FDAT epilogue, GFISRv2, FiGSR, MoESR, GateRV2, GateRV3, MoSR, ESRGAN |
+| 7-14 Per-family kernel rewrites | **Phase 4, planned** | See "Phase 4: per-family kernels" for order and steps |
 | §2.5 FP16 cuFFT, custom FFT, Winograd | Open, experimental | |
 
 ## Host and method
@@ -1062,3 +1063,117 @@ Method note: a diagnostic build that shares the candidate's `PLAN_SCHEMA`
 also shares its plan-cache file name (the key does not hash Rust code), so
 the first clean 4x run restored the diagnostic's FP16 `conv_first` plan and
 showed no change. Diagnostic builds now use their own cache directory.
+
+## Phase 4: per-family kernels (items 7-14)
+
+Plan only; nothing below is measured yet. Percentages quoted from the backlog
+are its claims until step 4.0 checks them.
+
+### Rules
+
+- One change per commit. A/B as in phases 1-3: alternating fresh processes,
+  shared plan cache, a separate cache directory for diagnostic builds.
+- Report the family's batch throughput and individual batch-1 tile latency.
+  Output must be hash-identical; DAT2 and FDAT must stay inside the
+  baseline-vs-baseline spread. A change that moves output reports raw-float
+  PSNR against FP32 and SSIMULACRA2 on pages.
+- A speed change lands if it is faster on this host beyond noise (effects under
+  about 1% are not resolvable here) and slows no measured configuration. No new
+  opt-in options for small gains. FP16 fidelity gains go on by default if they
+  cost under about 1-2%.
+- Bump the family's `PLAN_SCHEMA` when a change alters what a cached plan
+  computes.
+- Claims about wide GPUs (SM fill, `sm_89`/`sm_120`) cannot be measured here.
+  Such changes land only if they are neutral or better here, with the block
+  counts computed, and are marked as unmeasured on wide GPUs.
+- HIP compiles `cuda/kernels/gaterv3`, `cuda/common/resize_rgb.cuh` and
+  `cuda/tiling` (`pemulih-gambar-hip/build.rs:200-202`). GateRV3 kernel changes
+  therefore reach HIP and cannot be built here (no hipcc). The other families'
+  CUDA kernels are CUDA-only. Vulkan is unaffected.
+- Respect the backlog's "Known Dead Ends" list (section 6).
+
+### 4.0 Baseline profile
+
+For each family, profile FP16 and mixed at its benchmark configuration with
+`nsys profile -t cuda --cuda-graph-trace=node`, and record the kernel table
+(top kernels, share of GPU time). Do this before working on the family. Drop a
+sub-item whose kernel takes under about 3% of GPU time. Check that the targeted
+code exists first: build with `-Xptxas -v` for claimed register spills, and
+read the code for claimed stalls.
+
+### Order and steps
+
+Ordered by claimed payoff per effort, with items that unlock a fidelity gain
+first.
+
+1. **GFISRv2 (item 8).** Two `cp_async_wait<0>()` sites are where the backlog
+   says (`kernels.cu:1191`, `1547`).
+   - Commit `load_a(ks+1)` as its own group and wait with
+     `cp_async_wait<1>()`, in `expand_gate` and `project_res_norm`.
+   - Single-buffer `a_frag` to remove the claimed spills in
+     `project_res_norm_f16_acc32`.
+   - Re-measure FP16 `fp32_project_accum=1`: +2.5 dB for +10% in phase 3. Make
+     it the default if its cost drops under about 2%.
+   - Coalesced `expand_gate` branch/Fourier epilogue, if the profile supports
+     it.
+2. **The same early-wait pattern elsewhere, one commit per family.**
+   - MoSR `cp_async_wait<0>()` at `kernels.cu:955` and `1415`.
+   - MoESR `project_k16_3tap` (`kernels.cu:893`).
+   - ESRGAN trunk `tap == 7` (`trunk.cuh:130`, `284`).
+
+   Each is checked in the code before the change.
+3. **MoESR (item 10).**
+   - Mixed `expand_gate_full/reduced_f32`: stream `b_frag[2][4]` and use the
+     4x2-warp layout with fewer N passes.
+   - `gate_branch_tiled` bank conflicts.
+   - `8x16` reduced-resolution `project` tile.
+4. **FiGSR (item 9).** Several commits.
+   - Split `expand_gate_half` into FP16 and FP32-accumulation kernels.
+   - Template `spatial_branch` on its kernel size.
+   - Decide whether `fuse_expand_gate` / `fuse_spatial_branch` become the
+     default (both are opt-in today, `figsr/mod.rs:177-179`), on speed, VRAM
+     and fidelity.
+   - Fuse `project` (80->32) with `residual_norm`.
+   - Fuse the Fourier chain (`fpe`, `bias_residual`, `fdc`, `spectrum_gelu`).
+   - Alias `Fourier`/`Spectral` into the arena.
+5. **DAT2, then FDAT (item 7).** Port HIP Pass 6's register-resident
+   residual/LayerNorm epilogue. HIP measured -14.6% (FP16) and -9.3% (mixed)
+   for DAT2 there. Then fix FDAT's `hold_branch` spill.
+6. **GateRV2 (item 11).**
+   - Its kernels build without fast math (`build.rs:15`). Use bounded fast
+     `mish`/`pixel_norm` in the half modes, keeping the attention denominators
+     exact. Measure fidelity on pages.
+   - Fold `fc1_tail` and `qkv` in FP32 at load.
+   - Let `inception_gate32_128` take any tile size.
+   - Split `pool_project` / `attention_reduce`, a wide-GPU change.
+7. **MoSR (item 13, rest).** The `fold_gps` part landed in phase 3. Remaining:
+   - Prepacked depthwise weights and 4 rows per thread in `mosr_dw_gate_planar`.
+   - `8x16` `mosr_project_res_norm` tile.
+   - Vectorized pointwise kernels.
+   - One conv for `dys_offset` and `dys_scope`.
+8. **GateRV3 (item 12).**
+   - Port GateRV2's register-weight `local_gate` and all-level `gate_pool`.
+   - Branch-grouped `inception`.
+
+   These reach HIP (see Rules). Report against the GateRV3 baseline
+   configuration (128 px, batch 16).
+9. **ESRGAN (item 14).**
+   - Batch the tail strips, `HalfAccum` template for `upconv_nearest2x_leaky`,
+     coalesced epilogues.
+   - Replace `hr_conv0` and `conv_first` with custom kernels last, as the
+     largest step. It removes cuDNN from ESRGAN, but `conv_first` must keep the
+     FP32 accumulation landed in phase 3.
+
+Outside phase 4 unless asked: SPAN/SMoSR `conv48` (backlog section 5.10),
+experimental FFT/Winograd work, and wide-GPU-only items (6b, L2 persistence).
+
+### Tooling
+
+The scratch benchmark scripts were removed in the clean-up. Rebuild them in the
+scratchpad:
+- a `run_tiled` page A/B with hashes and in-page VRAM;
+- an individual batch-1 tile latency timer;
+- a raw-float PSNR check against the kept FP32 references
+  (`output/cuda-fp16-mixed/*/fp32`, `gaterv3-ref`).
+
+Use `scripts/benchmark_architectures.py` for reported per-family figures.
