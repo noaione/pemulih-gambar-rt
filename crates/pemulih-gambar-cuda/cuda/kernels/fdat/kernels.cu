@@ -1374,8 +1374,15 @@ __device__ __forceinline__ void upsample_rgb_impl(__half* out, const __half* in,
 // -----------------------------------------------------------------------------
 
 #define KERNEL extern "C" __global__
-// Two blocks per SM hide the fetch latency; the bound caps the registers so both fit.
+// The bound caps the registers so that several blocks per SM hide the fetch latency. Three fit with four
+// heads, except on Turing, which has only 64 KB of shared memory per SM.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#define LIN_KERNEL(H) extern "C" __global__ __launch_bounds__(H * 64, (H) == 4 ? 3 : 2)
+#else
 #define LIN_KERNEL(H) extern "C" __global__ __launch_bounds__(H * 64, 2)
+#endif
+// Its Gram sums leave shared memory for two.
+#define GRAM_KERNEL(H) extern "C" __global__ __launch_bounds__(H * 64, 2)
 
 #define RGB_KERNEL extern "C" __global__ __launch_bounds__(256, 2)
 
@@ -1480,7 +1487,7 @@ __device__ __forceinline__ void upsample_rgb_impl(__half* out, const __half* in,
         fc2_impl<H, HALF_ACC, Next::None>(x, out, norm, hidden, smix_w, fc2_w, nullptr, nullptr, nullptr,            \
                 nullptr, n, h, w, first, ring);                                                                      \
     }                                                                                                                \
-    LIN_KERNEL(H) void fc2_gram_h##H##_##P(R* x, __half* out, __half* norm, const __half* hidden, float*             \
+    GRAM_KERNEL(H) void fc2_gram_h##H##_##P(R* x, __half* out, __half* norm, const __half* hidden, float*            \
             partial, const float* smix_w, const __half* fc2_w, const float* gamma, const float* beta, const          \
             __half* qkv_w, int n, int h, int w, int first, int ring, int count, int splits) {                        \
         fc2_gram_impl<H, HALF_ACC>(x, out, norm, hidden, partial, smix_w, fc2_w, gamma, beta, qkv_w, n, h, w,        \

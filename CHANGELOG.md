@@ -28,6 +28,7 @@
   - **GFISRv2** (`mixed`): loads the spectral projection inputs with 16-byte reads and fits three projection blocks per SM instead of two (~4% faster in total, output unchanged).
   - **FiGSR** (`fp16`, `mixed`): every block now runs on fused kernels instead of cuDNN (40% faster in `fp16`, 44% in `mixed`, 24-26 MiB less VRAM at 256×256; PSNR within 0.1 dB). `fuse_expand_gate` and `fuse_spatial_branch` now default to `1`; pass `0` for those two cuDNN paths.
   - **DAT2** (`fp16`, `mixed`): vectorizes the branch interaction and projection output (6% faster in `fp16`, 4% in `mixed`; same PSNR).
+  - **FDAT-M** (`fp16`, `mixed`): fits three kernel blocks per SM (8–10% faster in `fp16`, 4–6% in `mixed`; same output quality).
   - **GateRV3**: restores the dedicated strided 48→32 1×1 kernel (dropped in the Rust port), cutting FP16 batch-1 tile latency by ~1.5% on an RTX 3050.
 
 ### Fixed

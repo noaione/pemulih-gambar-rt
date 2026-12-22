@@ -67,6 +67,8 @@ workspaces and the FiGSR cap bug, the item 6 VRAM part), then the rest.
 | 9 FiGSR, all of phase 4 | **Done** | Pages -39.8% fp16, -44.1% mixed; -26 / -24 MiB; PSNR +0.07 / +0.04 dB |
 | 7 DAT2 `proj_fc1` interaction and output write | **Landed** (phase 4) | GPU time -5.6% in both modes; pages -6.3% fp16, -4.5% mixed; PSNR flat |
 | 7 DAT2 register-resident residual/LayerNorm epilogue (the HIP port) | Not taken (phase 4) | That stage costs at most 4% of fp16 `proj_fc1` here |
+| 7 FDAT-M fused kernels at 3 blocks/SM | **Landed** (phase 4) | Pages -7.6% fp16, -4.4% mixed (2x); -9% to -10%, -5.8% (4x); kernels bit-identical |
+| 7 FDAT branch in shared memory, 16-byte residual write, shared-memory carveout | Rejected (phase 4) | Within the spread |
 | 9 FiGSR `expand_gate` 8-row tile, reordered weights | Rejected (phase 4) | At most -4.5% of the fp16 kernel, within run-to-run spread |
 | 7-14 Per-family kernel rewrites | **Phase 4, in progress** | Re-ranked after the roofline check; see "Roofline summary" |
 | §2.5 FP16 cuFFT, custom FFT, Winograd | Open, experimental | |
@@ -1788,3 +1790,69 @@ Peak VRAM is unchanged. On 64x64, 45x83, 2x96x70 and 256x256 the half modes move
 by at most 0.06 dB. `fp32` does not run these kernels. Its output cannot be
 compared bit for bit: it differs between runs of one session by up to 6.6e-7,
 on the old build too, and the two builds differ by at most 5.7e-7.
+
+### Landed: FDAT-M fused kernels at three blocks per SM (item 7)
+
+The fused window kernels were bounded to two blocks per SM. With four heads a
+block has 256 threads and 32 KB of shared memory, so three fit on sm_80 and newer
+if the registers stay at 80. They compiled to 90-128. The bound is now 3 for them:
+80 registers or fewer, with up to 48 (fp16) and 88 (mixed) bytes of local memory
+per thread. Kept at two blocks:
+- `fc2_gram`: 47 KB of shared memory per block;
+- six heads (FDAT-XL): 48 KB, except `upsample_gelu` with 37 KB, which also fits
+  only twice;
+- Turing: 64 KB of shared memory per SM.
+
+GPU time, 20 forwards of 1x256x256, FDAT-M 2x, median of three alternating rounds:
+
+| Kernel | fp16 (ms) | mixed (ms) |
+|---|---:|---:|
+| `proj_fc1_channel` | 74.7 -> 61.8 (-17%) | 77.6 -> 68.3 (-12%) |
+| `proj_fc1_spatial` | 54.8 -> 47.7 (-13%) | 65.1 -> 57.9 (-11%) |
+| `fc2_attn` | 58.0 -> 50.1 (-14%) | 66.2 -> 65.0 (-2%) |
+| `fc2` | 15.8 -> 12.9 (-18%) | 17.6 -> 14.9 (-15%) |
+| `ln_attn` | 19.0 -> 17.7 (-7%) | 22.2 -> 22.5 (+1%) |
+| `upsample_gelu` | 10.3 -> 9.5 (-8%) | 15.0 -> 13.7 (-9%) |
+| `fc2_gram` (unchanged, control) | 85.8 -> 87.2 | 101.7 -> 102.4 |
+| Total | 371.4 -> 343.0 (-7.6%) | 434.8 -> 414.4 (-4.7%) |
+
+Mixed `ln_attn` spills 72 bytes and gains nothing; a bound of its own would not
+pay for itself.
+
+Benchmark (`benchmark_esrgan.py`, 256 px tiles, batch 1, overlap 32):
+
+| | Batch (s) | Batch-1 tile latency (ms) | PSNR (dB) | SSIMULACRA2 mean / min |
+|---|---:|---:|---:|---:|
+| 2x fp16 | 5.678 -> 5.247 (-7.6%) | 19.72 -> 18.22 | 70.383 -> 70.381 | 88.986 / 87.853 -> 88.994 / 87.789 |
+| 2x mixed | 6.771 -> 6.472 (-4.4%) | 23.51 -> 22.47 | 74.618 -> 74.622 | 89.134 / 87.989 -> 89.129 / 87.969 |
+| 4x fp16 | 7.370 / 7.375 -> 6.697 / 6.638 (-9.1% / -10.0%) | 76.78 / 76.82 -> 69.77 / 69.14 | timing only | |
+| 4x mixed | 8.798 -> 8.287 (-5.8%) | 91.65 -> 86.32 | timing only | |
+
+One run per build, except 4x fp16: its first pair is discarded because the old
+build's run was disturbed (7.938 s, and 19 MiB more VRAM than its two repeats).
+Peak VRAM is unchanged.
+
+**Output.** Each changed kernel, and `fc2_gram`, gives bit-identical output before
+and after on random inputs at 128x128 and 45x83 tokens, in both modes. Whole-model output
+cannot show this, for two reasons:
+- `branch` adds its FP32 channel sums with `atomicAdd`, in arrival order, so no
+  two runs match, in any mode. DAT2 does the same.
+- The plan cache is keyed by the kernel image, so any kernel edit retunes the
+  cuDNN plans. That alone moves small-image fp16 PSNR: the *old* build with three
+  fresh caches scored 68.5, 67.3 and 67.4 dB on 45x83. Do not read a 1 dB shift
+  there as a kernel effect.
+
+**Rejected**, fp16 `proj_fc1_channel` alone, two rounds (us):
+
+| Variant | Time |
+|---|---:|
+| Original | 298 / 281 |
+| Depthwise branch in shared memory instead of registers | 304 / 282 |
+| The same, and the residual written in 16-byte pieces | 325 / 287 |
+
+The DAT2 interaction rewrite does not carry over: FDAT's per-token spatial map is
+one dot product and a sigmoid, not 11 with GELUs. Requesting the maximum shared-memory carveout
+changed nothing either (fp16 total 343.0 without, 350.4 with; mixed 414.4 and
+413.9): the driver already fits three blocks.
+
+Not run: FDAT-XL (its kernels' bounds are unchanged), sm_75, sm_89 and sm_120.
