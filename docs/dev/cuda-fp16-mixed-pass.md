@@ -58,7 +58,7 @@ workspaces and the FiGSR cap bug, the item 6 VRAM part), then the rest.
 | Step 2: early `cp.async` waits in MoSR, MoESR, ESRGAN | **Rejected** (phase 4) | MoSR measured flat; ESRGAN's proposed reorder keeps the same 2-tap overlap; MoESR not tried after GFISRv2 and MoSR |
 | GateRV2 `local_gate` at 3 blocks/SM | **Rejected** (phase 4) | Spills at 80 registers: 3.4-7.4x slower |
 | 10 MoESR mixed `expand_gate` N-pass rewrite | **Rejected** (phase 4, computed) | Runs at ~90% of the FP32-accumulate peak; the claimed 1.4-1.7x cannot exceed ~1.1x here |
-| 7-14 Per-family kernel rewrites | **Phase 4, in progress** | Re-ranked after the roofline check; see "Roofline summary" | See "Phase 4: per-family kernels" for order and steps |
+| 7-14 Per-family kernel rewrites | **Phase 4, in progress** | Re-ranked after the roofline check; see "Roofline summary" |
 | §2.5 FP16 cuFFT, custom FFT, Winograd | Open, experimental | |
 
 ## Host and method
@@ -1348,8 +1348,11 @@ than the registers already give, except two:
   each thread keeps in registers do not fit 80.
 - **FDAT-M linear kernels** (`proj_fc1_*`, `fc2_attn`, `ln_attn`; 101-126
   registers, 2 blocks; 32 KB of shared memory, room for 3). A third block needs
-  85 registers or fewer. Not tried: that is a cut of 16-41 registers, against
-  18 for GateRV2, which already spilled.
+  80 registers or fewer (65536 / 768 threads, in 8-register steps). Not tried
+  here. GateRV2 is no guide: it pins 72 weights and 16 accumulators in
+  registers, while these kernels sit at `__launch_bounds__(256, 2)`, so ptxas
+  may only be using the slack up to 128. Revisit with item 7, whose epilogue
+  port changes their register use anyway.
 
 FiGSR and GateRV3 spend their top shares in cuDNN and cuBLASLt kernels, so the
 sweep does not reach them.
@@ -1366,10 +1369,12 @@ sweep does not reach them.
   needed. The backlog's fix issues it after `load_w_tap(8)` and waits at tap 7
   with `wait<1>`. The wait at the end of tap 8 then needs `w(next tap 0)`,
   which is committed after it, so it still waits for the input: two taps of
-  overlap again. More overlap needs a third input buffer.
+  overlap again. The input is already double-buffered across all 9 taps; more
+  overlap needs a deeper weight ring (3 or more `w` buffers).
 - **MoESR `project_k16_3tap`**: not tried. It runs at 80% (fp16) and 92%
-  (mixed) of peak and is shared-memory bound at 3 blocks. The same change was
-  flat in GFISRv2 and MoSR.
+  (mixed) of peak. fp16 is shared-memory bound at 3 blocks; mixed is
+  register-bound at 2 (`__launch_bounds__(128, 2)`). The same change was flat
+  in GFISRv2 and MoSR.
 
 Method note: the MoSR baseline read 2709 ms here against 2557-2561 ms for the
 same build an hour earlier, which looks like thermal drift. Only pairs run
@@ -1412,5 +1417,8 @@ here:
    pointwise kernels are memory-bound.
 5. **GateRV3 (item 12)** and **ESRGAN tail (item 14)**, after the above.
 
-Dropped for this host: MoESR item 10 (computed), the GFISRv2 and MoSR pipeline
-changes (measured), and the ESRGAN trunk fixes (computed).
+Dropped for this host: the MoESR mixed `expand_gate` N-pass rewrite (item 10,
+computed), the GFISRv2 and MoSR pipeline changes (measured), and the ESRGAN
+trunk fixes (computed). The rest of MoESR's time, about 24-27%
+(`gate_branch_tiled` bank conflicts and about 20 cuDNN and transition convs),
+is memory-bound and not ruled out by this check.
