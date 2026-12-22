@@ -1784,5 +1784,7 @@ Benchmark (`benchmark_dat2.py`, 96 tiles), one run per build:
 | fp16 | 22.210 -> 20.808 (-6.3%) | 231.4 -> 216.7 (-6.3%) | 69.165 -> 69.171 | 87.367 / 86.395 -> 87.372 / 86.335 |
 | mixed | 26.893 -> 25.688 (-4.5%) | 280.1 -> 267.6 (-4.5%) | 73.486 -> 73.474 | 87.507 / 86.555 -> 87.443 / 86.448 |
 
-Peak VRAM is unchanged. FP32 output is bit-identical on 64x64, 45x83, 2x96x70 and
-256x256, and the half modes move by at most 0.06 dB there.
+Peak VRAM is unchanged. On 64x64, 45x83, 2x96x70 and 256x256 the half modes move
+by at most 0.06 dB. `fp32` does not run these kernels. Its output cannot be
+compared bit for bit: it differs between runs of one session by up to 6.6e-7,
+on the old build too, and the two builds differ by at most 5.7e-7.
