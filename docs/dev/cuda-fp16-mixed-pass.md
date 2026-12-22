@@ -69,6 +69,7 @@ workspaces and the FiGSR cap bug, the item 6 VRAM part), then the rest.
 | 7 DAT2 register-resident residual/LayerNorm epilogue (the HIP port) | Not taken (phase 4) | That stage costs at most 4% of fp16 `proj_fc1` here |
 | 11 GateRV2 fast `mish` | **Landed** (phase 4) | GPU time -1.4%; batch-16 -1.5%, batch-1 latency -2.9% (fp16); PSNR flat. The plan expected 10-18% |
 | 11 GateRV2 latent `fc1` tail folded into `qkv` | **Landed** (phase 4) | -12 MiB peak VRAM, GPU time -0.5% to -0.9%, PSNR flat; +50 ms session creation |
+| 11 GateRV2 32-channel kernels at any tile size | **Landed** (phase 4) | Pages at 256 and 192 px tiles -10% to -11%; 128 px unchanged; byte-identical |
 | 11 GateRV2 fast `pixel_norm` reciprocal | Rejected (phase 4) | No gain |
 | 7 DAT2 half-mode window attention, no runtime divisions | **Landed** (phase 4) | Kernels -10% fp16, -11% mixed; GPU time -1.0%; bit-identical |
 | 7 FDAT-M fused kernels at 3 blocks/SM | **Landed** (phase 4) | Pages -7.6% fp16, -4.4% mixed (2x); -9% to -10%, -5.8% (4x); kernels bit-identical |
@@ -1960,3 +1961,33 @@ attention. It does not move: that rounding is not what limits either mode.
 The fold is 1.8 G multiply-adds on the CPU. One thread added 360 ms (FP64 sums)
 or 180 ms (FP32); splitting the rows over threads adds 50 ms. HIP and Vulkan pack
 their own weights and are unchanged.
+
+### Landed: GateRV2 32-channel kernels at any tile size (item 11)
+
+The full-resolution level had five kernels fixed to 128x128 tiles; every other
+size, edge tiles included, fell back to the generic ones. Only the fixed channel
+count makes them fast. They now take the size as an argument and run whenever the
+level has 32 channels. At 16x128x128, kernel alone (us; the last four are the
+fastest of eight interleaved rounds):
+
+| Kernel | Fixed 128 px | Any size | Generic |
+|---|---:|---:|---:|
+| `inception_gate32` | 748-784 | 743-752 | 1586-1623 |
+| `local_gate32` | 582 | 554 | 748 |
+| `pixel_norm_scaled32` | 473 | 464 | 547 |
+| `pixel_norm_mish32` | 503 | 503 | 530 |
+| `pixel_mish32` | 391 | 391 | 427 |
+
+All three give bit-identical outputs there; `inception_gate32` also matches the
+generic kernel at 256x256 and 88x72.
+
+| Workload | Before | After |
+|---|---:|---:|
+| fp16 pages, 256 px tiles, batch 4 (ms, three alternating rounds) | 1906 / 1918 / 1923 | 1704 / 1707 / 1710 (-11%) |
+| fp16 pages, 192 px tiles, batch 4 | 2159 / 2167 / 2174 | 1936 / 1954 / 1941 (-10%) |
+| fp16 GPU time, 8 forwards of 16x128x128 (ms, two rounds) | 299.6 / 297.7 | 297.2 / 297.5 |
+| mixed GPU time, same | 323.3 / 323.5 | 322.6 / 322.5 |
+
+Mixed pages at 256 px tiles: 2053 / 2058 -> 1845 / 1848 ms (-10%); at 128 px, batch
+16: 1927 / 1926 -> 1917 / 1920. Every page pair is byte-identical in both modes. Peak
+VRAM is unchanged.

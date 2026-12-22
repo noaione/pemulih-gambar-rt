@@ -219,14 +219,13 @@ __device__ void output_conv(Io* out, const half* features, const float* weight, 
 //   Mode 1: PixelUnshuffle(2) of a, which has channels / 4 channels at 2x size
 //   Mode 2: mish(a), or mish(a) * vec + b
 //   Mode 3: a * vec[image, channel] + b
-template<int Mode, bool FullTile = false, bool WriteNorm = true>
+template<int Mode, bool Narrow = false, bool WriteNorm = true>
 __device__ void pixel_norm(half* out_x, half* out_norm, const half* a, const half* b, const float* vec,
                            const float* scale, const float* offset, int channels, int lanes, int pixels, int width,
                            float inverse_root, int total) {
-    if constexpr (FullTile) {
+    if constexpr (Narrow) {
         channels = 32;
         lanes = 1;
-        pixels = 128 * 128;
         inverse_root = 0.1767766952966369f;
     }
     const int lane = threadIdx.x & (lanes - 1);
@@ -259,7 +258,7 @@ __device__ void pixel_norm(half* out_x, half* out_norm, const half* a, const hal
                 }
             } else if (Mode == 2) {
                 load8(a + at, v);
-                if (FullTile || vec) {
+                if (Narrow || vec) {
                     float shortcut[8];
                     load8(b + at, shortcut);
 #pragma unroll
@@ -289,8 +288,8 @@ __device__ void pixel_norm(half* out_x, half* out_norm, const half* a, const hal
         if (j < vectors) {
             const int c = 8 * (lane + j * lanes);
             const size_t at = size_t(pixel) * channels + c;
-            if (FullTile || out_x) store8(out_x + at, x + 8 * j);
-            if (WriteNorm && (FullTile || out_norm)) {
+            if (Narrow || out_x) store8(out_x + at, x + 8 * j);
+            if (WriteNorm && (Narrow || out_norm)) {
                 float normalized[8];
 #pragma unroll
                 for (int k = 0; k < 8; ++k) normalized[k] = fmaf(scale[c + k], x[8 * j + k] * inverse, offset[c + k]);
@@ -308,13 +307,10 @@ __device__ void pixel_norm(half* out_x, half* out_norm, const half* a, const hal
 // gated output, reduced in a fixed order, for the average pool.
 constexpr int gate_rows = 4;
 
-template<bool FullTile>
+template<bool Narrow>
 __device__ void local_gate_tile(half* out, float* partial, const half* in, const float* weight,
                                 const float* bias, int channels, int height, int width) {
-    if constexpr (FullTile) {
-        channels = 32;
-        height = width = 128;
-    }
+    if constexpr (Narrow) channels = 32;
     __shared__ float2 sums[256];
     const int pairs = channels / 2, columns = 256 / pairs;
     const int p = threadIdx.x % pairs, column = threadIdx.x / pairs;
@@ -393,8 +389,8 @@ extern "C" __global__ void local_gate(half* out, float* partial, const half* in,
     local_gate_tile<false>(out, partial, in, weight, bias, channels, height, width);
 }
 
-extern "C" __global__ void local_gate32_128(half* out, float* partial, const half* in, const float* weight,
-                                            const float* bias, int channels, int height, int width) {
+extern "C" __global__ void local_gate32(half* out, float* partial, const half* in, const float* weight,
+                                        const float* bias, int channels, int height, int width) {
     local_gate_tile<true>(out, partial, in, weight, bias, channels, height, width);
 }
 
@@ -567,14 +563,15 @@ extern "C" __global__ void inception_gate_aligned(
 
 // At C=32 the 48 gated channels are [36 identity | 4 square | 4 row | 4 column].
 // The last two eight-channel vectors can use fixed four-channel branch loads.
-extern "C" __global__ void inception_gate32_128(
+extern "C" __global__ void inception_gate32(
     half* out, const half* projected, const float* square, const float* square_bias,
-    const float* row, const float* row_bias, const float* column, const float* column_bias, int total) {
-    constexpr int side = 128, hidden = 48, stride = 2 * hidden;
+    const float* row, const float* row_bias, const float* column, const float* column_bias, int height,
+    int width, int total) {
+    constexpr int hidden = 48, stride = 2 * hidden;
     const int index = grid_index();
     if (index >= total) return;
     const int vector = index % (hidden / 8), pixel = index / (hidden / 8);
-    const int ch = vector * 8, x = pixel % side, y = pixel / side % side;
+    const int ch = vector * 8, x = pixel % width, y = pixel / width % height;
     const half* here = projected + size_t(pixel) * stride;
     float gates[8], value[8];
     load8(here + ch, gates);
@@ -585,11 +582,11 @@ extern "C" __global__ void inception_gate32_128(
             for (int k = 0; k < 4; ++k) value[k + 4] = square_bias[k];
             const half* center = here + hidden + 36;
             for (int ky = 0; ky < 3; ++ky) {
-                if (unsigned(y + ky - 1) >= side) continue;
+                if (unsigned(y + ky - 1) >= height) continue;
                 for (int kx = 0; kx < 3; ++kx) {
-                    if (unsigned(x + kx - 1) >= side) continue;
+                    if (unsigned(x + kx - 1) >= width) continue;
                     float sample[4];
-                    load4(center + ((ky - 1) * side + kx - 1) * stride, sample);
+                    load4(center + ((ky - 1) * width + kx - 1) * stride, sample);
 #pragma unroll
                     for (int k = 0; k < 4; ++k)
                         value[k + 4] = fmaf(square[k * 9 + ky * 3 + kx], sample[k], value[k + 4]);
@@ -605,15 +602,15 @@ extern "C" __global__ void inception_gate32_128(
         const half* bands = here + hidden + 40;
         for (int tap = 0; tap < 11; ++tap) {
             const int offset = tap - 5;
-            if (unsigned(x + offset) < side) {
+            if (unsigned(x + offset) < width) {
                 float sample[4];
                 load4(bands + offset * stride, sample);
 #pragma unroll
                 for (int k = 0; k < 4; ++k) value[k] = fmaf(row[k * 11 + tap], sample[k], value[k]);
             }
-            if (unsigned(y + offset) < side) {
+            if (unsigned(y + offset) < height) {
                 float sample[4];
-                load4(bands + offset * side * stride + 4, sample);
+                load4(bands + offset * width * stride + 4, sample);
 #pragma unroll
                 for (int k = 0; k < 4; ++k) value[k + 4] = fmaf(column[k * 11 + tap], sample[k], value[k + 4]);
             }
@@ -815,6 +812,6 @@ PIXEL_NORM(3)
 extern "C" __global__ void NAME(half* x, half* norm, const half* a, const half* b, const float* v, \
     const float* s, const float* o, int c, int lanes, int p, int w, float r, int t) \
     { pixel_norm<MODE, true, WRITE_NORM>(x, norm, a, b, v, s, o, c, lanes, p, w, r, t); }
-PIXEL_NORM_FULL(pixel_mish32_128, 2, false)
-PIXEL_NORM_FULL(pixel_norm_mish32_128, 2, true)
-PIXEL_NORM_FULL(pixel_norm_scaled32_128, 3, true)
+PIXEL_NORM_FULL(pixel_mish32, 2, false)
+PIXEL_NORM_FULL(pixel_norm_mish32, 2, true)
+PIXEL_NORM_FULL(pixel_norm_scaled32, 3, true)

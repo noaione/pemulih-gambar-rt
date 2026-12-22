@@ -168,7 +168,7 @@ impl Gaterv2Session {
         let pixels = h * w;
         let rows = n * pixels;
         let hidden = 3 * dim / 2;
-        let full_tile = dim == 32 && h == 128 && w == 128;
+        let dim32 = dim == 32;
 
         self.gemm(
             stream,
@@ -199,7 +199,7 @@ impl Gaterv2Session {
             let mut w_arg = w;
             self.launch3(
                 stream,
-                if full_tile {
+                if dim32 {
                     KernelFn::LocalGate32
                 } else {
                     KernelFn::LocalGate
@@ -246,7 +246,7 @@ impl Gaterv2Session {
         self.pixel_norm(
             stream,
             &PixelNorm {
-                mode: if full_tile {
+                mode: if dim32 {
                     KernelFn::NormScaled32
                 } else {
                     KernelFn::NormScaled
@@ -289,7 +289,9 @@ impl Gaterv2Session {
         let mut rw_b = self.param(m.row_b)?;
         let mut cl_w = self.param(m.column_w)?;
         let mut cl_b = self.param(m.column_b)?;
-        if full_tile {
+        if dim32 {
+            let mut h_arg = h;
+            let mut w_arg = w;
             self.elementwise(
                 stream,
                 KernelFn::InceptionGate32,
@@ -303,6 +305,8 @@ impl Gaterv2Session {
                     (&mut rw_b as *mut u64).cast(),
                     (&mut cl_w as *mut u64).cast(),
                     (&mut cl_b as *mut u64).cast(),
+                    (&mut h_arg as *mut i32).cast(),
+                    (&mut w_arg as *mut i32).cast(),
                 ],
             )?;
         } else if dim % 64 == 0 {
@@ -380,7 +384,7 @@ impl Gaterv2Session {
                 fp32_compute: false,
             },
         )?;
-        let finish = if full_tile {
+        let finish = if dim32 {
             if next.present {
                 KernelFn::NormMish32
             } else {
