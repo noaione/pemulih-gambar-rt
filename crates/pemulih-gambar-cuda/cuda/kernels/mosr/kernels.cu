@@ -840,6 +840,26 @@ extern "C" __global__ void dysample_nhwc(half* sampled, const half* state, const
     const half* p10 = state + (base + size_t(y1) * w + x0) * dim + g * group_ch;
     const half* p11 = state + (base + size_t(y1) * w + x1) * dim + g * group_ch;
     half* dst = sampled + size_t(out_pix) * dim + g * group_ch;
+    // `dim` is a multiple of 8, so groups of a multiple of four channels start on 8-byte boundaries.
+    if (group_ch % 4 == 0) {
+        for (int k = 0; k < group_ch; k += 4) {
+            const uint2 a = *reinterpret_cast<const uint2*>(p00 + k), b = *reinterpret_cast<const uint2*>(p01 + k);
+            const uint2 c = *reinterpret_cast<const uint2*>(p10 + k), d = *reinterpret_cast<const uint2*>(p11 + k);
+            uint2 out;
+#pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                const float2 va = __half22float2(reinterpret_cast<const half2*>(&a)[j]);
+                const float2 vb = __half22float2(reinterpret_cast<const half2*>(&b)[j]);
+                const float2 vc = __half22float2(reinterpret_cast<const half2*>(&c)[j]);
+                const float2 vd = __half22float2(reinterpret_cast<const half2*>(&d)[j]);
+                reinterpret_cast<half2*>(&out)[j] =
+                    __floats2half2_rn(w00 * va.x + w01 * vb.x + w10 * vc.x + w11 * vd.x,
+                                      w00 * va.y + w01 * vb.y + w10 * vc.y + w11 * vd.y);
+            }
+            *reinterpret_cast<uint2*>(dst + k) = out;
+        }
+        return;
+    }
     for (int k = 0; k < group_ch; ++k) {
         const float val = w00 * __half2float(p00[k]) + w01 * __half2float(p01[k]) + w10 * __half2float(p10[k])
                           + w11 * __half2float(p11[k]);

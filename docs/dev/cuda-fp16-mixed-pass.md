@@ -81,6 +81,8 @@ workspaces and the FiGSR cap bug, the item 6 VRAM part), then the rest.
 | 13 MoSR 16-byte pointwise kernels | Rejected (phase 4) | 0 to -7% of kernels that total ~3% of fp16 |
 | 13 MoSR `gps_shuffle` per run of pixels | Rejected (phase 4) | fp16 kernel -30% (~0.35% of the total), mixed kernel 6x slower |
 | 13 MoSR `8x16` `project_res_norm` tile | Not taken (phase 4, computed) | Same 512 threads per SM here, more halo and weight reads; needs a wide GPU to judge |
+| 13 MoSR DySample in 8-byte reads | **Landed** (phase 4) | Kernel -72%: MoSR-T pages -8% fp16, -5% mixed; bit-identical |
+| 13 MoSR one convolution for `dys_offset` and `dys_scope` | Open, low priority | Would save one read of the state; both feed a kernel that no longer dominates |
 | 7-14 Per-family kernel rewrites | **Phase 4, in progress** | Re-ranked after the roofline check; see "Roofline summary" |
 | §2.5 FP16 cuFFT, custom FFT, Winograd | Open, experimental | |
 
@@ -2050,3 +2052,26 @@ at context creation, 6 when the retuned cuDNN plans load.
   `combine_body_shortcut` 0%.
 - *`gps_shuffle` writing a run of `scale` pixels per thread.* 300 -> 184-232 us in
   fp16, but 600 -> 3890 us in mixed, whose eight unfolded heads it reads.
+
+### Landed: MoSR DySample in 8-byte reads (item 13)
+
+`dysample_nhwc` blended four input pixels one 2-byte channel at a time and took
+13% of MoSR-T's fp16 GPU time. It now moves four channels per access when a
+group has a multiple of four channels (12 in MoSR-T); other group sizes keep the
+scalar loop. MoSR-T 2x, `d = 48`, four groups:
+
+| | Before | After |
+|---|---:|---:|
+| `dysample_nhwc`, 10 forwards of 256x256, fp16 (ms, two rounds) | 10.5 / 10.5 | 2.9 / 2.9 |
+| GPU time, fp16 (ms) | 78.3 / 77.3 | 70.9 / 70.2 |
+| GPU time, mixed (ms) | 115.1 / 115.2 | 107.9 / 107.0 |
+| Pages, fp16 (s, three rounds) | 0.687 / 0.692 / 0.693 | 0.627 / 0.637 / 0.643 (-8%) |
+| Pages, mixed (s) | 0.993 / 1.001 / 1.008 | 0.957 / 0.945 / 0.951 (-5%) |
+| Batch-1 tile latency, fp16 (ms) | 28.62 / 28.85 / 28.86 | 26.13 / 26.52 / 26.79 |
+| Batch-1 tile latency, mixed (ms) | 41.36 / 41.71 / 41.99 | 39.88 / 39.36 / 39.62 |
+| Raw PSNR, fp16 / mixed (dB) | 66.437 / 70.116 | 66.833 / 70.116 |
+
+The kernel is bit-identical at six shapes, covering scales 2 to 4 and both
+paths. The fp16 PSNR change is plan choice, not the kernel. A first profile
+round was dropped: the GPU changed clocks between its two builds, which the
+untouched `expand_gate` shows.
