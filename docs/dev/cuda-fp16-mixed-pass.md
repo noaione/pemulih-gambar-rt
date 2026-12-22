@@ -65,6 +65,8 @@ workspaces and the FiGSR cap bug, the item 6 VRAM part), then the rest.
 | 9 FiGSR Fourier filter in one FP32 kernel, FFT buffers aliased | **Landed** (phase 4) | Pages -6.4% fp16, -5.1% mixed; -12 / -10 MiB; page PSNR flat |
 | 9 FiGSR `inverse_norm` in the spatial launch, one epilogue | **Landed** (phase 4) | GPU time -2.7% fp16, -2.4% mixed; pages -4.1% / -1.7% |
 | 9 FiGSR, all of phase 4 | **Done** | Pages -39.8% fp16, -44.1% mixed; -26 / -24 MiB; PSNR +0.07 / +0.04 dB |
+| 7 DAT2 `proj_fc1` interaction and output write | **Landed** (phase 4) | GPU time -5.6% in both modes; pages -6.3% fp16, -4.5% mixed; PSNR flat |
+| 7 DAT2 register-resident residual/LayerNorm epilogue (the HIP port) | Not taken (phase 4) | That stage costs at most 4% of fp16 `proj_fc1` here |
 | 9 FiGSR `expand_gate` 8-row tile, reordered weights | Rejected (phase 4) | At most -4.5% of the fp16 kernel, within run-to-run spread |
 | 7-14 Per-family kernel rewrites | **Phase 4, in progress** | Re-ranked after the roofline check; see "Roofline summary" |
 | §2.5 FP16 cuFFT, custom FFT, Winograd | Open, experimental | |
@@ -1730,3 +1732,57 @@ two alternating runs per build (quality from the scored run of each):
 What is left of fp16 GPU time (1023 ms): `expand_gate_f16` 38%,
 `spatial_branches` 23%, `project_residual_f16` 19%, cuFFT about 12%,
 `spectral_mix` 5%, and about 3% outside the blocks. No item 9 work remains.
+
+### Landed: DAT2 `proj_fc1` interaction and output write (item 7)
+
+Item 7 proposed porting HIP's register-resident residual/LayerNorm epilogue. The
+rates say the time is elsewhere. For 65536 tokens (one 256x256 tile), with the
+MMAs and the DRAM bytes each at their computed peak:
+
+| fp16 kernel | MMAs (us) | DRAM (us) | Sum (us) | Measured (us) |
+|---|---:|---:|---:|---:|
+| `fc2` | 174 | 393 | 567 | 544 |
+| `ln_qkv` | 523 | 786 | 1309 | 1481 |
+| `fc2_ln_qkv` | 697 | 786 | 1483 | 1533 |
+| `proj_fc1` | 523 | 786 | 1309 | 2059 |
+
+`fc2_ln_qkv` has the same residual/LayerNorm stage and sits at the sum. Only
+`proj_fc1`, 32% of fp16 GPU time, is far above it. The kernel alone, one stage
+replaced at a time (fp16 / mixed, spatial variant, full: 2067 / 2174 us):
+
+| Replaced | Saves, fp16 (us) | Saves, mixed (us) |
+|---|---:|---:|
+| Branch interaction, by a plain copy (131 us of it is the second branch's DRAM read) | 468 | 527 |
+| Residual and LayerNorm, by a plain copy | 81 | 385 |
+| Final LayerNorm and write, by the vectorized write of the same bytes | 304 | 194 |
+
+Most of the mixed residual saving is its FP32 state, 100 MB per launch, or 524 us
+at peak bandwidth.
+
+Changes, for both half modes:
+- The 192 -> 11 projection of the row gate runs on the tensor cores with FP32
+  accumulation; its weights are rounded to FP16 when staged. Before, every lane
+  summed its share, with 55 shuffles per row.
+- One thread computes each row's 11 GELUs and sigmoid. Before, all 32 lanes did.
+- Branches load, and the mixed result and the second hidden plane store, in
+  16-byte vectors instead of 2-byte elements.
+
+Kernel alone, second of two alternating rounds: fp16 1872 -> 1543 us (spatial) and
+1866 -> 1556 (channel); mixed 2216 -> 2042 and 2189 -> 2057.
+
+GPU time, 5 forwards of 1x256x256, one adjacent pair per mode:
+
+| | `proj_fc1`, both variants (ms) | Total (ms) |
+|---|---:|---:|
+| fp16 | 367.5 -> 296.2 (-19%) | 1133.9 -> 1070.3 (-5.6%) |
+| mixed | 443.1 -> 373.8 (-16%) | 1374.9 -> 1298.6 (-5.6%) |
+
+Benchmark (`benchmark_dat2.py`, 96 tiles), one run per build:
+
+| | Batch (s) | Batch-1 tile latency (ms) | PSNR (dB) | SSIMULACRA2 mean / min |
+|---|---:|---:|---:|---:|
+| fp16 | 22.210 -> 20.808 (-6.3%) | 231.4 -> 216.7 (-6.3%) | 69.165 -> 69.171 | 87.367 / 86.395 -> 87.372 / 86.335 |
+| mixed | 26.893 -> 25.688 (-4.5%) | 280.1 -> 267.6 (-4.5%) | 73.486 -> 73.474 | 87.507 / 86.555 -> 87.443 / 86.448 |
+
+Peak VRAM is unchanged. FP32 output is bit-identical on 64x64, 45x83, 2x96x70 and
+256x256, and the half modes move by at most 0.06 dB there.

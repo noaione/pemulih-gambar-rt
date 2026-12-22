@@ -1307,54 +1307,78 @@ __device__ __forceinline__ void stage_copy(__half* asmem, const __half* input, i
 }
 
 // Adaptive interaction of the attention and convolution branches; `scratch` is the weight stage.
+// `primary` drives the 192 -> 11 -> 1 row gate and takes the channel map, `secondary` takes the gate.
 template<bool SpatialMode>
 __device__ __forceinline__ void stage_interaction(__half* asmem, __half* scratch, const __half* att, const __half* cv,
                                                   const float* cmap, const float* si_w1, const float* si_b1,
                                                   const float* si_w2, const float* si_b2, int m0, int tokens,
                                                   int area) {
-    // 11 x 180 weights with the padding slots dropped, then both 11-entry vectors.
-    static_assert((11 * 180 + 22) * sizeof(float) <= LIN_B * sizeof(__half), "Interaction weights exceed the stage");
-    float* sw = reinterpret_cast<float*>(scratch);
+    constexpr int hidden = 11, slots = 16;
+    const __half* primary = SpatialMode ? att : cv;
+    const __half* secondary = SpatialMode ? cv : att;
+    // [6][slots][32] weights, then [3][LIN_M][slots] partial sums. The gates reuse the weights.
+    static_assert(slots * 192 * sizeof(__half) + 3 * LIN_M * slots * sizeof(float) <= LIN_B * sizeof(__half),
+                  "Interaction stages exceed the weight stage");
+    float* partial = reinterpret_cast<float*>(scratch + slots * 192);
+    float* gates = reinterpret_cast<float*>(scratch);
     const int tid = threadIdx.x;
     const int lane = tid & 31;
-    for (int idx = tid; idx < 11 * 180; idx += LIN_THREADS) {
-        const int h = idx / 180;
-        const int c = idx - h * 180;
-        sw[idx] = si_w1[h * 192 + (c / 30) * 32 + c % 30];
+    static_assert(LIN_THREADS == slots * 24, "One 8-channel weight chunk per thread");
+    {
+        const int row = tid / 24, chunk = tid % 24;
+        __half* target = scratch + (chunk >> 2) * slots * 32 + swizzle32(row, chunk & 3);
+#pragma unroll
+        for (int c = 0; c < 8; ++c) {
+            const bool real = row < hidden && (chunk & 3) * 8 + c < 30;
+            target[c] = __float2half_rn(real ? si_w1[row * 192 + chunk * 8 + c] : 0.0f);
+        }
     }
-    if (tid < 11) {
-        sw[1980 + tid] = si_b1[tid];
-        sw[1991 + tid] = si_w2[tid];
+    stage_copy(asmem, primary, m0, tokens);
+
+    const int warp_m = (tid >> 5) & 3, third = tid >> 7;
+    Accumulator<false> acc[2];
+#pragma unroll
+    for (int step = 0; step < 4; ++step) {
+        const int ks = third * 2 + (step >> 1), kk = step & 1;
+        unsigned a[4], b[4];
+        load_matrix_x4(a, asmem + ks * LIN_M * 32 + swizzle32(warp_m * 16 + (lane & 15), kk * 2 + (lane >> 4)));
+        load_matrix_x4(b, scratch + ks * slots * 32 + swizzle32((lane >> 4) * 8 + (lane & 7), kk * 2 + ((lane >> 3) & 1)));
+        acc[0].mma(a, b[0], b[1]);
+        acc[1].mma(a, b[2], b[3]);
     }
-    const float sb2 = si_b2[0];
+#pragma unroll
+    for (int part = 0; part < 4; ++part) {
+        const float2 v = acc[part >> 1].pair(part & 1);
+        const int row = warp_m * 16 + (part & 1) * 8 + (lane >> 2);
+        store_pair(partial + (third * LIN_M + row) * slots + (part >> 1) * 8 + (lane & 3) * 2, v.x, v.y);
+    }
     __syncthreads();
-    for (int row = tid >> 5; row < LIN_M; row += LIN_WARPS) {
-        const int token = m0 + row;
-        const bool valid = token < tokens && lane < 30;
-        float a[6], c[6], hsum[11] = {};
+    if (tid < LIN_M) {
+        float gate = si_b2[0];
 #pragma unroll
-        for (int k = 0; k < 6; ++k) {
-            const size_t at = size_t(token) * 192 + k * 32 + lane;
-            a[k] = valid ? __half2float(att[at]) : 0.0f;
-            c[k] = valid ? __half2float(cv[at]) : 0.0f;
+        for (int h = 0; h < hidden; ++h) {
+            const float* sum = partial + tid * slots + h;
+            gate += gelu(sum[0] + sum[LIN_M * slots] + sum[2 * LIN_M * slots] + si_b1[h]) * si_w2[h];
         }
-        if (lane < 30) {
+        gates[tid] = sigmoid(gate);
+    }
+    __syncthreads();
+    for (int idx = tid; idx < LIN_M * 24; idx += LIN_THREADS) {
+        const int row = idx / 24, chunk = idx - row * 24, token = m0 + row;
+        if (token >= tokens) break;
+        uint4* slot = reinterpret_cast<uint4*>(asmem + (chunk >> 2) * LIN_M * 32 + swizzle32(row, chunk & 3));
+        uint4 first = *slot;
+        const uint4 second = *reinterpret_cast<const uint4*>(secondary + size_t(token) * 192 + chunk * 8);
+        const float* map = cmap + (token / area) * 192 + chunk * 8;
+        const float gate = gates[row];
+        __half* mixed = reinterpret_cast<__half*>(&first);
 #pragma unroll
-            for (int h = 0; h < 11; ++h) {
-#pragma unroll
-                for (int k = 0; k < 6; ++k) hsum[h] += (SpatialMode ? a[k] : c[k]) * sw[h * 180 + k * 30 + lane];
-            }
+        for (int c = 0; c < 8; ++c) {
+            const float value = __half2float(mixed[c]) * map[c] +
+                                __half2float(reinterpret_cast<const __half*>(&second)[c]) * gate;
+            mixed[c] = __float2half_rn((chunk & 3) * 8 + c < 30 ? value : 0.0f);
         }
-        float gate = sb2;
-#pragma unroll
-        for (int h = 0; h < 11; ++h) gate += gelu(warp_sum(hsum[h]) + sw[1980 + h]) * sw[1991 + h];
-        const float sp = sigmoid(gate);
-        const float* cm = cmap + (token / area) * 192;
-#pragma unroll
-        for (int k = 0; k < 6; ++k) {
-            const float ch = valid ? cm[k * 32 + lane] : 0.0f;
-            a_slot(asmem, row, k, lane) = __float2half_rn(SpatialMode ? a[k] * ch + c[k] * sp : a[k] * sp + c[k] * ch);
-        }
+        *slot = first;
     }
     __syncthreads();
 }
@@ -1442,14 +1466,19 @@ __device__ __forceinline__ void proj_fc1_impl(R* x, const R* x_in, const __half*
     stage_output<true, HalfAcc>(bsmem, acc, fc1_b + 192);
     __syncthreads();
     for (int row = threadIdx.x >> 5; row < LIN_M && m0 + row < tokens; row += LIN_WARPS) {
-        __half* x2 = hidden + (size_t(tokens) + m0 + row) * 192 + lane;
         float v[6];
 #pragma unroll
         for (int k = 0; k < 6; ++k) v[k] = __half2float(bsmem[stage_offset(bsmem, row, k * 32 + lane)]);
         normalize_row(v);
 #pragma unroll
         for (int k = 0; k < 6; ++k)
-            x2[k * 32] = __float2half_rn(lane < 30 ? v[k] * gamma[k * 32 + lane] + beta[k * 32 + lane] : 0.0f);
+            bsmem[stage_offset(bsmem, row, k * 32 + lane)] =
+                __float2half_rn(lane < 30 ? v[k] * gamma[k * 32 + lane] + beta[k * 32 + lane] : 0.0f);
+        __syncwarp();
+        // The row leaves in 16-byte pieces; 2-byte writes here cost about 15% of the kernel.
+        if (lane < 24)
+            *reinterpret_cast<uint4*>(hidden + (size_t(tokens) + m0 + row) * 192 + lane * 8) =
+                *reinterpret_cast<const uint4*>(bsmem + stage_offset(bsmem, row, lane * 8));
     }
 }
 
