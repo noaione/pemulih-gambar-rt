@@ -58,6 +58,7 @@ workspaces and the FiGSR cap bug, the item 6 VRAM part), then the rest.
 | Step 2: early `cp.async` waits in MoSR, MoESR, ESRGAN | **Rejected** (phase 4) | MoSR measured flat; ESRGAN's proposed reorder keeps the same 2-tap overlap; MoESR not tried after GFISRv2 and MoSR |
 | GateRV2 `local_gate` at 3 blocks/SM | **Rejected** (phase 4) | Spills at 80 registers: 3.4-7.4x slower |
 | 10 MoESR mixed `expand_gate` N-pass rewrite | **Rejected** (phase 4, computed) | Runs at ~90% of the FP32-accumulate peak; the claimed 1.4-1.7x cannot exceed ~1.1x here |
+| 9 FiGSR `fuse_expand_gate` + `fuse_spatial_branch` default on | **Landed** (phase 4) | fp16 -12.3%, mixed -27.1% batch and batch-1 tile latency; -16 MiB; PSNR -0.02 / +0.05 dB |
 | 7-14 Per-family kernel rewrites | **Phase 4, in progress** | Re-ranked after the roofline check; see "Roofline summary" |
 | §2.5 FP16 cuFFT, custom FFT, Winograd | Open, experimental | |
 
@@ -1422,3 +1423,45 @@ computed), the GFISRv2 and MoSR pipeline changes (measured), and the ESRGAN
 trunk fixes (computed). The rest of MoESR's time, about 24-27%
 (`gate_branch_tiled` bank conflicts and about 20 cuDNN and transition convs),
 is memory-bound and not ruled out by this check.
+
+### Landed: FiGSR fusions on by default (item 9)
+
+`fuse_expand_gate` (3x3 32->160 expansion, identity gate and FFT packing in
+one tensor-core kernel) and `fuse_spatial_branch` (split, 8->8 conv and gate of
+the 13x13, 1x17 and 17x1 branches) were opt-in, pending validation on this
+host. Both now default to `1` in `fp16` and `mixed`; `fp32` is unchanged.
+
+GPU time, 40 forwards of 1x256x256:
+
+| Options | fp16 (ms) | mixed (ms) | Launches |
+|---|---:|---:|---:|
+| Neither (old default) | 1782.4 | 2285.2 | 23560 |
+| `fuse_expand_gate` | 1684.7 | 1987.7 | 21640 |
+| `fuse_spatial_branch` | 1718.8 | 1975.9 | 17800 |
+| Both | 1511.5 (-15.2%) | 1646.2 (-28.0%) | 15880 |
+
+Benchmark (`samples/2x-test`, 256 px, batch 1):
+
+| | Batch (s) | Batch-1 tile latency (ms) | PSNR (dB) | SSIMULACRA2 mean / min | Peak (MiB) |
+|---|---:|---:|---:|---:|---:|
+| fp16, old | 10.693 | 44.19 | 63.449 | 88.332 / 87.147 | 1222.6 |
+| fp16, fused | 9.376 (-12.3%) | 38.74 (-12.3%) | 63.427 | 88.293 / 87.066 | 1206.6 |
+| mixed, old | 14.186 | 58.62 | 68.055 | 88.761 / 87.561 | 1226.6 |
+| mixed, fused | 10.339 (-27.1%) | 42.72 (-27.1%) | 68.108 | 88.777 / 87.617 | 1210.6 |
+
+Where it comes from, same profiles: the cuDNN expansion took 408 ms in fp16 and
+709 ms in mixed (31% of mixed GPU time). `expand_gate_half` replaces it and
+`gate_identity` (125-130 ms) with 423 ms and 559 ms. So fp16 gains only the
+dropped pointwise passes, and mixed also gains a faster FP32-accumulating
+GEMM. `spatial_branch` replaces three cuDNN convs, `split_spatial` and
+`gate_spatial` per branch with 360-367 ms over 2880 launches.
+
+Fidelity: fp16 pages lose 0.022 dB and 0.04 SSIMULACRA2 (mean), the size of
+the plan-choice spread between tuned FP16 sessions (`handoff-figsr.md`, 0.02
+dB / 0.03). On random inputs at 16x16, 7x9, 45x83, 2x34x50 and 256x256, both
+modes are finite and closer to the FP32 session with the fusions than without,
+by +0.13 to +1.21 dB (fp16) and +0.02 to +0.41 dB (mixed). FP32 output is
+bit-identical.
+
+A user who sets `fuse_row_gate=1` now gets the existing "covered by
+`fuse_spatial_branch`" warning unless they also pass `fuse_spatial_branch=0`.

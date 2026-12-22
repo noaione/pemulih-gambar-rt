@@ -26,6 +26,7 @@
   - **GFISRv2**: shares one cuFFT work area between forward and inverse FFTs (halves cuFFT workspace on non-smooth sizes, e.g. 91 → 46 MiB at 512×389).
   - **MoSR** (`fp16`): the projection kernel fits two blocks per SM instead of one (~6% lower batch-1 tile latency at 512 px; output within FP16 rounding, same PSNR).
   - **GFISRv2** (`mixed`): loads the spectral projection inputs with 16-byte reads and fits three projection blocks per SM instead of two (~4% faster in total, output unchanged).
+  - **FiGSR** (`fp16`, `mixed`): `fuse_expand_gate` and `fuse_spatial_branch` now default to `1` (12% faster in `fp16`, 27% in `mixed`, 16 MiB less VRAM; PSNR within 0.05 dB). Pass `0` for the cuDNN path.
   - **GateRV3**: restores the dedicated strided 48→32 1×1 kernel (dropped in the Rust port), cutting FP16 batch-1 tile latency by ~1.5% on an RTX 3050.
 
 ### Fixed

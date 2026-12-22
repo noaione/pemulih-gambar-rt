@@ -157,9 +157,9 @@ The options below apply to the **CUDA** backend (`0` or `1` unless a range is sh
 | `tune_convolutions` | `0` | All | `1` benchmarks cuDNN plans and caches to `cache_dir` (adds cold setup time and may alter rounding). |
 | `fp32_nchw` | `0` | `"fp32"` | Use NCHW instead of NHWC for body expansion/projection. |
 | `fp16_expand_accumulation` | `0` | `"mixed"` | FP16 accumulation in block expansion (faster, lower PSNR vs FP32). |
-| `fuse_row_gate` | `0` | `"mixed"` | Fuse 1×17 conv and spatial gate. |
-| `fuse_expand_gate` | `0` | `"mixed"`, `"fp16"` | Fuse 3×3 expansion, identity gate, and Fourier packing. |
-| `fuse_spatial_branch` | `0` | `"mixed"`, `"fp16"` | Fuse 13×13, 1×17, and 17×1 spatial branches (covers `fuse_row_gate`; lower latency, slightly alters spatial rounding). |
+| `fuse_row_gate` | `0` | `"mixed"` | Fuse 1×17 conv and spatial gate (only with `fuse_spatial_branch=0`). |
+| `fuse_expand_gate` | `1` | `"mixed"`, `"fp16"` | Fuse 3×3 expansion, identity gate, and Fourier packing. |
+| `fuse_spatial_branch` | `1` | `"mixed"`, `"fp16"` | Fuse 13×13, 1×17, and 17×1 spatial branches (covers `fuse_row_gate`). |
 
 ### MoSR
 - **Scale & precisions:** 1×–8× · `"fp32"`, `"mixed"`, `"fp16"`
