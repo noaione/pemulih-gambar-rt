@@ -37,7 +37,7 @@ use pemulih_gambar_cuda::{
     CublasLtGemmPlan, CublasLtHandleGuard, CudaEvent, CudaGraphExec, CudaModule, CudaPlanCache,
     CudaStream, CudnnBackendPlan, CudnnDescriptor, CudnnHandleGuard, DeviceBuffer, PlanCacheStatus,
     PlanKeyBuilder, PlanShape, PrimaryContext, cudnn_set_stream, device_used_bytes,
-    device_vram_info,
+    device_vram_info, set_func_max_shared_carveout,
 };
 
 #[cfg(feature = "cuda")]
@@ -359,6 +359,12 @@ impl FdatSession {
         for (function, (name, modes)) in functions.iter_mut().zip(KERNEL_NAMES) {
             if modes[usize::from(!fp32)] {
                 *function = module.function(&format!("{name}_h{}_{suffix}", spec.heads))?;
+            }
+        }
+        if !fp32 {
+            // Their blocks per SM only fit with the largest shared memory.
+            for &function in &functions[K::LnAttn as usize..=K::UpsampleGelu as usize] {
+                set_func_max_shared_carveout(function)?;
             }
         }
 

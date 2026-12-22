@@ -68,7 +68,7 @@ workspaces and the FiGSR cap bug, the item 6 VRAM part), then the rest.
 | 7 DAT2 `proj_fc1` interaction and output write | **Landed** (phase 4) | GPU time -5.6% in both modes; pages -6.3% fp16, -4.5% mixed; PSNR flat |
 | 7 DAT2 register-resident residual/LayerNorm epilogue (the HIP port) | Not taken (phase 4) | That stage costs at most 4% of fp16 `proj_fc1` here |
 | 7 FDAT-M fused kernels at 3 blocks/SM | **Landed** (phase 4) | Pages -7.6% fp16, -4.4% mixed (2x); -9% to -10%, -5.8% (4x); kernels bit-identical |
-| 7 FDAT branch in shared memory, 16-byte residual write, shared-memory carveout | Rejected (phase 4) | Within the spread |
+| 7 FDAT branch in shared memory, 16-byte residual write | Rejected (phase 4) | Within the spread |
 | 9 FiGSR `expand_gate` 8-row tile, reordered weights | Rejected (phase 4) | At most -4.5% of the fp16 kernel, within run-to-run spread |
 | 7-14 Per-family kernel rewrites | **Phase 4, in progress** | Re-ranked after the roofline check; see "Roofline summary" |
 | §2.5 FP16 cuFFT, custom FFT, Winograd | Open, experimental | |
@@ -1851,8 +1851,12 @@ cannot show this, for two reasons:
 | The same, and the residual written in 16-byte pieces | 325 / 287 |
 
 The DAT2 interaction rewrite does not carry over: FDAT's per-token spatial map is
-one dot product and a sigmoid, not 11 with GELUs. Requesting the maximum shared-memory carveout
-changed nothing either (fp16 total 343.0 without, 350.4 with; mixed 414.4 and
-413.9): the driver already fits three blocks.
+one dot product and a sigmoid, not 11 with GELUs.
+
+**Shared-memory carveout.** Three blocks need 96 KB of shared memory per SM. The
+half modes now request the maximum, as the other families do. On driver 610.62
+this changes nothing (undisturbed runs, without -> with: fp16 341.9 -> 343.2 ms,
+mixed 413.5 -> 413.7), so that driver already makes the room. It guards against
+one that does not.
 
 Not run: FDAT-XL (its kernels' bounds are unchanged), sm_75, sm_89 and sm_120.
