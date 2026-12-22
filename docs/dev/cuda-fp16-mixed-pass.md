@@ -50,7 +50,9 @@ workspaces and the FiGSR cap bug, the item 6 VRAM part), then the rest.
 | 6b SM-adaptive Gram width (128 -> 256) | Open, not measurable here | Speed claim is for `sm_89`/`sm_120`; this host is `sm_86` |
 | §2.5 L2 persistence, `sm_120` `stmatrix` | Open, not measurable here | Ada/Blackwell only |
 | Decouple HIP from the CUDA sources | Open, for the next HIP session | HIP builds `cuda/kernels/gaterv3`, `cuda/common/resize_rgb.cuh` and `cuda/tiling` from the CUDA tree. Give HIP its own copies (rewritten on the HIP side) so CUDA changes stop reaching it |
-| 7-14 Per-family kernel rewrites | **Phase 4, planned** | See "Phase 4: per-family kernels" for order and steps |
+| 8 GFISRv2 `cp.async` wait split, `a_frag` spill fix | **Rejected** (phase 4) | No change measured; no spills exist; both kernels run at 75-94% of tensor-core peak |
+| 8 GFISRv2 mixed spectral projection loads | **Landed** (phase 4) | 16-byte loads: kernel -16%, mixed GPU time -1.3%, bit-identical |
+| 7-14 Per-family kernel rewrites | **Phase 4, in progress** | See "Phase 4: per-family kernels" for order and steps |
 | §2.5 FP16 cuFFT, custom FFT, Winograd | Open, experimental | |
 
 ## Host and method
@@ -1180,3 +1182,71 @@ scratchpad:
   (`output/cuda-fp16-mixed/*/fp32`, `gaterv3-ref`).
 
 Use `scripts/benchmark_architectures.py` for reported per-family figures.
+
+### Profiling method (4.0)
+
+`nsys profile -t cuda --cuda-graph-trace=node --capture-range=cudaProfilerApi`,
+40 warm forwards between `cudaProfilerStart`/`Stop` (plan tuning and warm-up
+are excluded). Kernel table from the exported SQLite
+(`CUPTI_ACTIVITY_KIND_KERNEL`). Registers and local memory from
+`cuFuncGetAttribute` on the built `sm_86` cubin (no CUDA toolkit on this host).
+Under load the GPU holds its 75 W limit at 1665-1732 MHz.
+
+Peaks below are computed from the GA107 spec at 1.69 GHz and 16 SMs: 27.7
+TFLOP/s FP16 MMA with FP16 accumulation, 13.8 with FP32 accumulation (half
+rate on GeForce Ampere), about 192 GB/s DRAM.
+
+### GFISRv2 (item 8)
+
+GFISRv2-4x, batch-2 256 px tiles, GPU time per forward: fp16 90.6 ms, mixed
+135.2 ms.
+
+| Kernel | fp16 share | mixed share | Per call | Rate (computed) |
+|---|---:|---:|---:|---:|
+| `expand_gate` (48->256 3x3, 29.0 GFLOP) | 36.8% | 39.5% | 1.389 / 2.227 ms | 20.9 / 13.0 TFLOP/s: 75% / 94% of peak |
+| `project_res_norm` (128->48 3x3, 14.5 GFLOP) | 17.4% | 21.4% | 0.685 / 1.259 ms | 21.2 / 11.5 TFLOP/s: 76% / 83% of peak |
+| cuFFT (`regular_fft`, R2C, C2R) | 19.6% | 13.2% | | |
+| `spectral_proj_gelu_unpack` | 3.8% | 8.1% | 0.145 / 0.455 ms | |
+| 5 other custom kernels | 3.7-5.2% each | 2.1-4.2% each | | |
+
+The backlog's 55-62% share for the first two kernels holds. Its explanations
+do not:
+
+- **Early `cp_async_wait<0>()`: rejected.** Both kernels committed the next A
+  slice together with the next B taps and waited for both one step early. With
+  A in its own group and `wait<1>` at `dy == 1`, A gets two steps instead of
+  one; `wait<1>` at `dy == 2` as the backlog proposes is impossible, since wait
+  groups retire in order. Measured: `expand_gate_f16` 1333 -> 1332 ms,
+  `project_res_norm_f16` 630 -> 635 ms, mixed equally flat. Reverted.
+- **`a_frag` register spills: none exist.** Every kernel has 0 bytes of local
+  memory; `project_res_norm_f16_acc32` uses 164 registers under the 168 cap.
+- **Coalesced `expand_gate` epilogue: not tried.** A call writes about 70 MB
+  (gated 33.5, `fft_buf` 15.7, gates and branches 21) and reads about 13 MB
+  (computed), about 0.43 ms at peak bandwidth, next to 1.05 ms of MMA work at
+  peak. The measured 1.389 ms is below their sum, so the two already overlap.
+  The gated stores already write whole 32-byte sectors.
+
+So these kernels sit near the tensor-core roofline on this GPU. Only fewer
+FLOPs would make them faster. FP16 `fp32_project_accum` (+2.5 dB for +10%,
+phase 3) costs what half-rate FP32 accumulation costs; it stays opt-in.
+
+**Landed: 16-byte loads in mixed `spectral_proj_gelu_unpack_f32`.** It loaded
+its 60x60 FP32 weights and 64 input bins into shared memory one float at a
+time, with `/ 60` and `% 60` per input element: about 33 MB per call at 72 GB/s
+(the fp16 kernel reaches 167 GB/s). Both loads now read `float4`; a warp
+reads 64 contiguous bytes from each of 8 rows, and the transposed stores have
+at most a 2-way bank conflict. The values and the FMA order are unchanged.
+
+| GFISRv2-4x mixed, 40 forwards | Before | After |
+|---|---:|---:|
+| `spectral_proj_gelu_unpack_f32` (ms) | 437.0 | **366.9** (-16%) |
+| All kernels (ms) | 5406.9 | **5369.4** (-0.7%; the -70 ms is 1.3% of the baseline) |
+
+Pages (3 mscale pages, 256 px, batch 2, overlap 32) are hash-identical;
+page time, 3 rounds x 2: 4992 / 5042 ms before, 4971 / 5147 after, inside the
+page-to-page noise. Unrolling the load loop changed nothing (365.9 ms). The
+rest of the kernel time is its serial load, compute and store phases at 3
+blocks per SM. fp16 kernels are untouched.
+
+What is left in GFISRv2: cuFFT (13-20%, backlog's experimental custom FFT) and
+five small kernels at 2-5% each.

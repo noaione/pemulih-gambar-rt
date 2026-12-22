@@ -1780,20 +1780,26 @@ __device__ void spectral_proj_gelu_unpack_f32_impl(float2* spectrum, const float
     const int image = tile / tiles_per_image, t_local = tile % tiles_per_image;
     const int bin0 = t_local * 64;
 
-    // Load weight [60, 64] (row = o, col = kc) transposed into gemm.w[kc][o], zeroing o in 60..63.
-    for (int idx = tid; idx < 60 * 64; idx += 128) {
-        const int o = idx >> 6, kc = idx & 63;
-        if (kc < 60) smem.gemm.w[kc][o] = weight[size_t(o) * 64 + kc];
-    }
-    for (int idx = tid; idx < 60 * 4; idx += 128) {
-        smem.gemm.w[idx >> 2][60 + (idx & 3)] = 0.f;
-    }
-
-    // Load 64 input bins [64, 64] (row = p, col = kc) transposed into gemm.a[kc][p].
-    for (int idx = tid; idx < 64 * 60; idx += 128) {
-        const int p = idx / 60, kc = idx % 60;
-        const int bin = bin0 + p;
-        smem.gemm.a[kc][p] = bin < bins ? in[(size_t(image) * bins + bin) * 64 + kc] : 0.f;
+    // Load weight [60, 64] (row = o, col = kc) transposed into gemm.w[kc][o], zeroing o in 60..63, and
+    // 64 input bins [64, 64] (row = p, col = kc) transposed into gemm.a[kc][p]. A warp reads 64 contiguous
+    // bytes from each of 8 rows: 4 float4 per row, 16 channels.
+    for (int idx = tid; idx < 64 * 16; idx += 128) {
+        const int quad = idx & 3, row = (idx >> 2) & 63, kc = 16 * (idx >> 8) + 4 * quad;
+        if (kc >= 60) continue;
+        const float4 wv =
+            row < 60 ? __ldg(reinterpret_cast<const float4*>(weight + size_t(row) * 64 + kc)) : float4{};
+        const int bin = bin0 + row;
+        const float4 av =
+            bin < bins ? __ldg(reinterpret_cast<const float4*>(in + (size_t(image) * bins + bin) * 64 + kc))
+                       : float4{};
+        smem.gemm.w[kc][row] = wv.x;
+        smem.gemm.w[kc + 1][row] = wv.y;
+        smem.gemm.w[kc + 2][row] = wv.z;
+        smem.gemm.w[kc + 3][row] = wv.w;
+        smem.gemm.a[kc][row] = av.x;
+        smem.gemm.a[kc + 1][row] = av.y;
+        smem.gemm.a[kc + 2][row] = av.z;
+        smem.gemm.a[kc + 3][row] = av.w;
     }
     __syncthreads();
 
