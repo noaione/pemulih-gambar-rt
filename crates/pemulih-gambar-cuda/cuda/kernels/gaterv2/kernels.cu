@@ -105,12 +105,13 @@ __device__ __forceinline__ void store8(half* p, const float* in) {
 }
 
 // x * tanh(softplus(x)) = x * n / (n + 2) with n = e^x (e^x + 2). Above 15 the
-// ratio rounds to one in FP32, and the guard keeps n finite.
+// ratio rounds to one in FP32, and the guard keeps n finite. The approximate
+// exponential and division are far finer than the FP16 the results round to.
 __device__ __forceinline__ float mish(float x) {
     if (x > 15.f) return x;
-    const float e = expf(x);
+    const float e = __expf(x);
     const float n = e * (e + 2.f);
-    return x * n / (n + 2.f);
+    return __fdividef(x * n, n + 2.f);
 }
 
 __device__ __forceinline__ float group_sum(float value, int lanes) {

@@ -67,6 +67,8 @@ workspaces and the FiGSR cap bug, the item 6 VRAM part), then the rest.
 | 9 FiGSR, all of phase 4 | **Done** | Pages -39.8% fp16, -44.1% mixed; -26 / -24 MiB; PSNR +0.07 / +0.04 dB |
 | 7 DAT2 `proj_fc1` interaction and output write | **Landed** (phase 4) | GPU time -5.6% in both modes; pages -6.3% fp16, -4.5% mixed; PSNR flat |
 | 7 DAT2 register-resident residual/LayerNorm epilogue (the HIP port) | Not taken (phase 4) | That stage costs at most 4% of fp16 `proj_fc1` here |
+| 11 GateRV2 fast `mish` | **Landed** (phase 4) | GPU time -1.4%; batch-16 -1.5%, batch-1 latency -2.9% (fp16); PSNR flat. The plan expected 10-18% |
+| 11 GateRV2 fast `pixel_norm` reciprocal | Rejected (phase 4) | No gain |
 | 7 DAT2 half-mode window attention, no runtime divisions | **Landed** (phase 4) | Kernels -10% fp16, -11% mixed; GPU time -1.0%; bit-identical |
 | 7 FDAT-M fused kernels at 3 blocks/SM | **Landed** (phase 4) | Pages -7.6% fp16, -4.4% mixed (2x); -9% to -10%, -5.8% (4x); kernels bit-identical |
 | 7 FDAT branch in shared memory, 16-byte residual write | Rejected (phase 4) | Within the spread |
@@ -1891,3 +1893,39 @@ GPU time, 4 forwards of 1x256x256, two alternating rounds:
 Pages were not benchmarked again: 1% is within their run-to-run spread. Not
 tried: three blocks per SM, which needs 80 registers (now 112-125) and the K and
 V stages split into tiles.
+
+### Landed: GateRV2 fast `mish` (item 11)
+
+`mish` now uses `__expf` and `__fdividef`. The source ideas estimated 10-18% end
+to end for this and `pixel_norm`; the measured ceiling is far lower. Kernels
+alone, 16x128x128 pixels (us):
+
+| Kernel | Before | Fast `mish` | No `mish` at all |
+|---|---:|---:|---:|
+| `pixel_mish32_128` | 464 | 390 | 365 |
+| `pixel_norm_mish32_128` | 571 | 504 | 481 |
+| `pixel_norm_2` (64 channels) | 202 | 198 | 198 |
+| `inception_gate32_128` | 744 | 725 | 720 |
+| `inception_gate_aligned` (64 channels) | 535 | 534 | 531 |
+
+The fast version is within 7% of having no `mish`, so nothing is left to gain
+there. A fast reciprocal in `pixel_norm` changed nothing (504 -> 502, 474 -> 477)
+and was dropped. On random inputs at most 7.5e-5 of the FP16 outputs change.
+
+GPU time, 10 forwards of 16x128x128, three alternating rounds: fp16 382.4 / 381.9
+/ 382.0 -> 376.8 / 377.2 / 376.4 ms (-1.4%); mixed 414.9 / 414.0 / 414.5 -> 409.0
+/ 409.0 / 407.4 ms (-1.4%).
+
+Benchmark (`benchmark_architectures.py gaterv2`), raw PSNR and SSIMULACRA2 mean / min:
+- fp16: 74.483 -> 74.483 dB, 90.410 / 90.145 -> 90.443 / 90.128;
+- mixed: 77.922 -> 77.919 dB, 90.569 / 90.374 -> 90.556 / 90.278.
+
+Speed depends on the tuned plans too, and any kernel edit retunes them. With the
+existing caches, batch-1 latency fell 6% in fp16 and 4% in mixed. With a fresh
+cache for each run, which compares like with like (fp16, three alternating
+rounds):
+
+| | Before | After |
+|---|---:|---:|
+| Batch-16 inference (s) | 1.587 / 1.591 / 1.593 | 1.563 / 1.568 / 1.569 (-1.5%) |
+| Batch-1 tile latency (ms) | 3.570 / 3.580 / 3.560 | 3.469 / 3.470 / 3.464 (-2.9%) |
