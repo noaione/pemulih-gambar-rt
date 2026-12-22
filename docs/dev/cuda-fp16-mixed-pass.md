@@ -61,6 +61,7 @@ workspaces and the FiGSR cap bug, the item 6 VRAM part), then the rest.
 | 9 FiGSR `fuse_expand_gate` + `fuse_spatial_branch` default on | **Landed** (phase 4) | fp16 -12.3%, mixed -27.1% batch and batch-1 tile latency; -16 MiB; PSNR -0.02 / +0.05 dB |
 | 9 FiGSR `expand_gate` split by accumulation type | **Landed** (phase 4) | 2 -> 3 blocks/SM in both modes: kernel -12.5% fp16, -6.1% mixed; pages ~-2%; bit-identical |
 | 9 FiGSR spatial branches in one launch | **Landed** (phase 4) | 13x13, 1x17, 17x1 kernels -44%; pages -10.3% fp16, -7.4% mixed; +2 MiB; bit-identical |
+| 9 FiGSR projection + residual + norm in one kernel | **Landed** (phase 4) | Replaces cuDNN and `residual_norm`: pages -14.9% fp16, -6.8% mixed; PSNR +0.02 / -0.05 dB |
 | 7-14 Per-family kernel rewrites | **Phase 4, in progress** | Re-ranked after the roofline check; see "Roofline summary" |
 | §2.5 FP16 cuFFT, custom FFT, Winograd | Open, experimental | |
 
@@ -1559,3 +1560,60 @@ shared-memory carveout, as MoSR and GFISRv2 do, because three blocks need
 82-87 KB of it. On this driver it changes nothing measurable (fp16 total 1334.8 /
 1333.8 ms with it, 1334.9 / 1332.8 without); it guards against drivers that
 pick a smaller carveout.
+
+### Landed: FiGSR projection, residual and norm in one kernel (item 9)
+
+`project_residual_f16` / `_f32` replace the cuDNN 3x3 80->32 projection and
+`residual_norm` in the half modes. The design follows GFISRv2's
+`project_res_norm`: 16x16 tile, 128 threads, one 16-input slice at a time,
+weights read from a copy in kernel order (1.1 MB for all blocks). Both fit
+three blocks per SM: 102 and 133 registers, 26.9 KB of shared memory.
+`fp32` keeps cuDNN.
+
+**The epilogue decided the result.** The first version, with GFISRv2's
+epilogue, was slower than cuDNN: 426 (fp16) and 441 ms (mixed) against 390 and
+395 ms. Accumulation type barely mattered, so the MMAs were not the limit.
+Timing the kernel alone (264x264, constant input) with parts removed:
+
+| Variant | FP16 accumulation (us) | FP32 accumulation (us) |
+|---|---:|---:|
+| Full, GFISRv2-style epilogue | 452.0 | 468.1 |
+| No MMAs | 452.8 | 425.8 |
+| No activation loads | 403.6 | 403.8 |
+| No epilogue | 188.1 | 243.3 |
+
+In that epilogue each lane reads the state and writes the state and the norm
+as `half2`: 4 bytes at a time with a 64-byte stride. Transposing each row
+through the free activation buffer lets every lane move 16 contiguous bytes
+instead. In the same back-to-back test: 430.2 -> 207.9 us (FP16) and 447.3 ->
+260.2 us (FP32).
+
+GPU time, 40 forwards of 1x256x256, one adjacent pair per mode:
+
+| | Projection + `residual_norm` (ms) | Total (ms) |
+|---|---:|---:|
+| fp16 | 391.2 -> 190.9 (-51%) | 1320.5 -> 1126.8 (-14.7%) |
+| mixed | 395.8 -> 277.3 (-30%) | 1468.0 -> 1338.9 (-8.8%) |
+
+Benchmark, means of two alternating runs per build:
+
+| | Batch (s) | Batch-1 tile latency (ms) | PSNR (dB) | SSIMULACRA2 mean / min |
+|---|---:|---:|---:|---:|
+| fp16 | 8.231 -> 7.000 (-14.9%) | 34.01 -> 28.92 (-15.0%) | 63.427 -> 63.447 | 88.293 / 87.066 -> 88.272 / 87.149 |
+| mixed | 9.393 -> 8.759 (-6.8%) | 38.81 -> 36.19 (-6.8%) | 68.108 -> 68.062 | 88.777 / 87.617 -> 88.741 / 87.461 |
+
+Peak VRAM is unchanged. FP32 output is bit-identical. On the five random-input
+shapes the half modes stay finite and move by -0.50 to +0.39 dB.
+
+FP32 accumulation in `fp16` was measured and not taken: about +1.2 dB on four
+of the five random shapes (-0.7 dB on 7x9), for 7% more GPU time (1126.8 ->
+1206.4 ms).
+
+With both fusions on, no body convolution is left on cuDNN in the half modes, so
+`tune_convolutions` has nothing to time there. The two Fourier convolutions,
+head, end, combine and tail were never tuned.
+
+**Follow-up:** the same scattered `half2` epilogue is in FiGSR `expand_gate`
+and `spatial_branches`, and in GFISRv2 `project_res_norm`, where the pattern
+came from. The roofline summary above attributes their gap to DRAM traffic;
+that needs rechecking, and the other families' epilogues with it.

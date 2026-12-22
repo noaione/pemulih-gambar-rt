@@ -278,6 +278,8 @@ impl FigsrSession {
             KernelFn::ExpandGateF16,
             KernelFn::ExpandGateF32,
             KernelFn::SpatialBranches,
+            KernelFn::ProjectResidualF16,
+            KernelFn::ProjectResidualF32,
         ] {
             set_func_max_shared_carveout(functions[kernel as usize])?;
         }
@@ -293,10 +295,10 @@ impl FigsrSession {
             None
         };
         let cudnn_guard = CudnnHandleGuard::create()?;
-        let weight_bytes = if fuse_spatial_branch {
-            net.spatial_weights(net.blocks.len())
-        } else {
+        let weight_bytes = if fp32 {
             net.bytes
+        } else {
+            net.spatial_weights(net.blocks.len())
         };
         let weights =
             DeviceBuffer::alloc_unchecked(primary.context, weight_bytes, "FiGSR weights")?;
@@ -307,9 +309,7 @@ impl FigsrSession {
             weights.upload(data)?;
         } else {
             let mut packed = net.half_weights(&source_net, data)?;
-            if fuse_spatial_branch {
-                net.push_spatial_weights(&mut packed);
-            }
+            net.push_kernel_weights(&mut packed);
             weights.upload(&packed)?;
         }
 
@@ -554,7 +554,12 @@ impl KernelSession for FigsrSession {
             0
         };
         Ok(MemoryInfo {
-            buffer_bytes: [self.net.bytes as u64, act_bytes, workspace, io_bytes],
+            buffer_bytes: [
+                self.shared.weights.len() as u64,
+                act_bytes,
+                workspace,
+                io_bytes,
+            ],
             device_free: vram.free_bytes as u64,
             device_total: vram.total_bytes as u64,
         })
@@ -616,7 +621,7 @@ impl KernelSession for FigsrSession {
             cache_status,
             prepared_input: (self.shape.n != 0).then(|| self.shape.padded().nchw()),
             buffer_bytes: [
-                self.net.bytes as u64,
+                self.shared.weights.len() as u64,
                 if self.shape.n != 0 {
                     self.activation_bytes as u64
                 } else {

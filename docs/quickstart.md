@@ -154,7 +154,7 @@ The options below apply to the **CUDA** backend (`0` or `1` unless a range is sh
 
 | Option | Default | Precision scope | Effect |
 | --- | ---: | --- | --- |
-| `tune_convolutions` | `0` | All | `1` benchmarks cuDNN plans and caches to `cache_dir` (adds cold setup time and may alter rounding). |
+| `tune_convolutions` | `0` | All | `1` benchmarks cuDNN plans and caches to `cache_dir` (adds cold setup time and may alter rounding). No effect in `"mixed"`/`"fp16"` unless a `fuse_*` option is `0`. |
 | `fp32_nchw` | `0` | `"fp32"` | Use NCHW instead of NHWC for body expansion/projection. |
 | `fp16_expand_accumulation` | `0` | `"mixed"` | FP16 accumulation in block expansion (faster, lower PSNR vs FP32). |
 | `fuse_row_gate` | `0` | `"mixed"` | Fuse 1×17 conv and spatial gate (only with `fuse_spatial_branch=0`). |

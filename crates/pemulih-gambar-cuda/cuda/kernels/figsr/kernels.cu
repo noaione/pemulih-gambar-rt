@@ -432,6 +432,129 @@ extern "C" __global__ void __launch_bounds__(spatial_threads, 3) spatial_branche
     }
 }
 
+namespace {
+constexpr int project_tile = 16, project_output = 32, project_threads = 128, project_halo = project_tile + 2;
+constexpr int project_slices = hidden / 16;
+
+// 3x3 80->32 projection, bias, residual and the next block's RMSNorm. Four warps take four rows of
+// 16 pixels each. `weights` is ordered slice of 16 inputs, tap, output, input.
+template<bool HalfAccumulation>
+__device__ void project_residual(half* state, half* normalized, const half* source, const half* weights,
+                                 const float* bias, const float* parameters, int h, int w,
+                                 half (*activations)[project_halo * project_halo * 16],
+                                 half (*filters)[3 * project_output * 16]) {
+    constexpr int rows = project_tile / (project_threads / 32), groups = project_output / 8;
+    constexpr int row_steps = project_slices * 3;
+    const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+    const int x0 = blockIdx.x * project_tile, y0 = blockIdx.y * project_tile, image = blockIdx.z;
+    const auto load_slice = [&](int slice) {
+        for (int i = threadIdx.x; i < project_halo * project_halo * 2; i += project_threads) {
+            const int pixel = i / 2, chunk = i % 2;
+            const int y = y0 - 1 + pixel / project_halo, x = x0 - 1 + pixel % project_halo;
+            const bool valid = unsigned(y) < unsigned(h) && unsigned(x) < unsigned(w);
+            const half* input =
+                valid ? source + ((size_t(image) * h + y) * w + x) * hidden + slice * 16 + chunk * 8 : source;
+            copy_async(activations[slice % 2] + swizzle16(pixel, chunk), input, valid);
+        }
+    };
+    const auto load_filters = [&](int step) {
+        #pragma unroll
+        for (int i = threadIdx.x; i < 3 * project_output * 2; i += project_threads)
+            copy_async_always(filters[step % 2] + swizzle16(i / 2, i % 2),
+                              weights + (step * 3 * project_output * 2 + i) * 8);
+    };
+    load_slice(0);
+    load_filters(0);
+    cp_async_commit();
+
+    Accumulator<HalfAccumulation> acc[rows][groups];
+    for (int step = 0; step < row_steps; ++step) {
+        cp_async_wait<0>();
+        __syncthreads();
+        const int slice = step / 3, dy = step % 3;
+        if (step + 1 < row_steps) {
+            load_filters(step + 1);
+            if (dy == 0 && slice + 1 < project_slices) load_slice(slice + 1);
+            cp_async_commit();
+        }
+        #pragma unroll
+        for (int dx = 0; dx < 3; ++dx) {
+            unsigned a[rows][4], b[groups / 2][4];
+            #pragma unroll
+            for (int r = 0; r < rows; ++r)
+                load_matrix_x4(a[r], activations[slice % 2] +
+                                         swizzle16((warp * rows + r + dy) * project_halo + lane % 16 + dx, lane / 16));
+            #pragma unroll
+            for (int g = 0; g < groups / 2; ++g)
+                load_matrix_x4(b[g], filters[step % 2] + swizzle16(dx * project_output + 16 * g + lane / 16 * 8 + lane % 8,
+                                                                   lane / 8 % 2));
+            #pragma unroll
+            for (int r = 0; r < rows; ++r)
+                #pragma unroll
+                for (int g = 0; g < groups; ++g)
+                    acc[r][g].mma(a[r], b[g / 2][g % 2 * 2], b[g / 2][g % 2 * 2 + 1]);
+        }
+    }
+
+    // Lanes hold channel pairs of eight pixels. Transpose each row through shared memory so the state
+    // and norm move in 16-byte vectors; 4-byte accesses here cost more than the convolution. The last
+    // slice reads activations[0], so activations[1] is free.
+    static_assert(project_slices % 2 == 1);
+    half* row_values = activations[1] + warp * project_tile * project_output;
+    #pragma unroll
+    for (int r = 0; r < rows; ++r) {
+        const int y = y0 + warp * rows + r;
+        if (y >= h) continue;
+        __syncwarp();
+        #pragma unroll
+        for (int half_row = 0; half_row < 2; ++half_row)
+            #pragma unroll
+            for (int g = 0; g < groups; ++g)
+                *reinterpret_cast<unsigned*>(row_values + (lane / 4 + 8 * half_row) * project_output + 8 * g +
+                                             lane % 4 * 2) = acc[r][g].packed_half2(half_row);
+        __syncwarp();
+        #pragma unroll
+        for (int half_row = 0; half_row < 2; ++half_row) {
+            // Lanes past the right edge still take part in the shuffles, so they reread the last pixel.
+            const int x = x0 + lane / 4 + 8 * half_row, c = lane % 4 * 8;
+            const size_t base = ((size_t(image) * h + y) * w + min(x, w - 1)) * project_output + c;
+            const uint4 projected =
+                *reinterpret_cast<const uint4*>(row_values + (lane / 4 + 8 * half_row) * project_output + c);
+            uint4 value = *reinterpret_cast<const uint4*>(state + base);
+            half* values = reinterpret_cast<half*>(&value);
+            float squared = 0.f;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                values[i] = __float2half_rn(__half2float(reinterpret_cast<const half*>(&projected)[i]) + bias[c + i] +
+                                            __half2float(values[i]));
+                squared = fmaf(__half2float(values[i]), __half2float(values[i]), squared);
+            }
+            const float inverse = 1.f / fmaf(sqrtf(quad_sum(squared)), parameters[2 * project_output + 1],
+                                             parameters[2 * project_output]);
+            if (x >= w) continue;
+            *reinterpret_cast<uint4*>(state + base) = value;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i)
+                values[i] = __float2half_rn(fmaf(__half2float(values[i]) * inverse, parameters[c + i],
+                                                 parameters[project_output + c + i]));
+            *reinterpret_cast<uint4*>(normalized + base) = value;
+        }
+    }
+}
+}
+
+#define FIGSR_PROJECT_RESIDUAL(name, half_acc)                                                               \
+    extern "C" __global__ void __launch_bounds__(project_threads, 3) name(                                   \
+        half* state, half* normalized, const half* source, const half* weights, const float* bias,           \
+        const float* parameters, int h, int w) {                                                             \
+        __shared__ __align__(16) half activations[2][project_halo * project_halo * 16];                      \
+        __shared__ __align__(16) half filters[2][3 * project_output * 16];                                   \
+        project_residual<half_acc>(state, normalized, source, weights, bias, parameters, h, w, activations,  \
+                                   filters);                                                                 \
+    }
+FIGSR_PROJECT_RESIDUAL(project_residual_f16, true)
+FIGSR_PROJECT_RESIDUAL(project_residual_f32, false)
+
 extern "C" __global__ void spectrum_norm(void* dst, const float2* source, const float* parameters,
                                          int bins, int pixels, float ortho, bool fp16, bool fp32) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;

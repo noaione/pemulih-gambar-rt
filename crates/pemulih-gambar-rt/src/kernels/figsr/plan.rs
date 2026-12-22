@@ -395,7 +395,7 @@ impl FigsrSession {
             } else if is_spatial {
                 self.fuse_spatial_branch || (is_row && self.fuse_row_gate)
             } else {
-                false
+                !self.fp32
             };
             if !skip {
                 self.prepare_conv(padded, filter, cap, true)?;
@@ -418,13 +418,15 @@ impl FigsrSession {
                     cap,
                 )?;
             }
-            self.tune_conv(
-                padded,
-                body.project,
-                Buffer::Values,
-                Buffer::Normalized,
-                cap,
-            )?;
+            if self.fp32 {
+                self.tune_conv(
+                    padded,
+                    body.project,
+                    Buffer::Values,
+                    Buffer::Normalized,
+                    cap,
+                )?;
+            }
             if !self.fuse_spatial_branch {
                 for (is_row, filter) in
                     [(false, body.square), (true, body.row), (false, body.column)]

@@ -55,9 +55,11 @@ pub(super) enum KernelFn {
     ExpandGateF16,
     ExpandGateF32,
     SpatialBranches,
+    ProjectResidualF16,
+    ProjectResidualF32,
 }
 
-pub(super) const KERNEL_NAMES: [&str; 25] = [
+pub(super) const KERNEL_NAMES: [&str; 27] = [
     "pack_rgb",
     "bias_residual",
     "rms_norm",
@@ -83,9 +85,11 @@ pub(super) const KERNEL_NAMES: [&str; 25] = [
     "expand_gate_f16",
     "expand_gate_f32",
     "spatial_branches",
+    "project_residual_f16",
+    "project_residual_f32",
 ];
 
-const _: () = assert!(KernelFn::SpatialBranches as usize + 1 == KERNEL_NAMES.len());
+const _: () = assert!(KernelFn::ProjectResidualF32 as usize + 1 == KERNEL_NAMES.len());
 
 impl FigsrSession {
     /// R2C and C2R plans; `prepare_inner` creates them before any forward pass.
@@ -613,8 +617,10 @@ impl FigsrSession {
                 offset += FOURIER;
             }
 
-            self.conv(b_norm, b_vals, block.project, spatial)?;
             let mut proj_bias = w_base + block.project.bias as u64;
+            if self.fp32 {
+                self.conv(b_norm, b_vals, block.project, spatial)?;
+            }
             if self.fp32_nchw {
                 let mut next_norm = if i + 1 < block_count {
                     w_base + self.net.blocks[i + 1].norm as u64
@@ -632,6 +638,37 @@ impl FigsrSession {
                         (&mut next_norm as *mut CUdeviceptr).cast(),
                         (&mut pixels as *mut i32).cast(),
                         (&mut area as *mut i32).cast(),
+                    ],
+                )?;
+            } else if !self.fp32 {
+                let mut weights = w_base + self.net.project_weights(i) as u64;
+                // Nothing reads the last block's normalized output, so its scale does not matter.
+                let mut next_norm =
+                    w_base + self.net.blocks[(i + 1).min(block_count - 1)].norm as u64;
+                let kernel = if self.fp16 {
+                    KernelFn::ProjectResidualF16
+                } else {
+                    KernelFn::ProjectResidualF32
+                };
+                launch_kernel(
+                    self.shared.functions[kernel as usize],
+                    target,
+                    (
+                        spatial.w.cast_unsigned().div_ceil(16),
+                        spatial.h.cast_unsigned().div_ceil(16),
+                        spatial.n.cast_unsigned(),
+                    ),
+                    (128, 1, 1),
+                    0,
+                    &mut [
+                        (&mut b_state as *mut CUdeviceptr).cast(),
+                        (&mut b_norm as *mut CUdeviceptr).cast(),
+                        (&mut b_vals as *mut CUdeviceptr).cast(),
+                        (&mut weights as *mut CUdeviceptr).cast(),
+                        (&mut proj_bias as *mut CUdeviceptr).cast(),
+                        (&mut next_norm as *mut CUdeviceptr).cast(),
+                        (&mut pad_h as *mut i32).cast(),
+                        (&mut pad_w as *mut i32).cast(),
                     ],
                 )?;
             } else if i + 1 < block_count {
