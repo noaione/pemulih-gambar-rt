@@ -1511,6 +1511,7 @@ template<bool Shifted, bool HalfScore>
 __device__ __forceinline__ void spatial_attn_half_impl(__half* out, const __half* qkv, const float* table,
                                                        int n, int h, int w, int h_sp, int w_sp, int shift_y,
                                                        int shift_x, int padded_h, int padded_w, int head_base) {
+    constexpr float LOG2E = 1.4426950408889634f;
     extern __shared__ unsigned char dyn_smem[];
     __half* ks = reinterpret_cast<__half*>(dyn_smem);
     __half* vs = ks + 256 * 32;
@@ -1519,7 +1520,9 @@ __device__ __forceinline__ void spatial_attn_half_impl(__half* out, const __half
     float* bsh = reinterpret_cast<float*>(vs + 256 * 32);
     unsigned char* regs = reinterpret_cast<unsigned char*>(bsh + 945);
 
-    const int windows_w = padded_w / w_sp;
+    // Windows are 8 or 32 wide, and dividing by a variable is slow.
+    const int w_log = w_sp == 32 ? 5 : 3;
+    const int windows_w = padded_w >> w_log;
     const int win = blockIdx.x;
     const int y0 = (win / windows_w) * h_sp;
     const int x0 = (win - (win / windows_w) * windows_w) * w_sp;
@@ -1530,11 +1533,11 @@ __device__ __forceinline__ void spatial_attn_half_impl(__half* out, const __half
     if (batch >= n) return;
     const int tid = threadIdx.x;
 
-    for (int idx = tid; idx < 945; idx += 256) bsh[idx] = table[idx * 3 + head_local];
+    for (int idx = tid; idx < 945; idx += 256) bsh[idx] = table[idx * 3 + head_local] * LOG2E;
     if constexpr (Shifted) {
         if (tid < 256) {
-            const int y_roll = y0 + tid / w_sp;
-            const int x_roll = x0 + tid % w_sp;
+            const int y_roll = y0 + (tid >> w_log);
+            const int x_roll = x0 + (tid & (w_sp - 1));
             const int ry = attn_region(y_roll, padded_h, h_sp, shift_y);
             const int rx = attn_region(x_roll, padded_w, w_sp, shift_x);
             regs[tid] = static_cast<unsigned char>(ry * 3 + rx);
@@ -1546,7 +1549,7 @@ __device__ __forceinline__ void spatial_attn_half_impl(__half* out, const __half
     for (int pass = 0; pass < 4; ++pass) {
         const int t = pass * 64 + (tid >> 2);
         const int u = tid & 3;
-        const int ty = t / w_sp;
+        const int ty = t >> w_log;
         const int tx = t - ty * w_sp;
         int py = y0 + ty;
         int px = x0 + tx;
@@ -1614,14 +1617,13 @@ __device__ __forceinline__ void spatial_attn_half_impl(__half* out, const __half
         for (int hr = 0; hr < 2; ++hr) {
             const int row_in_16 = g + 8 * hr;
             const int q_tok = warp * 32 + qt * 16 + row_in_16;
-            const int qy = q_tok / w_sp;
+            const int qy = q_tok >> w_log;
             const int qx = q_tok - qy * w_sp;
             base_q[qt][hr] = (qy + h_sp - 1) * tw + (qx + w_sp - 1);
             regq[qt][hr] = Shifted ? regs[q_tok] : 0;
         }
     }
 
-    constexpr float LOG2E = 1.4426950408889634f;
     const float score_scale = 0.18257418583505536f * LOG2E;
     const float mask_penalty = -100.0f * LOG2E;
 
@@ -1650,7 +1652,7 @@ __device__ __forceinline__ void spatial_attn_half_impl(__half* out, const __half
         const int keys[4] = {k0, k0 + 1, k1, k1 + 1};
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
-            const int ky = keys[i] / w_sp;
+            const int ky = keys[i] >> w_log;
             const int kx = keys[i] - ky * w_sp;
             key_idx[i] = ky * tw + kx;
             regk[i] = Shifted ? regs[keys[i]] : 0;
@@ -1662,10 +1664,10 @@ __device__ __forceinline__ void spatial_attn_half_impl(__half* out, const __half
                 const float2 raw0 = s[qt][0].pair(hr);
                 const float2 raw1 = s[qt][1].pair(hr);
                 float sc[4];
-                sc[0] = raw0.x * score_scale + bsh[base_q[qt][hr] - key_idx[0]] * LOG2E;
-                sc[1] = raw0.y * score_scale + bsh[base_q[qt][hr] - key_idx[1]] * LOG2E;
-                sc[2] = raw1.x * score_scale + bsh[base_q[qt][hr] - key_idx[2]] * LOG2E;
-                sc[3] = raw1.y * score_scale + bsh[base_q[qt][hr] - key_idx[3]] * LOG2E;
+                sc[0] = raw0.x * score_scale + bsh[base_q[qt][hr] - key_idx[0]];
+                sc[1] = raw0.y * score_scale + bsh[base_q[qt][hr] - key_idx[1]];
+                sc[2] = raw1.x * score_scale + bsh[base_q[qt][hr] - key_idx[2]];
+                sc[3] = raw1.y * score_scale + bsh[base_q[qt][hr] - key_idx[3]];
                 if constexpr (Shifted) {
                     if (regq[qt][hr] != regk[0]) sc[0] += mask_penalty;
                     if (regq[qt][hr] != regk[1]) sc[1] += mask_penalty;
@@ -1716,7 +1718,7 @@ __device__ __forceinline__ void spatial_attn_half_impl(__half* out, const __half
         for (int hr = 0; hr < 2; ++hr) {
             const int row_in_16 = g + 8 * hr;
             const int q_tok = warp * 32 + qt * 16 + row_in_16;
-            const int ty = q_tok / w_sp;
+            const int ty = q_tok >> w_log;
             const int tx = q_tok - ty * w_sp;
             int py = y0 + ty;
             int px = x0 + tx;

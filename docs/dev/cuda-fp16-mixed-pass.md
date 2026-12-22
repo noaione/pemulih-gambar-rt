@@ -67,6 +67,7 @@ workspaces and the FiGSR cap bug, the item 6 VRAM part), then the rest.
 | 9 FiGSR, all of phase 4 | **Done** | Pages -39.8% fp16, -44.1% mixed; -26 / -24 MiB; PSNR +0.07 / +0.04 dB |
 | 7 DAT2 `proj_fc1` interaction and output write | **Landed** (phase 4) | GPU time -5.6% in both modes; pages -6.3% fp16, -4.5% mixed; PSNR flat |
 | 7 DAT2 register-resident residual/LayerNorm epilogue (the HIP port) | Not taken (phase 4) | That stage costs at most 4% of fp16 `proj_fc1` here |
+| 7 DAT2 half-mode window attention, no runtime divisions | **Landed** (phase 4) | Kernels -10% fp16, -11% mixed; GPU time -1.0%; bit-identical |
 | 7 FDAT-M fused kernels at 3 blocks/SM | **Landed** (phase 4) | Pages -7.6% fp16, -4.4% mixed (2x); -9% to -10%, -5.8% (4x); kernels bit-identical |
 | 7 FDAT branch in shared memory, 16-byte residual write | Rejected (phase 4) | Within the spread |
 | 9 FiGSR `expand_gate` 8-row tile, reordered weights | Rejected (phase 4) | At most -4.5% of the fp16 kernel, within run-to-run spread |
@@ -1860,3 +1861,33 @@ mixed 413.5 -> 413.7), so that driver already makes the room. It guards against
 one that does not.
 
 Not run: FDAT-XL (its kernels' bounds are unchanged), sm_75, sm_89 and sm_120.
+
+### Landed: DAT2 window attention without runtime divisions (item 7)
+
+After the `proj_fc1` change, the window attention kernels were 10.0% of fp16 and
+9.2% of mixed GPU time: 557-685 us per launch, for about 50 MB of DRAM traffic
+(260 us at peak). They divided by the window width, a runtime argument, for every
+key and query. Cumulative variants, kernel alone at 65536 tokens, mean of the 8x32
+and 32x8 windows (us):
+
+| Variant | fp16 | fp16 shifted | mixed | mixed shifted |
+|---|---:|---:|---:|---:|
+| Before | 594 | 643 | 674 | 707 |
+| Shifts instead of divisions (**landed**) | 541 | 567 | 608 | 670 |
+| + bias table scaled once, on load (**landed**) | 543 | 561 | 619 | 626 |
+| + output through shared memory in 16-byte writes | 521 | 563 | 593 | 651 |
+
+The 16-byte output saves 1.6% of these kernels on average in fp16 and nothing in
+mixed, so it was dropped. All variants are bit-identical to the original for both
+window shapes on 256x256 and on a padded 2x90x77.
+
+GPU time, 4 forwards of 1x256x256, two alternating rounds:
+
+| | Window attention (ms) | Total (ms) |
+|---|---:|---:|
+| fp16 | 83.2 / 83.5 -> 74.8 / 74.4 (-10%) | 841.9 / 841.9 -> 833.2 / 833.5 (-1.0%) |
+| mixed | 95.8 / 95.2 -> 84.8 / 84.6 (-11%) | 1032.3 / 1035.1 -> 1023.1 / 1024.5 (-1.0%) |
+
+Pages were not benchmarked again: 1% is within their run-to-run spread. Not
+tried: three blocks per SM, which needs 80 registers (now 112-125) and the K and
+V stages split into tiles.
