@@ -169,7 +169,7 @@ impl Gaterv2Session {
         let key_part_offset = reserve(if c > 1 { n * c * k * 4 } else { 0 });
         let value_part_offset = reserve(if c > 1 { n * c * l * 4 } else { 0 });
         let matrix_part_offset = reserve(if c > 1 { n * c * k * l * 4 } else { 0 });
-        projection_sizes[levels] = aligned(3 * features(levels));
+        projection_sizes[levels] = aligned(2 * features(levels));
         let mut projection_end = prefix + projection_sizes[levels];
         for level in 0..levels {
             let size = features(level);

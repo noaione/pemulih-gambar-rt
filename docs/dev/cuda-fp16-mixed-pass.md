@@ -68,6 +68,7 @@ workspaces and the FiGSR cap bug, the item 6 VRAM part), then the rest.
 | 7 DAT2 `proj_fc1` interaction and output write | **Landed** (phase 4) | GPU time -5.6% in both modes; pages -6.3% fp16, -4.5% mixed; PSNR flat |
 | 7 DAT2 register-resident residual/LayerNorm epilogue (the HIP port) | Not taken (phase 4) | That stage costs at most 4% of fp16 `proj_fc1` here |
 | 11 GateRV2 fast `mish` | **Landed** (phase 4) | GPU time -1.4%; batch-16 -1.5%, batch-1 latency -2.9% (fp16); PSNR flat. The plan expected 10-18% |
+| 11 GateRV2 latent `fc1` tail folded into `qkv` | **Landed** (phase 4) | -12 MiB peak VRAM, GPU time -0.5% to -0.9%, PSNR flat; +50 ms session creation |
 | 11 GateRV2 fast `pixel_norm` reciprocal | Rejected (phase 4) | No gain |
 | 7 DAT2 half-mode window attention, no runtime divisions | **Landed** (phase 4) | Kernels -10% fp16, -11% mixed; GPU time -1.0%; bit-identical |
 | 7 FDAT-M fused kernels at 3 blocks/SM | **Landed** (phase 4) | Pages -7.6% fp16, -4.4% mixed (2x); -9% to -10%, -5.8% (4x); kernels bit-identical |
@@ -1929,3 +1930,33 @@ rounds):
 |---|---:|---:|
 | Batch-16 inference (s) | 1.587 / 1.591 / 1.593 | 1.563 / 1.568 / 1.569 (-1.5%) |
 | Batch-1 tile latency (ms) | 3.570 / 3.580 / 3.560 | 3.469 / 3.470 / 3.464 (-2.9%) |
+
+### Landed: GateRV2 latent `fc1` tail folded into `qkv` (item 11)
+
+In a latent block only the `qkv` projection reads the last third of `fc1`'s
+output, with no activation in between. Loading now multiplies the two weights in
+FP32, so `fc1` has two thirds of its outputs and `qkv` reads the normalized input
+directly.
+
+| | Before | After |
+|---|---:|---:|
+| FP16 weights (MiB) | 56.5 | 50.5 |
+| Peak page VRAM, fp16 / mixed (MiB) | 1474.3 / 1480.3 | 1462.3 / 1468.3 |
+| GPU time, 10 forwards of 16x128x128, fp16 (ms, two rounds) | 375.3 / 375.5 | 372.9 / 373.5 |
+| Same, mixed | 408.4 / 407.3 | 404.6 / 404.4 |
+| Batch-16, fp16 (s, two rounds, fresh plan caches) | 1.556 / 1.557 | 1.549 / 1.551 |
+| Same, mixed | 1.717 / 1.720 | 1.700 / 1.700 |
+| Batch-1 tile latency, fp16 (ms) | 3.434 / 3.457 | 3.379 / 3.423 |
+| Same, mixed | 3.658 / 3.712 | 3.588 / 3.594 |
+| Raw PSNR, fp16 / mixed (dB) | 74.483 / 77.919 | 74.484 / 77.920 |
+| Session creation, warm (ms) | 250 | 300 |
+
+The GPU times were taken with an FP64 fold, the other rows with the final FP32
+one; the GPU work is the same.
+
+The source ideas expected higher PSNR from dropping the FP16 rounding before the
+attention. It does not move: that rounding is not what limits either mode.
+
+The fold is 1.8 G multiply-adds on the CPU. One thread added 360 ms (FP64 sums)
+or 180 ms (FP32); splitting the rows over threads adds 50 ms. HIP and Vulkan pack
+their own weights and are unchanged.

@@ -141,12 +141,46 @@ impl Gaterv2Session {
             pack_local_weights(&mut values, level);
         }
 
+        // Only the QKV projection reads the last third of a latent fc1, so it takes that part in.
+        let mut counts = net.counts.clone();
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+        for block in &net.latent {
+            let at = |index: usize| package_offsets[index] / 4;
+            let dim = net.counts[block.scale] as usize;
+            let rows = net.counts[block.qkv_b] as usize;
+            let tail_w = values[at(block.fc1_w) + 2 * dim * dim..][..dim * dim].to_vec();
+            let tail_b = values[at(block.fc1_b) + 2 * dim..][..dim].to_vec();
+            for r in 0..rows {
+                let row = &values[at(block.qkv_w) + r * dim..][..dim];
+                let bias: f32 = row.iter().zip(&tail_b).map(|(q, b)| q * b).sum();
+                values[at(block.qkv_b) + r] += bias;
+            }
+            let qkv = &mut values[at(block.qkv_w)..][..rows * dim];
+            std::thread::scope(|scope| {
+                for part in qkv.chunks_mut(rows.div_ceil(threads) * dim) {
+                    scope.spawn(|| {
+                        for row in part.chunks_exact_mut(dim) {
+                            let mut folded = vec![0f32; dim];
+                            for (&q, tail) in row.iter().zip(tail_w.chunks_exact(dim)) {
+                                for (sum, &w) in folded.iter_mut().zip(tail) {
+                                    *sum += q * w;
+                                }
+                            }
+                            row.copy_from_slice(&folded);
+                        }
+                    });
+                }
+            });
+            counts[block.fc1_w] = (2 * dim * dim) as u64;
+            counts[block.fc1_b] = 2 * dim as u64;
+        }
+
         let use_mask = Self::parameter_use(net);
         let mut offsets32 = vec![MISSING; net.counts.len()];
         let mut offsets16 = vec![MISSING; net.counts.len()];
         let mut packed32: Vec<u8> = Vec::new();
         let mut packed16: Vec<u8> = Vec::new();
-        for (i, &count) in net.counts.iter().enumerate() {
+        for (i, &count) in counts.iter().enumerate() {
             let src_start = package_offsets[i] / 4;
             let count: usize = narrow(count, "GateRV2 parameter count")?;
             let src_slice = &values[src_start..src_start + count];

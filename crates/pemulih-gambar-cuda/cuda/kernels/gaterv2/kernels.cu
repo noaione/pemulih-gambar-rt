@@ -714,7 +714,7 @@ extern "C" __global__ void attention_reduce(float* key_sum, float* value_sum, fl
 }
 
 // Linear attention, part three, fused with the latent gate:
-// e = mish(g) * cat(identity, (vsum + Q M) / (tokens + Q ksum)).
+// e = mish(g) * cat(identity, (vsum + Q M) / (tokens + Q ksum)). `projected` has [g (1.5V) | identity (0.5V)].
 extern "C" __global__ void attention_gate(half* out, const half* projected, const float* qkv, const float* key_sum,
                                           const float* value_sum, const float* matrix, int keys, int values,
                                           int tokens, int total) {
@@ -723,7 +723,7 @@ extern "C" __global__ void attention_gate(half* out, const half* projected, cons
     const int hidden = 3 * values / 2, vectors = hidden / 8;
     const int ch = 8 * (index % vectors);
     const int token = index / vectors;
-    const half* here = projected + size_t(token) * 2 * hidden;
+    const half* here = projected + size_t(token) * 2 * values;
     float g[8], value[8];
     load8(here + ch, g);
     const int identity = hidden - values;
