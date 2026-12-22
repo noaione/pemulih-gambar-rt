@@ -228,7 +228,7 @@ impl FigsrSession {
             .graph
             .as_ref()
             .expect("cached plans without a graph were rebuilt above")
-            .candidates_matching(cudnn_raw, self.conv_bytes, 0, |_, _| true, true)?;
+            .candidates_matching(cudnn_raw, cap, 0, |_, _| true, true)?;
 
         if candidates.len() >= 2 {
             let timing = self
@@ -432,6 +432,19 @@ impl FigsrSession {
                     if !self.fuse_row_gate || !is_row {
                         self.tune_conv(padded, filter, Buffer::Spectral, Buffer::Fourier, cap)?;
                     }
+                }
+            }
+            // Timing grew the workspace for every candidate; keep what the chosen plans need.
+            let needed = self.plans.values().map(|p| p.workspace).max().unwrap_or(0);
+            self.conv_bytes = needed;
+            if self.conv_workspace.len() != needed {
+                self.stream.synchronize()?;
+                // Variant packs hold the workspace address.
+                self.variants.clear();
+                self.conv_workspace = DeviceBuffer::empty(ctx);
+                if needed > 0 {
+                    self.conv_workspace =
+                        DeviceBuffer::alloc(ctx, dev, needed, "FiGSR cuDNN workspace")?;
                 }
             }
             let key = self.plan_key;

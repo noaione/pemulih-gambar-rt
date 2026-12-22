@@ -20,7 +20,8 @@ workspaces and the FiGSR cap bug, the item 6 VRAM part), then the rest.
 | §2.4 Tiling kernels (LUT, 2D grids, `fmaf`, `1/weight`, `__restrict__`) | Open, phase 1 follow-up | Profile first: their share of page time is unmeasured |
 | §2.2 Lazy pinned `run_host()` staging in 10 families | Open, phase 1 follow-up | Only affects `run()`, not `run_tiled()` |
 | §2.5 GFISRv2 one cuFFT work area for R2C and C2R | Landed | cuFFT workspace halves (91 to 46 MiB at 512x389); output identical. cuDNN scratch not folded in |
-| §2.5 cuDNN plan workspace tie-breaker; FiGSR `plan.rs:217` cap bug | Open, phase 1 follow-up | GateRV3 phase 3 shows separately tuned caches pick GEMMs differing by ~57 us per batch-1 tile |
+| §2.5 FiGSR `tune_conv` workspace cap bug | Landed | Opt-in tuning only; FiGSR-2x mixed 512: -1.3% time, +16.5 MiB workspace |
+| §2.5 cuDNN plan workspace tie-breaker | Open, phase 1 follow-up | GateRV3 phase 3 shows separately tuned caches pick GEMMs differing by ~57 us per batch-1 tile |
 | §2.5 Mixed cuDNN virtual `y` as FLOAT | **Rejected** (phase 3) | ESRGAN-4x mixed +0.005 dB; only ESRGAN (and opt-in GateRV3 `fuse_silu`) builds such graphs |
 | §2.5 `--extra-device-vectorization`, `compute_120` PTX | Open | Build-wide; needs a full A/B over all families |
 | §2.1 Graph exec patching / graph-captured batch step | Open | Item 1 already removes the copies they target |
@@ -269,6 +270,31 @@ Not done: folding cuDNN scratch into the same buffer. At the measured fp16
 shapes it is empty, so the saving is zero. It also grows with `ensure_scratch`,
 which moves it, and the cuFFT plans and captured graph would then need new
 pointers.
+
+### Landed: FiGSR tuning searches its workspace cap (§2.5)
+
+With `tune_convolutions=1`, `tune_conv` asked cuDNN for candidates no larger
+than `conv_bytes`, the workspace of the untuned heuristic plans. It was meant to
+search up to `cap` (half the free VRAM, at most 256 MiB). The limit is now
+`cap`. Timing grows the workspace to the largest candidate tried, so after
+tuning it is cut back to what the chosen plans need, and the variant packs that
+hold its address are rebuilt. The default (untuned) path is unchanged. Old
+tuned caches stay valid and keep their earlier choices.
+
+| FiGSR-2x, tuned, 1 image | Before | After |
+|---|---:|---:|
+| fp16 256 / 512: workspace (MiB) | 0.0 / 8.25 | 0.0 / 8.25 |
+| fp16 512 tile (ms), 3 tunings | 168.0 / 168.2 / 173.7 | 172.7 / 169.1 / 174.0 |
+| mixed 256: workspace (MiB), tile (ms) | 0.0, 54.8 to 55.1 | 0.0, 54.9 |
+| mixed 512: workspace (MiB) | 8.25 | **24.76** |
+| mixed 512 tile (ms), cached plans, 4 alternating pairs | 210.9 / 211.1 / 211.1 / 219.9 | **208.2 / 208.2 / 208.4 / 213.3** |
+
+The fp16 tuner picks different plans from one run to the next in both builds,
+with hashes changing between runs, and shows no clear difference. Mixed 256 is
+hash-identical. Mixed 512 picks the same plan set on every tuning in each build:
+before (c643...) and after (31fd...). Timed from saved caches, the new set is
+1.3% faster in all four pairs, for 16.5 MiB more workspace. Tuning itself can
+now touch up to `cap` while it times candidates, a peak during setup only.
 
 ### Rejected (item 2)
 

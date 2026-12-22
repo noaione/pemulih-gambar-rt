@@ -24,6 +24,7 @@
 
 ### Fixed
 
+- **FiGSR CUDA** `tune_convolutions=1` now searches the full tuning workspace limit instead of only plans that fit the untuned workspace. FiGSR-2× mixed 512×512 runs about 1.3% faster for 16.5 MiB more workspace; untuned sessions are unchanged.
 - **GateRV2 CUDA** sessions no longer fail every run with `cuLaunchKernel: invalid argument` (broken since 0.2.0).
 
 ### Build
