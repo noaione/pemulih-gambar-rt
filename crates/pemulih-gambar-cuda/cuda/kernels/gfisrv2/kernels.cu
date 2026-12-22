@@ -1663,10 +1663,11 @@ extern "C" __global__ void __launch_bounds__(128, 3) project_res_norm_f16_acc32(
 extern "C" __global__ void __launch_bounds__(128, 3) project_res_f16_acc32(PROJECT_RES_ARGS(half)) {
     project_res_norm_impl<false, half, false, false>(PROJECT_RES_PASS);
 }
-extern "C" __global__ void __launch_bounds__(128, 2) project_res_norm_f32(PROJECT_RES_ARGS(float)) {
+// 164 registers without spills at three blocks per SM; the shared memory fits three.
+extern "C" __global__ void __launch_bounds__(128, 3) project_res_norm_f32(PROJECT_RES_ARGS(float)) {
     project_res_norm_impl<false, float, true, false>(PROJECT_RES_PASS);
 }
-extern "C" __global__ void __launch_bounds__(128, 2) project_res_to_half_f32(PROJECT_RES_ARGS(float)) {
+extern "C" __global__ void __launch_bounds__(128, 3) project_res_to_half_f32(PROJECT_RES_ARGS(float)) {
     project_res_norm_impl<false, float, false, true>(PROJECT_RES_PASS);
 }
 

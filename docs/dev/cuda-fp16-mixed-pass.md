@@ -53,6 +53,8 @@ workspaces and the FiGSR cap bug, the item 6 VRAM part), then the rest.
 | 8 GFISRv2 `cp.async` wait split, `a_frag` spill fix | **Rejected** (phase 4) | No change measured; no spills exist; both kernels run at 75-94% of tensor-core peak |
 | 8 GFISRv2 mixed spectral projection loads | **Landed** (phase 4) | 16-byte loads: kernel -16%, mixed GPU time -1.3%, bit-identical |
 | 13 MoSR fp16 `project_res_norm` occupancy | **Landed** (phase 4) | `__launch_bounds__(256, 2)`: kernel -24.5%, batch-1 tile latency -6.3%, PSNR unchanged |
+| GFISRv2 mixed `project_res_norm_f32` occupancy | **Landed** (phase 4) | 2 -> 3 blocks/SM: kernel -14.5%, batch -3.0%, batch-1 tile latency -3.5%, bit-identical |
+| MoSR mixed `expand_gate` at 2 blocks/SM | **Rejected** (phase 4) | Spills 144 B/thread at 80 registers: +67% |
 | 7-14 Per-family kernel rewrites | **Phase 4, in progress** | See "Phase 4: per-family kernels" for order and steps |
 | §2.5 FP16 cuFFT, custom FFT, Winograd | Open, experimental | |
 
@@ -1301,3 +1303,33 @@ Output is not bit-identical; each build is deterministic run to run.
 operations fuse; the only arithmetic difference allowed is rounding, and PSNR
 and SSIMULACRA2 match. The 7 MiB peak difference is unexplained: register
 limits do not change allocations. Mixed is unchanged.
+
+### Occupancy sweep
+
+After the MoSR find, every kernel at the top of the GFISRv2, MoSR and MoESR
+profiles was checked for an SM held below its shared-memory limit by register
+use. Blocks per SM are computed for `sm_86` from the registers, block size and
+shared memory CUPTI records per launch. Two candidates were tried; the rest are
+already limited by shared memory, or would need a cap that spills.
+
+**Landed: GFISRv2 mixed `project_res_norm_f32` at three blocks per SM.** It
+used 178 registers under `__launch_bounds__(128, 2)`, two blocks per SM, while
+its 29,952 B of shared memory fits three. At `(128, 3)` it uses 164 registers
+(`project_res_to_half_f32`: 159), 0 bytes of local memory.
+
+| GFISRv2-4x mixed | Before | After |
+|---|---:|---:|
+| `project_res_norm_f32`, 40 forwards, 2 pairs (ms) | 1160.1 / 1181.9 | **1001.5 / 1000.5** (-14.5%) |
+| All kernels (ms) | 5336.5 / 5412.0 | **5229.8 / 5250.1** (-2.5%) |
+| Pages, 3 rounds x 2 (ms) | 4968 / 5011 | **4844 / 4863** |
+| Batch inference (s), `benchmark_architectures.py` | 5.153 | **4.998** (-3.0%) |
+| Average batch-1 tile latency (ms) | 72.77 | **70.25** (-3.5%) |
+| PSNR vs FP32 / SSIMULACRA2 mean | 65.544 / 86.668 | 65.544 / 86.668 |
+
+Pages are hash-identical. fp16's `project_res_norm_f16` is already at three
+blocks (140 registers).
+
+**Rejected: MoSR mixed `expand_gate` at two blocks per SM.** At 384 threads
+and 128 registers it fits one block (12 warps); the shared memory fits two.
+`__launch_bounds__(384, 2)` caps it at 80 registers with 144 bytes of local
+memory per thread: 2390 -> 3989 ms (+67%). Reverted.

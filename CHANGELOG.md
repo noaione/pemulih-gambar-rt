@@ -25,7 +25,7 @@
   - **FDAT** (`fp16`, `mixed`): scales channel-attention Gram splits by batch size (-28 MiB VRAM at batch 16; 12–18% faster on 2× and ~4% on 4×; batch 1 unchanged).
   - **GFISRv2**: shares one cuFFT work area between forward and inverse FFTs (halves cuFFT workspace on non-smooth sizes, e.g. 91 → 46 MiB at 512×389).
   - **MoSR** (`fp16`): the projection kernel fits two blocks per SM instead of one (~6% lower batch-1 tile latency at 512 px; output within FP16 rounding, same PSNR).
-  - **GFISRv2** (`mixed`): loads the spectral projection inputs with 16-byte reads (~1% less GPU time, output unchanged).
+  - **GFISRv2** (`mixed`): loads the spectral projection inputs with 16-byte reads and fits three projection blocks per SM instead of two (~4% faster in total, output unchanged).
   - **GateRV3**: restores the dedicated strided 48→32 1×1 kernel (dropped in the Rust port), cutting FP16 batch-1 tile latency by ~1.5% on an RTX 3050.
 
 ### Fixed
