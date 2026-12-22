@@ -227,11 +227,10 @@ unsafe impl Sync for SharedResources {}
 #[cfg(feature = "cuda")]
 struct FftPair {
     r2c_plan: CufftPlan,
-    _r2c_ws: DeviceBuffer,
-    r2c_bytes: usize,
     c2r_plan: CufftPlan,
-    _c2r_ws: DeviceBuffer,
-    c2r_bytes: usize,
+    /// One work area for both plans: they run one after the other on the session's stream.
+    _workspace: DeviceBuffer,
+    workspace_bytes: usize,
 }
 
 #[cfg(feature = "cuda")]
@@ -688,7 +687,7 @@ impl KernelSession for Gfisrv2Session {
         let vram = device_vram_info(self.shared.primary.device)?;
         let layout = self.activation_layout(concrete);
         let workspace_bytes = if self.shape == concrete {
-            let fft_bytes = self.fft.as_ref().map_or(0, |f| f.r2c_bytes + f.c2r_bytes);
+            let fft_bytes = self.fft.as_ref().map_or(0, |f| f.workspace_bytes);
             (self.cudnn_workspace + fft_bytes) as u64
         } else {
             let dims = [concrete.h, concrete.w];
@@ -699,7 +698,7 @@ impl KernelSession for Gfisrv2Session {
                 self.workspace_limit as u64
             } else {
                 0
-            }) + ((r2c_bytes + c2r_bytes) as u64)
+            }) + (r2c_bytes.max(c2r_bytes) as u64)
         };
         Ok(MemoryInfo {
             buffer_bytes: [
@@ -779,7 +778,7 @@ impl KernelSession for Gfisrv2Session {
             shape_setup_ms: [0.0; 4],
         };
         if self.shape.n > 0 {
-            let fft_bytes = self.fft.as_ref().map_or(0, |f| f.r2c_bytes + f.c2r_bytes);
+            let fft_bytes = self.fft.as_ref().map_or(0, |f| f.workspace_bytes);
             info.prepared_input = Some(self.shape.nchw());
             info.buffer_bytes[1] = self.activation_bytes as u64;
             info.buffer_bytes[2] = (self.cudnn_workspace + fft_bytes) as u64;
@@ -823,7 +822,7 @@ impl KernelSession for Gfisrv2Session {
     }
 
     fn diagnostics(&self) -> Vec<(&'static str, i64)> {
-        let fft_bytes = self.fft.as_ref().map_or(0, |f| f.r2c_bytes + f.c2r_bytes);
+        let fft_bytes = self.fft.as_ref().map_or(0, |f| f.workspace_bytes);
         vec![
             ("cufft_version", i64::from(self.fft_version)),
             ("cufft_workspace_bytes", diagnostic_bytes(fft_bytes)),

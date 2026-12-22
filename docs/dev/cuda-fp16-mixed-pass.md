@@ -19,7 +19,7 @@ workspaces and the FiGSR cap bug, the item 6 VRAM part), then the rest.
 | 15 Shared edge-session arenas | Open | Needs graph recapture when the shared arena grows; edge arenas are smaller than the base one |
 | §2.4 Tiling kernels (LUT, 2D grids, `fmaf`, `1/weight`, `__restrict__`) | Open, phase 1 follow-up | Profile first: their share of page time is unmeasured |
 | §2.2 Lazy pinned `run_host()` staging in 10 families | Open, phase 1 follow-up | Only affects `run()`, not `run_tiled()` |
-| §2.5 GFISRv2 shared `_r2c_ws`/`_c2r_ws`/cuDNN scratch | Open, phase 1 follow-up | VRAM only |
+| §2.5 GFISRv2 one cuFFT work area for R2C and C2R | Landed | cuFFT workspace halves (91 to 46 MiB at 512x389); output identical. cuDNN scratch not folded in |
 | §2.5 cuDNN plan workspace tie-breaker; FiGSR `plan.rs:217` cap bug | Open, phase 1 follow-up | GateRV3 phase 3 shows separately tuned caches pick GEMMs differing by ~57 us per batch-1 tile |
 | §2.5 Mixed cuDNN virtual `y` as FLOAT | **Rejected** (phase 3) | ESRGAN-4x mixed +0.005 dB; only ESRGAN (and opt-in GateRV3 `fuse_silu`) builds such graphs |
 | §2.5 `--extra-device-vectorization`, `compute_120` PTX | Open | Build-wide; needs a full A/B over all families |
@@ -248,6 +248,27 @@ Not done: one activation/scratch arena shared by the base and edge sessions
 that grows would recapture every session's graph; the edge arenas are smaller
 than the base one (smaller tiles), so the saving is less than the 2-4x the
 backlog claims.
+
+### Landed: one GFISRv2 cuFFT work area (§2.5)
+
+GFISRv2 gave its R2C and C2R plans separate work areas. Both plans run on the
+session's one stream, one after the other, so they now share a single buffer of
+the larger size. `estimate_memory()` counts the larger size instead of the sum.
+
+| GFISRv2-4x fp16, prepared shape | cuFFT + cuDNN workspace before (MiB) | after (MiB) |
+|---|---:|---:|
+| 2x3x256x97, 2x3x97x256, 1x3x250x250 | 0.0 | 0.0 |
+| 2x3x256x202 | 23.7 | **11.8** |
+| 1x3x512x389 | 91.2 | **45.6** |
+
+Smooth sizes need no cuFFT work area. The halving is exact, so cuDNN scratch is
+0 bytes at these shapes in fp16. Output hashes are identical before and after
+in fp16 and mixed at 2x256x202, 1x512x389 and 1x256x256.
+
+Not done: folding cuDNN scratch into the same buffer. At the measured fp16
+shapes it is empty, so the saving is zero. It also grows with `ensure_scratch`,
+which moves it, and the cuFFT plans and captured graph would then need new
+pointers.
 
 ### Rejected (item 2)
 

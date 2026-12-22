@@ -250,16 +250,11 @@ impl Gfisrv2Session {
         let w_freq = w / 2 + 1;
         let batch = requested.n * FOURIER_I32;
         let (r2c_plan, r2c_bytes) = CufftPlan::make_2d([h, w], CUFFT_R2C, batch)?;
-        let r2c_ws = if r2c_bytes > 0 {
-            let ws = DeviceBuffer::alloc(ctx, dev, r2c_bytes, "GFISRv2 cuFFT R2C workspace")?;
-            r2c_plan.set_work_area(ws.as_ptr())?;
-            ws
-        } else {
-            DeviceBuffer::empty(ctx)
-        };
         let (c2r_plan, c2r_bytes) = CufftPlan::make_2d([h, w], CUFFT_C2R, batch)?;
-        let c2r_ws = if c2r_bytes > 0 {
-            let ws = DeviceBuffer::alloc(ctx, dev, c2r_bytes, "GFISRv2 cuFFT C2R workspace")?;
+        let workspace_bytes = r2c_bytes.max(c2r_bytes);
+        let workspace = if workspace_bytes > 0 {
+            let ws = DeviceBuffer::alloc(ctx, dev, workspace_bytes, "GFISRv2 cuFFT workspace")?;
+            r2c_plan.set_work_area(ws.as_ptr())?;
             c2r_plan.set_work_area(ws.as_ptr())?;
             ws
         } else {
@@ -267,11 +262,9 @@ impl Gfisrv2Session {
         };
         self.fft = Some(FftPair {
             r2c_plan,
-            _r2c_ws: r2c_ws,
-            r2c_bytes,
             c2r_plan,
-            _c2r_ws: c2r_ws,
-            c2r_bytes,
+            _workspace: workspace,
+            workspace_bytes,
         });
         let stream_raw = self.stream.raw();
         self.bind_stream(stream_raw)?;
