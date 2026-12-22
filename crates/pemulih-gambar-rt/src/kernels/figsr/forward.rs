@@ -498,7 +498,7 @@ impl FigsrSession {
                         (&mut ortho as *mut f32).cast(),
                     ],
                 )?;
-            } else {
+            } else if !self.fuse_spatial_branch {
                 self.launch(
                     target,
                     KernelFn::Inverse,
@@ -542,6 +542,9 @@ impl FigsrSession {
                         (&mut row_bias as *mut CUdeviceptr).cast(),
                         (&mut column_bias as *mut CUdeviceptr).cast(),
                         (&mut expand_bias as *mut CUdeviceptr).cast(),
+                        (&mut b_inverse as *mut CUdeviceptr).cast(),
+                        (&mut inv_norm as *mut CUdeviceptr).cast(),
+                        (&mut ortho as *mut f32).cast(),
                         (&mut pad_h as *mut i32).cast(),
                         (&mut pad_w as *mut i32).cast(),
                         (&mut fuse_exp_flag as *mut i32).cast(),

@@ -63,6 +63,8 @@ workspaces and the FiGSR cap bug, the item 6 VRAM part), then the rest.
 | 9 FiGSR spatial branches in one launch | **Landed** (phase 4) | 13x13, 1x17, 17x1 kernels -44%; pages -10.3% fp16, -7.4% mixed; +2 MiB; bit-identical |
 | 9 FiGSR projection + residual + norm in one kernel | **Landed** (phase 4) | Replaces cuDNN and `residual_norm`: pages -14.9% fp16, -6.8% mixed; PSNR +0.02 / -0.05 dB |
 | 9 FiGSR Fourier filter in one FP32 kernel, FFT buffers aliased | **Landed** (phase 4) | Pages -6.4% fp16, -5.1% mixed; -12 / -10 MiB; page PSNR flat |
+| 9 FiGSR `inverse_norm` in the spatial launch, one epilogue | **Landed** (phase 4) | GPU time -2.7% fp16, -2.4% mixed; pages -4.1% / -1.7% |
+| 9 FiGSR, all of phase 4 | **Done** | Pages -39.8% fp16, -44.1% mixed; -26 / -24 MiB; PSNR +0.07 / +0.04 dB |
 | 9 FiGSR `expand_gate` 8-row tile, reordered weights | Rejected (phase 4) | At most -4.5% of the fp16 kernel, within run-to-run spread |
 | 7-14 Per-family kernel rewrites | **Phase 4, in progress** | Re-ranked after the roofline check; see "Roofline summary" |
 | §2.5 FP16 cuFFT, custom FFT, Winograd | Open, experimental | |
@@ -1683,3 +1685,48 @@ Dropping the FP16 rounding inside the chain raises PSNR on all five
 random-input shapes (+0.66 to +1.86 dB fp16, +0.64 to +2.14 dB mixed) but not on
 the pages, so this counts as neutral for quality. FP32 output is bit-identical,
 and all four fusion combinations stay finite.
+
+### Landed: FiGSR `inverse_norm` in the spatial launch (item 9)
+
+`inverse_norm` (the Fourier branch's RMSNorm and gate) read its gates from the
+same 112-byte records as `spatial_branches` and wrote the 16 bytes next to its
+output. Appending it to that kernel saved little: fp16 total 1051.4 -> 1042.1
+ms, the kernel growing by 41 ms for the 50 ms removed.
+
+The gain needed one epilogue for all four branches. The three convolution
+results go into the 13x13 halo once that convolution is done with it. Then each
+thread handles one pixel: 64 contiguous bytes of gates in, 64 bytes of output
+out, instead of 4-byte pieces per branch. The kernel takes 80 registers and
+still fits three blocks per SM.
+
+GPU time, 40 forwards of 1x256x256, one adjacent pair per mode:
+
+| | `spatial_branches` + `inverse_norm` (ms) | Total (ms) |
+|---|---:|---:|
+| fp16 | 258.0 -> 230.7 | 1051.3 -> 1023.0 (-2.7%) |
+| mixed | 250.9 -> 220.7 | 1267.5 -> 1237.3 (-2.4%) |
+
+Benchmark, means of two alternating runs per build:
+
+| | Batch (s) | Batch-1 tile latency (ms) | PSNR (dB) | SSIMULACRA2 mean / min |
+|---|---:|---:|---:|---:|
+| fp16 | 6.670 -> 6.396 (-4.1%) | 27.56 -> 26.43 (-4.1%) | 63.431 -> 63.521 | 88.221 / 87.156 -> 88.324 / 87.201 |
+| mixed | 8.137 -> 7.998 (-1.7%) | 33.62 -> 33.05 (-1.7%) | 68.073 -> 68.097 | 88.739 / 87.443 -> 88.777 / 87.592 |
+
+The two fp16 pairs measured -2.5% and -5.7%, so the GPU-time figure is the better
+estimate. Peak VRAM is unchanged. FP32 output, and the half modes with
+`fuse_spatial_branch=0`, are bit-identical.
+
+### FiGSR result (item 9)
+
+Direct comparison of the build before phase 4 (c62d822) with this one, means of
+two alternating runs per build (quality from the scored run of each):
+
+| | Batch (s) | Batch-1 tile latency (ms) | PSNR (dB) | SSIMULACRA2 mean / min | Peak (MiB) |
+|---|---:|---:|---:|---:|---:|
+| fp16 | 10.883 -> 6.552 (-39.8%) | 44.97 -> 27.07 (-39.8%) | 63.449 -> 63.521 | 88.332 / 87.147 -> 88.324 / 87.201 | 1273.2 -> 1247.2 |
+| mixed | 14.441 -> 8.074 (-44.1%) | 59.67 -> 33.36 (-44.1%) | 68.055 -> 68.097 | 88.761 / 87.561 -> 88.777 / 87.592 | 1277.2 -> 1253.2 |
+
+What is left of fp16 GPU time (1023 ms): `expand_gate_f16` 38%,
+`spatial_branches` 23%, `project_residual_f16` 19%, cuFFT about 12%,
+`spectral_mix` 5%, and about 3% outside the blocks. No item 9 work remains.

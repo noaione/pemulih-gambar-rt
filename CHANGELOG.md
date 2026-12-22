@@ -26,17 +26,13 @@
   - **GFISRv2**: shares one cuFFT work area between forward and inverse FFTs (halves cuFFT workspace on non-smooth sizes, e.g. 91 → 46 MiB at 512×389).
   - **MoSR** (`fp16`): the projection kernel fits two blocks per SM instead of one (~6% lower batch-1 tile latency at 512 px; output within FP16 rounding, same PSNR).
   - **GFISRv2** (`mixed`): loads the spectral projection inputs with 16-byte reads and fits three projection blocks per SM instead of two (~4% faster in total, output unchanged).
-  - **FiGSR** (`fp16`, `mixed`): `fuse_expand_gate` and `fuse_spatial_branch` now default to `1` (12% faster in `fp16`, 27% in `mixed`, 16 MiB less VRAM; PSNR within 0.05 dB). Pass `0` for the cuDNN path.
-  - **FiGSR** (`fp16`, `mixed`): the fused expansion kernel fits three blocks per SM instead of two (~2% faster, output unchanged).
-  - **FiGSR** (`fp16`, `mixed`): runs the three spatial branches in one kernel launch (10% faster in `fp16`, 7% in `mixed`, output unchanged, +2 MiB VRAM).
-  - **FiGSR** (`fp16`, `mixed`): runs the block projection, residual and next norm in one tensor-core kernel instead of cuDNN (15% faster in `fp16`, 7% in `mixed`; PSNR within 0.05 dB).
-  - **FiGSR** (`fp16`, `mixed`): runs the Fourier filter in one FP32 kernel and reuses its buffers (6% faster in `fp16`, 5% in `mixed`, 10-12 MiB less VRAM).
+  - **FiGSR** (`fp16`, `mixed`): every block now runs on fused kernels instead of cuDNN (40% faster in `fp16`, 44% in `mixed`, 24-26 MiB less VRAM at 256×256; PSNR within 0.1 dB). `fuse_expand_gate` and `fuse_spatial_branch` now default to `1`; pass `0` for those two cuDNN paths.
   - **GateRV3**: restores the dedicated strided 48→32 1×1 kernel (dropped in the Rust port), cutting FP16 batch-1 tile latency by ~1.5% on an RTX 3050.
 
 ### Fixed
 
 - **GateRV2 CUDA** sessions no longer fail with `cuLaunchKernel: invalid argument` (broken since 0.2.0).
-- **FiGSR CUDA** `tune_convolutions=1` now searches up to the full workspace cap instead of being limited to the untuned heuristic workspace (~1.3% faster on 512×512 `mixed` for +16.5 MiB workspace).
+- **FiGSR CUDA** `tune_convolutions=1` now searches up to the full workspace cap instead of being limited to the untuned heuristic workspace (~1.3% faster on 512×512 `mixed` with the fusions off, for +16.5 MiB workspace).
 
 ### Build
 
