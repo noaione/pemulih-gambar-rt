@@ -497,7 +497,7 @@ __device__ void project_residual(half* state, half* normalized, const half* sour
     }
 
     // Lanes hold channel pairs of eight pixels. Transpose each row through shared memory so the state
-    // and norm move in 16-byte vectors; 4-byte accesses here cost more than the convolution. The last
+    // and norm move in 16-byte vectors; updating the state 4 bytes at a time doubled the kernel time. The last
     // slice reads activations[0], so activations[1] is free.
     static_assert(project_slices % 2 == 1);
     half* row_values = activations[1] + warp * project_tile * project_output;

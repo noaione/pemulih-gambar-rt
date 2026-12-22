@@ -62,6 +62,7 @@ workspaces and the FiGSR cap bug, the item 6 VRAM part), then the rest.
 | 9 FiGSR `expand_gate` split by accumulation type | **Landed** (phase 4) | 2 -> 3 blocks/SM in both modes: kernel -12.5% fp16, -6.1% mixed; pages ~-2%; bit-identical |
 | 9 FiGSR spatial branches in one launch | **Landed** (phase 4) | 13x13, 1x17, 17x1 kernels -44%; pages -10.3% fp16, -7.4% mixed; +2 MiB; bit-identical |
 | 9 FiGSR projection + residual + norm in one kernel | **Landed** (phase 4) | Replaces cuDNN and `residual_norm`: pages -14.9% fp16, -6.8% mixed; PSNR +0.02 / -0.05 dB |
+| 9 FiGSR `expand_gate` 8-row tile, reordered weights | Rejected (phase 4) | At most -4.5% of the fp16 kernel, within run-to-run spread |
 | 7-14 Per-family kernel rewrites | **Phase 4, in progress** | Re-ranked after the roofline check; see "Roofline summary" |
 | §2.5 FP16 cuFFT, custom FFT, Winograd | Open, experimental | |
 
@@ -1582,11 +1583,25 @@ Timing the kernel alone (264x264, constant input) with parts removed:
 | No activation loads | 403.6 | 403.8 |
 | No epilogue | 188.1 | 243.3 |
 
-In that epilogue each lane reads the state and writes the state and the norm
-as `half2`: 4 bytes at a time with a 64-byte stride. Transposing each row
-through the free activation buffer lets every lane move 16 contiguous bytes
-instead. In the same back-to-back test: 430.2 -> 207.9 us (FP16) and 447.3 ->
-260.2 us (FP32).
+In that epilogue each lane updates the state in place as `half2`, 4 bytes at a
+time with a 64-byte stride. Transposing each row through the free activation
+buffer lets every lane move 16 contiguous bytes instead. In the same
+back-to-back test: 430.2 -> 207.9 us (FP16) and 447.3 -> 260.2 us (FP32).
+
+What the slow version needs, from a second FP16 set (baseline 436.9 us):
+
+| Variant | Time (us) |
+|---|---:|
+| Without the state reads | 216.3 |
+| Without the state writes | 214.5 |
+| Without the norm writes | 404.3 |
+| `__fdividef` instead of `/` | 457.4 |
+| All state reads before any write (next set, baseline 427.5-437.4) | 430.5-457.8 |
+| 16-byte version | 185.9 |
+
+So the cost is the 4-byte in-place update, not either access alone and not their
+order. Why is not known. GFISRv2 `project_res_norm_f16` updates its state the
+same way at a 96-byte stride, and its whole epilogue costs 27 us of 380.
 
 GPU time, 40 forwards of 1x256x256, one adjacent pair per mode:
 
@@ -1613,7 +1628,23 @@ With both fusions on, no body convolution is left on cuDNN in the half modes, so
 `tune_convolutions` has nothing to time there. The two Fourier convolutions,
 head, end, combine and tail were never tuned.
 
-**Follow-up:** the same scattered `half2` epilogue is in FiGSR `expand_gate`
-and `spatial_branches`, and in GFISRv2 `project_res_norm`, where the pattern
-came from. The roofline summary above attributes their gap to DRAM traffic;
-that needs rechecking, and the other families' epilogues with it.
+**Other kernels do not show it.** Removing the epilogue saves 50 us of 385
+(`expand_gate_f16`), 50 of 525 (`expand_gate_f32`), 44 of 210
+(`spatial_branches`) and 28 of 598 (GFISRv2 `project_res_norm_f32`). The other
+projection kernels in the roofline table run at 65-94% of peak; the slow version
+here ran at about 27% (computed). The roofline summary stands.
+
+### Rejected: larger tile and reordered weights in FiGSR `expand_gate` (item 9)
+
+Each 4x16 tile reads the whole 92 KB filter from L2, about 103 MB per launch at
+264x264 (computed). Halving that did not pay (kernel alone, one run each):
+
+| Variant | FP16 (us) | FP32 (us) |
+|---|---:|---:|
+| Landed (4x16 tile) | 406.0 | 518.4 |
+| Weights in kernel order | 387.8 | 511.2 |
+| 8x16 tile, 512 threads | 401.6 | not run |
+| Both | 393.2 | 515.5 (64 registers, 2 blocks/SM) |
+
+The best case is 4.5% of the fp16 kernel, inside the spread of the landed
+kernel's own runs (385.0 and 406.0 us), for 2.2 MB more weights.
