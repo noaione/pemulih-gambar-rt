@@ -57,7 +57,8 @@ workspaces and the FiGSR cap bug, the item 6 VRAM part), then the rest.
 | MoSR mixed `expand_gate` at 2 blocks/SM | **Rejected** (phase 4) | Spills 144 B/thread at 80 registers: +67% |
 | Step 2: early `cp.async` waits in MoSR, MoESR, ESRGAN | **Rejected** (phase 4) | MoSR measured flat; ESRGAN's proposed reorder keeps the same 2-tap overlap; MoESR not tried after GFISRv2 and MoSR |
 | GateRV2 `local_gate` at 3 blocks/SM | **Rejected** (phase 4) | Spills at 80 registers: 3.4-7.4x slower |
-| 7-14 Per-family kernel rewrites | **Phase 4, in progress** | See "Phase 4: per-family kernels" for order and steps |
+| 10 MoESR mixed `expand_gate` N-pass rewrite | **Rejected** (phase 4, computed) | Runs at ~90% of the FP32-accumulate peak; the claimed 1.4-1.7x cannot exceed ~1.1x here |
+| 7-14 Per-family kernel rewrites | **Phase 4, in progress** | Re-ranked after the roofline check; see "Roofline summary" | See "Phase 4: per-family kernels" for order and steps |
 | §2.5 FP16 cuFFT, custom FFT, Winograd | Open, experimental | |
 
 ## Host and method
@@ -1373,3 +1374,43 @@ sweep does not reach them.
 Method note: the MoSR baseline read 2709 ms here against 2557-2561 ms for the
 same build an hour earlier, which looks like thermal drift. Only pairs run
 back to back are compared.
+
+### Roofline summary and re-ranked plan
+
+Rates from FLOP counts and measured kernel time. Peaks: 27.7 TFLOP/s (FP16
+accumulation) and 13.8 (FP32 accumulation), at 1.69 GHz.
+
+| Kernel | fp16 | mixed |
+|---|---:|---:|
+| GFISRv2 `expand_gate` / `project_res_norm` | 75% / 76% | 94% / 83% (now ~97% after the occupancy fix) |
+| MoSR `expand_gate` / `project_res_norm` | 81% / 48% (65% after the fix) | 84% / 94% |
+| MoESR `expand_gate_full` (352 padded channels) / `project_full_norm` | 73% / 80% | ~90% / 92% |
+| ESRGAN `direct_3x3` (RDB conv1-4) / `conv64_res` (conv5) | 67% / 75% | 93% / 100% |
+| SPAN `conv_silu` / `conv_gate` (48->48, 256^2) | 64% / 56% | 81% / 80% |
+
+Where fp16 stays below 80%, the kernel's DRAM traffic accounts for most of the
+rest. A SPAN 48->48 call moves about 12.6 MB, 0.066 ms at peak bandwidth,
+next to 0.098 ms of MMAs at peak; the measured 0.154 ms is below their
+0.164 ms sum. The GFISRv2 `expand_gate` sums work out the same way.
+
+So on this 75 W RTX 3050 the big tensor-core kernels are near the roofline.
+The backlog's large speed claims for items 8, 10 and 14's trunk assume
+latency-bound kernels on wide GPUs. Here a kernel only gets faster with fewer
+FLOPs or fewer DRAM bytes, or when a configuration bug leaves an SM half
+empty (both landed fixes were that). Remaining work, by what can pay off
+here:
+
+1. **FiGSR (item 9).** Its time is in cuDNN and in many small memory-bound
+   kernels (`gate_identity` 7.4%, `gate_spatial` 7.1% of fp16). Fusing removes
+   DRAM passes, which is what pays here.
+2. **DAT2 and FDAT (item 7).** The epilogue port removes a shared-memory round
+   trip and barriers; HIP measured -9 to -15%. Check the kernels' rates first.
+3. **GateRV2 (item 11).** Fast `mish`/`pixel_norm` cut CUDA-core work in
+   memory- and ALU-bound kernels; folding `fc1_tail` and `qkv` removes FLOPs
+   and bytes.
+4. **MoSR rest (item 13).** `dw_gate_planar` (10% of fp16) and the vectorized
+   pointwise kernels are memory-bound.
+5. **GateRV3 (item 12)** and **ESRGAN tail (item 14)**, after the above.
+
+Dropped for this host: MoESR item 10 (computed), the GFISRv2 and MoSR pipeline
+changes (measured), and the ESRGAN trunk fixes (computed).
