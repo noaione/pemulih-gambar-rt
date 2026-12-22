@@ -150,14 +150,17 @@ impl MosrSession {
         if self.fused_gate {
             let exp_tx = (w + 15) / 16;
             let exp_ty = (h + 7) / 8;
-            let dw_tile_w = 32;
+            let (dw_tile_w, dw_tile_h) = (32, if k == 17 { 32 } else { 16 });
             let dw_tx = (w + dw_tile_w - 1) / dw_tile_w;
+            let dw_ty = (h + dw_tile_h - 1) / dw_tile_h;
+            // Each thread computes four rows.
+            let dw_threads = (dw_tile_w * dw_tile_h / 4) as u32;
             let exp_grid = (exp_tx * exp_ty * self.shape.n) as u32;
-            let dw_grid = (dw_tx * tiles_y) as u32;
+            let dw_grid = (dw_tx * dw_ty) as u32;
             let proj_grid = (tiles_x * tiles_y * self.shape.n) as u32;
             let d64 = d == 64;
             let exp_smem = if d64 { 48384u32 } else { 39168u32 };
-            let dw_smem = ((16 + k - 1) * (dw_tile_w + k - 1) * 16
+            let dw_smem = ((dw_tile_h + k - 1) * (dw_tile_w + k - 1) * 16
                 + k * k * if self.dw_fp16 { 16 } else { 32 }) as u32;
             let proj_smem = if d64 { 33024u32 } else { 29952u32 };
             let elem = 2usize;
@@ -248,7 +251,7 @@ impl MosrSession {
                         self.shared.functions[dw_planar_k as usize],
                         stream,
                         (dw_grid, (d / 8) as u32, self.shape.n as u32),
-                        (256, 1, 1),
+                        (dw_threads, 1, 1),
                         dw_smem,
                         &mut params,
                     )?;

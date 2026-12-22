@@ -1121,246 +1121,147 @@ extern "C" __global__ void mosr_expand_gate_d48_mixed(half* gated_planar, half* 
                                          tiles_y, total_pixels);
 }
 
-template<int FixedK, int TileW, bool HalfAccum>
+template<bool Half> struct WeightType { using type = float; };
+template<> struct WeightType<true> { using type = half; };
+__device__ __forceinline__ void set_value(float& to, float v) { to = v; }
+__device__ __forceinline__ void set_value(half& to, float v) { to = __float2half_rn(v); }
+
+// A thread computes a column of four pixels for eight channels, so each weight it loads serves all of them.
+// Shared-memory loads bound 17x17, DRAM bounds 7x7.
+template<int FixedK, int TileW, int TileH, bool HalfAccum>
 __device__ void mosr_dw_gate_planar_impl(half* dw_gated, const half* dw_v, const half* dw_g, const float* dw_weight,
                                          const float* dw_bias, int h, int w, int tiles_x, int total_pixels) {
     uint4* s_u4 = mosr_smem;
-    const int tile_idx = blockIdx.x;
-    const int tx_tile = tile_idx % tiles_x;
-    const int ty_tile = tile_idx / tiles_x;
-    const int slice = blockIdx.y;
-    const int ch0 = slice << 3;
-    const int image = blockIdx.z;
-    const int tid = threadIdx.x;
-    constexpr int nthreads = 256;
-    constexpr int radius = FixedK >> 1;
-    constexpr int smem_w = TileW + 2 * radius;
-    constexpr int smem_h = 16 + 2 * radius;
-    constexpr int smem_count = smem_w * smem_h;
-    constexpr int taps = FixedK * FixedK;
-    const int y0_tile = ty_tile * 16;
-    const int x0_tile = tx_tile * TileW;
+    const int tx_tile = blockIdx.x % tiles_x, ty_tile = blockIdx.x / tiles_x;
+    const int slice = blockIdx.y, ch0 = slice << 3, image = blockIdx.z, tid = threadIdx.x;
+    constexpr int Rows = 4, nthreads = TileW * TileH / Rows;
+    constexpr int radius = FixedK >> 1, taps = FixedK * FixedK;
+    constexpr int smem_w = TileW + 2 * radius, smem_h = TileH + 2 * radius, smem_count = smem_w * smem_h;
+    const int y0_tile = ty_tile * TileH, x0_tile = tx_tile * TileW;
     const half* slice_v = dw_v + size_t(slice) * total_pixels * 8;
-    const uint4 zero_u = make_uint4(0u, 0u, 0u, 0u);
     for (int i = tid; i < smem_count; i += nthreads) {
-        const int sy = i / smem_w, sx = i % smem_w;
-        const int gy = y0_tile - radius + sy, gx = x0_tile - radius + sx;
-        uint4 v = zero_u;
-        if (unsigned(gy) < unsigned(h) && unsigned(gx) < unsigned(w)) {
-            const size_t pix = (size_t(image) * h + gy) * w + gx;
-            v = *reinterpret_cast<const uint4*>(slice_v + pix * 8);
-        }
+        const int gy = y0_tile - radius + i / smem_w, gx = x0_tile - radius + i % smem_w;
+        uint4 v = make_uint4(0u, 0u, 0u, 0u);
+        if (unsigned(gy) < unsigned(h) && unsigned(gx) < unsigned(w))
+            v = *reinterpret_cast<const uint4*>(slice_v + ((size_t(image) * h + gy) * w + gx) * 8);
         s_u4[i] = v;
     }
-    uint4* w_u4 = s_u4 + smem_count;
-    if constexpr (HalfAccum) {
-        half* w_h = reinterpret_cast<half*>(w_u4);
-        for (int i = tid; i < 8 * taps; i += nthreads) {
-            const int lc = i / taps, tap = i % taps;
-            w_h[tap * 8 + lc] = __float2half_rn(dw_weight[size_t(ch0 + lc) * taps + tap]);
-        }
-    } else {
-        float* w_f = reinterpret_cast<float*>(w_u4);
-        for (int i = tid; i < 8 * taps; i += nthreads) {
-            const int lc = i / taps, tap = i % taps;
-            w_f[tap * 8 + lc] = dw_weight[size_t(ch0 + lc) * taps + tap];
-        }
+    using Weight = typename WeightType<HalfAccum>::type;
+    Weight* weights = reinterpret_cast<Weight*>(s_u4 + smem_count);
+    for (int i = tid; i < 8 * taps; i += nthreads) {
+        const int lc = i / taps, tap = i % taps;
+        set_value(weights[tap * 8 + lc], dw_weight[size_t(ch0 + lc) * taps + tap]);
     }
     __syncthreads();
 
-    const int lx = tid & (TileW - 1), ly_pair = tid / TileW;
-    const int y0 = y0_tile + ly_pair * 2, y1 = y0 + 1, x = x0_tile + lx;
+    const int x = x0_tile + tid % TileW, y0 = y0_tile + tid / TileW * Rows;
     if (y0 >= h || x >= w) return;
+    float acc[Rows][8];
+#pragma unroll
+    for (int r = 0; r < Rows; ++r)
+#pragma unroll
+        for (int j = 0; j < 8; ++j) acc[r][j] = 0.f;
 
-    float acc0[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-    float acc1[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-
+    const uint4* corner = s_u4 + (tid / TileW * Rows) * smem_w + tid % TileW;
     if constexpr (HalfAccum) {
-        half2 h_acc0[4], h_acc1[4];
+        half2 sum[Rows][4];
 #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            h_acc0[j] = __floats2half2_rn(0.f, 0.f);
-            h_acc1[j] = __floats2half2_rn(0.f, 0.f);
-        }
+        for (int r = 0; r < Rows; ++r)
+#pragma unroll
+            for (int j = 0; j < 4; ++j) sum[r][j] = __floats2half2_rn(0.f, 0.f);
         for (int kx = 0; kx < FixedK; ++kx) {
-            const uint4* col = s_u4 + (ly_pair * 2) * smem_w + (lx + kx);
-            uint4 cur = col[0];
-            if constexpr (FixedK <= 7) {
+            // The last Rows inputs: input i serves row r through tap i - r.
+            uint4 in[Rows];
 #pragma unroll
-                for (int ky = 0; ky < FixedK; ++ky) {
-                    const uint4 nxt = col[(ky + 1) * smem_w];
-                    const uint4 wu = w_u4[ky * FixedK + kx];
-                    const half2* c_h = reinterpret_cast<const half2*>(&cur);
-                    const half2* n_h = reinterpret_cast<const half2*>(&nxt);
-                    const half2* w_h = reinterpret_cast<const half2*>(&wu);
+            for (int r = 0; r < Rows - 1; ++r) in[r] = corner[r * smem_w + kx];
 #pragma unroll
-                    for (int j = 0; j < 4; ++j) {
-                        h_acc0[j] = __hfma2(w_h[j], c_h[j], h_acc0[j]);
-                        h_acc1[j] = __hfma2(w_h[j], n_h[j], h_acc1[j]);
-                    }
-                    cur = nxt;
-                }
-            } else {
-                for (int ky = 0; ky < FixedK; ++ky) {
-                    const uint4 nxt = col[(ky + 1) * smem_w];
-                    const uint4 wu = w_u4[ky * FixedK + kx];
-                    const half2* c_h = reinterpret_cast<const half2*>(&cur);
-                    const half2* n_h = reinterpret_cast<const half2*>(&nxt);
-                    const half2* w_h = reinterpret_cast<const half2*>(&wu);
+            for (int ky = 0; ky < FixedK; ++ky) {
+                in[(ky + Rows - 1) % Rows] = corner[(ky + Rows - 1) * smem_w + kx];
+                const uint4 raw = *reinterpret_cast<const uint4*>(weights + (ky * FixedK + kx) * 8);
 #pragma unroll
-                    for (int j = 0; j < 4; ++j) {
-                        h_acc0[j] = __hfma2(w_h[j], c_h[j], h_acc0[j]);
-                        h_acc1[j] = __hfma2(w_h[j], n_h[j], h_acc1[j]);
-                    }
-                    cur = nxt;
-                }
+                for (int r = 0; r < Rows; ++r)
+#pragma unroll
+                    for (int j = 0; j < 4; ++j)
+                        sum[r][j] = __hfma2(reinterpret_cast<const half2*>(&raw)[j],
+                                            reinterpret_cast<const half2*>(&in[(ky + r) % Rows])[j], sum[r][j]);
             }
         }
 #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const float2 f0 = __half22float2(h_acc0[j]);
-            const float2 f1 = __half22float2(h_acc1[j]);
-            acc0[2 * j] = f0.x;
-            acc0[2 * j + 1] = f0.y;
-            acc1[2 * j] = f1.x;
-            acc1[2 * j + 1] = f1.y;
-        }
+        for (int r = 0; r < Rows; ++r)
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float2 v = __half22float2(sum[r][j]);
+                acc[r][2 * j] = v.x;
+                acc[r][2 * j + 1] = v.y;
+            }
     } else {
-        const float4* w_s4 = reinterpret_cast<const float4*>(w_u4);
-        auto decode = [](uint4 u, float* out) {
-            const half2* hp = reinterpret_cast<const half2*>(&u);
-            const float2 f0 = __half22float2(hp[0]), f1 = __half22float2(hp[1]);
-            const float2 f2 = __half22float2(hp[2]), f3 = __half22float2(hp[3]);
-            out[0] = f0.x;
-            out[1] = f0.y;
-            out[2] = f1.x;
-            out[3] = f1.y;
-            out[4] = f2.x;
-            out[5] = f2.y;
-            out[6] = f3.x;
-            out[7] = f3.y;
-        };
-
         for (int kx = 0; kx < FixedK; ++kx) {
-            const uint4* col = s_u4 + (ly_pair * 2) * smem_w + (lx + kx);
-            float cur[8];
-            decode(col[0], cur);
-            if constexpr (FixedK <= 7) {
+            float in[Rows][8];
+            auto load = [&](int slot, int row) {
+                const uint4 raw = corner[row * smem_w + kx];
 #pragma unroll
-                for (int ky = 0; ky < FixedK; ++ky) {
-                    float nxt[8];
-                    decode(col[(ky + 1) * smem_w], nxt);
-                    const int tap = ky * FixedK + kx;
-                    const float4 w0 = w_s4[2 * tap];
-                    const float4 w1 = w_s4[2 * tap + 1];
-                    acc0[0] = fmaf(w0.x, cur[0], acc0[0]);
-                    acc0[1] = fmaf(w0.y, cur[1], acc0[1]);
-                    acc0[2] = fmaf(w0.z, cur[2], acc0[2]);
-                    acc0[3] = fmaf(w0.w, cur[3], acc0[3]);
-                    acc0[4] = fmaf(w1.x, cur[4], acc0[4]);
-                    acc0[5] = fmaf(w1.y, cur[5], acc0[5]);
-                    acc0[6] = fmaf(w1.z, cur[6], acc0[6]);
-                    acc0[7] = fmaf(w1.w, cur[7], acc0[7]);
-                    acc1[0] = fmaf(w0.x, nxt[0], acc1[0]);
-                    acc1[1] = fmaf(w0.y, nxt[1], acc1[1]);
-                    acc1[2] = fmaf(w0.z, nxt[2], acc1[2]);
-                    acc1[3] = fmaf(w0.w, nxt[3], acc1[3]);
-                    acc1[4] = fmaf(w1.x, nxt[4], acc1[4]);
-                    acc1[5] = fmaf(w1.y, nxt[5], acc1[5]);
-                    acc1[6] = fmaf(w1.z, nxt[6], acc1[6]);
-                    acc1[7] = fmaf(w1.w, nxt[7], acc1[7]);
-#pragma unroll
-                    for (int j = 0; j < 8; ++j) cur[j] = nxt[j];
+                for (int j = 0; j < 4; ++j) {
+                    const float2 v = __half22float2(reinterpret_cast<const half2*>(&raw)[j]);
+                    in[slot][2 * j] = v.x;
+                    in[slot][2 * j + 1] = v.y;
                 }
-            } else {
-                for (int ky = 0; ky < FixedK; ++ky) {
-                    float nxt[8];
-                    decode(col[(ky + 1) * smem_w], nxt);
-                    const int tap = ky * FixedK + kx;
-                    const float4 w0 = w_s4[2 * tap];
-                    const float4 w1 = w_s4[2 * tap + 1];
-                    acc0[0] = fmaf(w0.x, cur[0], acc0[0]);
-                    acc0[1] = fmaf(w0.y, cur[1], acc0[1]);
-                    acc0[2] = fmaf(w0.z, cur[2], acc0[2]);
-                    acc0[3] = fmaf(w0.w, cur[3], acc0[3]);
-                    acc0[4] = fmaf(w1.x, cur[4], acc0[4]);
-                    acc0[5] = fmaf(w1.y, cur[5], acc0[5]);
-                    acc0[6] = fmaf(w1.z, cur[6], acc0[6]);
-                    acc0[7] = fmaf(w1.w, cur[7], acc0[7]);
-                    acc1[0] = fmaf(w0.x, nxt[0], acc1[0]);
-                    acc1[1] = fmaf(w0.y, nxt[1], acc1[1]);
-                    acc1[2] = fmaf(w0.z, nxt[2], acc1[2]);
-                    acc1[3] = fmaf(w0.w, nxt[3], acc1[3]);
-                    acc1[4] = fmaf(w1.x, nxt[4], acc1[4]);
-                    acc1[5] = fmaf(w1.y, nxt[5], acc1[5]);
-                    acc1[6] = fmaf(w1.z, nxt[6], acc1[6]);
-                    acc1[7] = fmaf(w1.w, nxt[7], acc1[7]);
+            };
 #pragma unroll
-                    for (int j = 0; j < 8; ++j) cur[j] = nxt[j];
-                }
+            for (int r = 0; r < Rows - 1; ++r) load(r, r);
+#pragma unroll
+            for (int ky = 0; ky < FixedK; ++ky) {
+                load((ky + Rows - 1) % Rows, ky + Rows - 1);
+                const float4* w4 = reinterpret_cast<const float4*>(weights + (ky * FixedK + kx) * 8);
+                const float4 lo = w4[0], hi = w4[1];
+                const float wt[8] = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
+#pragma unroll
+                for (int r = 0; r < Rows; ++r)
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) acc[r][j] = fmaf(wt[j], in[(ky + r) % Rows][j], acc[r][j]);
             }
         }
     }
 
-    float db[8];
 #pragma unroll
-    for (int j = 0; j < 8; ++j) db[j] = dw_bias[ch0 + j];
-
-    const size_t slice_off = size_t(slice) * total_pixels;
-    const size_t pix0 = (size_t(image) * h + y0) * w + x;
-    {
-        const uint4 g_raw = *reinterpret_cast<const uint4*>(dw_g + (slice_off + pix0) * 8);
+    for (int r = 0; r < Rows; ++r) {
+        if (y0 + r >= h) break;
+        const size_t at = (size_t(slice) * total_pixels + (size_t(image) * h + y0 + r) * w + x) * 8;
+        const uint4 g_raw = *reinterpret_cast<const uint4*>(dw_g + at);
         const half2* g_h = reinterpret_cast<const half2*>(&g_raw);
         uint4 out_u;
         half2* out_h = reinterpret_cast<half2*>(&out_u);
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
             const float2 gf = __half22float2(g_h[j]);
-            const int c0 = 2 * j, c1 = 2 * j + 1;
-            out_h[j] = __floats2half2_rn(fast_mish(gf.x) * (acc0[c0] + db[c0]),
-                                         fast_mish(gf.y) * (acc0[c1] + db[c1]));
+            out_h[j] = __floats2half2_rn(fast_mish(gf.x) * (acc[r][2 * j] + dw_bias[ch0 + 2 * j]),
+                                         fast_mish(gf.y) * (acc[r][2 * j + 1] + dw_bias[ch0 + 2 * j + 1]));
         }
-        *reinterpret_cast<uint4*>(dw_gated + (slice_off + pix0) * 8) = out_u;
-    }
-    if (y1 < h) {
-        const size_t pix1 = pix0 + w;
-        const uint4 g_raw = *reinterpret_cast<const uint4*>(dw_g + (slice_off + pix1) * 8);
-        const half2* g_h = reinterpret_cast<const half2*>(&g_raw);
-        uint4 out_u;
-        half2* out_h = reinterpret_cast<half2*>(&out_u);
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const float2 gf = __half22float2(g_h[j]);
-            const int c0 = 2 * j, c1 = 2 * j + 1;
-            out_h[j] = __floats2half2_rn(fast_mish(gf.x) * (acc1[c0] + db[c0]),
-                                         fast_mish(gf.y) * (acc1[c1] + db[c1]));
-        }
-        *reinterpret_cast<uint4*>(dw_gated + (slice_off + pix1) * 8) = out_u;
+        *reinterpret_cast<uint4*>(dw_gated + at) = out_u;
     }
 }
 
 extern "C" __global__ void mosr_dw_gate_planar_k7_f16(half* dw_gated, const half* dw_v, const half* dw_g,
                                                       const float* dw_weight, const float* dw_bias, int h, int w,
                                                       int tiles_x, int total_pixels) {
-    mosr_dw_gate_planar_impl<7, 32, true>(dw_gated, dw_v, dw_g, dw_weight, dw_bias, h, w, tiles_x, total_pixels);
+    mosr_dw_gate_planar_impl<7, 32, 16, true>(dw_gated, dw_v, dw_g, dw_weight, dw_bias, h, w, tiles_x, total_pixels);
 }
 
 extern "C" __global__ void mosr_dw_gate_planar_k7_f32(half* dw_gated, const half* dw_v, const half* dw_g,
                                                       const float* dw_weight, const float* dw_bias, int h, int w,
                                                       int tiles_x, int total_pixels) {
-    mosr_dw_gate_planar_impl<7, 32, false>(dw_gated, dw_v, dw_g, dw_weight, dw_bias, h, w, tiles_x, total_pixels);
+    mosr_dw_gate_planar_impl<7, 32, 16, false>(dw_gated, dw_v, dw_g, dw_weight, dw_bias, h, w, tiles_x, total_pixels);
 }
 
 extern "C" __global__ void mosr_dw_gate_planar_k17_f16(half* dw_gated, const half* dw_v, const half* dw_g,
                                                        const float* dw_weight, const float* dw_bias, int h, int w,
                                                        int tiles_x, int total_pixels) {
-    mosr_dw_gate_planar_impl<17, 32, true>(dw_gated, dw_v, dw_g, dw_weight, dw_bias, h, w, tiles_x, total_pixels);
+    mosr_dw_gate_planar_impl<17, 32, 32, true>(dw_gated, dw_v, dw_g, dw_weight, dw_bias, h, w, tiles_x, total_pixels);
 }
 
 extern "C" __global__ void mosr_dw_gate_planar_k17_f32(half* dw_gated, const half* dw_v, const half* dw_g,
                                                        const float* dw_weight, const float* dw_bias, int h, int w,
                                                        int tiles_x, int total_pixels) {
-    mosr_dw_gate_planar_impl<17, 32, false>(dw_gated, dw_v, dw_g, dw_weight, dw_bias, h, w, tiles_x, total_pixels);
+    mosr_dw_gate_planar_impl<17, 32, 32, false>(dw_gated, dw_v, dw_g, dw_weight, dw_bias, h, w, tiles_x, total_pixels);
 }
 
 template<bool HalfAccumulate, bool DoNorm, int Dim, int Hidden>

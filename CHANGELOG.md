@@ -25,6 +25,7 @@
   - **FDAT** (`fp16`, `mixed`): scales channel-attention Gram splits by batch size (-28 MiB VRAM at batch 16; 12–18% faster on 2× and ~4% on 4×; batch 1 unchanged).
   - **GFISRv2**: shares one cuFFT work area between forward and inverse FFTs (halves cuFFT workspace on non-smooth sizes, e.g. 91 → 46 MiB at 512×389).
   - **MoSR** (`fp16`): the projection kernel fits two blocks per SM instead of one (~6% lower batch-1 tile latency at 512 px; output within FP16 rounding, same PSNR).
+  - **MoSR-L** (`fp16`, `mixed`): faster 17×17 depthwise kernel (~10% faster in `fp16`, ~9% in `mixed` at 512 px; same output quality).
   - **GFISRv2** (`mixed`): loads the spectral projection inputs with 16-byte reads and fits three projection blocks per SM instead of two (~4% faster in total, output unchanged).
   - **FiGSR** (`fp16`, `mixed`): every block now runs on fused kernels instead of cuDNN (40% faster in `fp16`, 44% in `mixed`, 24-26 MiB less VRAM at 256×256; PSNR within 0.1 dB). `fuse_expand_gate` and `fuse_spatial_branch` now default to `1`; pass `0` for those two cuDNN paths.
   - **DAT2** (`fp16`, `mixed`): vectorizes the branch interaction and projection output (6% faster in `fp16`, 4% in `mixed`; same PSNR).

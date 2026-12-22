@@ -75,6 +75,12 @@ workspaces and the FiGSR cap bug, the item 6 VRAM part), then the rest.
 | 7 FDAT-M fused kernels at 3 blocks/SM | **Landed** (phase 4) | Pages -7.6% fp16, -4.4% mixed (2x); -9% to -10%, -5.8% (4x); kernels bit-identical |
 | 7 FDAT branch in shared memory, 16-byte residual write | Rejected (phase 4) | Within the spread |
 | 9 FiGSR `expand_gate` 8-row tile, reordered weights | Rejected (phase 4) | At most -4.5% of the fp16 kernel, within run-to-run spread |
+| 13 MoSR depthwise gate, four rows per thread | **Landed** (phase 4) | 17x17 kernel -25%: MoSR-L pages -10% fp16, -9% mixed; 7x7 within the spread; kernels bit-identical |
+| 13 MoSR per-column FP32 sums for 17x17 fp16 | Rejected (phase 4) | Kernel error 3.5x lower, page PSNR no higher, +2% page time |
+| 13 MoSR prepacked depthwise weights | Rejected (phase 4) | Removing the weight reads entirely saves at most ~5% of the kernel |
+| 13 MoSR 16-byte pointwise kernels | Rejected (phase 4) | 0 to -7% of kernels that total ~3% of fp16 |
+| 13 MoSR `gps_shuffle` per run of pixels | Rejected (phase 4) | fp16 kernel -30% (~0.35% of the total), mixed kernel 6x slower |
+| 13 MoSR `8x16` `project_res_norm` tile | Not taken (phase 4, computed) | Same 512 threads per SM here, more halo and weight reads; needs a wide GPU to judge |
 | 7-14 Per-family kernel rewrites | **Phase 4, in progress** | Re-ranked after the roofline check; see "Roofline summary" |
 | §2.5 FP16 cuFFT, custom FFT, Winograd | Open, experimental | |
 
@@ -1991,3 +1997,56 @@ generic kernel at 256x256 and 88x72.
 Mixed pages at 256 px tiles: 2053 / 2058 -> 1845 / 1848 ms (-10%); at 128 px, batch
 16: 1927 / 1926 -> 1917 / 1920. Every page pair is byte-identical in both modes. Peak
 VRAM is unchanged.
+
+### Landed: MoSR depthwise gate, four rows per thread (item 13)
+
+Each thread of `mosr_dw_gate_planar` computed two rows of 32x16 tiles. It now
+computes a column of four, so four pixels share each weight and input load, and
+17x17 uses 32x32 tiles (less halo per pixel). 7x7 keeps its 32x16 tile. The code
+is one loop for both kernel sizes and accumulators, 99 lines shorter.
+
+Kernel alone, 64 channels at 256x256 (us, three interleaved rounds):
+
+| Kernel | Before | After |
+|---|---:|---:|
+| 17x17 fp16 | 632 / 633 / 630 | 474 / 476 / 469 (-25%) |
+| 17x17 mixed | 925 / 940 / 932 | 692 / 692 / 690 (-26%) |
+| 7x7 fp16 | 163 / 163 / 155 | 163 / 154 / 155 |
+| 7x7 mixed | 230 / 214 / 204 | 222 / 193 / 197 |
+
+All four are bit-identical to the old kernels there and at 90x77. 7x7 gains
+little because three 8 MiB planes per launch already take about 131 of its 155 us
+at peak DRAM bandwidth (computed); 17x17 is bound by shared-memory loads.
+
+MoSR-L 4x (`k = 17`), one forward of 256x256 profiled eight times, and the
+`mosr-l` benchmark (512 px tiles, batch 1):
+
+| | Before | After |
+|---|---:|---:|
+| GPU time, fp16 (ms, three rounds) | 341.2 / 342.6 / 358.9 | 312.0 / 312.1 / 310.2 |
+| GPU time, mixed (ms) | 555.2 / 554.4 / 555.9 | 511.7 / 530.7 / 509.4 |
+| Pages, fp16 (s, two timing rounds) | 4.289 / 4.304 | 3.894 / 3.848 (-10%) |
+| Pages, mixed (s) | 7.088 / 7.169 | 6.544 / 6.358 (-9%) |
+| Batch-1 tile latency, fp16 (ms) | 178.7 / 179.3 | 162.2 / 160.4 |
+| Batch-1 tile latency, mixed (ms) | 295.3 / 298.7 | 272.7 / 264.9 |
+| Raw PSNR, fp16 / mixed (dB) | 63.39-63.44 / 67.907 | 63.39-63.72 / 67.907 |
+
+The fp16 PSNR range is over fresh plan caches: the kernel is bit-identical, so
+the spread comes from the cuDNN plans each run tunes. MoSR (`k = 7`) pages are
+unchanged: 3.111 / 3.121 -> 3.112 / 3.117 s fp16, 5.310 / 5.334 / 5.338 -> 5.300 /
+5.320 / 5.308 s mixed. Buffer sizes
+are identical. Peak VRAM reads 0 to 10 MiB higher (8 in the mixed pairs above): 2 MiB
+at context creation, 6 when the retuned cuDNN plans load.
+
+**Rejected with it:**
+
+- *FP32 sums per column of taps (17x17 fp16).* Against FP32 accumulation the
+  kernel's RMS error falls from 8.1e-4 to 2.3e-4, but pages score 63.13 to
+  63.25 dB over four runs, no better than without it, and take about 2% longer
+  (3.964-3.996 s against 3.908-3.916 s). This rounding does not limit MoSR-L.
+- *Prepacked weights.* With the weight reads removed entirely, the kernel is at
+  most about 5% faster (17x17 fp16). Packing would only shrink those reads.
+- *16-byte pointwise kernels.* `mish_bias_inplace` -3% to -7%,
+  `combine_body_shortcut` 0%.
+- *`gps_shuffle` writing a run of `scale` pixels per thread.* 300 -> 184-232 us in
+  fp16, but 600 -> 3890 us in mixed, whose eight unfolded heads it reads.
