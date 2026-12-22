@@ -176,16 +176,20 @@ extern "C" __global__ void pack_rgb(void* dst, const void* source, const float* 
     write_scalar(dst, i, normalized, fp32);
 }
 
-extern "C" __global__ void expand_gate_half(half* expanded, half* values, float* fft, const half* source,
-                                             const half* weight, const float* bias, int h, int w,
-                                             int tiles_x, int tiles_y, bool half_acc, bool half_pointwise) {
-    __shared__ __align__(16) half activations[expand_halo_elements];
-    __shared__ __align__(16) half filters[2][expansion * expand_input];
-    if (half_acc)
-        expand_gate<true>(expanded, values, fft, source, weight, bias, h, w, tiles_x, tiles_y, half_pointwise, activations, filters);
-    else
-        expand_gate<false>(expanded, values, fft, source, weight, bias, h, w, tiles_x, tiles_y, half_pointwise, activations, filters);
-}
+// One entry point per accumulation type, so the FP16 one is not sized for FP32 accumulators.
+#define FIGSR_EXPAND_GATE(name, half_acc, bounds)                                                          \
+    extern "C" __global__ void bounds name(half* expanded, half* values, float* fft, const half* source,   \
+                                           const half* weight, const float* bias, int h, int w,           \
+                                           int tiles_x, int tiles_y, bool half_pointwise) {                \
+        __shared__ __align__(16) half activations[expand_halo_elements];                                   \
+        __shared__ __align__(16) half filters[2][expansion * expand_input];                                \
+        expand_gate<half_acc>(expanded, values, fft, source, weight, bias, h, w, tiles_x, tiles_y,         \
+                              half_pointwise, activations, filters);                                       \
+    }
+// Unbounded, FP16 takes 64 registers (3 blocks/SM by shared memory); a 256-thread bound raises it to 78-87.
+// FP32 takes 92 unbounded (2 blocks/SM) and fits 80 without spills for a third.
+FIGSR_EXPAND_GATE(expand_gate_f16, true, )
+FIGSR_EXPAND_GATE(expand_gate_f32, false, __launch_bounds__(256, 3))
 
 extern "C" __global__ void bias_residual(void* dst, const void* convolution, const float* bias,
                                          const void* residual, int channels, int count, bool fp16, bool fp32) {

@@ -59,6 +59,7 @@ workspaces and the FiGSR cap bug, the item 6 VRAM part), then the rest.
 | GateRV2 `local_gate` at 3 blocks/SM | **Rejected** (phase 4) | Spills at 80 registers: 3.4-7.4x slower |
 | 10 MoESR mixed `expand_gate` N-pass rewrite | **Rejected** (phase 4, computed) | Runs at ~90% of the FP32-accumulate peak; the claimed 1.4-1.7x cannot exceed ~1.1x here |
 | 9 FiGSR `fuse_expand_gate` + `fuse_spatial_branch` default on | **Landed** (phase 4) | fp16 -12.3%, mixed -27.1% batch and batch-1 tile latency; -16 MiB; PSNR -0.02 / +0.05 dB |
+| 9 FiGSR `expand_gate` split by accumulation type | **Landed** (phase 4) | 2 -> 3 blocks/SM in both modes: kernel -12.5% fp16, -6.1% mixed; pages ~-2%; bit-identical |
 | 7-14 Per-family kernel rewrites | **Phase 4, in progress** | Re-ranked after the roofline check; see "Roofline summary" |
 | §2.5 FP16 cuFFT, custom FFT, Winograd | Open, experimental | |
 
@@ -1454,7 +1455,7 @@ Where it comes from, same profiles: the cuDNN expansion took 408 ms in fp16 and
 `gate_identity` (125-130 ms) with 423 ms and 559 ms. So fp16 gains only the
 dropped pointwise passes, and mixed also gains a faster FP32-accumulating
 GEMM. `spatial_branch` replaces three cuDNN convs, `split_spatial` and
-`gate_spatial` per branch with 360-367 ms over 2880 launches.
+`gate_spatial` of all three branches with 360-367 ms over 2880 launches.
 
 Fidelity: fp16 pages lose 0.022 dB and 0.04 SSIMULACRA2 (mean), the size of
 the plan-choice spread between tuned FP16 sessions (`handoff-figsr.md`, 0.02
@@ -1465,3 +1466,42 @@ bit-identical.
 
 A user who sets `fuse_row_gate=1` now gets the existing "covered by
 `fuse_spatial_branch`" warning unless they also pass `fuse_spatial_branch=0`.
+
+### Landed: FiGSR `expand_gate` split (item 9)
+
+`expand_gate_half` picked FP16 or FP32 accumulation at run time, so both
+instantiations shared one register count: 92, two 256-thread blocks per SM.
+It is now `expand_gate_f16` and `expand_gate_f32`.
+
+| Kernel | Registers | Blocks/SM (limit) |
+|---|---:|---|
+| `expand_gate_half` (old) | 92 | 2 (registers) |
+| `expand_gate_f16`, unbounded | 64 | 3 (shared memory, 27.4 KB) |
+| `expand_gate_f16`, `__launch_bounds__(256, 1)` | 87 | 2 (registers) |
+| `expand_gate_f16`, `__launch_bounds__(256, 3)` | 78 | 3, but the kernel measured 370.9 -> 378.1 ms |
+| `expand_gate_f32`, `__launch_bounds__(256, 3)` | 80, no local memory | 3 |
+
+So FP16 stays unbounded: a 256-thread bound lets ptxas spend more registers.
+
+Kernel time, 40 forwards of 1x256x256, alternating pairs:
+- fp16: 422.5 / 423.4 -> 370.1 / 370.4 ms (-12.5%); total 1508.3 / 1511.5 ->
+  1465.2 / 1466.2 ms (-2.9%).
+- mixed, FP32 bounded to 3 blocks: 556.9 / 556.3 -> 522.1 / 522.1 ms (-6.1%);
+  total 1643.6 / 1640.5 -> 1613.9 / 1613.7 ms (-1.7%). The first pair (568.6
+  -> 524.0) ran warm.
+
+Benchmark against the fusions-on build:
+- mixed: batch 10.475 -> 10.277 s (-1.9%), batch-1 tile latency 43.29 ->
+  42.47 ms.
+- fp16: five runs, alternating, drifted down ~3% over the session: old 9.555 /
+  9.341 s, new 9.547 / 9.239 / 9.086 s. Means -1.7% (batch) and -1.7%
+  (batch-1 tile latency, 39.04 -> 38.39 ms).
+
+Output is bit-identical to the previous build on all pages and on 16x16, 7x9,
+45x83, 2x34x50 and 256x256 in fp16, mixed and fp32.
+
+The FiGSR kernel table now follows GateRV2's: `KernelFn` variants take default
+discriminants in `KERNEL_NAMES` order, a const assert ties the last variant to
+the table length, and the function array is sized from the table. Before, each
+variant carried a hand-written index, and the array length was a separate
+literal (adding `expand_gate_f32` first panicked on it).

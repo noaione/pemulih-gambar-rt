@@ -28,34 +28,36 @@ pub(super) enum Buffer {
 }
 
 #[derive(Clone, Copy)]
+/// Indexes `KERNEL_NAMES`, so variants stay in its order with default discriminants.
 enum KernelFn {
-    Pack = 0,
-    Bias = 1,
-    Rms = 2,
-    ResidualNorm = 3,
-    Copy = 4,
-    Extract = 5,
-    SplitSpatial = 6,
-    GateSpatial = 7,
-    Spectrum = 8,
-    Gelu = 9,
-    Inverse = 10,
-    GateIdentity = 11,
-    Shuffle = 12,
-    RmsNchw = 13,
-    ResidualNormNchw = 14,
-    ExtractNchw = 15,
-    SplitSpatialNchw = 16,
-    GateSpatialNchw = 17,
-    InverseNchw = 18,
-    GateIdentityNchw = 19,
-    ExtractHalf = 20,
-    RowConvGate = 21,
-    ExpandGateHalf = 22,
-    SpatialBranch = 23,
+    Pack,
+    Bias,
+    Rms,
+    ResidualNorm,
+    Copy,
+    Extract,
+    SplitSpatial,
+    GateSpatial,
+    Spectrum,
+    Gelu,
+    Inverse,
+    GateIdentity,
+    Shuffle,
+    RmsNchw,
+    ResidualNormNchw,
+    ExtractNchw,
+    SplitSpatialNchw,
+    GateSpatialNchw,
+    InverseNchw,
+    GateIdentityNchw,
+    ExtractHalf,
+    RowConvGate,
+    ExpandGateF16,
+    ExpandGateF32,
+    SpatialBranch,
 }
 
-pub(super) const KERNEL_NAMES: [&str; 24] = [
+pub(super) const KERNEL_NAMES: [&str; 25] = [
     "pack_rgb",
     "bias_residual",
     "rms_norm",
@@ -78,9 +80,12 @@ pub(super) const KERNEL_NAMES: [&str; 24] = [
     "gate_identity_nchw",
     "extract_fourier_half",
     "row_conv_gate",
-    "expand_gate_half",
+    "expand_gate_f16",
+    "expand_gate_f32",
     "spatial_branch",
 ];
+
+const _: () = assert!(KernelFn::SpatialBranch as usize + 1 == KERNEL_NAMES.len());
 
 impl FigsrSession {
     /// R2C and C2R plans; `prepare_inner` creates them before any forward pass.
@@ -275,11 +280,15 @@ impl FigsrSession {
                 let mut tiles_x = (spatial.w + 15) / 16;
                 let mut tiles_y = (spatial.h + 3) / 4;
                 let mut exp_w = w_base + block.expand.weight as u64;
-                let mut acc_flag = i32::from(self.fp16 || self.fp16_expand_accumulation);
+                let kernel = if self.fp16 || self.fp16_expand_accumulation {
+                    KernelFn::ExpandGateF16
+                } else {
+                    KernelFn::ExpandGateF32
+                };
                 let grid_threads = spatial.n * tiles_x * tiles_y * 256;
                 self.launch(
                     target,
-                    KernelFn::ExpandGateHalf,
+                    kernel,
                     grid_threads,
                     &mut [
                         (&mut b_exp as *mut CUdeviceptr).cast(),
@@ -292,7 +301,6 @@ impl FigsrSession {
                         (&mut pad_w as *mut i32).cast(),
                         (&mut tiles_x as *mut i32).cast(),
                         (&mut tiles_y as *mut i32).cast(),
-                        (&mut acc_flag as *mut i32).cast(),
                         (&mut fp16_flag as *mut i32).cast(),
                     ],
                 )?;

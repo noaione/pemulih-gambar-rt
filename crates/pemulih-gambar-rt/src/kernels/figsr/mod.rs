@@ -86,7 +86,7 @@ struct SharedResources {
     _module: CudaModule,
     _cudnn: CudnnHandleGuard,
     weights: DeviceBuffer,
-    functions: [CUfunction; 24],
+    functions: [CUfunction; KERNEL_NAMES.len()],
 }
 
 // SAFETY: only the cuDNN/cuBLASLt handles here are `!Sync`. They are used solely by
@@ -270,7 +270,7 @@ impl FigsrSession {
         let _ = CudaRuntime::cufft()?;
         let (cubins, ptx) = kernel_images(ModelFamily::FiGSR);
         let (module, image) = primary.load_kernel_module(cubins, ptx)?;
-        let mut functions = [CUfunction::NULL; 24];
+        let mut functions = [CUfunction::NULL; KERNEL_NAMES.len()];
         for (idx, name) in KERNEL_NAMES.iter().enumerate() {
             functions[idx] = module.function(name)?;
         }
