@@ -313,120 +313,122 @@ extern "C" __global__ void row_conv_gate(half* dst, const uint4* source, const u
     }
 }
 
-// Fused spatial branch: split + 13x13/1x17/17x1 convolution + gate, in one launch.
-// The 8-channel output of each spatial filter is computed from the compact or
-// full expansion buffer with two taps per m16n8k16 MMA (K=16), then biased and
-// gated into the 80-channel values buffer. Output activations use the same
-// half rounding steps as the scalar split/gate path.
-extern "C" __global__ void __launch_bounds__(512) spatial_branch(
-    half* out, const half* expanded, const half* weight, const float* filter_bias,
-    const float* expand_bias, int offset, int h, int w, int kh, int kw, int compact, int fp16) {
-    constexpr int tile_w = 16, tile_h = 32, max_halo_pixels = 1232;
-    __shared__ __align__(16) half halo[max_halo_pixels * 8 + 8];
+namespace {
+// Each warp takes 16 pixels of two rows. The 1x17 and 17x1 kernels set the staged box.
+constexpr int spatial_tile_w = 16, spatial_tile_h = 16, spatial_threads = spatial_tile_h * 16, spatial_radius = 8;
 
-    const int radius_x = kw >> 1, radius_y = kh >> 1;
-    const int halo_w = tile_w + 2 * radius_x;
-    const int halo_h = tile_h + 2 * radius_y;
-    const int x0 = int(blockIdx.x) * tile_w;
-    const int y0 = int(blockIdx.y) * tile_h;
-    const int image = int(blockIdx.z);
-    const int tid = threadIdx.x;
-    const int value_bias_base = hidden + offset;
-    const int compact_value = offset - 3 * fourier;
-    const int compact_gate = offset - compact_base;
+template<int KH, int KW>
+struct SpatialHalo {
+    static constexpr int w = spatial_tile_w + KW - 1, h = spatial_tile_h + KH - 1, steps = (KH * KW + 1) / 2;
+    __align__(16) half values[w * h * fourier];
 
-    for (int i = tid; i < halo_h * halo_w; i += 512) {
-        const int hy = i / halo_w, hx = i - hy * halo_w;
-        const int gy = y0 + hy - radius_y, gx = x0 + hx - radius_x;
-        uint4 packed = make_uint4(0u, 0u, 0u, 0u);
-        if (unsigned(gy) < unsigned(h) && unsigned(gx) < unsigned(w)) {
-            const size_t pixel = (size_t(image) * h + gy) * w + gx;
-            const half* src = compact ? expanded + pixel * compact_expansion + compact_value
-                                      : expanded + pixel * expansion + value_bias_base;
-            const uint4 raw = *reinterpret_cast<const uint4*>(src);
-            const half* hv = reinterpret_cast<const half*>(&raw);
-            half* dst = reinterpret_cast<half*>(&packed);
-#pragma unroll
-            for (int c = 0; c < 8; ++c) {
-                const float v = __half2float(hv[c]) +
-                                round_half(expand_bias[value_bias_base + c], fp16 != 0);
-                dst[c] = __float2half_rn(v);
+    __device__ __forceinline__ void store(int box_y, int box_x, uint4 value) {
+        const int y = box_y - spatial_radius + KH / 2, x = box_x - spatial_radius + KW / 2;
+        if (unsigned(y) < unsigned(h) && unsigned(x) < unsigned(w))
+            *reinterpret_cast<uint4*>(values + (y * w + x) * fourier) = value;
+    }
+
+    // Two taps of eight channels per MMA. `weights` holds one uint2 per lane and MMA, zero-padded after the last tap.
+    __device__ __forceinline__ void convolve(Accumulator<false> (&acc)[2], const uint2* weights) const {
+        const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+        #pragma unroll
+        for (int step = 0; step < steps; ++step) {
+            constexpr int last = KH * KW - 1;
+            const int second = 2 * step < last ? 2 * step + 1 : last;
+            const int tap = lane < 16 ? 2 * step / KW * w + 2 * step % KW : second / KW * w + second % KW;
+            const uint2 b = weights[step * 32 + lane];
+            #pragma unroll
+            for (int row = 0; row < 2; ++row) {
+                unsigned a[4];
+                load_matrix_x4(a, values + ((warp * 2 + row) * w + lane % 16 + tap) * fourier);
+                acc[row].mma(a, b.x, b.y);
             }
         }
-        *reinterpret_cast<uint4*>(halo + i * 8) = packed;
     }
-    if (tid == 0) *reinterpret_cast<uint4*>(halo + max_halo_pixels * 8) = make_uint4(0u, 0u, 0u, 0u);
+};
+
+__device__ __forceinline__ uint4 biased_input(const half* source, const float* bias, bool fp16) {
+    const uint4 raw = *reinterpret_cast<const uint4*>(source);
+    uint4 out;
+    #pragma unroll
+    for (int c = 0; c < fourier; ++c)
+        reinterpret_cast<half*>(&out)[c] =
+            __float2half_rn(__half2float(reinterpret_cast<const half*>(&raw)[c]) + round_half(bias[c], fp16));
+    return out;
+}
+}
+
+// The 13x13, 1x17 and 17x1 branches (split, 8->8 convolution, gate) in one launch, so the
+// expansion buffer is read once. Rounds to half where the scalar split/gate path does.
+extern "C" __global__ void __launch_bounds__(spatial_threads, 3) spatial_branches(
+    half* out, const half* expanded, const uint2* weights, const float* square_bias, const float* row_bias,
+    const float* column_bias, const float* expand_bias, int h, int w, bool compact, bool fp16) {
+    __shared__ SpatialHalo<13, 13> square;
+    __shared__ SpatialHalo<1, 17> row;
+    __shared__ SpatialHalo<17, 1> column;
+    constexpr int first = hidden - 3 * fourier, box_w = spatial_tile_w + 2 * spatial_radius;
+    const int x0 = blockIdx.x * spatial_tile_w, y0 = blockIdx.y * spatial_tile_h, image = blockIdx.z;
+    const int stride = compact ? compact_expansion : expansion;
+    const half* value_source = expanded + expanded_index(0, hidden + first, compact);
+    const half* gate_source = expanded + expanded_index(0, first, compact);
+
+    for (int i = threadIdx.x; i < box_w * (spatial_tile_h + 2 * spatial_radius); i += spatial_threads) {
+        const int box_y = i / box_w, box_x = i % box_w;
+        const int y = y0 + box_y - spatial_radius, x = x0 + box_x - spatial_radius;
+        uint4 pixel[3] = {};
+        if (unsigned(y) < unsigned(h) && unsigned(x) < unsigned(w)) {
+            const half* source = value_source + ((size_t(image) * h + y) * w + x) * stride;
+            #pragma unroll
+            for (int branch = 0; branch < 3; ++branch)
+                pixel[branch] = biased_input(source + branch * fourier,
+                                             expand_bias + hidden + first + branch * fourier, fp16);
+        }
+        square.store(box_y, box_x, pixel[0]);
+        row.store(box_y, box_x, pixel[1]);
+        column.store(box_y, box_x, pixel[2]);
+    }
     __syncthreads();
 
-    const int lane = tid & 31;
-    const int warp = tid >> 5;
-    const int taps = kh * kw;
-    Accumulator<false> acc[2];
-    const int out_channel = lane >> 2;
-    const int k_pair = (lane & 3) * 2;
-    const int row_in_16 = lane & 15;
-    const int second_tap = lane >> 4;
-    const half* zero_slot = halo + max_halo_pixels * 8;
-
-    for (int tap0 = 0; tap0 < taps; tap0 += 2) {
-        const int tap1 = tap0 + 1;
-        const bool has_second = tap1 < taps;
-        const int ky0 = tap0 / kw, kx0 = tap0 - ky0 * kw;
-        const int ky1 = has_second ? tap1 / kw : ky0;
-        const int kx1 = has_second ? tap1 - ky1 * kw : kx0;
-        unsigned b0 = *reinterpret_cast<const unsigned*>(
-            weight + (size_t(out_channel) * taps + tap0) * 8 + k_pair);
-        unsigned b1 = 0u;
-        if (has_second)
-            b1 = *reinterpret_cast<const unsigned*>(
-                weight + (size_t(out_channel) * taps + tap1) * 8 + k_pair);
-#pragma unroll
-        for (int rr = 0; rr < 2; ++rr) {
-            const int row = warp * 2 + rr;
-            const int ky = second_tap ? ky1 : ky0;
-            const int kx = second_tap ? kx1 : kx0;
-            const half* ptr = (second_tap && !has_second)
-                                  ? zero_slot
-                                  : halo + ((row + ky) * halo_w + row_in_16 + kx) * 8;
-            unsigned a[4];
-            load_matrix_x4(a, ptr);
-            acc[rr].mma(a, b0, b1);
-        }
-    }
-
-    const int branch_c0 = (lane & 3) * 2;
-    const float fb0 = filter_bias[branch_c0], fb1 = filter_bias[branch_c0 + 1];
-    const float gb0 = expand_bias[offset + branch_c0], gb1 = expand_bias[offset + branch_c0 + 1];
-#pragma unroll
-    for (int rr = 0; rr < 2; ++rr) {
-        const int y = y0 + warp * 2 + rr;
-        if (y >= h) continue;
-#pragma unroll
-        for (int half_row = 0; half_row < 2; ++half_row) {
-            const int x = x0 + (lane >> 2) + half_row * 8;
-            if (x >= w) continue;
-            const size_t pixel = (size_t(image) * h + y) * w + x;
-            const half* gate_src = compact ? expanded + pixel * compact_expansion + compact_gate
-                                           : expanded + pixel * expansion + offset;
-            const float2 conv = acc[rr].pair(half_row);
-            const float values[2] = {conv.x, conv.y};
-            const float filter_b[2] = {fb0, fb1};
-            const float gate_b[2] = {gb0, gb1};
-            const half2 gate_raw = *reinterpret_cast<const half2*>(gate_src + branch_c0);
-            const float gate_in[2] = {__low2float(gate_raw), __high2float(gate_raw)};
-            half result[2];
-#pragma unroll
-            for (int j = 0; j < 2; ++j) {
-                const half conv_h = __float2half_rn(values[j]);
-                const float value = round_half(__half2float(conv_h) + round_half(filter_b[j], fp16 != 0), true);
-                const float g = round_half(gate_in[j] + round_half(gate_b[j], fp16 != 0), true);
-                const float activated = g / (1.f + expf(-g));
-                const float gate = fp16 ? round_half(activated, true) : activated;
-                result[j] = __float2half_rn(value * gate);
+    const int lane = threadIdx.x % 32, warp = threadIdx.x / 32, pair = lane % 4 * 2;
+    const auto gate = [&](const Accumulator<false> (&acc)[2], const float* bias, int offset) {
+        #pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            const int y = y0 + warp * 2 + r;
+            if (y >= h) continue;
+            #pragma unroll
+            for (int half_row = 0; half_row < 2; ++half_row) {
+                const int x = x0 + lane / 4 + half_row * 8;
+                if (x >= w) continue;
+                const size_t pixel = (size_t(image) * h + y) * w + x;
+                const float2 value = acc[r].pair(half_row);
+                const float2 raw = __half22float2(
+                    *reinterpret_cast<const half2*>(gate_source + pixel * stride + offset + pair));
+                const auto apply = [&](float conv, float g, int channel) {
+                    const float biased = round_half(round_half(conv, true) + round_half(bias[channel], fp16), true);
+                    const float opened = round_half(g + round_half(expand_bias[first + offset + channel], fp16), true);
+                    return biased * round_half(opened / (1.f + expf(-opened)), fp16);
+                };
+                *reinterpret_cast<half2*>(out + pixel * hidden + first + offset + pair) =
+                    __floats2half2_rn(apply(value.x, raw.x, pair), apply(value.y, raw.y, pair + 1));
             }
-            *reinterpret_cast<half2*>(out + pixel * hidden + offset + branch_c0) =
-                __halves2half2(result[0], result[1]);
         }
+    };
+    constexpr int row_weights = SpatialHalo<13, 13>::steps * 32;
+    constexpr int column_weights = row_weights + SpatialHalo<1, 17>::steps * 32;
+    {
+        Accumulator<false> acc[2];
+        square.convolve(acc, weights);
+        gate(acc, square_bias, 0);
+    }
+    {
+        Accumulator<false> acc[2];
+        row.convolve(acc, weights + row_weights);
+        gate(acc, row_bias, fourier);
+    }
+    {
+        Accumulator<false> acc[2];
+        column.convolve(acc, weights + column_weights);
+        gate(acc, column_bias, 2 * fourier);
     }
 }
 

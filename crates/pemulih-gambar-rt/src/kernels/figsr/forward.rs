@@ -29,7 +29,7 @@ pub(super) enum Buffer {
 
 #[derive(Clone, Copy)]
 /// Indexes `KERNEL_NAMES`, so variants stay in its order with default discriminants.
-enum KernelFn {
+pub(super) enum KernelFn {
     Pack,
     Bias,
     Rms,
@@ -54,7 +54,7 @@ enum KernelFn {
     RowConvGate,
     ExpandGateF16,
     ExpandGateF32,
-    SpatialBranch,
+    SpatialBranches,
 }
 
 pub(super) const KERNEL_NAMES: [&str; 25] = [
@@ -82,10 +82,10 @@ pub(super) const KERNEL_NAMES: [&str; 25] = [
     "row_conv_gate",
     "expand_gate_f16",
     "expand_gate_f32",
-    "spatial_branch",
+    "spatial_branches",
 ];
 
-const _: () = assert!(KernelFn::SpatialBranch as usize + 1 == KERNEL_NAMES.len());
+const _: () = assert!(KernelFn::SpatialBranches as usize + 1 == KERNEL_NAMES.len());
 
 impl FigsrSession {
     /// R2C and C2R plans; `prepare_inner` creates them before any forward pass.
@@ -482,51 +482,44 @@ impl FigsrSession {
                 )?;
             }
 
+            let branches = [block.square, block.row, block.column];
+            let unfused: &[_] = if self.fuse_spatial_branch {
+                let mut weights = w_base + self.net.spatial_weights(i) as u64;
+                let [mut square_bias, mut row_bias, mut column_bias] =
+                    branches.map(|filter| w_base + filter.bias as u64);
+                launch_kernel(
+                    self.shared.functions[KernelFn::SpatialBranches as usize],
+                    target,
+                    (
+                        spatial.w.cast_unsigned().div_ceil(16),
+                        spatial.h.cast_unsigned().div_ceil(16),
+                        spatial.n.cast_unsigned(),
+                    ),
+                    (256, 1, 1),
+                    0,
+                    &mut [
+                        (&mut b_vals as *mut CUdeviceptr).cast(),
+                        (&mut b_exp as *mut CUdeviceptr).cast(),
+                        (&mut weights as *mut CUdeviceptr).cast(),
+                        (&mut square_bias as *mut CUdeviceptr).cast(),
+                        (&mut row_bias as *mut CUdeviceptr).cast(),
+                        (&mut column_bias as *mut CUdeviceptr).cast(),
+                        (&mut expand_bias as *mut CUdeviceptr).cast(),
+                        (&mut pad_h as *mut i32).cast(),
+                        (&mut pad_w as *mut i32).cast(),
+                        (&mut fuse_exp_flag as *mut i32).cast(),
+                        (&mut fp16_flag as *mut i32).cast(),
+                    ],
+                )?;
+                &[]
+            } else {
+                &branches
+            };
             let mut offset = HIDDEN - 3 * FOURIER;
-            for (kind_idx, filter) in [block.square, block.row, block.column]
-                .into_iter()
-                .enumerate()
-            {
+            for (kind_idx, &filter) in unfused.iter().enumerate() {
                 let mut count = pixels * FOURIER;
                 let mut f_weight = w_base + filter.weight as u64;
                 let mut f_bias = w_base + filter.bias as u64;
-                if self.fuse_spatial_branch {
-                    let mut compact = i32::from(self.fuse_expand_gate);
-                    let mut sh = spatial.h;
-                    let mut sw = spatial.w;
-                    let mut kh = filter.kh;
-                    let mut kw = filter.kw;
-                    let mut branch_fp16 = i32::from(self.fp16);
-                    let grid = (
-                        (sw as u32).div_ceil(16),
-                        (sh as u32).div_ceil(32),
-                        spatial.n as u32,
-                    );
-                    let mut params: [*mut c_void; 12] = [
-                        (&mut b_vals as *mut CUdeviceptr).cast(),
-                        (&mut b_exp as *mut CUdeviceptr).cast(),
-                        (&mut f_weight as *mut CUdeviceptr).cast(),
-                        (&mut f_bias as *mut CUdeviceptr).cast(),
-                        (&mut expand_bias as *mut CUdeviceptr).cast(),
-                        (&mut offset as *mut i32).cast(),
-                        (&mut sh as *mut i32).cast(),
-                        (&mut sw as *mut i32).cast(),
-                        (&mut kh as *mut i32).cast(),
-                        (&mut kw as *mut i32).cast(),
-                        (&mut compact as *mut i32).cast(),
-                        (&mut branch_fp16 as *mut i32).cast(),
-                    ];
-                    launch_kernel(
-                        self.shared.functions[KernelFn::SpatialBranch as usize],
-                        target,
-                        grid,
-                        (512, 1, 1),
-                        0,
-                        &mut params,
-                    )?;
-                    offset += FOURIER;
-                    continue;
-                }
                 if self.fp32_nchw {
                     self.launch(
                         target,

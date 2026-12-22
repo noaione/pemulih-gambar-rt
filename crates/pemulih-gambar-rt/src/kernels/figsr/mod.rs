@@ -36,11 +36,11 @@ use pemulih_gambar_cuda::sys::cufft::{CUFFT_C2R, CUFFT_R2C};
 use pemulih_gambar_cuda::{
     CudaEvent, CudaGraphExec, CudaModule, CudaPlanCache, CudaRuntime, CudaStream, CudnnBackendPlan,
     CudnnDescriptor, CudnnHandleGuard, CufftPlan, DeviceBuffer, PlanCacheStatus, PlanKeyBuilder,
-    PrimaryContext, device_vram_info, estimate_many_2d,
+    PrimaryContext, device_vram_info, estimate_many_2d, set_func_max_shared_carveout,
 };
 
 #[cfg(feature = "cuda")]
-use self::forward::KERNEL_NAMES;
+use self::forward::{KERNEL_NAMES, KernelFn};
 #[cfg(feature = "cuda")]
 use self::memory::{FigsrShape, checked_shape};
 #[cfg(feature = "cuda")]
@@ -274,6 +274,13 @@ impl FigsrSession {
         for (idx, name) in KERNEL_NAMES.iter().enumerate() {
             functions[idx] = module.function(name)?;
         }
+        for kernel in [
+            KernelFn::ExpandGateF16,
+            KernelFn::ExpandGateF32,
+            KernelFn::SpatialBranches,
+        ] {
+            set_func_max_shared_carveout(functions[kernel as usize])?;
+        }
 
         let stream = CudaStream::new_non_blocking(primary.context)?;
         let complete = CudaEvent::new(primary.context, true)?;
@@ -286,14 +293,23 @@ impl FigsrSession {
             None
         };
         let cudnn_guard = CudnnHandleGuard::create()?;
-        let weights = DeviceBuffer::alloc_unchecked(primary.context, net.bytes, "FiGSR weights")?;
+        let weight_bytes = if fuse_spatial_branch {
+            net.spatial_weights(net.blocks.len())
+        } else {
+            net.bytes
+        };
+        let weights =
+            DeviceBuffer::alloc_unchecked(primary.context, weight_bytes, "FiGSR weights")?;
         if fp32_nchw {
             let packed = net.nchw_body_weights(data);
             weights.upload(&packed)?;
         } else if fp32 {
             weights.upload(data)?;
         } else {
-            let packed = net.half_weights(&source_net, data)?;
+            let mut packed = net.half_weights(&source_net, data)?;
+            if fuse_spatial_branch {
+                net.push_spatial_weights(&mut packed);
+            }
             weights.upload(&packed)?;
         }
 

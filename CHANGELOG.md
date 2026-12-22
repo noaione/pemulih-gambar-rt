@@ -28,6 +28,7 @@
   - **GFISRv2** (`mixed`): loads the spectral projection inputs with 16-byte reads and fits three projection blocks per SM instead of two (~4% faster in total, output unchanged).
   - **FiGSR** (`fp16`, `mixed`): `fuse_expand_gate` and `fuse_spatial_branch` now default to `1` (12% faster in `fp16`, 27% in `mixed`, 16 MiB less VRAM; PSNR within 0.05 dB). Pass `0` for the cuDNN path.
   - **FiGSR** (`fp16`, `mixed`): the fused expansion kernel fits three blocks per SM instead of two (~2% faster, output unchanged).
+  - **FiGSR** (`fp16`, `mixed`): runs the three spatial branches in one kernel launch (10% faster in `fp16`, 7% in `mixed`, output unchanged, +2 MiB VRAM).
   - **GateRV3**: restores the dedicated strided 48→32 1×1 kernel (dropped in the Rust port), cutting FP16 batch-1 tile latency by ~1.5% on an RTX 3050.
 
 ### Fixed

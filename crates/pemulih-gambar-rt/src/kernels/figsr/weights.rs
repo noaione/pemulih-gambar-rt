@@ -5,6 +5,10 @@ use pemulih_gambar_common::float_to_half;
 use super::network::Network;
 use crate::error::{InferError, Result};
 
+/// 256 bytes per tap pair of the 13x13, 1x17 and 17x1 filters of one block.
+#[cfg(feature = "cuda")]
+const SPATIAL_WEIGHT_BYTES: usize = (85 + 9 + 9) * 256;
+
 impl Network {
     pub(super) fn half_weights(&self, source: &Network, weights: &[u8]) -> Result<Vec<u8>> {
         let mut packed = vec![0u8; self.bytes];
@@ -28,6 +32,41 @@ impl Network {
             }
         }
         Ok(packed)
+    }
+
+    /// Byte offset of block `index` in the copy `push_spatial_weights` appends.
+    #[cfg(feature = "cuda")]
+    pub(super) const fn spatial_weights(&self, index: usize) -> usize {
+        self.bytes.next_multiple_of(256) + index * SPATIAL_WEIGHT_BYTES
+    }
+
+    /// Appends the spatial filters in the order `spatial_branches` reads them: tap pair,
+    /// output, input pair, tap, input. Every warp-wide load is then 256 contiguous bytes.
+    #[cfg(feature = "cuda")]
+    pub(super) fn push_spatial_weights(&self, packed: &mut Vec<u8>) {
+        packed.resize(self.spatial_weights(0), 0);
+        for b in &self.blocks {
+            for filter in [b.square, b.row, b.column] {
+                let taps = (filter.kh * filter.kw) as usize;
+                let (cout, cin) = (filter.cout as usize, filter.cin as usize);
+                for first in (0..taps).step_by(2) {
+                    for out in 0..cout {
+                        for pair in (0..cin).step_by(2) {
+                            for tap in [first, first + 1] {
+                                let from = filter.weight + ((out * taps + tap) * cin + pair) * 2;
+                                let value: [u8; 4] = if tap < taps {
+                                    std::array::from_fn(|k| packed[from + k])
+                                } else {
+                                    [0; 4]
+                                };
+                                packed.extend_from_slice(&value);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        debug_assert_eq!(packed.len(), self.spatial_weights(self.blocks.len()));
     }
 
     #[cfg(feature = "cuda")]

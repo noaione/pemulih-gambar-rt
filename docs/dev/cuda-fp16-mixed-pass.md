@@ -60,6 +60,7 @@ workspaces and the FiGSR cap bug, the item 6 VRAM part), then the rest.
 | 10 MoESR mixed `expand_gate` N-pass rewrite | **Rejected** (phase 4, computed) | Runs at ~90% of the FP32-accumulate peak; the claimed 1.4-1.7x cannot exceed ~1.1x here |
 | 9 FiGSR `fuse_expand_gate` + `fuse_spatial_branch` default on | **Landed** (phase 4) | fp16 -12.3%, mixed -27.1% batch and batch-1 tile latency; -16 MiB; PSNR -0.02 / +0.05 dB |
 | 9 FiGSR `expand_gate` split by accumulation type | **Landed** (phase 4) | 2 -> 3 blocks/SM in both modes: kernel -12.5% fp16, -6.1% mixed; pages ~-2%; bit-identical |
+| 9 FiGSR spatial branches in one launch | **Landed** (phase 4) | 13x13, 1x17, 17x1 kernels -44%; pages -10.3% fp16, -7.4% mixed; +2 MiB; bit-identical |
 | 7-14 Per-family kernel rewrites | **Phase 4, in progress** | Re-ranked after the roofline check; see "Roofline summary" |
 | §2.5 FP16 cuFFT, custom FFT, Winograd | Open, experimental | |
 
@@ -1505,3 +1506,56 @@ discriminants in `KERNEL_NAMES` order, a const assert ties the last variant to
 the table length, and the function array is sized from the table. Before, each
 variant carried a hand-written index, and the array length was a separate
 literal (adding `expand_gate_f32` first panicked on it).
+
+### Landed: FiGSR spatial branches in one launch (item 9)
+
+`spatial_branch` ran once per filter (13x13, 1x17, 17x1). It had three costs
+outside the MMAs:
+- Weights in `[out][tap][in]` order, so each warp-wide weight load touched
+  eight cache lines, twice per MMA pair.
+- Runtime kernel sizes, so two integer divisions per tap pair.
+- Three passes over the same 112-byte pixel records, 16 bytes of values and
+  16 bytes of gates at a time.
+
+`spatial_branches` runs all three in one launch: it stages the three 8-channel
+halos from one read of each pixel, and takes the filter sizes as template
+arguments. It reads the weights from a copy in MMA order, 256 contiguous bytes
+per tap pair. The copy is 26 KB per block, 0.6 MB in total. The original
+weights stay for the cuDNN fallback.
+
+GPU time, 40 forwards of 1x256x256, all builds profiled in the same session:
+
+| Build | Registers, shared memory | fp16 kernel (ms) | mixed kernel (ms) |
+|---|---|---:|---:|
+| `spatial_branch` (three launches) | 40, 19.7 KB | 372.2 / 370.1 | 361.5 / 360.5 |
+| Fused, 16x32 tile, 512 threads | 64, 48.4 KB (2 blocks/SM) | 220.4 / 222.0 | 214.9 / 216.3 |
+| Fused, 16x16 tile, 256 threads | 77, 28.9 KB (3 blocks/SM) | 209.8 / 210.8 | 205.2 / 205.0 |
+| Landed: same, `__launch_bounds__(256, 3)` | 72, 28.9 KB (3 blocks/SM) | 204.6 | 202.7 |
+
+The last row is one later pair, against 370.2 (fp16) and 361.6 ms (mixed):
+-44.7% and -44.0%. Total GPU time in that pair: 1468.3 -> 1321.3 ms (-10.0%)
+and 1613.6 -> 1469.9 ms (-8.9%). `expand_gate` runs 1-2% slower in every
+fused build; the cause was not isolated.
+
+A launch now takes 213 us in fp16, against about 131 us of FP32-accumulating
+MMAs at peak (computed).
+
+Benchmark (`samples/2x-test`, 256 px, batch 1), means of alternating runs:
+
+| | Runs each | Batch (s) | Batch-1 tile latency (ms) |
+|---|---:|---:|---:|
+| fp16 | 2 | 9.155 -> 8.213 (-10.3%) | 37.83 -> 33.94 (-10.3%) |
+| mixed | 3 | 10.255 -> 9.493 (-7.4%) | 42.38 -> 39.23 (-7.4%) |
+
+The first mixed pair measured -4.5% and the other two -9.3% and -8.4%.
+Peak VRAM is 2 MiB higher (the weight copy).
+
+Output is bit-identical to the previous build: the same page PSNR and
+SSIMULACRA2, 15 cases (five shapes in fp16, mixed and fp32), and 24 cases over
+all four `fuse_expand_gate` / `fuse_spatial_branch` combinations.
+
+Both `expand_gate` kernels and `spatial_branches` now also request the maximum
+shared-memory carveout, as MoSR and GFISRv2 do, because three blocks need
+82-87 KB of it. On this driver it changes nothing measurable (fp16 total 1334.8 /
+1333.8 ms with it, 1334.9 / 1332.8 without); it guards against drivers that
+pick a smaller carveout.
