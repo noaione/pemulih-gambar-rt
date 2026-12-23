@@ -35,6 +35,8 @@ workspaces and the FiGSR cap bug, the item 6 VRAM part), then the rest.
 | 4 FP16 fidelity: GateRV3 RMSNorm, pooling, attention, 1x1 GEMMs in FP32 | **Rejected** (phase 3) | Measured <= 0.03 dB each |
 | 4 FP16 fidelity: GateRV3 `fp16_conv_accum` | **On by default** (phase 4) | Batch-16 -4.6%, batch-1 -3.7% for <= 0.011 dB on pages |
 | GateRV3 `fuse_gate_pool=1` | Superseded (phase 4) | Every gate now pools, in FP32; the option has no effect |
+| GateRV3 `fuse_silu=1` | **Retired** (phase 4) | Matched nothing: `conv3x3_32_silu` already takes every site; the option has no effect |
+| GateRV3 `tune_projections=1` | Opt-in, keep | No gain on an RTX 3050 (within 0.5%); kept for other GPUs |
 | 4 FP16 fidelity: DAT2 | **Landed** (phase 3) | FP32 compute on `before_up`, `up0`/`up1`, `last_w`: +6.4 dB for +1.8% batch-1 |
 | DAT2 body convs (192->192) in FP32 | **Rejected** (phase 3) | +0.7 dB more for +3.6 to +4.4%; not worth an option |
 | 4 FP16 fidelity: FDAT | **Landed** (phase 3) | FP32 compute on `conv_first`: +1.6 dB (M 2x), +0.8 dB (M 4x), no measurable cost; body convs rejected (+0.2 dB for 3-4%) |
@@ -2189,3 +2191,29 @@ spatial kernels.
 - VRAM is 268 MiB in every row.
 - **Not checked:** the IDC model, and the single RTX 4090 tile that lost 0.8 dB in
   [the sm_89 notes](cuda-sm89-blackwell-tuning.md).
+
+### GateRV3 `fuse_silu` retired, `tune_projections` kept
+
+`fuse_silu` fused 32-channel 3x3 convolutions with SiLU through cuDNN and skipped
+sites that already had a fused kernel. `conv3x3_32_silu` takes those sites first,
+so it found none in the digital or IDC model, in FP16 or mixed. The option is
+still accepted, with a message; its cuDNN graph (`SiluFusion::BiasFree`) and the
+`fused_silu_count` diagnostic are gone.
+
+`tune_projections` times up to 24 cuBLASLt candidates (8 by default) by graph
+replay. It retuned 11 shapes on the digital model and 7 on IDC. 128 px, mean of
+four alternating rounds with fresh plan caches (medians within a round):
+
+| Model, precision | Batch-16, default -> tuned (ms) | Batch-1 (ms) |
+|---|---:|---:|
+| Digital, FP16 | 41.12 -> 40.98 | 3.512 -> 3.520 |
+| Digital, mixed | 48.68 -> 48.65 | 3.921 -> 3.927 |
+| IDC, FP16 | 32.83 -> 32.88 | 2.486 -> 2.478 |
+| IDC, mixed | 38.94 -> 38.88 | 2.882 -> 2.869 |
+
+The first run of a new shape takes about 0.4 s longer. It stays opt-in because
+another GPU may rank the candidates differently; that is not measured.
+
+Removing `fuse_silu` changed no output: 30 tensors are bit-identical to the
+previous build (GateRV3 digital and IDC with the options off and on, and ESRGAN,
+which shares the cuDNN graph code; all three precisions).

@@ -1,4 +1,4 @@
-//! GateRV3 plan building: cache key, cuBLASLt/cuDNN tuning, per-op kernel preparation and SiLU fusion setup.
+//! GateRV3 plan building: cache key, cuBLASLt/cuDNN tuning and per-op kernel preparation.
 
 use std::ffi::c_void;
 
@@ -11,9 +11,8 @@ use pemulih_gambar_cuda::sys::cudnn::{
     CUDNN_STATUS_SUCCESS, CUDNN_TENSOR_NHWC, CUDNN_TENSOR_OP_MATH,
 };
 use pemulih_gambar_cuda::{
-    ConvChoice, ConvGraphSpec, ConvShape, CublasLtGemmPlan, CudaError, CudaGraphExec,
-    CudnnBackendPlan, CudnnConvGraph, CudnnLegacyConv, DeviceBuffer, GemmChoice, GemmDesc, GemmIo,
-    MatrixShape, PlanShape, SiluFusion, bind_conv_variant, cublaslt_version, cudnn_backend_execute,
+    ConvChoice, ConvShape, CublasLtGemmPlan, CudaError, CudaGraphExec, CudnnLegacyConv,
+    DeviceBuffer, GemmChoice, GemmDesc, GemmIo, MatrixShape, PlanShape, cublaslt_version,
     device_used_bytes, hash_driver_version, memset_d8_async,
 };
 use sha2::{Digest as Sha2Digest, Sha256};
@@ -783,138 +782,6 @@ impl ActiveRunner {
                 self.kernel_by_op[i] = Some(self.lookup(&name)?);
             }
         }
-        Ok(())
-    }
-
-    pub(super) fn disable_fusion(&mut self, diagnostic: String) {
-        self.silu_bindings.clear();
-        self.silu_plan = None;
-        self.fused_silu_count = 0;
-        self.fusion_diagnostic = diagnostic;
-    }
-
-    pub(super) fn prepare_silu(&mut self) {
-        let mut uses = vec![0i32; self.tensors.len()];
-        for op in &self.ops {
-            for &id in &op.input {
-                if id >= 0 {
-                    uses[id as usize] += 1;
-                }
-            }
-        }
-        for i in 0..self.ops.len().saturating_sub(1) {
-            if self.conv3x3_fused[i] != 0 {
-                continue;
-            }
-            let conv = self.ops[i];
-            let silu = self.ops[i + 1];
-            if conv.kind != OpKind::Conv
-                || conv.x != 3
-                || conv.weight[1] >= 0
-                || silu.kind != OpKind::Silu
-                || silu.input[0] != conv.out
-                || uses[conv.out as usize] != 1
-            {
-                continue;
-            }
-            let x = self.tensors[conv.input[0] as usize];
-            let y = self.tensors[silu.out as usize];
-            if x.h != self.height
-                || x.w != self.width
-                || x.c != 32
-                || y.h != self.height
-                || y.w != self.width
-                || y.c != 32
-            {
-                continue;
-            }
-            let x_start = x.offset as usize;
-            let y_start = y.offset as usize;
-            let x_end = x_start + (x.elements() as usize) * 2;
-            let y_end = y_start + (y.elements() as usize) * 2;
-            if x_start.max(y_start) < x_end.min(y_end) {
-                continue;
-            }
-            self.silu_sites.push(i);
-        }
-        if self.silu_sites.is_empty() {
-            self.fusion_diagnostic =
-                "Schedule has no compatible non-aliasing convolution/SiLU sites".into();
-            return;
-        }
-        let graph = match CudnnConvGraph::new(
-            self.cudnn,
-            &ConvGraphSpec {
-                shape: ConvShape {
-                    n: self.batch,
-                    h: self.height,
-                    w: self.width,
-                    cin: 32,
-                    cout: 32,
-                    kh: 3,
-                    kw: 3,
-                },
-                groups: 1,
-                io_type: CUDNN_DATA_HALF,
-                fp16_compute: self.fp16,
-                layout: CUDNN_TENSOR_NHWC,
-                silu: SiluFusion::BiasFree,
-            },
-        ) {
-            Ok(graph) => graph,
-            Err(e) => {
-                self.disable_fusion(e.to_string());
-                return;
-            }
-        };
-        match graph.candidates(self.cudnn, self.scratch_limit_bytes, true, false) {
-            Ok(mut candidates) if !candidates.is_empty() => {
-                let chosen = candidates.swap_remove(0);
-                self.workspace_bytes = self.workspace_bytes.max(chosen.workspace);
-                self.silu_plan = Some(CudnnBackendPlan {
-                    graph: Some(graph),
-                    plan: chosen.plan,
-                    workspace: chosen.workspace,
-                });
-            }
-            Ok(_) => {
-                self.disable_fusion("No supported cuDNN convolution/SiLU graph plan".into());
-            }
-            Err(e) => self.disable_fusion(e.to_string()),
-        }
-    }
-
-    pub(super) fn bind_silu(&mut self) {
-        if self.silu_plan.is_none() {
-            return;
-        }
-        if let Err(e) = self.try_bind_silu() {
-            self.disable_fusion(e.to_string());
-        }
-    }
-
-    fn try_bind_silu(&mut self) -> Result<()> {
-        self.silu_bindings.clear();
-        self.silu_bindings.resize_with(self.ops.len(), || None);
-        for &i in &self.silu_sites {
-            let conv = self.ops[i];
-            let desc = bind_conv_variant(
-                self.tensor_ptr(conv.input[0]),
-                self.weight_ptr(conv.weight[0]),
-                self.tensor_ptr(self.ops[i + 1].out),
-                self.scratch.as_ptr(),
-                0,
-            )?;
-            self.silu_bindings[i] = Some(desc);
-        }
-        // A trial run on the first site checks the bindings before graph capture.
-        if let (Some(silu), Some(&first)) = (&self.silu_plan, self.silu_sites.first())
-            && let Some(binding) = &self.silu_bindings[first]
-        {
-            cudnn_backend_execute(self.cudnn, &silu.plan, binding)?;
-        }
-        self.stream.synchronize()?;
-        self.fused_silu_count = narrow(self.silu_sites.len(), "GateRV3 SiLU site count")?;
         Ok(())
     }
 }

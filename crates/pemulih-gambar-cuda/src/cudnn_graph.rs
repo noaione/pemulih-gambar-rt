@@ -222,7 +222,6 @@ pub struct ConvShape {
 pub enum SiluFusion {
     #[default]
     None,
-    BiasFree,
     WithBias {
         float_bias: bool,
     },
@@ -383,13 +382,9 @@ impl CudnnConvGraph {
             io_type,
             false,
         )?;
-        let y_uid = match silu {
-            SiluFusion::BiasFree => 4,
-            _ => 3,
-        };
         let y = make_tensor_strided(
             &mut descriptors,
-            y_uid,
+            3,
             n.into(),
             cout.into(),
             h.into(),
@@ -504,70 +499,6 @@ impl CudnnConvGraph {
 
         let op_count = match silu {
             SiluFusion::None => 1,
-            SiluFusion::BiasFree => {
-                let result = make_tensor(
-                    &mut descriptors,
-                    3,
-                    n.into(),
-                    cout.into(),
-                    h.into(),
-                    w.into(),
-                    io_type,
-                    false,
-                )?;
-                let pw = CudnnDescriptor::new(CUDNN_BACKEND_POINTWISE_DESCRIPTOR)?;
-                let swish = CUDNN_POINTWISE_SWISH_FWD;
-                let beta: f32 = 1.0;
-                unsafe {
-                    pw.set_raw(
-                        CUDNN_ATTR_POINTWISE_MODE,
-                        CUDNN_TYPE_POINTWISE_MODE,
-                        1,
-                        (&swish as *const c_int).cast(),
-                    )?;
-                    pw.set_raw(
-                        CUDNN_ATTR_POINTWISE_MATH_PREC,
-                        CUDNN_TYPE_DATA_TYPE,
-                        1,
-                        (&compute as *const c_int).cast(),
-                    )?;
-                    pw.set_raw(
-                        CUDNN_ATTR_POINTWISE_SWISH_BETA,
-                        CUDNN_TYPE_FLOAT,
-                        1,
-                        (&beta as *const f32).cast(),
-                    )?;
-                }
-                pw.finalize()?;
-                let pw_raw = pw.raw();
-                descriptors.push(pw);
-
-                let pw_op = CudnnDescriptor::new(CUDNN_BACKEND_OPERATION_POINTWISE_DESCRIPTOR)?;
-                unsafe {
-                    pw_op.set_raw(
-                        CUDNN_ATTR_OPERATION_POINTWISE_PW_DESCRIPTOR,
-                        CUDNN_TYPE_BACKEND_DESCRIPTOR,
-                        1,
-                        (&pw_raw as *const CudnnBackendDescriptor).cast(),
-                    )?;
-                    pw_op.set_raw(
-                        CUDNN_ATTR_OPERATION_POINTWISE_XDESC,
-                        CUDNN_TYPE_BACKEND_DESCRIPTOR,
-                        1,
-                        (&y as *const CudnnBackendDescriptor).cast(),
-                    )?;
-                    pw_op.set_raw(
-                        CUDNN_ATTR_OPERATION_POINTWISE_YDESC,
-                        CUDNN_TYPE_BACKEND_DESCRIPTOR,
-                        1,
-                        (&result as *const CudnnBackendDescriptor).cast(),
-                    )?;
-                }
-                pw_op.finalize()?;
-                ops[1] = pw_op.raw();
-                descriptors.push(pw_op);
-                2
-            }
             SiluFusion::WithBias { float_bias } | SiluFusion::LeakyReluWithBias { float_bias } => {
                 let is_leaky = matches!(silu, SiluFusion::LeakyReluWithBias { .. });
                 let bias_type = if float_bias {

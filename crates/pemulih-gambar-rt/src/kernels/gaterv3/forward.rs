@@ -3,9 +3,7 @@
 use std::ffi::c_void;
 
 use pemulih_gambar_cuda::sys::cuda::{CUfunction, CUstream};
-use pemulih_gambar_cuda::{
-    CudaError, CudaGraphExec, GemmIo, check_cublas, cudnn_backend_execute, launch_kernel,
-};
+use pemulih_gambar_cuda::{CudaError, CudaGraphExec, GemmIo, check_cublas, launch_kernel};
 
 use super::THREADS;
 use super::network::OpKind;
@@ -49,19 +47,6 @@ impl ActiveRunner {
             i += 1;
             if self.fused_concat[idx] || self.conv3x3_fused[idx] == 3 {
                 continue;
-            }
-            if self.fused_silu_count > 0 {
-                if let Some(binding) = &self.silu_bindings[idx] {
-                    let silu = self
-                        .silu_plan
-                        .as_ref()
-                        .expect("SiLU bindings exist only alongside the SiLU plan");
-                    cudnn_backend_execute(self.cudnn, &silu.plan, binding)?;
-                    continue;
-                }
-                if idx > 0 && self.silu_bindings[idx - 1].is_some() {
-                    continue;
-                }
             }
             let op = self.ops[idx];
             let o = self.tensors[op.out as usize];

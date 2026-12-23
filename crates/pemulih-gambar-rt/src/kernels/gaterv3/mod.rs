@@ -76,10 +76,9 @@ const STAT_FP16_QKV_PROJECTIONS: usize = 1;
 const STAT_COUNT: usize = 2;
 
 #[cfg(feature = "cuda")]
-const GATE_STATS: [&str; 6] = [
+const GATE_STATS: [&str; 5] = [
     "replay_tuned_shapes",
     "fp16_qkv_projections",
-    "fused_silu_count",
     "timed_plans",
     "plan_workspace_bytes",
     "peak_plan_workspace_bytes",
@@ -143,10 +142,10 @@ impl Gaterv3Session {
                 workspace_limit = narrow::<i64, usize>(value, "GateRV3 workspace_mib")? << 20;
                 continue;
             }
-            // Accepted for callers written against the separate pooling pass.
-            if name == "fuse_gate_pool" {
+            // Accepted for existing callers; both fusions are now always on.
+            if name == "fuse_gate_pool" || name == "fuse_silu" {
                 if value != 0 {
-                    warnings.push("GateRV3 fuse_gate_pool no longer has an effect".into());
+                    warnings.push(format!("GateRV3 {name} no longer has an effect"));
                 }
                 continue;
             }
@@ -503,17 +502,7 @@ impl KernelSession for Gaterv3Session {
     }
 
     fn kernel_message(&self) -> String {
-        let base = self
-            .active
-            .as_ref()
-            .map_or("", |a| a.fusion_diagnostic.as_str());
-        if self.warnings.is_empty() {
-            base.to_string()
-        } else if base.is_empty() {
-            self.warnings.join("; ")
-        } else {
-            format!("{base}; {}", self.warnings.join("; "))
-        }
+        self.warnings.join("; ")
     }
 
     fn diagnostics(&self) -> Vec<(&'static str, i64)> {
@@ -524,9 +513,8 @@ impl KernelSession for Gaterv3Session {
                 let value = match &self.active {
                     None => 0,
                     Some(a) if idx < STAT_COUNT => i64::from(a.optimization_stats[idx]),
-                    Some(a) if idx == STAT_COUNT => i64::from(a.fused_silu_count),
-                    Some(a) if idx == STAT_COUNT + 1 => i64::from(a.timed_plans),
-                    Some(a) if idx == STAT_COUNT + 2 => saturating_i64(a.workspace_bytes),
+                    Some(a) if idx == STAT_COUNT => i64::from(a.timed_plans),
+                    Some(a) if idx == STAT_COUNT + 1 => saturating_i64(a.workspace_bytes),
                     Some(a) => saturating_i64(a.peak_workspace_bytes),
                 };
                 (name, value)

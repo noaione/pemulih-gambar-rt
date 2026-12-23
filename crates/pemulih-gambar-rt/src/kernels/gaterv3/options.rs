@@ -10,7 +10,6 @@ pub(super) struct GateFeatures {
     pub(super) fp16: bool,
     /// FP32 activations, weights and convolutions (`fp32.rs`), without the FP16 fusions.
     pub(super) fp32: bool,
-    pub(super) fuse_silu: bool,
     pub(super) tune_projections: bool,
     pub(super) fp16_qkv: bool,
     /// Full-FP16 only: use FP16 accumulation in the fused 32-channel 3x3 convolutions.
@@ -21,7 +20,6 @@ impl GateFeatures {
     /// The switch controlled by the user-facing kernel option `name`.
     pub(super) fn option_mut(&mut self, name: &str) -> Option<&mut bool> {
         match name {
-            "fuse_silu" => Some(&mut self.fuse_silu),
             "tune_projections" => Some(&mut self.tune_projections),
             "fp16_qkv" => Some(&mut self.fp16_qkv),
             "fp16_conv_accum" => Some(&mut self.fp16_conv_accum),

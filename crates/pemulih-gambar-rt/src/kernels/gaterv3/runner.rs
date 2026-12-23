@@ -32,7 +32,6 @@ pub(super) struct ActiveRunner {
     pub(super) width: i32,
     pub(super) fp16: bool,
     pub(super) fp32: bool,
-    pub(super) fuse_silu: bool,
     pub(super) tune_projections: bool,
     pub(super) fp16_qkv: bool,
     pub(super) fp16_conv_accum: bool,
@@ -66,20 +65,15 @@ pub(super) struct ActiveRunner {
     pub(super) add_bias: CUfunction,
     pub(super) mean_project: CUfunction,
     pub(super) apply_channel_attention: Option<CUfunction>,
-    pub(super) silu_plan: Option<CudnnBackendPlan>,
     /// FP32 convolution plans by shape, and their per-op variant packs.
     pub(super) fp32_convs: BTreeMap<PlanShape, CudnnBackendPlan>,
     pub(super) fp32_bindings: Vec<Option<CudnnDescriptor>>,
-    pub(super) silu_sites: Vec<usize>,
-    pub(super) silu_bindings: Vec<Option<CudnnDescriptor>>,
-    pub(super) fused_silu_count: i32,
     pub(super) timed_plans: i32,
     pub(super) setup_ms: [f64; 4],
     pub(super) startup_used: [u64; 4],
     pub(super) optimization_stats: [i32; STAT_COUNT],
     plan_key: Digest,
     pub(super) plan_cache: CudaPlanCache,
-    pub(super) fusion_diagnostic: String,
 }
 
 impl ActiveRunner {
@@ -115,7 +109,6 @@ impl ActiveRunner {
         let stage_start = Instant::now();
         let fp16 = features.fp16;
         let fp32 = features.fp32;
-        let fuse_silu = features.fuse_silu && !fp32;
         let tune_projections = features.tune_projections && !fp32;
         let fp16_qkv = !fp16 && !fp32 && features.fp16_qkv;
         let fp16_conv_accum = fp16 && features.fp16_conv_accum;
@@ -176,7 +169,6 @@ impl ActiveRunner {
             width: shape.w,
             fp16,
             fp32,
-            fuse_silu,
             tune_projections,
             fp16_qkv,
             fp16_conv_accum,
@@ -210,19 +202,14 @@ impl ActiveRunner {
             add_bias: CUfunction::NULL,
             mean_project: CUfunction::NULL,
             apply_channel_attention: None,
-            silu_plan: None,
             fp32_convs: BTreeMap::new(),
             fp32_bindings: Vec::new(),
-            silu_sites: Vec::new(),
-            silu_bindings: Vec::new(),
-            fused_silu_count: 0,
             timed_plans: 0,
             setup_ms: [0.0; 4],
             startup_used: [startup0, 0, 0, 0],
             optimization_stats: [0; STAT_COUNT],
             plan_key,
             plan_cache,
-            fusion_diagnostic: String::new(),
         };
 
         runner.finish_setup(features.graph, selected_device, stage_start)?;
@@ -239,9 +226,6 @@ impl ActiveRunner {
         } else {
             self.prepare()?;
         }
-        if self.fuse_silu {
-            self.prepare_silu();
-        }
         self.stream.synchronize()?;
         self.startup_used[2] = device_used_bytes()?;
         self.setup_ms[1] = stage_start.elapsed().as_secs_f64() * 1000.0;
@@ -256,9 +240,6 @@ impl ActiveRunner {
                 "inference workspace",
             )?;
             self.peak_workspace_bytes = self.peak_workspace_bytes.max(self.workspace_bytes);
-        }
-        if self.silu_plan.is_some() {
-            self.bind_silu();
         }
         if self.fp32 {
             self.bind_fp32()?;
@@ -278,14 +259,7 @@ impl ActiveRunner {
             self.setup_ms[2] = stage_start.elapsed().as_secs_f64() * 1000.0;
 
             stage_start = Instant::now();
-            if let Err(err) = self.capture_graph() {
-                if self.fused_silu_count == 0 {
-                    return Err(err);
-                }
-                self.executable = None;
-                self.disable_fusion(err.to_string());
-                self.capture_graph()?;
-            }
+            self.capture_graph()?;
             self.setup_ms[3] = stage_start.elapsed().as_secs_f64() * 1000.0;
         }
         self.startup_used[3] = device_used_bytes()?;
@@ -564,8 +538,6 @@ impl Drop for ActiveRunner {
     fn drop(&mut self) {
         let _ = self.stream.synchronize();
         self.executable = None;
-        self.silu_bindings.clear();
-        self.silu_plan = None;
         self.matmuls.clear();
         self.convolutions.clear();
     }
