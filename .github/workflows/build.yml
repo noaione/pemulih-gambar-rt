@@ -76,12 +76,13 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/master' }}
 
-      # build.rs checks every entry against its sources, so an older cache only misses the changed kernels.
-      - name: Cache CUDA kernels
+      # Each build.rs checks every entry against its sources, so an older cache only misses the changed kernels.
+      # The key covers this file too, so a new ROCm version saves its kernels.
+      - name: Cache CUDA and HIP kernels
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .kernel-cache
-          key: kernels-${{ runner.os }}-${{ hashFiles('crates/pemulih-gambar-cuda/cuda/**', 'crates/pemulih-gambar-cuda/build.rs') }}
+          key: kernels-${{ runner.os }}-${{ hashFiles('crates/pemulih-gambar-cuda/cuda/**', 'crates/pemulih-gambar-cuda/build.rs', 'crates/pemulih-gambar-hip/hip/**', 'crates/pemulih-gambar-hip/build.rs', '.github/workflows/build.yml') }}
           restore-keys: kernels-${{ runner.os }}-
 
       - name: Check Python formatting and lint
@@ -100,10 +101,12 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           python scripts/release_version.py set-pyproject "$env:WHEEL_VERSION"
 
+      # Unpacking takes most of this step, not downloading, so uv helps here and a pip cache would not.
       - name: Install ROCm HIP compiler
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
-          python -m pip install --no-cache-dir --index-url https://stable.repo.amd.com/rocm/whl-next/ --extra-index-url https://pypi.org/simple "rocm[devel]==10.2.0"
+          python -m pip install uv
+          python -m uv pip install --system --no-cache --index https://stable.repo.amd.com/rocm/whl-next/ "rocm[devel]==10.2.0"
           python -m rocm_sdk init --quiet
           $root = python -m rocm_sdk path --root
           $compiler = Join-Path $root 'bin/hipcc.exe'
@@ -229,22 +232,24 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/master' }}
 
-      # build.rs checks every entry against its sources, so an older cache only misses the changed kernels.
-      - name: Cache CUDA kernels
+      # Each build.rs checks every entry against its sources, so an older cache only misses the changed kernels.
+      # The key covers this file too, so a new ROCm version saves its kernels.
+      - name: Cache CUDA and HIP kernels
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .kernel-cache
-          key: kernels-${{ runner.os }}-${{ hashFiles('crates/pemulih-gambar-cuda/cuda/**', 'crates/pemulih-gambar-cuda/build.rs') }}
+          key: kernels-${{ runner.os }}-${{ hashFiles('crates/pemulih-gambar-cuda/cuda/**', 'crates/pemulih-gambar-cuda/build.rs', 'crates/pemulih-gambar-hip/hip/**', 'crates/pemulih-gambar-hip/build.rs', '.github/workflows/build.yml') }}
           restore-keys: kernels-${{ runner.os }}-
 
+      # Unpacking takes most of this step, not downloading, so uv helps here and a pip cache would not.
       - name: Install ROCm HIP compiler
         id: rocm
         run: |
           set -euo pipefail
           PYTHON=/opt/python/cp312-cp312/bin/python
-          "$PYTHON" -m pip install --no-cache-dir \
-            --index-url https://stable.repo.amd.com/rocm/whl-next/ \
-            --extra-index-url https://pypi.org/simple \
+          "$PYTHON" -m pip install uv
+          "$PYTHON" -m uv pip install --python "$PYTHON" --no-cache \
+            --index https://stable.repo.amd.com/rocm/whl-next/ \
             "rocm[devel]==10.2.0"
           "$PYTHON" -m rocm_sdk init --quiet
           echo "root=$("$PYTHON" -m rocm_sdk path --root)" >> "$GITHUB_OUTPUT"
