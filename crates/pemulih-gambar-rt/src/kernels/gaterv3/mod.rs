@@ -143,24 +143,24 @@ impl Gaterv3Session {
                 continue;
             }
             // Accepted for existing callers; both fusions are now always on.
-            if name == "fuse_gate_pool" || name == "fuse_silu" {
-                if value != 0 {
-                    warnings.push(format!("GateRV3 {name} no longer has an effect"));
-                }
-                continue;
-            }
-            let Some(switch) = features.option_mut(name) else {
+            let retired = name == "fuse_gate_pool" || name == "fuse_silu";
+            let switch = features.option_mut(name);
+            if switch.is_none() && !retired {
                 return Err(InferError::InvalidArgument(format!(
                     "Unknown GateRV3 option: {name}"
                 )));
-            };
+            }
             if seen.contains(&name.as_str()) || (value != 0 && value != 1) {
                 return Err(InferError::InvalidArgument(format!(
                     "Duplicate or invalid GateRV3 option: {name}"
                 )));
             }
             seen.push(name);
-            *switch = value != 0;
+            if let Some(switch) = switch {
+                *switch = value != 0;
+            } else if value != 0 {
+                warnings.push(format!("GateRV3 {name} no longer has an effect"));
+            }
         }
 
         let model = ModelFile::parse(package)?;
