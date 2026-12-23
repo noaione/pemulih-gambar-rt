@@ -52,7 +52,7 @@ workspaces and the FiGSR cap bug, the item 6 VRAM part), then the rest.
 | 6a FDAT upsample strips `[23, 9]` -> `[16, 16]` | **Rejected** | Arena unchanged (the trunk sets the peak); mixed b16 about 1.5% slower |
 | 6b SM-adaptive Gram width (128 -> 256) | Open, not measurable here | Speed claim is for `sm_89`/`sm_120`; this host is `sm_86` |
 | §2.5 L2 persistence, `sm_120` `stmatrix` | Open, not measurable here | Ada/Blackwell only |
-| Decouple HIP from the CUDA sources | **GateRV3 done**; tiling open | HIP has its own `gaterv3/common.hpp`, compiled output byte-identical. It still builds `cuda/tiling` from the CUDA tree |
+| Decouple HIP from the CUDA sources | **Done** | HIP has its own `gaterv3/common.hpp` and `hip/tiling`; no HIP source includes the CUDA tree |
 | 8 GFISRv2 `cp.async` wait split, `a_frag` spill fix | **Rejected** (phase 4) | No change measured; no spills exist; both kernels run at 75-94% of tensor-core peak |
 | 8 GFISRv2 mixed spectral projection loads | **Landed** (phase 4) | 16-byte loads: kernel -16%, mixed GPU time -1.3%, bit-identical |
 | 13 MoSR fp16 `project_res_norm` occupancy | **Landed** (phase 4) | `__launch_bounds__(256, 2)`: kernel -24.5%, batch-1 tile latency -6.3%, PSNR unchanged |
@@ -1139,8 +1139,7 @@ quoted from the backlog are its claims, not measurements.
 - Claims about wide GPUs (SM fill, `sm_89`/`sm_120`) cannot be measured here.
   Such changes land only if they are neutral or better here, with the block
   counts computed, and are marked as unmeasured on wide GPUs.
-- HIP compiles `cuda/tiling` from the CUDA tree, so tiling changes reach it; all
-  model kernels are separate. HIP builds can be checked here by cross-compiling
+- HIP has its own kernels, tiling included. HIP builds can be checked here by cross-compiling
   (see "GateRV3 spatial kernels"), but not run. Vulkan is unaffected.
 - Respect the backlog's "Known Dead Ends" list (section 6).
 
@@ -2180,7 +2179,20 @@ them. The HIP side of that file is now `hip/kernels/gaterv3/common.hpp`, with
   `resize_rgb.cuh` absent from the tree.
 - **CUDA:** the `sm_86` cubin and both PTX targets are byte-identical, so cached
   plans stay valid.
-- **Still shared:** `hip/tiling/kernels.hip` includes `cuda/tiling/kernels.cu`.
+- **Still shared:** `hip/tiling/kernels.hip` includes `cuda/tiling/kernels.cu`
+  (split later, see below).
+
+### Landed: HIP tiling kernels split from CUDA
+
+`hip/tiling/kernels.hip` and `hip/tiling/grid.h` are now HIP's own. Each side
+keeps only what it launches: CUDA dropped the three kernels without a ring, HIP
+the three with one.
+
+- **HIP:** the device assembly of all five kernels is unchanged on the four
+  default targets, except that one commutative `s_nor_b32` in `blend_tiles` has
+  its operands swapped on `gfx10-1`.
+- **CUDA:** the `compute_80` PTX of all five kernels is unchanged, except that
+  `blend_tiles_ring` declares its shared array inside the function.
 
 ### Landed: GateRV3 `fp16_conv_accum` on by default
 

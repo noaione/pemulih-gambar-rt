@@ -197,7 +197,6 @@ fn main() {
     }
     println!("cargo:rerun-if-changed=hip");
     watch_tree(Path::new("hip"));
-    println!("cargo:rerun-if-changed=../pemulih-gambar-cuda/cuda/tiling");
 
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("Cargo OUT_DIR"));

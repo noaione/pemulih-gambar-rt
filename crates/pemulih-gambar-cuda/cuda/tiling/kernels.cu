@@ -1,15 +1,7 @@
-#ifdef __HIPCC__
-#include <hip/hip_fp16.h>
-#else
 #include <cuda_fp16.h>
-#endif
 #include "grid.h"
 
 using Index = unsigned long long;
-
-#ifdef __HIPCC__
-#pragma clang fp contract(off)
-#endif
 
 __device__ Index thread_index() { return Index(blockIdx.x) * blockDim.x + threadIdx.x; }
 __device__ Index thread_stride() { return Index(gridDim.x) * blockDim.x; }
@@ -98,21 +90,14 @@ __device__ float even_feather(int position, int origin, int tile, int count, int
 
 __device__ void store_pixel(void* output, Index index, float value, bool raw) {
     if (raw) static_cast<float*>(output)[index] = value;
-#ifdef __HIPCC__
-    else
-        static_cast<unsigned char*>(output)[index] =
-            static_cast<unsigned char>(rintf(fminf(fmaxf(value, 0.0f), 1.0f) * 255.0f));
-#else
     else static_cast<unsigned char*>(output)[index] = __float2uint_rn(__saturatef(value) * 255.0f);
-#endif
 }
 
 __device__ float load_tile(const void* tiles, Index index, bool half) {
     return half ? __half2float(static_cast<const __half*>(tiles)[index]) : static_cast<const float*>(tiles)[index];
 }
 
-// `ring_rows` > 0 keeps the 8-bit output in a ring of that many rows (CUDA's page tiler); 0 is the
-// whole page.
+// `ring_rows` > 0 keeps the 8-bit output in a ring of that many rows; 0 is the whole page.
 __device__ int output_row(int y, int ring_rows) { return ring_rows ? y % ring_rows : y; }
 
 __device__ void copy_tiles_impl(const TileGrid& grid, const void* tiles, void* output,
@@ -137,11 +122,6 @@ __device__ void copy_tiles_impl(const TileGrid& grid, const void* tiles, void* o
             }
         }
     }
-}
-
-extern "C" __global__ void copy_tiles(TileGrid grid, const void* tiles, void* output,
-                                      int first_column, int first_row, int real) {
-    copy_tiles_impl(grid, tiles, output, first_column, first_row, real, 0);
 }
 
 extern "C" __global__ void copy_tiles_ring(TileGrid grid, const void* tiles, void* output,
@@ -241,12 +221,6 @@ __device__ void blend_tiles_impl(const TileGrid& grid, const void* tiles, float*
     }
 }
 
-extern "C" __global__ void blend_tiles(TileGrid grid, const void* tiles, float* sums, float* weights, void* output,
-                                      Index first, int real, int left, int top,
-                                      int region_width, int region_height) {
-    blend_tiles_impl(grid, tiles, sums, weights, output, first, real, left, top, region_width, region_height, 0);
-}
-
 extern "C" __global__ void blend_tiles_ring(TileGrid grid, const void* tiles, float* sums, float* weights,
                                            void* output, Index first, int real, int left, int top,
                                            int region_width, int region_height, int ring_rows) {
@@ -290,16 +264,7 @@ __device__ void finish_strip_impl(const TileGrid& grid, float* sums, float* weig
     }
 }
 
-extern "C" __global__ void finish_strip(TileGrid grid, float* sums, float* weights, void* output,
-                                        int y_start, int rows) {
-    finish_strip_impl(grid, sums, weights, output, y_start, rows, 0);
-}
-
 extern "C" __global__ void finish_strip_ring(TileGrid grid, float* sums, float* weights, void* output,
                                              int y_start, int rows, int ring_rows) {
     finish_strip_impl(grid, sums, weights, output, y_start, rows, ring_rows);
 }
-
-#ifdef __HIPCC__
-#pragma clang fp contract(on)
-#endif
