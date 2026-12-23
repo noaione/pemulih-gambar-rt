@@ -12,7 +12,6 @@ pub(super) struct GateFeatures {
     pub(super) fp32: bool,
     pub(super) fuse_silu: bool,
     pub(super) tune_projections: bool,
-    pub(super) fuse_gate_pool: bool,
     pub(super) fp16_qkv: bool,
     /// Full-FP16 only: use FP16 accumulation in the fused 32-channel 3x3 convolutions.
     pub(super) fp16_conv_accum: bool,
@@ -24,7 +23,6 @@ impl GateFeatures {
         match name {
             "fuse_silu" => Some(&mut self.fuse_silu),
             "tune_projections" => Some(&mut self.tune_projections),
-            "fuse_gate_pool" => Some(&mut self.fuse_gate_pool),
             "fp16_qkv" => Some(&mut self.fp16_qkv),
             "fp16_conv_accum" => Some(&mut self.fp16_conv_accum),
             _ => None,

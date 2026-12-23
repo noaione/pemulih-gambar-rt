@@ -14,16 +14,14 @@ use pemulih_gambar_cuda::{
     ConvChoice, ConvGraphSpec, ConvShape, CublasLtGemmPlan, CudaError, CudaGraphExec,
     CudnnBackendPlan, CudnnConvGraph, CudnnLegacyConv, DeviceBuffer, GemmChoice, GemmDesc, GemmIo,
     MatrixShape, PlanShape, SiluFusion, bind_conv_variant, cublaslt_version, cudnn_backend_execute,
-    device_used_bytes, func_num_regs, hash_driver_version, memset_d8_async,
+    device_used_bytes, hash_driver_version, memset_d8_async,
 };
 use sha2::{Digest as Sha2Digest, Sha256};
 
 use super::network::{GateShape, Op, OpKind, TensorGeom};
 use super::runner::ActiveRunner;
 use super::{
-    BAD_TIMING, GATE_POOL_CHUNK, PLAN_SCHEMA, STAT_FP16_QKV_PROJECTIONS,
-    STAT_FUSED_GATE_POOL_SITES, STAT_FUSED_GATE_REGISTERS, STAT_REPLAY_TUNED_SHAPES,
-    STAT_SPLIT_GATE_REGISTERS, SharedResources,
+    BAD_TIMING, PLAN_SCHEMA, STAT_FP16_QKV_PROJECTIONS, STAT_REPLAY_TUNED_SHAPES, SharedResources,
 };
 use crate::error::{InferError, Result, narrow};
 use pemulih_gambar_cuda::{cudnn_version, device_uuid};
@@ -547,7 +545,6 @@ impl ActiveRunner {
         self.conv_key_by_op = vec![None; ops_len];
         self.matmuls = (0..ops_len).map(|_| Vec::new()).collect();
         self.kernel_by_op = vec![None; ops_len];
-        self.pool_fused = vec![false; ops_len];
         self.conv3x3_fused = vec![0; ops_len];
 
         let mut tensor_uses = vec![0i32; self.tensors.len()];
@@ -614,34 +611,14 @@ impl ActiveRunner {
         }
 
         self.add_bias = self.lookup(if self.fp16 { "bias16" } else { "bias" })?;
-        self.mean_project = self.lookup(if self.fp16 {
-            "mean_project16_split"
-        } else {
-            "mean_project_split"
-        })?;
-        if self.fp16 && self.variable_pool() {
-            self.dynamic_mean_project = Some(self.lookup("mean_project16_dynamic_split")?);
-        }
-        if self.fuse_gate_pool {
-            let base = if self.fp16 {
-                "gate_pool16_32"
-            } else {
-                "gate_pool32"
-            };
-            let name = if self.variable_pool() {
-                format!("{base}_dynamic")
-            } else {
-                base.to_string()
-            };
-            self.gate_pool_kernel = Some(self.lookup(&name)?);
-        }
+        self.mean_project = self.lookup("mean_project_split")?;
 
         let op_names: [Option<&str>; 18] = [
             Some("pack"),
             None,
             None,
             None,
-            Some("mean_partial"),
+            None,
             Some("local_skip"),
             None,
             Some("global_skip"),
@@ -664,33 +641,19 @@ impl ActiveRunner {
             let op = self.ops[i];
             let out = self.tensors[op.out as usize];
             if op.kind == OpKind::MeanProject {
-                let gated = self.tensors[op.input[0] as usize];
-                let pixels = gated.pixels();
-                let fused = self.fuse_gate_pool
-                    && i > 0
-                    && self.ops[i - 1].kind == OpKind::Local
-                    && self.ops[i - 1].out == op.input[0]
-                    && gated.h == self.height
-                    && gated.w == self.width
-                    && gated.c == 32
-                    && out.c == 32;
-                self.pool_fused[i] = fused;
-                let chunk = if fused { GATE_POOL_CHUNK } else { 256 };
-                let partial_bytes = ((pixels + chunk - 1) / chunk) as usize
-                    * (self.batch as usize)
-                    * (out.c as usize)
-                    * if self.fp16 { 2 } else { 4 };
-                self.workspace_bytes = self.workspace_bytes.max(partial_bytes);
-                if fused {
-                    self.optimization_stats[STAT_FUSED_GATE_POOL_SITES] += 1;
-                    if let Some(split_fn) = self.kernel_by_op[i - 1] {
-                        self.optimization_stats[STAT_SPLIT_GATE_REGISTERS] =
-                            func_num_regs(split_fn)?;
-                    }
-                    if let Some(gp_fn) = self.gate_pool_kernel {
-                        self.optimization_stats[STAT_FUSED_GATE_REGISTERS] = func_num_regs(gp_fn)?;
-                    }
+                // The preceding gate leaves its channel sums in the scratch buffer.
+                if i == 0
+                    || self.ops[i - 1].kind != OpKind::Local
+                    || self.ops[i - 1].out != op.input[0]
+                {
+                    return Err(InferError::InvalidArgument(
+                        "GateRV3 pooling must follow its gate".into(),
+                    ));
                 }
+                let (tiles_x, tiles_y) = Self::gate_tiles(self.tensors[op.input[0] as usize]);
+                let sums = (self.batch * tiles_x * tiles_y * out.c) as usize * 4;
+                self.workspace_bytes = self.workspace_bytes.max(sums);
+                continue;
             }
 
             if op.kind == OpKind::Conv {
@@ -777,25 +740,23 @@ impl ActiveRunner {
                 }
                 name.push_str(&out.c.to_string());
                 self.kernel_by_op[i] = Some(self.lookup(&name)?);
-            } else if matches!(op.kind, OpKind::Local | OpKind::Inception) {
-                let channels = if op.kind == OpKind::Local {
-                    out.c
+            } else if op.kind == OpKind::Local {
+                let base = if self.fp16 {
+                    "local_gate_tile16_"
                 } else {
-                    2 * out.c / 3
+                    "local_gate_tile"
                 };
-                let base = if op.kind == OpKind::Local {
-                    if self.fp16 {
-                        "local_gate16_"
-                    } else {
-                        "local_gate"
-                    }
-                } else if self.fp16 {
-                    "inception16_"
-                } else {
-                    "inception"
+                self.kernel_by_op[i] = Some(self.lookup(&format!("{base}{}", out.c))?);
+            } else if op.kind == OpKind::Inception {
+                let channels = 2 * out.c / 3;
+                let base = match (Self::tiled_inception(channels), self.fp16) {
+                    (true, true) => "inception_tile16_",
+                    (true, false) => "inception_tile",
+                    (false, true) => "inception16_",
+                    (false, false) => "inception",
                 };
                 let mut name = format!("{base}{channels}");
-                if Self::variable_spatial(channels, out) {
+                if !Self::tiled_inception(channels) && Self::variable_spatial(channels, out) {
                     name.push_str("_dynamic");
                 }
                 self.kernel_by_op[i] = Some(self.lookup(&name)?);
@@ -814,8 +775,7 @@ impl ActiveRunner {
                 {
                     name.push_str("16");
                 }
-                if (op.kind == OpKind::MeanProject && self.variable_pool())
-                    || (op.kind == OpKind::Depthwise && (out.h != 8 || out.w != 8))
+                if (op.kind == OpKind::Depthwise && (out.h != 8 || out.w != 8))
                     || (op.kind == OpKind::Attention && out.pixels() != 64)
                 {
                     name.push_str("_dynamic");

@@ -34,7 +34,6 @@ pub(super) struct ActiveRunner {
     pub(super) fp32: bool,
     pub(super) fuse_silu: bool,
     pub(super) tune_projections: bool,
-    pub(super) fuse_gate_pool: bool,
     pub(super) fp16_qkv: bool,
     pub(super) fp16_conv_accum: bool,
     io_bytes: usize,
@@ -66,10 +65,7 @@ pub(super) struct ActiveRunner {
     pub(super) kernel_by_op: Vec<Option<CUfunction>>,
     pub(super) add_bias: CUfunction,
     pub(super) mean_project: CUfunction,
-    pub(super) dynamic_mean_project: Option<CUfunction>,
-    pub(super) gate_pool_kernel: Option<CUfunction>,
     pub(super) apply_channel_attention: Option<CUfunction>,
-    pub(super) pool_fused: Vec<bool>,
     pub(super) silu_plan: Option<CudnnBackendPlan>,
     /// FP32 convolution plans by shape, and their per-op variant packs.
     pub(super) fp32_convs: BTreeMap<PlanShape, CudnnBackendPlan>,
@@ -121,7 +117,6 @@ impl ActiveRunner {
         let fp32 = features.fp32;
         let fuse_silu = features.fuse_silu && !fp32;
         let tune_projections = features.tune_projections && !fp32;
-        let fuse_gate_pool = features.fuse_gate_pool && !fp32;
         let fp16_qkv = !fp16 && !fp32 && features.fp16_qkv;
         let fp16_conv_accum = fp16 && features.fp16_conv_accum;
         let io_bytes = narrow::<u64, usize>(
@@ -183,7 +178,6 @@ impl ActiveRunner {
             fp32,
             fuse_silu,
             tune_projections,
-            fuse_gate_pool,
             fp16_qkv,
             fp16_conv_accum,
             io_bytes,
@@ -215,10 +209,7 @@ impl ActiveRunner {
             kernel_by_op: Vec::new(),
             add_bias: CUfunction::NULL,
             mean_project: CUfunction::NULL,
-            dynamic_mean_project: None,
-            gate_pool_kernel: None,
             apply_channel_attention: None,
-            pool_fused: Vec::new(),
             silu_plan: None,
             fp32_convs: BTreeMap::new(),
             fp32_bindings: Vec::new(),
@@ -303,8 +294,15 @@ impl ActiveRunner {
         Ok(())
     }
 
-    pub(super) const fn variable_pool(&self) -> bool {
-        self.height != TILE || self.width != TILE
+    /// Tiles per image of the `local_gate_tile` kernels, one FP32 channel sum each.
+    pub(super) const fn gate_tiles(gated: TensorGeom) -> (i32, i32) {
+        let columns = 2 * THREADS / gated.c;
+        ((gated.w + columns - 1) / columns, (gated.h + 3) / 4)
+    }
+
+    /// `inception_tile` covers the two finest levels; the others already run near memory speed.
+    pub(super) const fn tiled_inception(channels: i32) -> bool {
+        channels <= 64
     }
 
     pub(super) const fn variable_spatial(channels: i32, tensor: TensorGeom) -> bool {

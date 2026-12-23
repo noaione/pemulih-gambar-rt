@@ -52,7 +52,6 @@ impl ActiveRunner {
         self.conv_key_by_op = vec![None; ops_len];
         self.matmuls = (0..ops_len).map(|_| Vec::new()).collect();
         self.kernel_by_op = vec![None; ops_len];
-        self.pool_fused = vec![false; ops_len];
         self.conv3x3_fused = vec![0; ops_len];
         self.add_bias = self.lookup("ops_f32")?;
         self.mean_project = self.lookup("project_f32")?;

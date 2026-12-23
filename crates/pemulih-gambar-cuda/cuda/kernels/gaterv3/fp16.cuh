@@ -100,37 +100,6 @@ extern "C" __global__ void bias16(half* out, const half* b, int channels, int to
 }
 
 template<int channels, int square>
-__device__ __forceinline__ half2 local16_value(const half2* in, const half2* weight,
-                                               const half2* bias, int pixel, int g, int h = square, int w = square) {
-    constexpr int groups = channels / 2;
-    int x = pixel % w, y = pixel / w % h;
-    half2 a = bias[g], b = bias[g + groups];
-    #pragma unroll
-    for (int ky = -1; ky <= 1; ++ky) {
-        #pragma unroll
-        for (int kx = -1; kx <= 1; ++kx) {
-            if (y + ky < 0 || y + ky >= h || x + kx < 0 || x + kx >= w) continue;
-            int pos = (pixel + ky * w + kx) * channels;
-            int k = ((ky + 1) * 3 + kx + 1) * 2 * channels + g;
-            half2 left = in[pos + g], right = in[pos + g + groups];
-            a = __hfma2(__low2half2(left), weight[k], a);
-            a = __hfma2(__high2half2(left), weight[k + channels], a);
-            b = __hfma2(__low2half2(right), weight[k + groups], b);
-            b = __hfma2(__high2half2(right), weight[k + channels + groups], b);
-        }
-    }
-    return __hmul2(a, b);
-}
-
-template<int channels, int square>
-__device__ void local16(half2* out, const half2* in, const half2* weight,
-                        const half2* bias, int total, int h = square, int w = square) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < total)
-        out[i] = local16_value<channels, square>(in, weight, bias, i / (channels / 2), i % (channels / 2), h, w);
-}
-
-template<int channels, int square>
 __device__ void inception16_pair(half2* out, const half2* in, const half2* weight,
                                   const half2* bias, int total, int h = square, int w = square,
                                   bool inplace = false) {
@@ -168,141 +137,17 @@ __device__ void inception16_pair(half2* out, const half2* in, const half2* weigh
     out[inplace ? (pixel * stride + c) : i] = __hmul2(mish16_pair(in[pixel * stride + c]), v);
 }
 
-#define SPATIAL16(C, W) \
-extern "C" __global__ void local_gate16_##C(half2* y, const half2* x, const half2* k, \
-                                            const half2* b, int n) { local16<C, W>(y, x, k, b, n); } \
+#define INCEPTION16(C, W) \
 extern "C" __global__ void inception16_##C(half2* y, const half2* x, const half2* k, \
                                             const half2* b, int inplace, int n) { \
     inception16_pair<C / 2, W>(y, x, k, b, n, W, W, inplace != 0); \
-}
-SPATIAL16(32, 128)
-SPATIAL16(64, 64)
-SPATIAL16(128, 32)
-SPATIAL16(256, 16)
-
-#define SPATIAL16_DYNAMIC(C) \
-extern "C" __global__ void local_gate16_##C##_dynamic(half2* y, const half2* x, const half2* k, \
-    const half2* b, int h, int w, int total) { local16<C, 0>(y, x, k, b, total, h, w); } \
+} \
 extern "C" __global__ void inception16_##C##_dynamic(half2* y, const half2* x, const half2* k, \
     const half2* b, int h, int w, int inplace, int total) { \
     inception16_pair<C / 2, 0>(y, x, k, b, total, h, w, inplace != 0); \
 }
-SPATIAL16_DYNAMIC(32)
-SPATIAL16_DYNAMIC(64)
-SPATIAL16_DYNAMIC(128)
-SPATIAL16_DYNAMIC(256)
-
-template<bool Linear>
-__device__ void mean_partial16_spatial(half* out, const half* in, int pixels,
-                                           int channels, int chunks) {
-    __shared__ half partial[8][32];
-    int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
-    int blocks = channels / 32;
-    int row = Linear ? blockIdx.x / blocks : blockIdx.y;
-    int c = (Linear ? blockIdx.x % blocks : blockIdx.x) * 32 + lane;
-    int n = row / chunks;
-    int start = row % chunks * 256;
-    half acc = __float2half(0);
-    for (int p = start + warp; p < pixels && p < start + 256; p += 8)
-        acc = __hadd(acc, in[(n * pixels + p) * channels + c]);
-    partial[warp][lane] = __hmul(acc, __float2half(0.00390625f));
-    __syncthreads();
-    if (!warp) {
-        acc = partial[0][lane];
-        #pragma unroll
-        for (int i = 1; i < 8; ++i) acc = __hadd(acc, partial[i][lane]);
-        out[row * channels + c] = acc;
-    }
-}
-extern "C" __global__ void mean_partial16(half* y, const half* x, int pixels, int channels, int chunks) {
-    mean_partial16_spatial<false>(y, x, pixels, channels, chunks);
-}
-extern "C" __global__ void mean_partial16_dynamic(half* y, const half* x, int pixels, int channels, int chunks) {
-    mean_partial16_spatial<true>(y, x, pixels, channels, chunks);
-}
-
-template<bool Dynamic>
-__device__ void mean_project16_spatial(half* out, const half* partial, const half* weight,
-                                          const half* bias, int pixels, int channels, int chunks, int chunk) {
-    __shared__ half average[256];
-    int c = threadIdx.x, lane = c % 32, warp = c / 32, n = blockIdx.x;
-    if (c < channels) {
-        half sum = __float2half(0);
-        if constexpr (Dynamic) {
-            // Partials all use the same divisor, even the final short chunk.
-            // Scale before adding to keep the FP16 running sum in range.
-            half scale = __float2half(float(chunk) / pixels);
-            for (int j = 0; j < chunks; ++j)
-                sum = __hfma(partial[(n * chunks + j) * channels + c], scale, sum);
-            average[c] = sum;
-        } else {
-            for (int j = 0; j < chunks; ++j)
-                sum = __hadd(sum, partial[(n * chunks + j) * channels + c]);
-            average[c] = __hmul(sum, hrcp(__int2half_rn(chunks)));
-        }
-    }
-    __syncthreads();
-    for (int output = warp; output < channels; output += 8) {
-        half dot = __float2half(0);
-        for (int i = lane; i < channels; i += 32)
-            dot = __hfma(average[i], weight[output * channels + i], dot);
-        dot = warp_sum(dot);
-        if (lane == 0) out[n * channels + output] = __hadd(dot, bias[output]);
-    }
-}
-extern "C" __global__ void mean_project16(half* y, const half* p, const half* k, const half* b,
-                                          int pixels, int channels, int chunks) {
-    mean_project16_spatial<false>(y, p, k, b, pixels, channels, chunks, 256);
-}
-extern "C" __global__ void mean_project16_dynamic(half* y, const half* p, const half* k, const half* b,
-                                                  int pixels, int channels, int chunks, int chunk) {
-    mean_project16_spatial<true>(y, p, k, b, pixels, channels, chunks, chunk);
-}
-
-template<bool Dynamic>
-__device__ void mean_project16_split_spatial(half* out, const half* partial, const half* weight,
-                                             const half* bias, int pixels, int channels, int chunks, int chunk,
-                                             int image, int first, int end) {
-    __shared__ half average[256];
-    int c = threadIdx.x, lane = c % 32, warp = c / 32;
-    for (; c < channels; c += 128) {
-        half sum = __float2half(0);
-        if constexpr (Dynamic) {
-            half scale = __float2half(float(chunk) / pixels);
-            for (int j = 0; j < chunks; ++j)
-                sum = __hfma(partial[(image * chunks + j) * channels + c], scale, sum);
-        } else {
-            for (int j = 0; j < chunks; ++j)
-                sum = __hadd(sum, partial[(image * chunks + j) * channels + c]);
-            sum = __hmul(sum, hrcp(__int2half_rn(chunks)));
-        }
-        average[c] = sum;
-    }
-    __syncthreads();
-    for (int output = first + warp; output < end; output += 4) {
-        half dot = __float2half(0);
-        for (int i = lane; i < channels; i += 32)
-            dot = __hfma(average[i], weight[output * channels + i], dot);
-        dot = warp_sum(dot);
-        if (lane == 0) out[image * channels + output] = __hadd(dot, bias[output]);
-    }
-}
-extern "C" __global__ void mean_project16_split(half* y, const half* p, const half* k, const half* b,
-                                                int pixels, int channels, int chunks) {
-    const int groups = (channels + 3) / 4;
-    const int image = blockIdx.x / groups;
-    const int first = (blockIdx.x % groups) * 4;
-    const int end = first + 4 < channels ? first + 4 : channels;
-    mean_project16_split_spatial<false>(y, p, k, b, pixels, channels, chunks, 256, image, first, end);
-}
-extern "C" __global__ void mean_project16_dynamic_split(half* y, const half* p, const half* k, const half* b,
-                                                        int pixels, int channels, int chunks, int chunk) {
-    const int groups = (channels + 3) / 4;
-    const int image = blockIdx.x / groups;
-    const int first = (blockIdx.x % groups) * 4;
-    const int end = first + 4 < channels ? first + 4 : channels;
-    mean_project16_split_spatial<true>(y, p, k, b, pixels, channels, chunks, chunk, image, first, end);
-}
+INCEPTION16(128, 32)
+INCEPTION16(256, 16)
 
 extern "C" __global__ void local_skip16(half2* out, const half2* gated, const half2* scale,
                                         const half2* skip, const half2* gamma,

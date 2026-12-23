@@ -7,9 +7,9 @@ use pemulih_gambar_cuda::{
     CudaError, CudaGraphExec, GemmIo, check_cublas, cudnn_backend_execute, launch_kernel,
 };
 
+use super::THREADS;
 use super::network::OpKind;
 use super::runner::ActiveRunner;
-use super::{GATE_POOL_CHUNK, THREADS};
 use crate::error::Result;
 use pemulih_gambar_cuda::cudnn_set_stream;
 use pemulih_gambar_cuda::module_function;
@@ -272,167 +272,53 @@ impl ActiveRunner {
                     }
                 }
                 OpKind::Local => {
-                    if idx + 1 < self.ops.len() && self.pool_fused[idx + 1] {
-                        let gp = self
-                            .gate_pool_kernel
-                            .expect("pool fusion is enabled only once the gate-pool kernel loads");
-                        let mut sc = self.scratch.as_ptr();
-                        if self.variable_pool() {
-                            let mut chunks = (pixels + GATE_POOL_CHUNK - 1) / GATE_POOL_CHUNK;
-                            let mut oh = o.h;
-                            let mut ow = o.w;
-                            let gx = (self.batch * chunks) as u32;
-                            let mut params: [*mut c_void; 8] = [
-                                (&mut y as *mut u64).cast(),
-                                (&mut sc as *mut u64).cast(),
-                                (&mut a as *mut u64).cast(),
-                                (&mut w0 as *mut u64).cast(),
-                                (&mut w1 as *mut u64).cast(),
-                                (&mut oh as *mut i32).cast(),
-                                (&mut ow as *mut i32).cast(),
-                                (&mut chunks as *mut i32).cast(),
-                            ];
-                            launch_kernel(
-                                gp,
-                                target,
-                                (gx, 1, 1),
-                                (THREADS as u32, 1, 1),
-                                0,
-                                &mut params,
-                            )?;
-                        } else {
-                            let gx = ((pixels * self.batch) / GATE_POOL_CHUNK) as u32;
-                            let mut params: [*mut c_void; 5] = [
-                                (&mut y as *mut u64).cast(),
-                                (&mut sc as *mut u64).cast(),
-                                (&mut a as *mut u64).cast(),
-                                (&mut w0 as *mut u64).cast(),
-                                (&mut w1 as *mut u64).cast(),
-                            ];
-                            launch_kernel(
-                                gp,
-                                target,
-                                (gx, 1, 1),
-                                (THREADS as u32, 1, 1),
-                                0,
-                                &mut params,
-                            )?;
-                        }
-                    } else {
-                        let mut pairs = total / 2;
-                        let gx = ((pairs + THREADS - 1) / THREADS) as u32;
-                        if Self::variable_spatial(o.c, o) {
-                            let mut oh = o.h;
-                            let mut ow = o.w;
-                            let mut params: [*mut c_void; 7] = [
-                                (&mut y as *mut u64).cast(),
-                                (&mut a as *mut u64).cast(),
-                                (&mut w0 as *mut u64).cast(),
-                                (&mut w1 as *mut u64).cast(),
-                                (&mut oh as *mut i32).cast(),
-                                (&mut ow as *mut i32).cast(),
-                                (&mut pairs as *mut i32).cast(),
-                            ];
-                            launch_kernel(
-                                self.op_kernel(idx),
-                                target,
-                                (gx, 1, 1),
-                                (THREADS as u32, 1, 1),
-                                0,
-                                &mut params,
-                            )?;
-                        } else {
-                            let mut params: [*mut c_void; 5] = [
-                                (&mut y as *mut u64).cast(),
-                                (&mut a as *mut u64).cast(),
-                                (&mut w0 as *mut u64).cast(),
-                                (&mut w1 as *mut u64).cast(),
-                                (&mut pairs as *mut i32).cast(),
-                            ];
-                            launch_kernel(
-                                self.op_kernel(idx),
-                                target,
-                                (gx, 1, 1),
-                                (THREADS as u32, 1, 1),
-                                0,
-                                &mut params,
-                            )?;
-                        }
-                    }
+                    let (tiles_x, tiles_y) = Self::gate_tiles(o);
+                    let mut sums = self.scratch.as_ptr();
+                    let mut oh = o.h;
+                    let mut ow = o.w;
+                    let mut params: [*mut c_void; 7] = [
+                        (&mut y as *mut u64).cast(),
+                        (&mut sums as *mut u64).cast(),
+                        (&mut a as *mut u64).cast(),
+                        (&mut w0 as *mut u64).cast(),
+                        (&mut w1 as *mut u64).cast(),
+                        (&mut oh as *mut i32).cast(),
+                        (&mut ow as *mut i32).cast(),
+                    ];
+                    launch_kernel(
+                        self.op_kernel(idx),
+                        target,
+                        (tiles_x as u32, tiles_y as u32, self.batch as u32),
+                        (THREADS as u32, 1, 1),
+                        0,
+                        &mut params,
+                    )?;
                 }
                 OpKind::MeanProject => {
-                    let mut chunk = if self.pool_fused[idx] {
-                        GATE_POOL_CHUNK
-                    } else {
-                        256
-                    };
-                    let mut chunks = (in_t.pixels() + chunk - 1) / chunk;
-                    let mut sc = self.scratch.as_ptr();
+                    // The gate just before this op left its channel sums in the scratch buffer.
+                    let (tiles_x, tiles_y) = Self::gate_tiles(in_t);
+                    let mut tiles = tiles_x * tiles_y;
+                    let mut sums = self.scratch.as_ptr();
                     let mut in_px = in_t.pixels();
                     let mut oc = o.c;
-                    if !self.pool_fused[idx] {
-                        let sites = (self.batch * chunks) as u32;
-                        let ch_groups = (oc / 32) as u32;
-                        let (gx, gy) = if self.variable_pool() {
-                            (ch_groups * sites, 1)
-                        } else {
-                            (ch_groups, sites)
-                        };
-                        let mut params: [*mut c_void; 5] = [
-                            (&mut sc as *mut u64).cast(),
-                            (&mut a as *mut u64).cast(),
-                            (&mut in_px as *mut i32).cast(),
-                            (&mut oc as *mut i32).cast(),
-                            (&mut chunks as *mut i32).cast(),
-                        ];
-                        launch_kernel(
-                            self.op_kernel(idx),
-                            target,
-                            (gx, gy, 1),
-                            (THREADS as u32, 1, 1),
-                            0,
-                            &mut params,
-                        )?;
-                    }
                     let groups = (oc + 3) / 4;
-                    if let Some(dmp) = self.dynamic_mean_project {
-                        let mut params: [*mut c_void; 8] = [
-                            (&mut y as *mut u64).cast(),
-                            (&mut sc as *mut u64).cast(),
-                            (&mut w0 as *mut u64).cast(),
-                            (&mut w1 as *mut u64).cast(),
-                            (&mut in_px as *mut i32).cast(),
-                            (&mut oc as *mut i32).cast(),
-                            (&mut chunks as *mut i32).cast(),
-                            (&mut chunk as *mut i32).cast(),
-                        ];
-                        launch_kernel(
-                            dmp,
-                            target,
-                            (self.batch as u32 * groups as u32, 1, 1),
-                            (128, 1, 1),
-                            0,
-                            &mut params,
-                        )?;
-                    } else {
-                        let mut params: [*mut c_void; 7] = [
-                            (&mut y as *mut u64).cast(),
-                            (&mut sc as *mut u64).cast(),
-                            (&mut w0 as *mut u64).cast(),
-                            (&mut w1 as *mut u64).cast(),
-                            (&mut in_px as *mut i32).cast(),
-                            (&mut oc as *mut i32).cast(),
-                            (&mut chunks as *mut i32).cast(),
-                        ];
-                        launch_kernel(
-                            self.mean_project,
-                            target,
-                            (self.batch as u32 * groups as u32, 1, 1),
-                            (128, 1, 1),
-                            0,
-                            &mut params,
-                        )?;
-                    }
+                    let mut params: [*mut c_void; 7] = [
+                        (&mut y as *mut u64).cast(),
+                        (&mut sums as *mut u64).cast(),
+                        (&mut w0 as *mut u64).cast(),
+                        (&mut w1 as *mut u64).cast(),
+                        (&mut in_px as *mut i32).cast(),
+                        (&mut oc as *mut i32).cast(),
+                        (&mut tiles as *mut i32).cast(),
+                    ];
+                    launch_kernel(
+                        self.mean_project,
+                        target,
+                        (self.batch as u32 * groups as u32, 1, 1),
+                        (128, 1, 1),
+                        0,
+                        &mut params,
+                    )?;
                 }
                 OpKind::LocalSkip => {
                     let mut pairs = total / 2;
@@ -461,7 +347,31 @@ impl ActiveRunner {
                     let mut inplace = i32::from(self.inplace_inception[idx]);
                     let mut pairs = total / 2;
                     let gx = ((pairs + THREADS - 1) / THREADS) as u32;
-                    if Self::variable_spatial(2 * o.c / 3, o) {
+                    if Self::tiled_inception(2 * o.c / 3) {
+                        let mut oh = o.h;
+                        let mut ow = o.w;
+                        let mut params: [*mut c_void; 7] = [
+                            (&mut y as *mut u64).cast(),
+                            (&mut a as *mut u64).cast(),
+                            (&mut w0 as *mut u64).cast(),
+                            (&mut w1 as *mut u64).cast(),
+                            (&mut inplace as *mut i32).cast(),
+                            (&mut oh as *mut i32).cast(),
+                            (&mut ow as *mut i32).cast(),
+                        ];
+                        launch_kernel(
+                            self.op_kernel(idx),
+                            target,
+                            (
+                                ((o.w + 15) / 16) as u32,
+                                ((o.h + 7) / 8) as u32,
+                                self.batch as u32,
+                            ),
+                            (THREADS as u32, 1, 1),
+                            0,
+                            &mut params,
+                        )?;
+                    } else if Self::variable_spatial(2 * o.c / 3, o) {
                         let mut oh = o.h;
                         let mut ow = o.w;
                         let mut params: [*mut c_void; 8] = [

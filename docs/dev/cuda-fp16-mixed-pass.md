@@ -34,7 +34,7 @@ workspaces and the FiGSR cap bug, the item 6 VRAM part), then the rest.
 | 4 FP16 fidelity: GateRV3 | **Landed** (phase 3) | FP32 output gamma + FP32-accumulated RGB bookends: +2.3 to +6.7 dB FP16 PSNR |
 | 4 FP16 fidelity: GateRV3 RMSNorm, pooling, attention, 1x1 GEMMs in FP32 | **Rejected** (phase 3) | Measured <= 0.03 dB each |
 | 4 FP16 fidelity: GateRV3 `fp16_conv_accum=1` validation | Open | Opt-in; not re-measured |
-| GateRV3 `fuse_gate_pool=1` | Opt-in, keep | Its FP16 pooling dropped the checkerboard case 69.3 -> 65.4 dB; re-measure fidelity before ever making it default |
+| GateRV3 `fuse_gate_pool=1` | Superseded (phase 4) | Every gate now pools, in FP32; the option has no effect |
 | 4 FP16 fidelity: DAT2 | **Landed** (phase 3) | FP32 compute on `before_up`, `up0`/`up1`, `last_w`: +6.4 dB for +1.8% batch-1 |
 | DAT2 body convs (192->192) in FP32 | **Rejected** (phase 3) | +0.7 dB more for +3.6 to +4.4%; not worth an option |
 | 4 FP16 fidelity: FDAT | **Landed** (phase 3) | FP32 compute on `conv_first`: +1.6 dB (M 2x), +0.8 dB (M 4x), no measurable cost; body convs rejected (+0.2 dB for 3-4%) |
@@ -83,6 +83,10 @@ workspaces and the FiGSR cap bug, the item 6 VRAM part), then the rest.
 | 13 MoSR `8x16` `project_res_norm` tile | Not taken (phase 4, computed) | Same 512 threads per SM here, more halo and weight reads; needs a wide GPU to judge |
 | 13 MoSR DySample in 8-byte reads | **Landed** (phase 4) | Kernel -72%: MoSR-T pages -8% fp16, -5% mixed; bit-identical |
 | 13 MoSR one convolution for `dys_offset` and `dys_scope` | Open, low priority | Would save one read of the state; both feed a kernel that no longer dominates |
+| 12 GateRV3 gate with built-in pooling, all levels | **Landed** (phase 4) | Gate + pool -54% to -58% fp16, -40% mixed; kernel bit-identical |
+| 12 GateRV3 `inception` in whole-pixel tiles, C = 32 and 64 | **Landed** (phase 4) | 32 channels about -48% to -53%, 64 about -24% to -36%; bit-identical |
+| 12 GateRV3, both | **Done** | Batch-16 -10.4% fp16, -9.6% mixed; batch-1 tile latency -7.5% / -8.3%; PSNR flat |
+| 12 GateRV3 straight port of the GateRV2 kernels | Rejected (phase 4) | They run no faster than what GateRV3 had |
 | 7-14 Per-family kernel rewrites | **Phase 4, in progress** | Re-ranked after the roofline check; see "Roofline summary" |
 | §2.5 FP16 cuFFT, custom FFT, Winograd | Open, experimental | |
 
@@ -2075,3 +2079,79 @@ The kernel is bit-identical at six shapes, covering scales 2 to 4 and both
 paths. The fp16 PSNR change is plan choice, not the kernel. A first profile
 round was dropped: the GPU changed clocks between its two builds, which the
 untouched `expand_gate` shows.
+
+### Landed: GateRV3 spatial kernels (item 12)
+
+`local_gate` and `inception` took 23% of the fp16 GPU time. The plan was to port
+GateRV2's versions, but at 16x128x128 those take 554 and about 750 us, against
+567 and 775 us for the GateRV3 kernels. So both were rewritten against a measured
+floor: a kernel with the same reads and writes and no convolution.
+
+- **`local_gate_tile`**: a thread computes four rows of one channel pair with its
+  FP16 weights in registers, and the block writes the FP32 channel sums for the
+  average pool. `mean_partial` is gone, as are the FP16 pooling kernels.
+- **`inception_tile`** (C = 32 and 64): a 16x8 tile stages the three narrow
+  branches in shared memory, computes them in runs of four pixels, then writes
+  whole pixels in one pass. C = 128 and 256 already run near their computed
+  memory time and keep the old kernel.
+
+Kernel alone, 16 images (us, range over four interleaved rounds; floor measured
+for fp16):
+
+| Kernel | fp16 before | fp16 after | Mixed before | Mixed after | Floor |
+|---|---:|---:|---:|---:|---:|
+| Gate + pool, C = 32 | 689-810 | 302-324 | 725-773 | 435-459 | 281-304 |
+| Gate + pool, C = 64 | 327-355 | 151-177 | 354-380 | 203-220 | |
+| Gate + pool, C = 128 | 170-185 | 80-83 | 195-213 | 104-112 | |
+| Gate + pool, C = 256 | 102-104 | 44 | 109-117 | 55-58 | |
+| `inception`, C = 32 | 823-868 | 448-470 | 942-993 | 440-474 | 420 |
+| `inception`, C = 64 | 303-306 | 229-242 | 360-384 | 229-231 | 212 |
+
+Every output is bit-identical to the old kernels at four shapes per level,
+including odd sizes, 8x8, and in place.
+
+GateRV3 baseline (128 px, three pages, 528 tiles, fresh plan caches, three
+alternating rounds):
+
+| | Before | After |
+|---|---:|---:|
+| Batch-16, fp16 (s) | 1.569 / 1.572 / 1.571 | 1.406 / 1.407 / 1.409 (**-10.4%**) |
+| Batch-16, mixed (s) | 1.773 / 1.768 / 1.772 | 1.596 / 1.603 / 1.606 (**-9.6%**) |
+| Batch-1 tile latency, fp16 (ms) | 3.929 / 3.960 / 3.979 | 3.627 / 3.659 / 3.688 (-7.5%) |
+| Batch-1 tile latency, mixed (ms) | 4.341 / 4.297 / 4.317 | 3.956 / 3.966 / 3.966 (-8.3%) |
+| GPU time, 8 forwards, fp16 (ms, two rounds) | 371.3 / 367.0 | 331.5 / 341.7 |
+| GPU time, 8 forwards, mixed (ms) | 413.6 / 409.7 | 372.0 / 370.8 |
+| Session VRAM, fp16 / mixed (MiB) | 268 / 280 | 268 / 280 |
+
+| | page-001 | page-005 | page-009 |
+|---|---:|---:|---:|
+| Batch-16 per page, fp16 (s, first round) | 0.522 -> 0.467 | 0.521 -> 0.469 | 0.525 -> 0.470 |
+| Raw PSNR, fp16 (dB) | 74.097 -> 74.096 | 78.495 -> 78.497 | 74.724 -> 74.728 |
+| Raw PSNR, mixed (dB) | 76.257 -> 76.257 | 87.208 -> 87.209 | 81.372 -> 81.372 |
+| SSIMULACRA2, fp16 | 94.241 -> 94.061 | 90.736 -> 90.755 | 91.217 -> 91.141 |
+| SSIMULACRA2, mixed | 94.385 -> 94.293 | 91.038 -> 90.987 | 91.407 -> 91.523 |
+
+Pages at other tilings (page-001, two alternating pairs): 256 px fp16 576 -> 510
+ms and mixed 648 -> 573, 192 px fp16 617 -> 553, 128 px with overlap 16 704 -> 631.
+
+Pages are not byte-identical: the pool sums add in a different order, fp16 now
+pools in FP32, and each build tunes its own plans. FP32 sessions stay within
+1.2e-7; none of their kernels changed.
+
+**Tried first:** one block per branch doubles the `inception` time (1450-1600 us
+at C = 32), because each pass fetches the same pixels again. Whole-pixel tiles
+without staging only match the old kernel (717-770 us fp16): the branch warps
+wait on 18 to 30 scattered loads in a row.
+
+**HIP is unaffected.** It includes this file, so the old gate, pooling and
+fine-level `inception` kernels stay behind `__HIPCC__`. Cross-compiled with the
+pinned ROCm 10.2.0 SDK for the four default targets, all of its `gaterv3` kernels
+(92 to 107 per target) have identical code, descriptors and metadata before and
+after; only their order in the file differs. A changed constant in `normalize_from`
+was detected in the 14 kernels that use it. Nothing was run on AMD hardware.
+
+To repeat it on Windows or Linux without an AMD GPU, install the SDK as CI does
+(`rocm[devel]==10.2.0` in its own venv, then `python -m rocm_sdk init`) and
+compare `hipcc -std=c++17 -O3 -fuse-cuid=none --offload-device-only -S
+--offload-arch=<target>` per kernel. Without `-fuse-cuid=none` every build
+differs, because clang adds a random unit ID.

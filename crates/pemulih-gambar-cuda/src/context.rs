@@ -498,16 +498,6 @@ pub fn set_func_max_dynamic_shared_size(function: CUfunction, bytes: usize) -> R
     )
 }
 
-pub fn func_num_regs(function: CUfunction) -> Result<i32> {
-    let api = CudaRuntime::driver()?;
-    let mut value: c_int = 0;
-    check_cuda(
-        unsafe { (api.cu_func_get_attribute)(&mut value, CU_FUNC_ATTRIBUTE_NUM_REGS, function) },
-        "cuFuncGetAttribute",
-    )?;
-    Ok(value)
-}
-
 pub fn set_func_max_shared_carveout(function: CUfunction) -> Result<()> {
     let api = CudaRuntime::driver()?;
     check_cuda(

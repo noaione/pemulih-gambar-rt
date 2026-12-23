@@ -373,7 +373,6 @@ impl CudaRuntime {
                 cu_module_load_data: sym(&lib, b"cuModuleLoadData\0")?,
                 cu_module_unload: sym(&lib, b"cuModuleUnload\0")?,
                 cu_module_get_function: sym(&lib, b"cuModuleGetFunction\0")?,
-                cu_func_get_attribute: sym(&lib, b"cuFuncGetAttribute\0")?,
                 cu_func_set_attribute: sym(&lib, b"cuFuncSetAttribute\0")?,
                 cu_launch_kernel: sym(&lib, b"cuLaunchKernel\0")?,
                 cu_stream_create: sym(&lib, b"cuStreamCreate\0")?,

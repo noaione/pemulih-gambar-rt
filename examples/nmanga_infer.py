@@ -355,7 +355,6 @@ def load_session(model_path: Path) -> pg.InferenceSession:
         cache_dir=model_path.parent / "cached",
         enable_cuda_graph=True,
         kernel_options={
-            "fuse_gate_pool": 1,
             "tune_projections": 1,
         },
     )

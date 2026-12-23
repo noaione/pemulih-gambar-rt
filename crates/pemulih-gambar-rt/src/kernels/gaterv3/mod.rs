@@ -59,8 +59,6 @@ const TILE: i32 = 128;
 #[cfg(feature = "cuda")]
 const THREADS: i32 = 256;
 #[cfg(feature = "cuda")]
-const GATE_POOL_CHUNK: i32 = 64;
-#[cfg(feature = "cuda")]
 const BAD_TIMING: f32 = 1e30;
 #[cfg(feature = "cuda")]
 const PLAN_SCHEMA: u32 = 1;
@@ -73,23 +71,14 @@ fn saturating_i64(value: usize) -> i64 {
 #[cfg(feature = "cuda")]
 const STAT_REPLAY_TUNED_SHAPES: usize = 0;
 #[cfg(feature = "cuda")]
-const STAT_FUSED_GATE_POOL_SITES: usize = 1;
+const STAT_FP16_QKV_PROJECTIONS: usize = 1;
 #[cfg(feature = "cuda")]
-const STAT_FP16_QKV_PROJECTIONS: usize = 2;
-#[cfg(feature = "cuda")]
-const STAT_SPLIT_GATE_REGISTERS: usize = 3;
-#[cfg(feature = "cuda")]
-const STAT_FUSED_GATE_REGISTERS: usize = 4;
-#[cfg(feature = "cuda")]
-const STAT_COUNT: usize = 5;
+const STAT_COUNT: usize = 2;
 
 #[cfg(feature = "cuda")]
-const GATE_STATS: [&str; 9] = [
+const GATE_STATS: [&str; 6] = [
     "replay_tuned_shapes",
-    "fused_gate_pool_sites",
     "fp16_qkv_projections",
-    "split_gate_registers",
-    "fused_gate_registers",
     "fused_silu_count",
     "timed_plans",
     "plan_workspace_bytes",
@@ -139,6 +128,7 @@ impl Gaterv3Session {
         let mut workspace_limit = DEFAULT_WORKSPACE_BYTES;
         let mut seen: Vec<&str> = Vec::new();
         let mut seen_workspace = false;
+        let mut warnings = Vec::new();
 
         for (name, &value) in &options.kernel_options {
             if name == "workspace_mib" {
@@ -150,6 +140,13 @@ impl Gaterv3Session {
                 seen_workspace = true;
                 // The range check above guarantees 0..=2048, so this cannot fail.
                 workspace_limit = narrow::<i64, usize>(value, "GateRV3 workspace_mib")? << 20;
+                continue;
+            }
+            // Accepted for callers written against the separate pooling pass.
+            if name == "fuse_gate_pool" {
+                if value != 0 {
+                    warnings.push("GateRV3 fuse_gate_pool no longer has an effect".into());
+                }
                 continue;
             }
             let Some(switch) = features.option_mut(name) else {
@@ -218,7 +215,7 @@ impl Gaterv3Session {
             completed,
             pending: false,
             active: None,
-            warnings: Vec::new(),
+            warnings,
         })
     }
 

@@ -11,7 +11,7 @@ pub mod sys;
 
 pub use context::{
     ContextScope, CudaEvent, CudaGraphExec, CudaModule, CudaStream, KernelImage, PlanKeyBuilder,
-    PrimaryContext, check_cuda, device_uuid, drain_failure, func_num_regs, hash_driver_version,
+    PrimaryContext, check_cuda, device_uuid, drain_failure, hash_driver_version,
     hash_plan_environment, launch_kernel, module_function, set_func_max_dynamic_shared_size,
     set_func_max_shared_carveout,
 };
