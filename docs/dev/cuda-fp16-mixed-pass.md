@@ -19,18 +19,20 @@ workspaces and the FiGSR cap bug, the item 6 VRAM part), then the rest.
 | 3 2-strip output ring + async D2H (also `overlap=0`) | **Landed** (phase 1 follow-up) | CUDA 8-bit pages: -166 MiB device and pinned on a 6932x10400 page, output identical, time unchanged |
 | 15 `clone_shared()` for DAT2/FDAT | **Landed** (phase 1 follow-up) | Variable tiling: -32 MiB (FDAT-M-2x), -80 MiB (DAT2-4x), output within run-to-run spread |
 | 15 Shared edge-session arenas | **Landed** | Variable tiling: -54 to -204 MiB in-page on the 256 px models, -8 to -10 MiB on the others; output identical |
-| §2.4 Tiling kernels (LUT, 2D grids, `fmaf`, `1/weight`, `__restrict__`) | Open, phase 1 follow-up | Profile first: their share of page time is unmeasured |
-| §2.2 Lazy pinned `run_host()` staging in 10 families | Open, phase 1 follow-up | Only affects `run()`, not `run_tiled()` |
+| §2.4 Tiling kernels (LUT, 32-bit index math, running ring row, one reciprocal) | **Rejected** | Tiling is 0.1-2.2% of GPU time on pages; no variant beat the noise, the LUT is 21-30% slower |
+| §2.2 Lazy pinned `run_host()` staging in 10 families | **Rejected** | `run()` gets 1-2.5% slower: the extra CPU copy costs more than the faster transfer saves |
 | §2.5 GFISRv2 one cuFFT work area for R2C and C2R | Landed | cuFFT workspace halves (91 to 46 MiB at 512x389); output identical. cuDNN scratch not folded in |
 | §2.5 FiGSR `tune_conv` workspace cap bug | Landed | Opt-in tuning only; FiGSR-2x mixed 512: -1.3% time, +16.5 MiB workspace |
-| §2.5 cuDNN plan workspace tie-breaker | Open, phase 1 follow-up | GateRV3 phase 3 shows separately tuned caches pick GEMMs differing by ~57 us per batch-1 tile |
+| §2.5 cuDNN plan workspace tie-breaker | **Rejected** | The chosen plans use no workspace (0.5 MiB on GateRV3), so there is nothing to save |
 | §2.5 Mixed cuDNN virtual `y` as FLOAT | **Rejected** (phase 3) | ESRGAN-4x mixed +0.005 dB; only ESRGAN (and opt-in GateRV3 `fuse_silu`) builds such graphs |
-| §2.5 `--extra-device-vectorization`, `compute_120` PTX | Open | Build-wide; needs a full A/B over all families |
+| §2.5 `--extra-device-vectorization` | **Rejected** | Cubins of all 12 modules are byte-identical on all four targets |
+| §2.5 `compute_120` PTX | Not taken, not measurable here | `sm_120` has its own cubin; only GPUs newer than that would use it |
 | §2.1 Graph exec patching / graph-captured batch step | Open | Item 1 already removes the copies they target |
-| §2.5 `CUDNN_HEUR_MODE_B`, cuBLASLt GELU epilogues, shared GEMM tuner | Open | |
+| §2.5 `CUDNN_HEUR_MODE_B` | **Rejected** | Within 0.6% on four cuDNN-heavy sessions, like two copies of one build |
+| §2.5 cuBLASLt GELU epilogues, shared GEMM tuner | Open | |
 | 5a GateRV3 strided 1x1 dispatch | **Landed** (phase 2) | Bit-identical; FP16 batch-1 tile latency -1.5% |
 | 5b GateRV3 skip fused conv3x3 output slots | **Rejected** (phase 2) | Measured 0 MiB saved at every shape |
-| 5c GateRV3 L1-L3 in-place inception | Open, low priority | Do only if a lifetime-peak dump shows L1-L3 near the arena peak; the peak is the L0 96-channel inception (5b) |
+| 5c GateRV3 L1-L3 in-place inception | **Rejected** | L1-L3 peak at 4.75 MiB per 128 px tile; full resolution sets the arena at 6.0 MiB |
 | GateRV2 CUDA launch failure (found in phase 1) | **Fixed** | Kernel table off by one since v0.2.0; see below |
 | 4 FP16 fidelity: GateRV3 | **Landed** (phase 3) | FP32 output gamma + FP32-accumulated RGB bookends: +2.3 to +6.7 dB FP16 PSNR |
 | 4 FP16 fidelity: GateRV3 RMSNorm, pooling, attention, 1x1 GEMMs in FP32 | **Rejected** (phase 3) | Measured <= 0.03 dB each |
@@ -85,7 +87,7 @@ workspaces and the FiGSR cap bug, the item 6 VRAM part), then the rest.
 | 13 MoSR `gps_shuffle` per run of pixels | Rejected (phase 4) | fp16 kernel -30% (~0.35% of the total), mixed kernel 6x slower |
 | 13 MoSR `8x16` `project_res_norm` tile | Not taken (phase 4, computed) | Same 512 threads per SM here, more halo and weight reads; needs a wide GPU to judge |
 | 13 MoSR DySample in 8-byte reads | **Landed** (phase 4) | Kernel -72%: MoSR-T pages -8% fp16, -5% mixed; bit-identical |
-| 13 MoSR one convolution for `dys_offset` and `dys_scope` | Open, low priority | Would save one read of the state; both feed a kernel that no longer dominates |
+| 13 MoSR one convolution for `dys_offset` and `dys_scope` | **Rejected** | Each is 0.9% of MoSR-T fp16, so merging saves less than that; other MoSR models have neither |
 | 12 GateRV3 gate with built-in pooling, all levels | **Landed** (phase 4) | Gate + pool -54% to -58% fp16, -40% mixed; kernel bit-identical |
 | 12 GateRV3 `inception` in whole-pixel tiles, C = 32 and 64 | **Landed** (phase 4) | 32 channels about -48% to -53%, 64 about -24% to -36%; bit-identical |
 | 12 GateRV3, both | **Done** | Batch-16 -10.4% fp16, -9.6% mixed; batch-1 tile latency -7.5% / -8.3%; PSNR flat |
@@ -2492,3 +2494,72 @@ are byte-identical to the old build for the ten deterministic models. DAT2 and
 FDAT are not deterministic: old against new gives 70.0-70.3 dB and 69.1-69.3 dB,
 the same as old against old. Page time was not measured; the kernels and plans
 are unchanged.
+
+### Leftover runtime and build items
+
+Measured on the build before the shared arenas unless noted. None of these
+changed the code.
+
+**Tiling kernels (§2.4).** Share of GPU kernel time on whole pages (fp16):
+
+| Page run | Tiling | `extract` | `blend` / `copy` | `finish_strip` |
+|---|---:|---:|---:|---:|
+| SPAN-2x 256 b1, overlap 32 | 2.2% | 3.3 ms | 12.8 ms | 4.3 ms |
+| SPAN-2x 256 b1, overlap 0 | 1.2% | 2.7 ms | 6.5 ms | - |
+| SMoSR-2x 256 b1, overlap 32 | 1.7% | 3.3 ms | 12.7 ms | 4.4 ms |
+| GateRV3 128 b16, overlap 16 | 0.6% | 3.8 ms | 9.4 ms | 1.6 ms |
+| ESRGAN-4x 256 b1, overlap 48 | 0.1% | 0.5 ms | 3.5 ms | 1.6 ms |
+
+Two variants, two alternating SPAN runs each against the unchanged kernels:
+
+- 32-bit index math and a running ring row: `extract` 0 to +12%, `copy` -1 to
+  +6%, `blend` -4 to -7%. The `blend` gain is about 0.07% of the page.
+- 256-entry lookup table and one reciprocal per pixel: `extract` +21 to +30%,
+  `finish_strip` -10 to +36%. The reciprocal would also change the output.
+
+Not built: packing `copy_tiles` output into 4-byte stores. Reading and writing
+its data at the full 192 GB/s takes 2.6 of the 6.6 ms, so it can save at most
+0.5% of the fastest model's overlap-0 page.
+
+**Pinned staging in `run()` (§2.2).** Prototype: `InferenceSession::run` copies
+through two lazily pinned buffers. Transfers get about three times faster (SPAN
+fp16 256 px, per call: upload 0.11 to 0.04 ms, download 0.42 to 0.13 ms), but
+the CPU then copies everything once more. Whole call, negative is faster:
+
+| Model | Pinned vs pageable | Start order swapped |
+|---|---:|---:|
+| SPAN-2x fp16 256 px | +1.7% | +1.6% |
+| SPAN-2x fp16 512 px | +2.1% | +2.0% |
+| SPAN-2x fp16 1024 px | +1.6% | - |
+| SPAN-2x mixed 256 px | +1.2% | - |
+| SPAN-2x mixed 1024 px | +2.5% | +2.6% |
+| SMoSR-2x fp16 256 px | +1.3% | - |
+| MoSR-T-2x fp16 256 px | +0.7% | - |
+| ESRGAN-4x fp16 256 px | +0.9% (interval -2.3 to +2.2%) | - |
+
+The process started first reads about 0.8% faster, so the single-order rows
+overstate the loss by about that much. GateRV3 already stages through pinned
+memory; whether it would gain from dropping that was not tested.
+
+**Workspace tie-breaker (§2.5).** `buffer_bytes["workspace"]` of 13 models in
+fp16 and mixed at their usual tile sizes: 0.00 MiB everywhere, except 0.01 MiB
+for GateRV2 mixed and 0.50 MiB for GateRV3. The ~57 us between separately tuned
+GateRV3 caches is a timing choice between GEMMs, which a workspace rule would
+not settle.
+
+**`CUDNN_HEUR_MODE_B` (§2.5).** One build that also searches mode B, each side
+with a fresh plan cache; the control compares two copies of the same build:
+
+| Session, 256 px b1 | Mode A+B | Control |
+|---|---:|---:|
+| MoSR-L-4x fp16 | -0.5% | +0.5% |
+| GFISRv2-4x mixed | -0.3% | +0.4% |
+| ESRGAN-2x mixed | +0.6% | +0.2% |
+| MoESR-4x mixed | -0.5% | 0.0% |
+
+**GateRV3 5c.** Highest live memory at any step of one 128 px fp16 tile, by
+output resolution: 128 px 6.0 MiB, 64 px 4.75, 32 px 3.88, 16 px 3.44, 8 px
+3.44. The arena is already 6 MiB, so nothing below full resolution can shrink it.
+
+**MoSR `dys_offset` and `dys_scope`.** 60 us each of a 6.6 ms MoSR-T-2x tile
+(fp16, 256 px). MoSR-4x and MoSR-L-4x do not use DySample.
