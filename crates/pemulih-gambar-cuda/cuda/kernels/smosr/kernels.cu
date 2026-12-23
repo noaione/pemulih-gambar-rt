@@ -26,13 +26,23 @@ __device__ void stem_impl(half* input, half* rgb_skip, half* skip, const T* imag
     const size_t plane = size_t(h) * w;
     const T* source = image + (size_t(i / padded_w / padded_h) * 3 * h + y) * w + x;
     const float r = float(source[0]), g = float(source[plane]), b = float(source[2 * plane]);
-    for (int c = 0; c < 16; c += 2)
-        store_pair(input + size_t(i) * 16 + c, make_float2(c == 0 ? r : c == 2 ? b : 0.f, c == 0 ? g : 0.f));
+    const half2 rgb[4] = {__floats2half2_rn(r, g), __floats2half2_rn(b, 0.f)};
+    uint4* target = reinterpret_cast<uint4*>(input) + size_t(i) * 2;
+    target[0] = *reinterpret_cast<const uint4*>(rgb);
+    target[1] = make_uint4(0u, 0u, 0u, 0u);
+    // Scalar reads and writes here made this kernel ten times slower.
     auto project = [&](half* output, const half* weight, const float* bias, int channels) {
-        for (int c = 0; c < channels; ++c) {
-            const half* k = weight + c * 8;
-            output[size_t(i) * channels + c] =
-                __float2half_rn(r * float(k[0]) + g * float(k[1]) + b * float(k[2]) + bias[c]);
+#pragma unroll
+        for (int c = 0; c < channels; c += 8) {
+            uint4 packed;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const uint2 row = *reinterpret_cast<const uint2*>(weight + (c + j) * 8);
+                const half* k = reinterpret_cast<const half*>(&row);
+                reinterpret_cast<half*>(&packed)[j] =
+                    __float2half_rn(r * float(k[0]) + g * float(k[1]) + b * float(k[2]) + bias[c + j]);
+            }
+            *reinterpret_cast<uint4*>(output + size_t(i) * channels + c) = packed;
         }
     };
     project(rgb_skip, rgb_weight, rgb_bias, 16);
@@ -47,24 +57,26 @@ __device__ __forceinline__ void conv_gate_impl(half* output, const half* input, 
     __shared__ Tile<features, 2 * features> smem;
     Accumulator<HalfAcc> acc[rows][features / 4];
     convolve(acc, smem, input, nullptr, weight, h, w);
-    for_outputs(h, w, [&](int y, int x, int r, int half_row) {
-        const size_t pixel = ((size_t(blockIdx.z) * h + y) * w + x) * features;
+    for_parts(h, w, [&](bool inside, size_t offset, int r, int half_row, int q) {
+        PixelPart value = gather_part(acc[r], half_row, q), gate = gather_part(acc[r] + features / 8, half_row, q);
+        if (!inside) return;
+        const PixelPart skip = load_part(shortcut + offset, q);
+        PixelPart last = {};
+        if (middle != nullptr) last = load_part(middle + offset, q);
+        add_bias(value, bias, q);
+        add_bias(gate, bias + features, q);
 #pragma unroll
-        for (int g = 0; g < features / 8; ++g) {
-            const int c = g * 8 + (threadIdx.x & 3) * 2;
-            const float2 b = *reinterpret_cast<const float2*>(bias + c);
-            const float2 value = add(add(acc[r][g].pair(half_row), b), load_pair(shortcut + pixel + c));
-            const float2 gate = add(acc[r][g + features / 8].pair(half_row),
-                                    *reinterpret_cast<const float2*>(bias + features + c));
-            float2 gated;
+        for (int i = 0; i < 6; ++i) {
+            const float2 v = add(value.v[i], skip.v[i]);
+            float2 g = gate.v[i];
             if constexpr (HalfAcc)
-                gated = make_float2(tanh_fast(gate.x), tanh_fast(gate.y));
+                g = make_float2(tanh_fast(g.x), tanh_fast(g.y));
             else
-                gated = make_float2(tanhf(gate.x), tanhf(gate.y));
-            float2 v = make_float2(value.x * gated.x, value.y * gated.y);
-            if (middle != nullptr) v = add(v, load_pair(middle + pixel + c));
-            store_pair(output + pixel + c, v);
+                g = make_float2(tanhf(g.x), tanhf(g.y));
+            value.v[i] = middle != nullptr ? make_float2(fmaf(v.x, g.x, last.v[i].x), fmaf(v.y, g.y, last.v[i].y))
+                                           : make_float2(v.x * g.x, v.y * g.y);
         }
+        store_part(output + offset, value, q);
     });
 }
 
@@ -75,11 +87,8 @@ __device__ __forceinline__ void conv_tail_impl(T* output, const half* body, cons
                                                const float* bias, int h, int w) {
     __shared__ Tile<64, 16> smem;
     Accumulator<false> acc[rows][2];
-    convolve(acc, smem, body, rgb_skip, weight, h + 2 * context, w + 2 * context);
-    for_outputs(h + 2 * context, w + 2 * context, [&](int y, int x, int r, int half_row) {
-        y -= context;
-        x -= context;
-        if (y < 0 || y >= h || x < 0 || x >= w) return;
+    convolve(acc, smem, body, rgb_skip, weight, h + 2 * context, w + 2 * context, context);
+    for_outputs(h, w, [&](int y, int x, int r, int half_row) {
 #pragma unroll
         for (int g = 0; g < 2; ++g) {
             const int lane = g * 8 + (threadIdx.x & 3) * 2; // channel * 4 + dy * 2

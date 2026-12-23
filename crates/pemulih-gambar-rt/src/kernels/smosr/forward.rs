@@ -203,7 +203,11 @@ impl SmosrSession {
         self.launch(
             target,
             conv_tail,
-            grid,
+            (
+                (self.shape.w as u32).div_ceil(16),
+                (self.shape.h as u32).div_ceil(8),
+                padded.n as u32,
+            ),
             128,
             vec![
                 Arg::Ptr(output),

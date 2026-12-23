@@ -96,6 +96,12 @@ workspaces and the FiGSR cap bug, the item 6 VRAM part), then the rest.
 | 14 ESRGAN tail strip batching, `hr_conv1` tile, `hr_conv0` / `conv_first` kernels | Not taken (phase 4) | Computed: no free memory, near the memory floor, under 0.6% |
 | 10 MoESR `gate_branch_tiled` bank conflicts, transition and cuDNN convolutions, `8x16` `project` tile | **Open**, not tried | The first two are about 24-27% of MoESR's time, memory-bound, and not ruled out by the roofline check |
 | 7-14 Per-family kernel rewrites | **Phase 4, done except MoESR** | Items 7-9 and 11-14 are finished apart from the low-priority MoSR row above; item 10 is open as listed |
+| §5.10 SMoSR `stem` in 16-byte writes, 8-byte weight reads | **Landed** | Kernel -85%; it was 11-13% of fp16; bit-identical |
+| §5.10 `conv_gate` (SMoSR, SPAN) and FP16-accumulating SPAN/SMoSR `store_outputs` in 16-byte accesses | **Landed** | SMoSR gate -7.5% fp16, SPAN gate -11% fp16; FP32 accumulation -0.5% to -3% |
+| §5.10 SMoSR tail launched over the unpadded extent | **Landed** | Kernel -10%; bit-identical |
+| §5.10, all of it | **Done** | Tile latency at 256 px: SMoSR -11.5% fp16, -7.7% mixed; SPAN -3.6% fp16, mixed level |
+| §5.10 RGB convolution straight from the image, 27 inputs in 2 MMA steps | Not taken | Works: SMoSR kernel -12%, SPAN -31% with `pack`, but 1% or less of the total for a new kernel |
+| §5.10 taller tiles, one-tap tail weights, paired tail stores, 16-byte FP32 `conv_silu` | Rejected | No gain or slower |
 | §2.5 FP16 cuFFT, custom FFT, Winograd | Open, experimental | |
 
 ## Host and method
@@ -2278,3 +2284,69 @@ disturbed by another GPU user and is dropped).
 - **Dropping cuDNN for memory:** its workspace here is 0 MiB (the backlog says up to
   512) and a handle takes 2 MiB. What it does cost is 3.6-4.5 s of plan tuning on
   the first run of each shape, and 10-20 ms once cached.
+
+### Landed: SMoSR and SPAN `conv48` and stem (backlog section 5.10)
+
+Share of GPU time before the change (256 px, batch 1, fp16): SMoSR `conv_gate`
+40-42%, `conv_silu` 36-39%, `stem` 11-13%, `conv` 4-5%, `conv_tail` 2-3%,
+`conv_rgb_silu` 2%. SPAN `conv_silu` 54-55%, `conv_gate` 31%, `conv_mix` 8%,
+`conv_tail` and `conv_rgb` 3% each.
+
+- **`stem`** wrote 64 channels per pixel 2 bytes at a time and read 192 weights
+  one by one. It now writes 16 bytes and reads each channel's weights in one
+  8-byte load.
+- **`conv_gate`** and, with FP16 accumulation, **`conv_silu`** and **`conv_mix`**:
+  quads regroup the accumulators (`gather_n8`, now in `tensor_core.cuh`), so a
+  lane reads and writes 8 + 4 channels in a 16-byte and an 8-byte access.
+  FP32-accumulating `conv_silu` keeps the old writes: the new ones were 0.6%
+  slower on SMoSR and 0.3% faster on SPAN.
+- **SMoSR `conv_tail`** launches over `(w, h)`, not `(w + 4, h + 4)`.
+
+Kernels alone, random data, 256x256, shipped source (10th percentile of 40
+alternating samples, us):
+
+| Kernel | SMoSR | SPAN |
+|---|---:|---:|
+| `stem_f16` / `stem_f32` | 566 -> 83 / 560 -> 83 | |
+| `conv_gate_f16` / `_f32` | 282 -> 261 / 464 -> 451 | 160 -> 143 / 223 -> 222 |
+| `conv_silu_f16` | 135 -> 134 | 133 -> 131 |
+| `conv_tail_f16` / `_f32` | 113 -> 102 / 113 -> 101 | |
+
+`conv_mix_f16` goes from 233 to 220 us (10th percentile over three profiles).
+
+Whole-tile batch-1 latency through `run()`. Desktop programs kept the GPU about
+25% busy, so single runs vary by 15%. Two live processes, one per build, take
+turns every five calls; the figure is the median paired ratio with a bootstrap
+95% interval. The same build against itself reads -0.0% [-1.7%, +1.0%].
+
+| | 256 px | 128 px |
+|---|---:|---:|
+| SMoSR fp16 | **-11.5%** [-12.2, -10.6] | **-16.6%** [-17.7, -15.8] |
+| SMoSR mixed | **-7.7%** [-8.6, -7.0] | -4.2% [-4.6, -3.5] |
+| SPAN fp16 | **-3.6%** [-3.9, -3.1] | -11.7% [-13.3, -10.5] |
+| SPAN mixed | -0.7% [-1.6, -0.2] | -1.8% [-2.3, -1.1] |
+
+The two fp16 gains at 128 px are larger than the kernel shares explain. They
+repeat with the builds swapped (-16%, -11%), but the cause was not looked into.
+
+Pages (`benchmark_architectures.py smosr`, `benchmark_esrgan.py span-2x`,
+`samples/2x-test`, 3 images, 256 px, batch 1), against Torch CUDA FP32:
+
+| | Raw PSNR (dB) | SSIMULACRA2 mean / min | Peak VRAM above background (MiB) |
+|---|---:|---:|---:|
+| SMoSR fp16 | 69.888, unchanged | 89.013 / 87.995, unchanged | 34, unchanged |
+| SMoSR mixed | 75.880, unchanged | 89.147 / 88.067 -> 89.156 / 88.097 | 36, unchanged |
+| SPAN fp16 | 69.517, unchanged | 89.035 / 87.897, unchanged | 36, unchanged |
+| SPAN mixed | 75.773, unchanged | 89.174 / 88.064, unchanged | 44 -> 47 (background varied) |
+
+Output is bit-identical in fp16 and fp32 for both, and in mixed for SPAN, at
+1x64x64, 1x45x83, 2x96x70 and 1x256x256. SMoSR mixed differs by at most 1.8e-4,
+because `conv_gate_f32` now rounds once in `value * gate + middle`.
+
+**Backlog claims that did not hold:**
+
+- "All nine weight taps in shared memory limit occupancy": not for `conv_gate`
+  and `conv_silu`, which already stream one tap at a time. It holds for the SMoSR
+  tail, but streaming there (41.5 -> 27.1 KB) gained nothing.
+- Taller SMoSR tiles: 12 rows were slower for `conv_silu` and no faster for
+  `conv_gate`; 16 rows need 49.5 KB for `conv_gate`, over the 48 KB limit.

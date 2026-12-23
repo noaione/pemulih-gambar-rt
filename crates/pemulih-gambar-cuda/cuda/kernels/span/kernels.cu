@@ -34,15 +34,16 @@ __device__ __forceinline__ void conv_gate_impl(half* output, const half* input, 
     __shared__ Tile<features, features> smem;
     Accumulator<HalfAcc> acc[rows][features / 8];
     convolve(acc, smem, input, nullptr, weight, h, w);
-    for_outputs(h, w, [&](int y, int x, int r, int half_row) {
-        const size_t pixel = ((size_t(blockIdx.z) * h + y) * w + x) * features;
+    for_parts(h, w, [&](bool inside, size_t offset, int r, int half_row, int q) {
+        PixelPart value = gather_part(acc[r], half_row, q);
+        if (!inside) return;
+        const PixelPart skip = load_part(shortcut + offset, q);
+        add_bias(value, bias, q);
 #pragma unroll
-        for (int g = 0; g < features / 8; ++g) {
-            const int c = g * 8 + (threadIdx.x & 3) * 2;
-            const float2 v = add(acc[r][g].pair(half_row), *reinterpret_cast<const float2*>(bias + c));
-            const float2 s = load_pair(shortcut + pixel + c);
-            store_pair(output + pixel + c, make_float2(span_gate<HalfAcc>(v.x, s.x), span_gate<HalfAcc>(v.y, s.y)));
-        }
+        for (int i = 0; i < 6; ++i)
+            value.v[i] = make_float2(span_gate<HalfAcc>(value.v[i].x, skip.v[i].x),
+                                     span_gate<HalfAcc>(value.v[i].y, skip.v[i].y));
+        store_part(output + offset, value, q);
     });
 }
 

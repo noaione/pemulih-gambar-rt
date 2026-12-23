@@ -36,6 +36,8 @@
     - `fp16_conv_accum` is now on by default (5% faster batches, 4% lower tile latency; at most 0.011 dB lower raw PSNR on test pages). Set it to `0` for the previous output.
     - `fuse_gate_pool` and `fuse_silu` no longer have an effect, since built-in kernels already do both. The `fused_silu_count` diagnostic is removed.
   - **ESRGAN** (`fp16`): coalesced residual reads and writes in the 64-channel trunk convolution (~1% faster, output unchanged).
+  - **SMoSR** (`fp16`, `mixed`): the input kernel runs about 7x faster, and the gate reads and writes 16 bytes at a time (12% lower tile latency in `fp16`, 8% in `mixed` at 256 px; same PSNR).
+  - **SPAN** (`fp16`): the convolutions read and write 16 bytes at a time (4% lower tile latency at 256 px, output unchanged).
 
 ### Fixed
 

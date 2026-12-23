@@ -141,6 +141,29 @@ __device__ __forceinline__ uint4 quad_transpose4(unsigned v0, unsigned v1, unsig
     return make_uint4(v0, v1, v2, v3);
 }
 
+// Regroups one row of four n8 tiles, held two channels per lane, so quad lane q holds all 8 channels of tile q.
+template<bool HalfAccumulate>
+__device__ __forceinline__ void gather_n8(float2 (&v)[4], const Accumulator<HalfAccumulate>* acc, int half_row, int q) {
+    if constexpr (HalfAccumulate) {
+        const uint4 u = quad_transpose4(acc[0].c[half_row], acc[1].c[half_row], acc[2].c[half_row], acc[3].c[half_row], q);
+        const half2* pairs = reinterpret_cast<const half2*>(&u);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) v[i] = __half22float2(pairs[i]);
+    } else {
+        uint4 u[2];
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const int c = 2 * half_row + i;
+            u[i] = quad_transpose4(__float_as_uint(acc[0].c[c]), __float_as_uint(acc[1].c[c]),
+                                   __float_as_uint(acc[2].c[c]), __float_as_uint(acc[3].c[c]), q);
+        }
+        v[0] = make_float2(__uint_as_float(u[0].x), __uint_as_float(u[1].x));
+        v[1] = make_float2(__uint_as_float(u[0].y), __uint_as_float(u[1].y));
+        v[2] = make_float2(__uint_as_float(u[0].z), __uint_as_float(u[1].z));
+        v[3] = make_float2(__uint_as_float(u[0].w), __uint_as_float(u[1].w));
+    }
+}
+
 __device__ __forceinline__ float quad_sum(float value) {
     value += __shfl_xor_sync(0xffffffff, value, 1);
     value += __shfl_xor_sync(0xffffffff, value, 2);
