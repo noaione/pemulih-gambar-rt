@@ -123,6 +123,7 @@ impl Gaterv3Session {
             graph: options.enable_cuda_graph,
             fp16: options.precision == Precision::Fp16,
             fp32: options.precision == Precision::Fp32,
+            fp16_conv_accum: true,
             ..GateFeatures::default()
         };
         let mut workspace_limit = DEFAULT_WORKSPACE_BYTES;

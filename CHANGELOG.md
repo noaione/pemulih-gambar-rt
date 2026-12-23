@@ -33,6 +33,7 @@
   - **FDAT-M** (`fp16`, `mixed`): fits three kernel blocks per SM (8–10% faster in `fp16`, 4–6% in `mixed`; same output quality).
   - **GateRV2** (`fp16`, `mixed`): faster Mish, and one latent projection folded into the next at load (about 2% faster batches, 3–4% lower tile latency, 12 MiB less VRAM; same PSNR). The fast 32-channel kernels now run at every tile size, not only 128 px (10% faster at 192 and 256 px, output unchanged).
   - **GateRV3** (`fp16`, `mixed`): rewritten spatial gate and inception kernels (10% faster batches, 8% lower tile latency at 128 px; same PSNR). Pooling is now part of every gate, so the `fuse_gate_pool` option no longer has an effect.
+  - **GateRV3** (`fp16`): `fp16_conv_accum` is now on by default (5% faster batches, 4% lower tile latency; at most 0.011 dB lower raw PSNR on test pages). Set it to `0` for the previous output.
   - **GateRV3**: restores the dedicated strided 48→32 1×1 kernel (dropped in the Rust port), cutting FP16 batch-1 tile latency by ~1.5% on an RTX 3050.
 
 ### Fixed

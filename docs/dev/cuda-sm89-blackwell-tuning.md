@@ -177,7 +177,8 @@ from 1.578 to 1.547 ms (-1.9%); batch-16 latency improved from 5.672 to 5.480 ms
 with max absolute error 0.00248 vs 0.00232; the new output vs default FP16 was
 72.49 dB. Because this is a real fidelity tradeoff across every 32-channel 3x3
 conv, it defaults off pending page-level PSNR/SSIMULACRA2/VRAM validation on the
-reference host. This should also improve the 2x-FP16-accumulate GeForce/Ampere
+reference host. (On by default since the pages were measured; see
+[the FP16/mixed pass](cuda-fp16-mixed-pass.md).) This should also improve the 2x-FP16-accumulate GeForce/Ampere
 targets (`sm_86`) where the same kernels are used and Tensor Core FP16
 accumulation is faster.
 

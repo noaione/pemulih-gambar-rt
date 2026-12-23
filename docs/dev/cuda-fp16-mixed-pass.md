@@ -33,7 +33,7 @@ workspaces and the FiGSR cap bug, the item 6 VRAM part), then the rest.
 | GateRV2 CUDA launch failure (found in phase 1) | **Fixed** | Kernel table off by one since v0.2.0; see below |
 | 4 FP16 fidelity: GateRV3 | **Landed** (phase 3) | FP32 output gamma + FP32-accumulated RGB bookends: +2.3 to +6.7 dB FP16 PSNR |
 | 4 FP16 fidelity: GateRV3 RMSNorm, pooling, attention, 1x1 GEMMs in FP32 | **Rejected** (phase 3) | Measured <= 0.03 dB each |
-| 4 FP16 fidelity: GateRV3 `fp16_conv_accum=1` validation | Open | Opt-in; not re-measured |
+| 4 FP16 fidelity: GateRV3 `fp16_conv_accum` | **On by default** (phase 4) | Batch-16 -4.6%, batch-1 -3.7% for <= 0.011 dB on pages |
 | GateRV3 `fuse_gate_pool=1` | Superseded (phase 4) | Every gate now pools, in FP32; the option has no effect |
 | 4 FP16 fidelity: DAT2 | **Landed** (phase 3) | FP32 compute on `before_up`, `up0`/`up1`, `last_w`: +6.4 dB for +1.8% batch-1 |
 | DAT2 body convs (192->192) in FP32 | **Rejected** (phase 3) | +0.7 dB more for +3.6 to +4.4%; not worth an option |
@@ -2166,3 +2166,26 @@ them. The HIP side of that file is now `hip/kernels/gaterv3/common.hpp`, with
 - **CUDA:** the `sm_86` cubin and both PTX targets are byte-identical, so cached
   plans stay valid.
 - **Still shared:** `hip/tiling/kernels.hip` includes `cuda/tiling/kernels.cu`.
+
+### Landed: GateRV3 `fp16_conv_accum` on by default
+
+FP16, GateRV3 baseline (128 px, three pages, fresh plan caches, mean of three
+rounds; PSNR and SSIMULACRA2 from round 1). "Old" is 2e5ebc9, before the rewritten
+spatial kernels.
+
+| Build and options | Batch-16 (s) | Batch-1 tile (ms) | PSNR, page-001 / 005 / 009 (dB) | SSIMULACRA2 |
+|---|---:|---:|---:|---:|
+| Old, defaults | 1.572 | 3.937 | 74.097 / 78.495 / 74.724 | 94.241 / 90.736 / 91.217 |
+| Old, `fuse_gate_pool` | 1.565 | 3.961 | 74.097 / 78.494 / 74.722 | 94.068 / 90.794 / 91.133 |
+| Old, every option | 1.494 | 3.788 | 74.089 / 78.483 / 74.719 | 94.133 / 90.849 / 91.174 |
+| New, defaults | 1.411 | 3.634 | 74.096 / 78.497 / 74.728 | 94.061 / 90.755 / 91.141 |
+| New, every option | **1.346** | **3.500** | 74.089 / 78.486 / 74.724 | 94.088 / 90.687 / 91.155 |
+
+- `fp16_conv_accum` alone gives 1.351 s (two rounds), so it is the whole gain:
+  FP32 accumulation cost 4.6% and bought at most 0.011 dB. It is now on;
+  `fp16_conv_accum=0` restores FP32 accumulation.
+- `tune_projections` alone gives 1.417 s (no gain). `fuse_silu` finds no sites in
+  this model and `fp16_qkv` applies to `mixed` only.
+- VRAM is 268 MiB in every row.
+- **Not checked:** the IDC model, and the single RTX 4090 tile that lost 0.8 dB in
+  [the sm_89 notes](cuda-sm89-blackwell-tuning.md).

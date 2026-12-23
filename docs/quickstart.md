@@ -112,7 +112,7 @@ The options below apply to the **CUDA** backend (`0` or `1` unless a range is sh
 | `fuse_silu` | `0` | Fuse 3×3 convolutions with SiLU via cuDNN when supported. |
 | `tune_projections` | `0` | Benchmark extra 1×1 projections during `prepare()` (slower startup, faster replay). |
 | `fp16_qkv` | `0` | `"mixed"` only: FP16 accumulation on QKV attention projections (faster, slightly lower precision; no effect on IDC). |
-| `fp16_conv_accum` | `0` | `"fp16"` only: FP16 accumulation in fused 32-channel 3×3 convolutions (faster, lower raw PSNR). |
+| `fp16_conv_accum` | `1` | `"fp16"` only: FP16 accumulation in fused 32-channel 3×3 convolutions. `0` is about 5% slower with slightly higher raw PSNR. |
 
 ### GateRV2
 - **Scale & precisions:** 1× · `"mixed"`, `"fp16"`
