@@ -48,6 +48,7 @@
 
 ### Build
 
+- `PGRT_KERNEL_CACHE` now also keeps compiled HIP kernels between builds.
 - Split `pemulih-gambar-rt` backends into separate Cargo features (`cuda`, `vulkan`, `hip`) so Python wheels can include only the desired backends; `pemulih-gambar-cli` still enables all three by default.
 
 ## [0.2.1] - 2026-12-18

@@ -1,7 +1,10 @@
 use std::env;
 use std::fs;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
 
 const DEFAULT_ARCHES: [&str; 3] = ["gfx11-generic", "gfx12-generic", "gfx10-generic"];
 
@@ -25,6 +28,13 @@ const FAMILIES: [(&str, &str); 11] = [
 const SHARED_MODULES: [(&str, &str); 2] = [
     ("tiling", "TILING_IMAGES"),
     ("fp32_common", "FP32_COMMON_IMAGES"),
+];
+
+/// Variables that change what hipcc generates.
+const COMPILER_ENV: [&str; 3] = [
+    "HIP_DEVICE_LIB_PATH",
+    "HIPCC_COMPILE_FLAGS_APPEND",
+    "HIPCC_LINK_FLAGS_APPEND",
 ];
 
 #[cfg(windows)]
@@ -138,7 +148,7 @@ fn watch_tree(path: &Path) {
     }
 }
 
-fn compile(compiler: &Path, source: &Path, dest: &Path, arch: &str) -> Result<Vec<String>, String> {
+fn compile(compiler: &Path, source: &Path, dest: &Path, arch: &str) -> Result<(), String> {
     let output = Command::new(compiler)
         .args(["-std=c++17", "-O3", "--genco", "--offload-compress"])
         .arg(source)
@@ -160,15 +170,122 @@ fn compile(compiler: &Path, source: &Path, dest: &Path, arch: &str) -> Result<Ve
             String::from_utf8_lossy(&output.stderr)
         ));
     }
-    let mut warnings = Vec::new();
     for stream in [&output.stdout, &output.stderr] {
         for line in String::from_utf8_lossy(stream).lines() {
             if !line.trim().is_empty() {
-                warnings.push(format!("cargo:warning=hipcc({arch}): {line}"));
+                println!("cargo:warning=hipcc({arch}): {line}");
             }
         }
     }
-    Ok(warnings)
+    Ok(())
+}
+
+/// One kernel source compiled for one architecture.
+struct Job {
+    static_name: &'static str,
+    arch: String,
+    no_matmul: bool,
+    source: PathBuf,
+    file_name: String,
+}
+
+struct Builder {
+    compiler: PathBuf,
+    common_dir: PathBuf,
+    /// Cache directory and the hash of the compiler.
+    cache: Option<(PathBuf, u64)>,
+    out: PathBuf,
+}
+
+impl Builder {
+    fn run(&self, job: &Job) -> Result<(), String> {
+        let dest = self.out.join(&job.file_name);
+        let Some((dir, toolchain)) = &self.cache else {
+            return compile(&self.compiler, &job.source, &dest, &job.arch);
+        };
+        let write = |path: &Path, data: &[u8]| {
+            fs::write(path, data).map_err(|e| format!("Failed to write {}: {e}", path.display()))
+        };
+        let cached = dir.join(format!(
+            "{:016x}-{}",
+            self.key(job, *toolchain)?,
+            job.file_name
+        ));
+        if let Ok(data) = fs::read(&cached) {
+            return write(&dest, &data);
+        }
+        compile(&self.compiler, &job.source, &dest, &job.arch)?;
+        // Rename, so an interrupted build cannot leave a truncated entry.
+        let partial = cached.with_extension(format!("{}.tmp", std::process::id()));
+        write(&partial, &read(&dest)?)?;
+        fs::rename(&partial, &cached)
+            .map_err(|e| format!("Failed to write {}: {e}", cached.display()))
+    }
+
+    /// Hash of everything that decides the output of `job`.
+    fn key(&self, job: &Job, toolchain: u64) -> Result<u64, String> {
+        let mut hasher = DefaultHasher::new();
+        // This file holds the compiler options.
+        include_str!("build.rs").hash(&mut hasher);
+        (toolchain, &job.arch, job.source.file_name()).hash(&mut hasher);
+        let source_dir = job.source.parent().expect("kernel source directory");
+        for dir in [source_dir, &self.common_dir] {
+            let mut files: Vec<PathBuf> = fs::read_dir(dir)
+                .and_then(|entries| entries.map(|e| e.map(|e| e.path())).collect())
+                .map_err(|e| format!("Failed to list {}: {e}", dir.display()))?;
+            files.sort();
+            for file in files {
+                file.file_name().hash(&mut hasher);
+                read(&file)?.hash(&mut hasher);
+            }
+        }
+        Ok(hasher.finish())
+    }
+}
+
+fn read(path: &Path) -> Result<Vec<u8>, String> {
+    fs::read(path).map_err(|e| format!("Failed to read {}: {e}", path.display()))
+}
+
+/// Hash of the HIP and Clang versions, the install path, and the settings hipcc reads.
+fn toolchain_hash(compiler: &Path) -> Result<u64, String> {
+    let output = Command::new(compiler)
+        .arg("--version")
+        .output()
+        .map_err(|e| format!("Failed to run {} --version: {e}", compiler.display()))?;
+    if !output.status.success() {
+        return Err(format!(
+            "{} --version failed with {}:\n{}",
+            compiler.display(),
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    let mut hasher = DefaultHasher::new();
+    output.stdout.hash(&mut hasher);
+    for var in COMPILER_ENV {
+        env::var_os(var).hash(&mut hasher);
+    }
+    Ok(hasher.finish())
+}
+
+/// Compiles every job on all available threads.
+fn run_jobs(builder: &Builder, jobs: &[Job]) {
+    let threads = thread::available_parallelism().map_or(1, |n| n.get());
+    let next = AtomicUsize::new(0);
+    thread::scope(|scope| {
+        for _ in 0..jobs.len().min(threads) {
+            scope.spawn(|| {
+                while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    if let Err(e) = builder.run(job) {
+                        // Stop the other threads from starting more work.
+                        next.store(jobs.len(), Ordering::Relaxed);
+                        panic!("{e}");
+                    }
+                }
+            });
+        }
+    });
 }
 
 fn main() {
@@ -176,13 +293,10 @@ fn main() {
         return;
     }
 
-    for var in [
-        "HIPCXX",
-        "ROCM_PATH",
-        "HIP_PATH",
-        "ROCM_HOME",
-        "HIP_DEVICE_LIB_PATH",
-    ] {
+    for var in ["HIPCXX", "ROCM_PATH", "HIP_PATH", "ROCM_HOME"]
+        .iter()
+        .chain(&COMPILER_ENV)
+    {
         println!("cargo:rerun-if-env-changed={var}");
     }
     for name in [
@@ -191,6 +305,7 @@ fn main() {
         "HIP_ROOT",
         "HIP_VARIANT",
         "SKIP_HIP",
+        "KERNEL_CACHE",
     ] {
         println!("cargo:rerun-if-env-changed=PGRT_{name}");
         println!("cargo:rerun-if-env-changed=UMZI_{name}");
@@ -209,19 +324,19 @@ fn main() {
     }
 
     let compiler = find_compiler();
+    let cache = build_setting("KERNEL_CACHE")
+        .filter(|v| !v.is_empty())
+        .map(|dir| {
+            let dir = PathBuf::from(dir);
+            fs::create_dir_all(&dir).expect("create PGRT_KERNEL_CACHE");
+            (
+                dir,
+                toolchain_hash(&compiler).unwrap_or_else(|e| panic!("{e}")),
+            )
+        });
     let kernel_out = out_dir.join("hip");
     fs::create_dir_all(&kernel_out).expect("create OUT_DIR/hip");
 
-    struct Job {
-        family: &'static str,
-        static_name: &'static str,
-        index: usize,
-        arch: String,
-        no_matmul: bool,
-        source: PathBuf,
-        dest: PathBuf,
-        file_name: String,
-    }
     let mut jobs = Vec::new();
     for (family, static_name) in FAMILIES {
         let source_dir = manifest_dir.join("hip/kernels").join(family);
@@ -234,15 +349,11 @@ fn main() {
                 source_dir.join("kernels.hip")
             };
             let file_name = format!("{family}-{index}-{}.hsaco", safe_file_name(arch));
-            let dest = kernel_out.join(&file_name);
             jobs.push(Job {
-                family,
                 static_name,
-                index,
                 arch: arch.clone(),
                 no_matmul,
                 source,
-                dest,
                 file_name,
             });
         }
@@ -255,57 +366,22 @@ fn main() {
         };
         for (index, arch) in arches.iter().enumerate() {
             let file_name = format!("{module}-{index}-{}.hsaco", safe_file_name(arch));
-            let dest = kernel_out.join(&file_name);
             jobs.push(Job {
-                family: module,
                 static_name,
-                index,
                 arch: arch.clone(),
                 no_matmul: false,
                 source: source.clone(),
-                dest,
                 file_name,
             });
         }
     }
-    let workers = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1)
-        .min(jobs.len())
-        .max(1);
-    let chunk_size = jobs.len().div_ceil(workers);
-    let results: Vec<Result<Vec<String>, String>> = std::thread::scope(|scope| {
-        let handles: Vec<_> = jobs
-            .chunks(chunk_size)
-            .map(|chunk| {
-                let compiler = &compiler;
-                scope.spawn(move || -> Vec<Result<Vec<String>, String>> {
-                    chunk
-                        .iter()
-                        .map(|job| compile(compiler, &job.source, &job.dest, &job.arch))
-                        .collect()
-                })
-            })
-            .collect();
-        let mut results = Vec::with_capacity(jobs.len());
-        for handle in handles {
-            let part = handle
-                .join()
-                .unwrap_or_else(|_| vec![Err("HIP compile worker panicked".into())]);
-            results.extend(part);
-        }
-        results
-    });
-    for result in results {
-        match result {
-            Ok(warnings) => {
-                for line in warnings {
-                    println!("{line}");
-                }
-            }
-            Err(error) => panic!("{error}"),
-        }
-    }
+    let builder = Builder {
+        compiler,
+        common_dir: manifest_dir.join("hip/common"),
+        cache,
+        out: kernel_out,
+    };
+    run_jobs(&builder, &jobs);
 
     let mut generated = String::new();
     for (_, static_name) in FAMILIES.iter().chain(&SHARED_MODULES) {
@@ -317,7 +393,6 @@ fn main() {
                 "    KernelImage {{ arch: {:?}, no_matmul: {}, data: include_bytes!(concat!(env!(\"OUT_DIR\"), \"/hip/{}\")) }},\n",
                 job.arch, job.no_matmul, job.file_name
             ));
-            let _ = (job.family, job.index);
         }
         generated.push_str("];\n");
     }

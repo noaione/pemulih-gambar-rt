@@ -108,7 +108,7 @@ To enable AMD HIP, install the [ROCm 10.2 SDK](https://rocm.docs.amd.com/en/docs
 | `PGRT_NVRTC_ROOT` | Separate root for NVRTC. |
 | `PGRT_CRT_INCLUDE`, `PGRT_CCCL_INCLUDE` | Override CRT / CCCL include paths. |
 | `PGRT_SKIP_NVRTC` | Set to `1` to use stub CUDA kernels when checking a build with the `cuda` feature. |
-| `PGRT_KERNEL_CACHE` | Directory for caching compiled CUDA kernels across builds. |
+| `PGRT_KERNEL_CACHE` | Directory for caching compiled CUDA and HIP kernels across builds. |
 | `PGRT_HIP_ARCHES` | Space/comma-separated HIP targets (`none` to skip). Default: `gfx11-generic gfx12-generic gfx10-generic`. |
 | `PGRT_HIP_ROOT` | ROCm root for build (checked before `ROCM_PATH`, `HIP_PATH`, `ROCM_HOME`; `HIPCXX` overrides `hipcc`). |
 | `HIP_DEVICE_LIB_PATH` | ROCm device bitcode directory (e.g. `lib/llvm/amdgcn/bitcode` on Windows). |
