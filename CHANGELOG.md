@@ -38,6 +38,7 @@
   - **ESRGAN** (`fp16`): coalesced residual reads and writes in the 64-channel trunk convolution (~1% faster, output unchanged).
   - **SMoSR** (`fp16`, `mixed`): the input kernel runs about 7x faster, and the gate reads and writes 16 bytes at a time (12% lower tile latency in `fp16`, 8% in `mixed` at 256 px; same PSNR).
   - **SPAN** (`fp16`): the convolutions read and write 16 bytes at a time (4% lower tile latency at 256 px, output unchanged).
+  - **MoESR** (`fp16`, `mixed`): coalesced projection reads and writes and a faster depthwise branch (1–2% lower tile latency at 256 px, 3% in `fp16` at 128 px; same PSNR).
 
 ### Fixed
 

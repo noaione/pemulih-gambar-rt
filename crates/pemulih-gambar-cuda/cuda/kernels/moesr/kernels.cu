@@ -695,7 +695,8 @@ __device__ void gate_branch_tiled(half* gated, const half* branch_out, const flo
                                   const float* square_bias, const float* row, const float* row_bias,
                                   const float* column, const float* column_bias, int h, int w, int pixels, int tiles_x,
                                   int tiles_y) {
-    __shared__ __align__(16) float tile_val[26 * 16 * 8];
+    // Channels 0-3 and 4-7 apart: with 32 bytes per pixel, float4 loads hit only half the banks.
+    __shared__ float4 tile_lo[26 * 16], tile_hi[26 * 16];
     const int tid = threadIdx.x, lx = tid & 15, ly = tid >> 4;
     const int tile = blockIdx.x;
     const int tx = tile % tiles_x, ty = tile / tiles_x % tiles_y, image = tile / (tiles_x * tiles_y);
@@ -713,18 +714,17 @@ __device__ void gate_branch_tiled(half* gated, const half* branch_out, const flo
         for (int idx = tid; idx < total; idx += 256) {
             const int sy = idx / sw, sx = idx % sw;
             const int py = y0 - ry + sy, px = x0 - rx + sx;
-            float* dst = tile_val + idx * 8;
             if (unsigned(py) < unsigned(h) && unsigned(px) < unsigned(w)) {
                 const size_t sp = (size_t(image) * h + py) * w + px;
                 const uint4 raw = *reinterpret_cast<const uint4*>(plane + sp * 8);
                 const half2* p = reinterpret_cast<const half2*>(&raw);
                 const float2 f0 = __half22float2(p[0]), f1 = __half22float2(p[1]);
                 const float2 f2 = __half22float2(p[2]), f3 = __half22float2(p[3]);
-                *reinterpret_cast<float4*>(dst) = make_float4(f0.x + vb0, f0.y + vb1, f1.x + vb2, f1.y + vb3);
-                *reinterpret_cast<float4*>(dst + 4) = make_float4(f2.x + vb4, f2.y + vb5, f3.x + vb6, f3.y + vb7);
+                tile_lo[idx] = make_float4(f0.x + vb0, f0.y + vb1, f1.x + vb2, f1.y + vb3);
+                tile_hi[idx] = make_float4(f2.x + vb4, f2.y + vb5, f3.x + vb6, f3.y + vb7);
             } else {
-                *reinterpret_cast<float4*>(dst) = make_float4(0.f, 0.f, 0.f, 0.f);
-                *reinterpret_cast<float4*>(dst + 4) = make_float4(0.f, 0.f, 0.f, 0.f);
+                tile_lo[idx] = make_float4(0.f, 0.f, 0.f, 0.f);
+                tile_hi[idx] = make_float4(0.f, 0.f, 0.f, 0.f);
             }
         }
         __syncthreads();
@@ -756,9 +756,9 @@ __device__ void gate_branch_tiled(half* gated, const half* branch_out, const flo
         for (int ky = 0; ky < 3; ++ky) {
 #pragma unroll
             for (int kx = 0; kx < 3; ++kx) {
-                const float* sp = tile_val + ((ly + ky) * 18 + (lx + kx)) * 8;
-                const float4 v0 = *reinterpret_cast<const float4*>(sp);
-                const float4 v1 = *reinterpret_cast<const float4*>(sp + 4);
+                const int at = (ly + ky) * 18 + (lx + kx);
+                const float4 v0 = tile_lo[at];
+                const float4 v1 = tile_hi[at];
                 const int tap = ky * 3 + kx;
                 acc[0] = fmaf(square[0 * 9 + tap], v0.x, acc[0]);
                 acc[1] = fmaf(square[1 * 9 + tap], v0.y, acc[1]);
@@ -779,9 +779,9 @@ __device__ void gate_branch_tiled(half* gated, const half* branch_out, const flo
         float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 #pragma unroll
         for (int kx = 0; kx < 11; ++kx) {
-            const float* sp = tile_val + (ly * 26 + (lx + kx)) * 8;
-            const float4 v0 = *reinterpret_cast<const float4*>(sp);
-            const float4 v1 = *reinterpret_cast<const float4*>(sp + 4);
+            const int at = ly * 26 + (lx + kx);
+            const float4 v0 = tile_lo[at];
+            const float4 v1 = tile_hi[at];
             acc[0] = fmaf(row[0 * 11 + kx], v0.x, acc[0]);
             acc[1] = fmaf(row[1 * 11 + kx], v0.y, acc[1]);
             acc[2] = fmaf(row[2 * 11 + kx], v0.z, acc[2]);
@@ -800,9 +800,9 @@ __device__ void gate_branch_tiled(half* gated, const half* branch_out, const flo
         float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 #pragma unroll
         for (int ky = 0; ky < 11; ++ky) {
-            const float* sp = tile_val + ((ly + ky) * 16 + lx) * 8;
-            const float4 v0 = *reinterpret_cast<const float4*>(sp);
-            const float4 v1 = *reinterpret_cast<const float4*>(sp + 4);
+            const int at = (ly + ky) * 16 + lx;
+            const float4 v0 = tile_lo[at];
+            const float4 v1 = tile_hi[at];
             acc[0] = fmaf(column[0 * 11 + ky], v0.x, acc[0]);
             acc[1] = fmaf(column[1 * 11 + ky], v0.y, acc[1]);
             acc[2] = fmaf(column[2 * 11 + ky], v0.z, acc[2]);
@@ -845,6 +845,8 @@ extern "C" __global__ void gate_branch_tiled_reduced(BRANCH_TILED_ARGS) {
 // 2 blocks/SM in FP32, zero local spills). Because each warp owns all 64 output
 // channels of its rows, the 4 lanes holding a pixel compute LayerNorm with two
 // quad-wide warp shuffles and no extra global round-trip.
+
+__device__ __forceinline__ float2 load_float2(const float* p) { return *reinterpret_cast<const float2*>(p); }
 
 template<bool HalfAccumulate, bool DoNorm, int Cin>
 __device__ void project_k16_3tap(half* state, half* normalized, const half* in, const half* weight, const float* bias,
@@ -939,45 +941,50 @@ __device__ void project_k16_3tap(half* state, half* normalized, const half* in, 
         for (int half_row = 0; half_row < 2; ++half_row) {
             const int x = x0 + (lane >> 2) + 8 * half_row;
             const bool valid = x < w;
-            half* st_pix = state + row_off + size_t(valid ? x : 0) * 64;
-            float vals[16];
+            const size_t at = row_off + size_t(valid ? x : 0) * 64;
+            // This lane holds channels 32 * p + 8 * q to 32 * p + 8 * q + 7.
+            float2 vals[2][4];
             float sum = 0.f;
 #pragma unroll
-            for (int nt = 0; nt < 8; ++nt) {
-                const int c = 8 * nt + 2 * q;
-                const float2 acc_v = acc[mt][nt].pair(half_row);
-                const half2 s_raw =
-                    valid ? *reinterpret_cast<const half2*>(st_pix + c) : __floats2half2_rn(0.f, 0.f);
-                const float2 s_v = __half22float2(s_raw);
-                const half2 upd = __floats2half2_rn(fmaf(fast_mish(acc_v.x + bias[c]), gamma[c], s_v.x),
-                                                    fmaf(fast_mish(acc_v.y + bias[c + 1]), gamma[c + 1], s_v.y));
-                if (valid) *reinterpret_cast<half2*>(st_pix + c) = upd;
-                if constexpr (DoNorm) {
-                    const float2 uf = __half22float2(upd);
-                    vals[2 * nt] = uf.x;
-                    vals[2 * nt + 1] = uf.y;
-                    sum += uf.x + uf.y;
+            for (int p = 0; p < 2; ++p) {
+                gather_n8<HalfAccumulate>(vals[p], acc[mt] + 4 * p, half_row, q);
+                const int c = 32 * p + 8 * q;
+                uint4 packed = valid ? *reinterpret_cast<const uint4*>(state + at + c) : make_uint4(0u, 0u, 0u, 0u);
+                half2* pairs = reinterpret_cast<half2*>(&packed);
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    float2& v = vals[p][i];
+                    const float2 s = __half22float2(pairs[i]);
+                    const float2 b = load_float2(bias + c + 2 * i), g = load_float2(gamma + c + 2 * i);
+                    pairs[i] = __floats2half2_rn(fmaf(fast_mish(v.x + b.x), g.x, s.x), fmaf(fast_mish(v.y + b.y), g.y, s.y));
+                    v = __half22float2(pairs[i]);
+                    sum += v.x + v.y;
                 }
+                if (valid) *reinterpret_cast<uint4*>(state + at + c) = packed;
             }
             if constexpr (DoNorm) {
                 const float mean = quad_sum(sum) * (1.f / 64.f);
                 float var = 0.f;
 #pragma unroll
-                for (int i = 0; i < 16; ++i) {
-                    const float d = vals[i] - mean;
-                    vals[i] = d;
-                    var = fmaf(d, d, var);
+                for (int i = 0; i < 8; ++i) {
+                    float2& v = vals[i / 4][i % 4];
+                    v = make_float2(v.x - mean, v.y - mean);
+                    var = fmaf(v.y, v.y, fmaf(v.x, v.x, var));
                 }
                 const float inv = rsqrtf(quad_sum(var) * (1.f / 64.f) + 1e-6f);
-                if (valid) {
-                    half* nm_pix = normalized + row_off + size_t(x) * 64;
+                if (!valid) continue;
 #pragma unroll
-                    for (int nt = 0; nt < 8; ++nt) {
-                        const int c = 8 * nt + 2 * q;
-                        *reinterpret_cast<half2*>(nm_pix + c) = __floats2half2_rn(
-                            fmaf(vals[2 * nt] * inv, norm_w[c], norm_b[c]),
-                            fmaf(vals[2 * nt + 1] * inv, norm_w[c + 1], norm_b[c + 1]));
+                for (int p = 0; p < 2; ++p) {
+                    const int c = 32 * p + 8 * q;
+                    uint4 packed;
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        const float2 v = vals[p][i];
+                        const float2 nw = load_float2(norm_w + c + 2 * i), nb = load_float2(norm_b + c + 2 * i);
+                        reinterpret_cast<half2*>(&packed)[i] =
+                            __floats2half2_rn(fmaf(v.x * inv, nw.x, nb.x), fmaf(v.y * inv, nw.y, nb.y));
                     }
+                    *reinterpret_cast<uint4*>(normalized + at + c) = packed;
                 }
             }
         }

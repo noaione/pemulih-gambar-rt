@@ -2,8 +2,8 @@
 
 Work through the backlog in `sandbox/cuda-fp16-mixed-ideas.md`. Phases 1-3
 (shared runtime, GateRV3 quick fixes, FP16 fidelity) and their follow-ups are
-done. Phase 4 (per-family kernels, items 7-14) is done except for the rest of
-MoESR (item 10); its plan and results are at the end.
+done. So is phase 4 (per-family kernels, items 7-14); its plan and results are
+at the end.
 Every claim below is measured on the host below or marked as computed.
 
 ## Tracker
@@ -94,8 +94,12 @@ workspaces and the FiGSR cap bug, the item 6 VRAM part), then the rest.
 | 14 ESRGAN 16-byte epilogue in `direct_3x3` | Rejected (phase 4) | Kernel 0.5-2% slower |
 | 14 ESRGAN FP16 accumulation in `upconv_nearest2x_leaky` | Rejected (phase 4) | -1% total for up to 0.2 dB; FP32 is better in 11 of 14 cases |
 | 14 ESRGAN tail strip batching, `hr_conv1` tile, `hr_conv0` / `conv_first` kernels | Not taken (phase 4) | Computed: no free memory, near the memory floor, under 0.6% |
-| 10 MoESR `gate_branch_tiled` bank conflicts, transition and cuDNN convolutions, `8x16` `project` tile | **Open**, not tried | The first two are about 24-27% of MoESR's time, memory-bound, and not ruled out by the roofline check |
-| 7-14 Per-family kernel rewrites | **Phase 4, done except MoESR** | Items 7-9 and 11-14 are finished apart from the low-priority MoSR row above; item 10 is open as listed |
+| 10 MoESR `project_k16_3tap` in 16-byte accesses | **Landed** (phase 4) | Reduced kernels -11% fp16, -5% mixed; full ones about -2% |
+| 10 MoESR `gate_branch_tiled` shared tile in two planes | **Landed** (phase 4) | Kernel -8% full, -5% reduced; bit-identical |
+| 10 MoESR, both | **Done** | Batch-1 tile at 256 px: -1.3% fp16, -2.0% mixed; fp16 at 128 px -2.9%; PSNR flat |
+| 10 MoESR branch weights in tap order; 8-byte branch writes in `expand_gate` | Rejected (phase 4) | Weights: kernel 9-11% slower. Writes: -0.9% to +0.3% of a tile |
+| 10 MoESR transition and cuDNN convolutions, `8x16` `project` tile | Not taken (phase 4, computed) | The transitions are about 6% of fp16 and near their limits; the tile only matters below 128 px or on wide GPUs |
+| 7-14 Per-family kernel rewrites | **Phase 4, done** | Apart from the low-priority MoSR row above, every item landed, was rejected with a measurement, or was ruled out by a computed limit |
 | §5.10 SMoSR `stem` in 16-byte writes, 8-byte weight reads | **Landed** | Kernel -85%; it was 11-13% of fp16; bit-identical |
 | §5.10 `conv_gate` (SMoSR, SPAN) and FP16-accumulating SPAN/SMoSR `store_outputs` in 16-byte accesses | **Landed** | SMoSR gate -7.5% fp16, SPAN gate -11% fp16; FP32 accumulation -0.5% to -3% |
 | §5.10 SMoSR tail launched over the unpadded extent | **Landed** | Kernel -10%; bit-identical |
@@ -2350,3 +2354,63 @@ because `conv_gate_f32` now rounds once in `value * gate + middle`.
   tail, but streaming there (41.5 -> 27.1 KB) gained nothing.
 - Taller SMoSR tiles: 12 rows were slower for `conv_silu` and no faster for
   `conv_gate`; 16 rows need 49.5 KB for `conv_gate`, over the 48 KB limit.
+
+### Landed: MoESR projection epilogue and branch tile (item 10)
+
+Share of GPU time before (256 px, batch 2, fp16): `expand_gate` 60%,
+`project` 28%, `gate_branch_tiled` 5%, and the up, down, first and last
+convolutions with their normalizations about 6%.
+
+- **`project_k16_3tap`** read the state and wrote the state and the normalized
+  output 4 bytes at a time. Quads now regroup the accumulators (`gather_n8`), so
+  each access is 16 bytes.
+- **`gate_branch_tiled`** kept 32 bytes per pixel in shared memory, so a warp's
+  `float4` loads hit half the banks. Channels 0-3 and 4-7 are now separate
+  planes.
+
+Kernels alone, random data (10th percentile of alternating samples, two runs):
+
+| Kernel | fp16 | Mixed |
+|---|---:|---:|
+| `project_full_norm`, 2x256x256 | -2.5% / +2.5% | -2.3% / +0.3% |
+| `project_full_res`, 2x256x256 | -1.1% / -2.8% | -2.0% / -2.7% |
+| `project_reduced_norm`, 2x128x128 | **-11.4% / -10.6%** | -5.5% / -5.4% |
+| `gate_branch_tiled_full`, 2x256x256 | **-9.5% / -7.1%** | same kernel |
+| `gate_branch_tiled_reduced`, 2x128x128 | -4.7% / -4.7% | same kernel |
+
+The two full projections take 1.5-2.8 ms per call and are too noisy here to
+place closer than about 2%.
+
+Whole-tile batch-1 latency with two live processes taking turns, as for SMoSR and
+SPAN, in both start orders. The process started first reads about 0.8% faster, so
+the mean of the two is the result:
+
+| | Old first | New first | Mean |
+|---|---:|---:|---:|
+| fp16, 256 px | -0.5% | -2.2% | **-1.3%** |
+| Mixed, 256 px | -1.5% | -2.4% | **-2.0%** |
+| fp16, 128 px | -2.1% | -3.7% | **-2.9%** |
+| Mixed, 128 px | -1.5% | not run | |
+
+The SMoSR and SPAN table above is old first, so it is not flattered by this.
+
+Pages (`benchmark_architectures.py moesr`, 3 pages, 256 px), against Torch CUDA
+FP32, old -> new:
+
+| | Raw PSNR (dB) | SSIMULACRA2 mean / min |
+|---|---:|---:|
+| fp16 | 64.946 -> 64.944 | 87.202 / 87.019 -> 87.194 / 87.022 |
+| Mixed | 68.215 -> 68.215 | 87.287 / 87.152 -> 87.281 / 87.054 |
+
+Output is not bit-identical: the normalization sums in another order, and the
+kernel edit retunes the cuDNN plans.
+
+**Rejected, measured:** branch weights in tap order (one `float4` load for four
+weights) made `gate_branch_tiled` 9-11% slower. Writing the depthwise channels of
+`expand_gate` 8 bytes at a time is bit-identical but gave -0.3% (fp16), +0.3%
+(mixed) and -0.9% (fp16, 128 px) of a tile.
+
+**Not taken, computed:** the 64->256 up convolution takes 450 us against 349 us at
+peak FP16 rate, and `expand_residual_norm` 425 us against 350 us to move its data.
+Fusing the two saves one write and read of the 256-channel buffer, at most about
+1% of the total, for a new kernel.
