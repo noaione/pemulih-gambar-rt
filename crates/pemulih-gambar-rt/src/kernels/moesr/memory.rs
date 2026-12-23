@@ -9,7 +9,6 @@ use pemulih_gambar_common::Shape;
 #[cfg(feature = "cuda")]
 use pemulih_gambar_cuda::{
     CudaError, CudaGraphExec, CudaPlanCache, DeviceBuffer, device_used_bytes, memset_d8_async,
-    require_device_memory,
 };
 
 #[cfg(feature = "cuda")]
@@ -74,12 +73,12 @@ impl MoesrSession {
         self.stage_in = DeviceBuffer::empty(ctx);
         self.stage_out = DeviceBuffer::empty(ctx);
         self.scratch = DeviceBuffer::empty(ctx);
-        self.initial = DeviceBuffer::empty(ctx);
-        self.state = DeviceBuffer::empty(ctx);
-        self.reduced = DeviceBuffer::empty(ctx);
-        self.normalized = DeviceBuffer::empty(ctx);
-        self.projected = DeviceBuffer::empty(ctx);
-        self.gated = DeviceBuffer::empty(ctx);
+        self.initial = DeviceBuffer::empty(ctx).into();
+        self.state = DeviceBuffer::empty(ctx).into();
+        self.reduced = DeviceBuffer::empty(ctx).into();
+        self.normalized = DeviceBuffer::empty(ctx).into();
+        self.projected = DeviceBuffer::empty(ctx).into();
+        self.gated = DeviceBuffer::empty(ctx).into();
         self.shape = MoesrShape::default();
         self.padded = MoesrShape::default();
         self.activation_bytes = 0;
@@ -139,18 +138,30 @@ impl MoesrSession {
         self.padded = requested.padded();
         let sizes = self.activation_sizes(self.padded);
         let total_act: usize = sizes.iter().sum();
-        let stage_bytes = if self.graph {
-            requested.rgb_len(self.fp16) * (1 + (SCALE as usize) * (SCALE as usize))
-        } else {
-            0
-        };
-        require_device_memory(total_act + stage_bytes, "MoESR shape buffers", dev)?;
-        self.initial = DeviceBuffer::alloc(ctx, dev, sizes[0], "MoESR initial buffer")?;
-        self.state = DeviceBuffer::alloc(ctx, dev, sizes[1], "MoESR state buffer")?;
-        self.reduced = DeviceBuffer::alloc(ctx, dev, sizes[2], "MoESR reduced buffer")?;
-        self.normalized = DeviceBuffer::alloc(ctx, dev, sizes[3], "MoESR normalized buffer")?;
-        self.projected = DeviceBuffer::alloc(ctx, dev, sizes[4], "MoESR projected buffer")?;
-        self.gated = DeviceBuffer::alloc(ctx, dev, sizes[5], "MoESR gated buffer")?;
+        self.initial =
+            self.shared
+                .activations
+                .alloc(ctx, dev, 0, sizes[0], "MoESR initial buffer")?;
+        self.state = self
+            .shared
+            .activations
+            .alloc(ctx, dev, 1, sizes[1], "MoESR state buffer")?;
+        self.reduced =
+            self.shared
+                .activations
+                .alloc(ctx, dev, 2, sizes[2], "MoESR reduced buffer")?;
+        self.normalized =
+            self.shared
+                .activations
+                .alloc(ctx, dev, 3, sizes[3], "MoESR normalized buffer")?;
+        self.projected =
+            self.shared
+                .activations
+                .alloc(ctx, dev, 4, sizes[4], "MoESR projected buffer")?;
+        self.gated = self
+            .shared
+            .activations
+            .alloc(ctx, dev, 5, sizes[5], "MoESR gated buffer")?;
         self.activation_bytes = total_act;
         self.device_used[1] = device_used_bytes()?;
         self.setup_ms[0] = t0.elapsed().as_secs_f64() * 1000.0;

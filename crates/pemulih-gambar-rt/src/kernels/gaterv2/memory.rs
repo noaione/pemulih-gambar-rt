@@ -186,7 +186,10 @@ impl Gaterv2Session {
         let arena_len: usize = narrow(arena_bytes, "GateRV2 arena bytes")?;
         let ctx = self.shared.primary.context;
         let dev = self.shared.primary.device;
-        self.arena = DeviceBuffer::alloc(ctx, dev, arena_len.max(256), "GateRV2 arena")?;
+        self.arena =
+            self.shared
+                .activations
+                .alloc(ctx, dev, 0, arena_len.max(256), "GateRV2 arena")?;
         self.activation_bytes += arena_len;
         let arena_ptr = self.arena.as_ptr();
         memset_d8_async(arena_ptr, 0, arena_len, stream)?;
@@ -229,9 +232,9 @@ impl Gaterv2Session {
         self.gemms.clear();
         self.plan_cache = CudaPlanCache::new(ModelFamily::GateRV2.id(), PLAN_SCHEMA, false);
         let ctx = self.shared.primary.context;
-        self.arena = DeviceBuffer::empty(ctx);
-        self.local_part = DeviceBuffer::empty(ctx);
-        self.multiplier = DeviceBuffer::empty(ctx);
+        self.arena = DeviceBuffer::empty(ctx).into();
+        self.local_part = DeviceBuffer::empty(ctx).into();
+        self.multiplier = DeviceBuffer::empty(ctx).into();
         self.stage_in = DeviceBuffer::empty(ctx);
         self.stage_out = DeviceBuffer::empty(ctx);
         self.scratch = DeviceBuffer::empty(ctx);

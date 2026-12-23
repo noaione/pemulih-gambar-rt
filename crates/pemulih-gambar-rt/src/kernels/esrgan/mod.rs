@@ -41,7 +41,7 @@ use pemulih_gambar_cuda::sys::cuda::{CUdeviceptr, CUfunction, CUstream};
 use pemulih_gambar_cuda::{
     CudaEvent, CudaGraphExec, CudaModule, CudaPlanCache, CudaStream, CudnnBackendPlan,
     CudnnDescriptor, CudnnHandleGuard, DeviceBuffer, PlanCacheStatus, PlanKeyBuilder, PlanShape,
-    PrimaryContext, cudnn_set_stream, device_vram_info,
+    PrimaryContext, SharedBuffers, cudnn_set_stream, device_vram_info,
 };
 #[cfg(feature = "cuda")]
 use std::collections::{BTreeMap, HashMap};
@@ -157,6 +157,7 @@ const KERNEL_NAMES: [&str; 34] = [
 #[cfg(feature = "cuda")]
 struct SharedResources {
     primary: PrimaryContext,
+    activations: SharedBuffers,
     _module: CudaModule,
     functions: [CUfunction; 34],
     _weights: DeviceBuffer,
@@ -192,7 +193,7 @@ pub struct EsrganSession {
     stage_in: DeviceBuffer,
     stage_out: DeviceBuffer,
     scratch: DeviceBuffer,
-    arena: DeviceBuffer,
+    arena: Arc<DeviceBuffer>,
     rgb_buf: CUdeviceptr,
     fea_buf: CUdeviceptr,
     rrdb_buf: CUdeviceptr,
@@ -406,6 +407,7 @@ impl EsrganSession {
         let ctx = primary.context;
         let shared = Arc::new(SharedResources {
             primary,
+            activations: SharedBuffers::default(),
             _module: module,
             functions,
             _weights: dev_weights,
@@ -437,7 +439,7 @@ impl EsrganSession {
             stage_in: DeviceBuffer::empty(ctx),
             stage_out: DeviceBuffer::empty(ctx),
             scratch: DeviceBuffer::empty(ctx),
-            arena: DeviceBuffer::empty(ctx),
+            arena: DeviceBuffer::empty(ctx).into(),
             rgb_buf: 0,
             fea_buf: 0,
             rrdb_buf: 0,
@@ -805,7 +807,7 @@ impl KernelSession for EsrganSession {
             stage_in: DeviceBuffer::empty(ctx),
             stage_out: DeviceBuffer::empty(ctx),
             scratch: DeviceBuffer::empty(ctx),
-            arena: DeviceBuffer::empty(ctx),
+            arena: DeviceBuffer::empty(ctx).into(),
             rgb_buf: 0,
             fea_buf: 0,
             rrdb_buf: 0,

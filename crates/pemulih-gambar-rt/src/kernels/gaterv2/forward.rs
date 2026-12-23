@@ -4,8 +4,7 @@ use std::time::Instant;
 
 use pemulih_gambar_cuda::sys::cuda::{CUdeviceptr, CUstream};
 use pemulih_gambar_cuda::{
-    CudaError, CudaGraphExec, DeviceBuffer, device_used_bytes, memcpy_d_to_d_async,
-    memset_d8_async, require_device_memory,
+    CudaError, CudaGraphExec, DeviceBuffer, device_used_bytes, memcpy_d_to_d_async, memset_d8_async,
 };
 
 use super::layers::{PixelNorm, Projection};
@@ -64,23 +63,22 @@ impl Gaterv2Session {
         let local_bytes = self.local_part_bytes_for(p);
         let mult_bytes = self.multiplier_bytes_for(p);
         let stage_bytes = n * 3 * pixels * self.io_element();
-        let total_shape = self.arena_bytes_for(p).max(256)
-            + local_bytes.max(256)
-            + mult_bytes.max(256)
-            + 2 * stage_bytes;
-        let total_shape: usize = narrow(total_shape, "GateRV2 shape buffer bytes")?;
-        require_device_memory(total_shape, "GateRV2 shape buffers", dev)?;
 
         let stream_raw = self.stream.raw();
         self.allocate_activations(p, stream_raw)?;
         self.prepared = p;
-        // `total_shape` fits `usize`, and each of these is a part of it.
         let local_len: usize = narrow(local_bytes, "GateRV2 local_part bytes")?;
         let mult_len: usize = narrow(mult_bytes, "GateRV2 multiplier bytes")?;
         let stage_len: usize = narrow(stage_bytes, "GateRV2 staging bytes")?;
-        self.local_part = DeviceBuffer::alloc(ctx, dev, local_len.max(256), "GateRV2 local_part")?;
+        self.local_part =
+            self.shared
+                .activations
+                .alloc(ctx, dev, 1, local_len.max(256), "GateRV2 local_part")?;
         self.activation_bytes += local_len;
-        self.multiplier = DeviceBuffer::alloc(ctx, dev, mult_len.max(256), "GateRV2 multiplier")?;
+        self.multiplier =
+            self.shared
+                .activations
+                .alloc(ctx, dev, 2, mult_len.max(256), "GateRV2 multiplier")?;
         self.activation_bytes += mult_len;
         self.io_bytes = stage_bytes;
         self.stage_in = DeviceBuffer::alloc(ctx, dev, stage_len, "GateRV2 staging input")?;

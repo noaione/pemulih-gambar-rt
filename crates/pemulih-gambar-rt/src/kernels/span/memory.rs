@@ -115,7 +115,7 @@ impl SpanSession {
         self.variants.clear();
         self.plans.clear();
         let ctx = self.shared.primary.context;
-        self.arena = DeviceBuffer::empty(ctx);
+        self.arena = DeviceBuffer::empty(ctx).into();
         self.stage_in = DeviceBuffer::empty(ctx);
         self.stage_out = DeviceBuffer::empty(ctx);
         self.workspace = DeviceBuffer::empty(ctx);

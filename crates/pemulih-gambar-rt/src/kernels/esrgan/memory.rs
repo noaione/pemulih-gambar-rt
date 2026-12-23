@@ -8,7 +8,6 @@ use crate::kernels::{ConvDims, ensure_staging};
 use pemulih_gambar_common::ModelFamily;
 use pemulih_gambar_cuda::{
     CudaError, CudaGraphExec, CudaPlanCache, DeviceBuffer, device_used_bytes, memset_d8_async,
-    require_device_memory,
 };
 use std::time::Instant;
 
@@ -131,7 +130,7 @@ impl EsrganSession {
         self.stage_in = DeviceBuffer::empty(ctx);
         self.stage_out = DeviceBuffer::empty(ctx);
         self.scratch = DeviceBuffer::empty(ctx);
-        self.arena = DeviceBuffer::empty(ctx);
+        self.arena = DeviceBuffer::empty(ctx).into();
         self.rgb_buf = 0;
         self.fea_buf = 0;
         self.rrdb_buf = 0;
@@ -217,13 +216,10 @@ impl EsrganSession {
 
         let layout = self.arena_layout(requested);
         let activation_bytes = layout.bytes;
-        let stage_bytes = if self.graph {
-            requested.rgb_in_bytes(self.fp16) + requested.rgb_out_bytes(self.arch.scale, self.fp16)
-        } else {
-            0
-        };
-        require_device_memory(activation_bytes + stage_bytes, "ESRGAN shape buffers", dev)?;
-        self.arena = DeviceBuffer::alloc(ctx, dev, activation_bytes, "ESRGAN arena buffer")?;
+        self.arena =
+            self.shared
+                .activations
+                .alloc(ctx, dev, 0, activation_bytes, "ESRGAN arena buffer")?;
         self.activation_bytes = activation_bytes;
 
         let arena_ptr = self.arena.as_ptr();

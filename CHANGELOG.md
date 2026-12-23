@@ -12,6 +12,7 @@
   - Writes tiles directly into each session's CUDA graph buffers instead of copying through separate tile buffers (-3 MiB at 1× batch-16 128 px; ~25 MiB at 4×).
   - Keeps only two strips of 8-bit output pages in VRAM and pinned memory (with or without `overlap`), downloading finished strips while later tiles render (-166 MiB VRAM and pinned RAM on a 6932×10400 4× page). `estimate_tiled_memory()` reflects the smaller ring.
   - DAT2 and FDAT `tiling="variable"` edge sessions now share model weights instead of reloading them (-32 MiB on FDAT-M 2×, -80 MiB on DAT2 4×).
+  - `tiling="variable"` edge sessions share the main session's activation memory (-54 to -204 MiB with 256 px tiles, depending on the model).
 - **Higher CUDA FP16 accuracy** (accumulating sensitive bookend/projection layers in FP32; existing plan caches for these families are rebuilt once):
   - **GateRV3**: FP32 output gamma and RGB input/output convolutions (+2.3 to +6.7 dB raw PSNR).
   - **DAT2**: FP32 upsampling and output convolutions (+6.4 dB, ~2% slower).

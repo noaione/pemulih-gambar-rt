@@ -10,15 +10,18 @@ use pemulih_gambar_cuda::{
     ConvGraphSpec, ConvShape, CudaError, CudaGraphExec, CudnnBackendPlan, CudnnConvGraph,
     CudnnConvRun, CufftPlan, DeviceBuffer, JsonPlanChoice, PlanShape, SiluFusion,
     device_used_bytes, device_vram_info, finalize_cudnn_plan_json, memset_d8_async,
-    require_device_memory, run_cudnn_backend_plan, time_cudnn_backend_plan,
+    run_cudnn_backend_plan, time_cudnn_backend_plan,
 };
 use sha2::{Digest as Sha2Digest, Sha256};
 
 use super::forward::Buffer;
 use super::memory::FigsrShape;
 use super::network::Filter;
-use super::{COMPACT_EXPANSION, FOURIER, FigsrSession, SAVED_PLAN_MARKER, SCALE};
+use super::{COMPACT_EXPANSION, FOURIER, FigsrSession, SAVED_PLAN_MARKER};
 use crate::error::{InferError, Result};
+
+/// `SharedBuffers` slot of the cuFFT work area, after those of the activation `Buffer`s.
+const FFT_SLOT: usize = 64;
 
 impl FigsrSession {
     fn prepare_fft(&mut self, padded: FigsrShape) -> Result<()> {
@@ -28,9 +31,10 @@ impl FigsrSession {
         let (c2r_plan, c2r_bytes) = CufftPlan::make_2d(dims, CUFFT_C2R, batch)?;
         self.fft_bytes = r2c_bytes.max(c2r_bytes);
         if self.fft_bytes > 0 {
-            self.fft_workspace = DeviceBuffer::alloc(
+            self.fft_workspace = self.shared.activations.alloc(
                 self.shared.primary.context,
                 self.shared.primary.device,
+                FFT_SLOT,
                 self.fft_bytes,
                 "FiGSR cuFFT workspace",
             )?;
@@ -342,23 +346,19 @@ impl FigsrSession {
         };
         let image = padded.pixels() * self.element_bytes();
         let sizes = self.activation_sizes(padded);
-        let total_act: usize = sizes.iter().sum();
-        let stage_bytes = if self.graph {
-            self.rgb_bytes(requested) * (1 + (SCALE as usize) * (SCALE as usize))
-        } else {
-            0
-        };
 
         let t0 = Instant::now();
         self.device_used[0] = device_used_bytes()?;
         let ctx = self.shared.primary.context;
         let dev = self.shared.primary.device;
-        require_device_memory(total_act + stage_bytes, "FiGSR shape buffers", dev)?;
         for (i, &sz) in sizes.iter().enumerate() {
             if sz == 0 {
                 continue;
             }
-            let buf = DeviceBuffer::alloc_unchecked(ctx, sz, "FiGSR activation")?;
+            let buf = self
+                .shared
+                .activations
+                .alloc(ctx, dev, i, sz, "FiGSR activation")?;
             self.buffer_ptrs[i] = buf.as_ptr();
             self.activation_bytes += sz;
             self.buffers.push(buf);

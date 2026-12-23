@@ -7,7 +7,6 @@ use crate::kernels::{ConvDims, ensure_staging};
 use pemulih_gambar_common::ModelFamily;
 use pemulih_gambar_cuda::{
     CudaError, CudaGraphExec, CudaPlanCache, DeviceBuffer, device_used_bytes, memset_d8_async,
-    require_device_memory,
 };
 use std::time::Instant;
 
@@ -54,7 +53,7 @@ impl MosrSession {
         self.stage_in = DeviceBuffer::empty(ctx);
         self.stage_out = DeviceBuffer::empty(ctx);
         self.scratch = DeviceBuffer::empty(ctx);
-        self.arena = DeviceBuffer::empty(ctx);
+        self.arena = DeviceBuffer::empty(ctx).into();
         self.rgb_buf = 0;
         self.state = 0;
         self.norm_out = 0;
@@ -128,13 +127,10 @@ impl MosrSession {
         let tail_proj_ch = if self.fused_gate { 2 * d } else { proj_ch };
         let total_ch = self.arena_channels();
         let activation_bytes = pixels * total_ch * elem;
-        let stage_bytes = if self.graph {
-            requested.rgb_bytes(self.fp16) * (1 + s * s)
-        } else {
-            0
-        };
-        require_device_memory(activation_bytes + stage_bytes, "MoSR shape buffers", dev)?;
-        self.arena = DeviceBuffer::alloc(ctx, dev, activation_bytes, "MoSR arena buffer")?;
+        self.arena =
+            self.shared
+                .activations
+                .alloc(ctx, dev, 0, activation_bytes, "MoSR arena buffer")?;
         self.activation_bytes = activation_bytes;
 
         let arena_ptr = self.arena.as_ptr();

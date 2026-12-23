@@ -109,8 +109,10 @@ impl PageTiler {
             return Ok(self.newest_edge());
         }
 
+        // Preparing an edge session runs kernels in the activation buffers it shares with the base
+        // session, so the batches in flight must finish first.
+        self.stream.synchronize()?;
         let mut runner = if self.edges.len() == 3 {
-            self.stream.synchronize()?;
             Some(self.edges.remove(0).kernel)
         } else {
             None
@@ -129,7 +131,6 @@ impl PageTiler {
                     if self.edges.is_empty() {
                         return Err(err);
                     }
-                    self.stream.synchronize()?;
                     self.edges.remove(0);
                     runner = Some(current);
                 }

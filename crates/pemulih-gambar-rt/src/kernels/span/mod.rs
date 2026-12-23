@@ -32,7 +32,7 @@ use pemulih_gambar_cuda::sys::cuda::{CUdeviceptr, CUfunction, CUstream};
 #[cfg(feature = "cuda")]
 use pemulih_gambar_cuda::{
     CudaEvent, CudaGraphExec, CudaModule, CudaStream, CudnnBackendPlan, CudnnDescriptor,
-    CudnnHandleGuard, DeviceBuffer, PrimaryContext, device_vram_info,
+    CudnnHandleGuard, DeviceBuffer, PrimaryContext, SharedBuffers, device_vram_info,
 };
 
 #[cfg(feature = "cuda")]
@@ -57,6 +57,7 @@ const BLOCKS: usize = SPAN_CONFIG[4] as usize;
 #[cfg(feature = "cuda")]
 struct SharedResources {
     primary: PrimaryContext,
+    activations: SharedBuffers,
     _module: CudaModule,
     /// Only the FP32 path runs cuDNN convolutions.
     cudnn: Option<CudnnHandleGuard>,
@@ -82,7 +83,7 @@ pub struct SpanSession {
     graph: bool,
     pending: bool,
     executable: Option<CudaGraphExec>,
-    arena: DeviceBuffer,
+    arena: Arc<DeviceBuffer>,
     stage_in: DeviceBuffer,
     stage_out: DeviceBuffer,
     workspace: DeviceBuffer,
@@ -157,6 +158,7 @@ impl SpanSession {
         let context = primary.context;
         let shared = Arc::new(SharedResources {
             primary,
+            activations: SharedBuffers::default(),
             _module: module,
             cudnn,
             weights,
@@ -174,7 +176,7 @@ impl SpanSession {
             graph: options.enable_cuda_graph,
             pending: false,
             executable: None,
-            arena: DeviceBuffer::empty(context),
+            arena: DeviceBuffer::empty(context).into(),
             stage_in: DeviceBuffer::empty(context),
             stage_out: DeviceBuffer::empty(context),
             workspace: DeviceBuffer::empty(context),
@@ -451,7 +453,7 @@ impl KernelSession for SpanSession {
             graph: self.graph,
             pending: false,
             executable: None,
-            arena: DeviceBuffer::empty(ctx),
+            arena: DeviceBuffer::empty(ctx).into(),
             stage_in: DeviceBuffer::empty(ctx),
             stage_out: DeviceBuffer::empty(ctx),
             workspace: DeviceBuffer::empty(ctx),

@@ -18,7 +18,7 @@ use pemulih_gambar_cuda::sys::cuda::CUstream;
 #[cfg(feature = "cuda")]
 use pemulih_gambar_cuda::{
     CublasLtHandleGuard, CudaEvent, CudaModule, CudnnHandleGuard, DeviceBuffer, PlanCacheStatus,
-    PrimaryContext, device_vram_info,
+    PrimaryContext, SharedBuffers, device_vram_info,
 };
 #[cfg(feature = "cuda")]
 use sha2::{Digest as Sha2Digest, Sha256};
@@ -87,6 +87,7 @@ const GATE_STATS: [&str; 5] = [
 #[cfg(feature = "cuda")]
 struct SharedResources {
     primary: PrimaryContext,
+    activations: SharedBuffers,
     module: CudaModule,
     weights: DeviceBuffer,
     cudnn_shared: CudnnHandleGuard,
@@ -197,6 +198,7 @@ impl Gaterv3Session {
 
         let shared = Arc::new(SharedResources {
             primary,
+            activations: SharedBuffers::default(),
             module,
             weights,
             cudnn_shared,

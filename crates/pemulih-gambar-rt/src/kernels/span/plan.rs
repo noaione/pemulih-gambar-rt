@@ -6,12 +6,12 @@ use pemulih_gambar_cuda::sys::cudnn::{CUDNN_DATA_FLOAT, CUDNN_TENSOR_NCHW};
 use pemulih_gambar_cuda::{
     ConvGraphSpec, ConvShape, CudaError, CudaGraphExec, CudnnBackendPlan, CudnnConvGraph,
     DeviceBuffer, SiluFusion, cudnn_set_stream, device_used_bytes, device_vram_info,
-    memset_d8_async, require_device_memory,
+    memset_d8_async,
 };
 
+use super::SpanSession;
 use super::memory::SpanShape;
 use super::network::Filter;
-use super::{SCALE, SpanSession};
 use crate::error::{InferError, Result};
 
 impl SpanSession {
@@ -85,18 +85,14 @@ impl SpanSession {
         let t0 = Instant::now();
         self.device_used[0] = device_used_bytes()?;
         self.activation_bytes = self.arena_bytes(requested);
-        let stage_bytes = if self.graph {
-            self.rgb_bytes(requested) * (1 + (SCALE as usize) * (SCALE as usize))
-        } else {
-            0
-        };
         let ctx = self.shared.primary.context;
-        require_device_memory(
-            self.activation_bytes + stage_bytes,
-            "SPAN shape buffers",
+        self.arena = self.shared.activations.alloc(
+            ctx,
             self.shared.primary.device,
+            0,
+            self.activation_bytes,
+            "SPAN arena",
         )?;
-        self.arena = DeviceBuffer::alloc_unchecked(ctx, self.activation_bytes, "SPAN arena")?;
         self.shape = requested;
         self.device_used[1] = device_used_bytes()?;
         self.setup_ms[0] = t0.elapsed().as_secs_f64() * 1000.0;

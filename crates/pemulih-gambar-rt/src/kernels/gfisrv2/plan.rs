@@ -18,8 +18,7 @@ use pemulih_gambar_cuda::sys::cufft::{CUFFT_C2R, CUFFT_R2C};
 use pemulih_gambar_cuda::{
     ConvGraphSpec, ConvShape, CudaError, CudaGraphExec, CudnnBackendPlan, CudnnConvGraph,
     CudnnConvRun, CudnnLegacyConv, CufftPlan, DeviceBuffer, JsonPlanChoice, PlanShape, SiluFusion,
-    device_used_bytes, memset_d8_async, require_device_memory, restore_cudnn_plan_json,
-    select_fastest_cudnn_plan,
+    device_used_bytes, memset_d8_async, restore_cudnn_plan_json, select_fastest_cudnn_plan,
 };
 use sha2::{Digest as Sha2Digest, Sha256};
 use std::sync::Arc;
@@ -213,30 +212,59 @@ impl Gfisrv2Session {
         self.fft_scale = (1.0f64 / ((requested.pixels() as f64).sqrt())) as f32;
         let layout = self.activation_layout(requested);
         let total_act = layout.total();
-        let stage_bytes = if self.graph {
-            requested.rgb_len(Self::element_bytes(self.half_io()))?
-                * (1 + (SCALE as usize) * (SCALE as usize))
-        } else {
-            0
-        };
-        require_device_memory(total_act + stage_bytes, "GFISRv2 shape buffers", dev)?;
 
-        self.initial = DeviceBuffer::alloc(ctx, dev, layout.initial, "GFISRv2 initial buffer")?;
-        self.state = DeviceBuffer::alloc(ctx, dev, layout.state, "GFISRv2 state buffer")?;
-        self.norm = DeviceBuffer::alloc(ctx, dev, layout.norm, "GFISRv2 norm buffer")?;
-        self.projected =
-            DeviceBuffer::alloc(ctx, dev, layout.projected, "GFISRv2 projected buffer")?;
-        self.gated = DeviceBuffer::alloc(ctx, dev, layout.gated, "GFISRv2 gated buffer")?;
-        self.spectrum = DeviceBuffer::alloc(ctx, dev, layout.spectrum, "GFISRv2 spectrum buffer")?;
+        self.initial =
+            self.shared
+                .activations
+                .alloc(ctx, dev, 0, layout.initial, "GFISRv2 initial buffer")?;
+        self.state =
+            self.shared
+                .activations
+                .alloc(ctx, dev, 1, layout.state, "GFISRv2 state buffer")?;
+        self.norm =
+            self.shared
+                .activations
+                .alloc(ctx, dev, 2, layout.norm, "GFISRv2 norm buffer")?;
+        self.projected = self.shared.activations.alloc(
+            ctx,
+            dev,
+            3,
+            layout.projected,
+            "GFISRv2 projected buffer",
+        )?;
+        self.gated =
+            self.shared
+                .activations
+                .alloc(ctx, dev, 4, layout.gated, "GFISRv2 gated buffer")?;
+        self.spectrum = self.shared.activations.alloc(
+            ctx,
+            dev,
+            5,
+            layout.spectrum,
+            "GFISRv2 spectrum buffer",
+        )?;
         if !self.reduced() {
-            self.freq_a_buf =
-                DeviceBuffer::alloc(ctx, dev, layout.freq_a, "GFISRv2 freq_a buffer")?;
-            self.freq_b_buf =
-                DeviceBuffer::alloc(ctx, dev, layout.freq_b, "GFISRv2 freq_b buffer")?;
+            self.freq_a_buf = self.shared.activations.alloc(
+                ctx,
+                dev,
+                6,
+                layout.freq_a,
+                "GFISRv2 freq_a buffer",
+            )?;
+            self.freq_b_buf = self.shared.activations.alloc(
+                ctx,
+                dev,
+                7,
+                layout.freq_b,
+                "GFISRv2 freq_b buffer",
+            )?;
             self.freq_a_ptr = self.freq_a_buf.as_ptr();
             self.freq_b_ptr = self.freq_b_buf.as_ptr();
         } else {
-            self.fft_buf = DeviceBuffer::alloc(ctx, dev, layout.fft_buf, "GFISRv2 fft buffer")?;
+            self.fft_buf =
+                self.shared
+                    .activations
+                    .alloc(ctx, dev, 8, layout.fft_buf, "GFISRv2 fft buffer")?;
             self.freq_a_ptr = self.fft_buf.as_ptr();
             self.freq_b_ptr = self.fft_buf.as_ptr() + (layout.freq_stride as u64);
         }
@@ -253,12 +281,18 @@ impl Gfisrv2Session {
         let (c2r_plan, c2r_bytes) = CufftPlan::make_2d([h, w], CUFFT_C2R, batch)?;
         let workspace_bytes = r2c_bytes.max(c2r_bytes);
         let workspace = if workspace_bytes > 0 {
-            let ws = DeviceBuffer::alloc(ctx, dev, workspace_bytes, "GFISRv2 cuFFT workspace")?;
+            let ws = self.shared.activations.alloc(
+                ctx,
+                dev,
+                9,
+                workspace_bytes,
+                "GFISRv2 cuFFT workspace",
+            )?;
             r2c_plan.set_work_area(ws.as_ptr())?;
             c2r_plan.set_work_area(ws.as_ptr())?;
             ws
         } else {
-            DeviceBuffer::empty(ctx)
+            DeviceBuffer::empty(ctx).into()
         };
         self.fft = Some(FftPair {
             r2c_plan,

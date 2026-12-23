@@ -34,7 +34,7 @@ use pemulih_gambar_cuda::sys::cuda::{CUdeviceptr, CUfunction, CUstream};
 use pemulih_gambar_cuda::{
     CublasLtGemmPlan, CublasLtHandleGuard, CudaEvent, CudaGraphExec, CudaModule, CudaPlanCache,
     CudaStream, CudnnBackendPlan, CudnnDescriptor, CudnnHandleGuard, DeviceBuffer, PlanCacheStatus,
-    PlanKeyBuilder, PlanShape, PrimaryContext, cudnn_set_stream, device_used_bytes,
+    PlanKeyBuilder, PlanShape, PrimaryContext, SharedBuffers, cudnn_set_stream, device_used_bytes,
     device_vram_info, float_to_half, set_func_max_dynamic_shared_size,
     set_func_max_shared_carveout,
 };
@@ -196,6 +196,7 @@ pub(super) enum K {
 #[cfg(feature = "cuda")]
 struct SharedResources {
     primary: PrimaryContext,
+    activations: SharedBuffers,
     _module: CudaModule,
     functions: [CUfunction; KERNELS],
     _weights: DeviceBuffer,
@@ -374,7 +375,7 @@ pub struct Dat2Session {
     workspace_limit: u64,
     executable: Option<CudaGraphExec>,
     scratch: DeviceBuffer,
-    arena: DeviceBuffer,
+    arena: Arc<DeviceBuffer>,
     buffers: Buffers,
     shape: Dat2Shape,
     activation_bytes: usize,
@@ -520,6 +521,7 @@ impl Dat2Session {
         Ok(Self {
             shared: Arc::new(SharedResources {
                 primary,
+                activations: SharedBuffers::default(),
                 _module: module,
                 functions,
                 _weights: weights,
@@ -539,7 +541,7 @@ impl Dat2Session {
             workspace_limit,
             executable: None,
             scratch: DeviceBuffer::empty(ctx),
-            arena: DeviceBuffer::empty(ctx),
+            arena: DeviceBuffer::empty(ctx).into(),
             buffers: Buffers::default(),
             shape: Dat2Shape::default(),
             activation_bytes: 0,
@@ -608,7 +610,7 @@ impl Dat2Session {
         self.plan_cache = CudaPlanCache::new(ModelFamily::DAT2.id(), PLAN_SCHEMA, true);
         let ctx = self.shared.primary.context;
         self.scratch = DeviceBuffer::empty(ctx);
-        self.arena = DeviceBuffer::empty(ctx);
+        self.arena = DeviceBuffer::empty(ctx).into();
         self.buffers = Buffers::default();
         self.activation_bytes = 0;
         self.workspace_bytes = 0;
@@ -649,7 +651,10 @@ impl Dat2Session {
         let ctx = self.shared.primary.context;
         let dev = self.shared.primary.device;
         let stream = self.stream.raw();
-        self.arena = DeviceBuffer::alloc(ctx, dev, self.buffers.bytes, "DAT2 arena")?;
+        self.arena =
+            self.shared
+                .activations
+                .alloc(ctx, dev, 0, self.buffers.bytes, "DAT2 arena")?;
         self.device_used[0] = device_used_bytes()?;
         self.setup_ms[0] = t0.elapsed().as_secs_f64() * 1000.0;
 
@@ -985,7 +990,7 @@ impl KernelSession for Dat2Session {
             workspace_limit: self.workspace_limit,
             executable: None,
             scratch: DeviceBuffer::empty(ctx),
-            arena: DeviceBuffer::empty(ctx),
+            arena: DeviceBuffer::empty(ctx).into(),
             buffers: Buffers::default(),
             shape: Dat2Shape::default(),
             activation_bytes: 0,

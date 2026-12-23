@@ -1,7 +1,9 @@
 pub use pemulih_gambar_common::float_to_half;
 
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::ptr;
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use crate::context::{ContextScope, check_cuda};
 use crate::error::{CudaError, Result};
@@ -222,6 +224,33 @@ impl Drop for DeviceBuffer {
     }
 }
 
+/// Activation buffers that a session shares with its clones. They run one after the other, and none
+/// keeps anything in these buffers between runs.
+#[derive(Default)]
+pub struct SharedBuffers(Mutex<HashMap<usize, Weak<DeviceBuffer>>>);
+
+impl SharedBuffers {
+    /// The live buffer of `slot` if it holds `bytes`, else a new one that later calls can share.
+    pub fn alloc(
+        &self,
+        context: CUcontext,
+        device: CUdevice,
+        slot: usize,
+        bytes: usize,
+        what: &'static str,
+    ) -> Result<Arc<DeviceBuffer>> {
+        let mut slots = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(buffer) = slots.get(&slot).and_then(Weak::upgrade)
+            && buffer.len() >= bytes
+        {
+            return Ok(buffer);
+        }
+        let buffer = Arc::new(DeviceBuffer::alloc(context, device, bytes, what)?);
+        slots.insert(slot, Arc::downgrade(&buffer));
+        Ok(buffer)
+    }
+}
+
 /// Enqueues a copy of `src` to device address `dst` on `stream`.
 ///
 /// The copy may still read `src` after this returns: synchronize `stream`
@@ -380,5 +409,27 @@ impl Drop for PinnedBuffer {
                 (api.cu_mem_free_host)(self.ptr);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_buffers_reuse_live_buffers_that_fit() {
+        let shared = SharedBuffers::default();
+        let base = Arc::new(DeviceBuffer {
+            context: CUcontext::NULL,
+            ptr: 0,
+            bytes: 100,
+        });
+        let insert = |slot| shared.0.lock().unwrap().insert(slot, Arc::downgrade(&base));
+        insert(0);
+        let alloc = |slot, bytes| shared.alloc(CUcontext::NULL, 0, slot, bytes, "test");
+        assert!(Arc::ptr_eq(&alloc(0, 100).unwrap(), &base));
+        assert!(!Arc::ptr_eq(&alloc(1, 0).unwrap(), &base));
+        drop(base);
+        assert_eq!(alloc(0, 0).unwrap().len(), 0);
     }
 }

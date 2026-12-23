@@ -18,7 +18,7 @@ workspaces and the FiGSR cap bug, the item 6 VRAM part), then the rest.
 | 2 Cache arena, staging, events, NVML handle | **Rejected** (phase 1) | Measured costs too small for the VRAM held; see below |
 | 3 2-strip output ring + async D2H (also `overlap=0`) | **Landed** (phase 1 follow-up) | CUDA 8-bit pages: -166 MiB device and pinned on a 6932x10400 page, output identical, time unchanged |
 | 15 `clone_shared()` for DAT2/FDAT | **Landed** (phase 1 follow-up) | Variable tiling: -32 MiB (FDAT-M-2x), -80 MiB (DAT2-4x), output within run-to-run spread |
-| 15 Shared edge-session arenas | Open | Needs graph recapture when the shared arena grows; edge arenas are smaller than the base one |
+| 15 Shared edge-session arenas | **Landed** | Variable tiling: -54 to -204 MiB in-page on the 256 px models, -8 to -10 MiB on the others; output identical |
 | §2.4 Tiling kernels (LUT, 2D grids, `fmaf`, `1/weight`, `__restrict__`) | Open, phase 1 follow-up | Profile first: their share of page time is unmeasured |
 | §2.2 Lazy pinned `run_host()` staging in 10 families | Open, phase 1 follow-up | Only affects `run()`, not `run_tiled()` |
 | §2.5 GFISRv2 one cuFFT work area for R2C and C2R | Landed | cuFFT workspace halves (91 to 46 MiB at 512x389); output identical. cuDNN scratch not folded in |
@@ -302,11 +302,8 @@ deterministic): baseline vs baseline differs by 1 level on 0.957% (DAT2) and
 2.668% (FDAT) of values; baseline vs candidate on 0.954 to 0.956% and 2.661 to
 2.665%.
 
-Not done: one activation/scratch arena shared by the base and edge sessions
-(the rest of item 15). Captured graphs hold arena pointers, so a shared arena
-that grows would recapture every session's graph; the edge arenas are smaller
-than the base one (smaller tiles), so the saving is less than the 2-4x the
-backlog claims.
+The rest of item 15, one activation arena shared by the base and edge sessions,
+landed later; see "Shared edge-session arenas".
 
 ### Landed: one GFISRv2 cuFFT work area (§2.5)
 
@@ -2441,3 +2438,45 @@ Read MoESR and ESRGAN as "about 1% or less": they rest on 12-26 page runs per
 build. The absolute rates are low, because desktop programs used about 25% of the
 GPU and two sessions were loaded. ESRGAN 2x fp16 gains less here than in its
 section above (-1.1% and -1.6% tile latency), and so does MoESR mixed.
+
+### Landed: shared edge-session arenas (item 15, second half)
+
+An edge session now uses the base session's activation buffers instead of its
+own. `SharedBuffers` (`memory.rs`) sits in each family's `SharedResources` and
+keeps a weak reference per buffer slot: a request that fits the live buffer
+gets that buffer, a larger one gets a new allocation.
+
+- **No recapture needed.** The earlier note expected captured graphs to break
+  when the arena grows. The buffers never grow in place: a graph keeps its own
+  buffer alive, and the base shape, prepared first, is normally the largest.
+- **Why sharing is safe.** All sessions of a page run one after the other on the
+  tiler's stream, and none keeps data in these buffers between runs. The one
+  exception is preparation, which tunes and warms up on the session's own
+  stream, so `edge_runner` waits for the tiler's stream before it prepares a new
+  edge session. That happens once per edge shape, not per page.
+- **Dropped checks.** Seven families checked free memory for all shape buffers
+  up front. That would refuse an edge session memory it no longer needs, so the
+  check is now made per allocation, as the other families already did.
+
+In-page device memory (`tiler_page_device_used_bytes`), `tiling="variable"`,
+620x700 page, overlap 16:
+
+| Model | Tile, batch | fp16 (MiB) | mixed (MiB) |
+|---|---|---:|---:|
+| MoESR-4x | 256 b2 | 1300 -> 1096 (**-204**) | 1332 -> 1128 (**-204**) |
+| GFISRv2-4x | 256 b1 | 1116 -> 976 (**-140**) | 1196 -> 1016 (**-180**) |
+| FiGSR-2x | 256 b1 | 994 -> 898 (-96) | 1002 -> 906 (-96) |
+| MoSR-4x | 256 b1 | 1030 -> 936 (-94) | 1088 -> 972 (-116) |
+| ESRGAN-4x | 256 b1 | 1068 -> 980 (-88) | not run |
+| MoSR-T-2x | 256 b1 | 952 -> 870 (-82) | 960 -> 878 (-82) |
+| SPAN-2x | 256 b1 | 908 -> 846 (-62) | 916 -> 854 (-62) |
+| SMoSR-2x | 256 b1 | 898 -> 844 (-54) | 906 -> 852 (-54) |
+| GateRV3, GateRV2 | 192 b2 | -10, -8 | -10, -10 |
+| DAT2-4x, FDAT-M-2x | 192 b2 | -8, -8 | not run |
+
+**Output:** two variable pages, the first page again, then a fixed page, so the
+base session also runs after the edge sessions overwrote its buffers. All four
+are byte-identical to the old build for the ten deterministic models. DAT2 and
+FDAT are not deterministic: old against new gives 70.0-70.3 dB and 69.1-69.3 dB,
+the same as old against old. Page time was not measured; the kernels and plans
+are unchanged.

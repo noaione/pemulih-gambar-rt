@@ -36,7 +36,8 @@ use pemulih_gambar_cuda::sys::cufft::{CUFFT_C2R, CUFFT_R2C};
 use pemulih_gambar_cuda::{
     CudaEvent, CudaGraphExec, CudaModule, CudaPlanCache, CudaRuntime, CudaStream, CudnnBackendPlan,
     CudnnDescriptor, CudnnHandleGuard, CufftPlan, DeviceBuffer, PlanCacheStatus, PlanKeyBuilder,
-    PrimaryContext, device_vram_info, estimate_many_2d, set_func_max_shared_carveout,
+    PrimaryContext, SharedBuffers, device_vram_info, estimate_many_2d,
+    set_func_max_shared_carveout,
 };
 
 #[cfg(feature = "cuda")]
@@ -83,6 +84,7 @@ const CONFIGURATION: [u32; 11] = [
 #[cfg(feature = "cuda")]
 struct SharedResources {
     primary: PrimaryContext,
+    activations: SharedBuffers,
     _module: CudaModule,
     _cudnn: CudnnHandleGuard,
     weights: DeviceBuffer,
@@ -118,8 +120,8 @@ pub struct FigsrSession {
     stage_in: DeviceBuffer,
     stage_out: DeviceBuffer,
     conv_workspace: DeviceBuffer,
-    fft_workspace: DeviceBuffer,
-    buffers: Vec<DeviceBuffer>,
+    fft_workspace: Arc<DeviceBuffer>,
+    buffers: Vec<Arc<DeviceBuffer>>,
     buffer_ptrs: [CUdeviceptr; 10],
     shape: FigsrShape,
     activation_bytes: usize,
@@ -344,6 +346,7 @@ impl FigsrSession {
         let context = primary.context;
         let shared = Arc::new(SharedResources {
             primary,
+            activations: SharedBuffers::default(),
             _module: module,
             _cudnn: cudnn_guard,
             weights,
@@ -372,7 +375,7 @@ impl FigsrSession {
             stage_in: DeviceBuffer::empty(context),
             stage_out: DeviceBuffer::empty(context),
             conv_workspace: DeviceBuffer::empty(context),
-            fft_workspace: DeviceBuffer::empty(context),
+            fft_workspace: DeviceBuffer::empty(context).into(),
             buffers: Vec::new(),
             buffer_ptrs: [0; 10],
             shape: FigsrShape::default(),
@@ -418,7 +421,7 @@ impl FigsrSession {
         self.stage_in = DeviceBuffer::empty(ctx);
         self.stage_out = DeviceBuffer::empty(ctx);
         self.conv_workspace = DeviceBuffer::empty(ctx);
-        self.fft_workspace = DeviceBuffer::empty(ctx);
+        self.fft_workspace = DeviceBuffer::empty(ctx).into();
         self.buffers.clear();
         self.buffer_ptrs = [0; 10];
         self.shape = FigsrShape::default();
@@ -731,7 +734,7 @@ impl KernelSession for FigsrSession {
             stage_in: DeviceBuffer::empty(ctx),
             stage_out: DeviceBuffer::empty(ctx),
             conv_workspace: DeviceBuffer::empty(ctx),
-            fft_workspace: DeviceBuffer::empty(ctx),
+            fft_workspace: DeviceBuffer::empty(ctx).into(),
             buffers: Vec::new(),
             buffer_ptrs: [0; 10],
             shape: FigsrShape::default(),

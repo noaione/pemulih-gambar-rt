@@ -39,7 +39,7 @@ use pemulih_gambar_cuda::sys::cuda::{CUdeviceptr, CUfunction, CUstream};
 use pemulih_gambar_cuda::{
     CublasLtGemmPlan, CublasLtHandleGuard, CudaEvent, CudaGraphExec, CudaModule, CudaPlanCache,
     CudaStream, CudnnHandleGuard, CudnnLegacyConv, DeviceBuffer, PlanCacheStatus, PlanShape,
-    PrimaryContext, device_vram_info,
+    PrimaryContext, SharedBuffers, device_vram_info,
 };
 
 #[cfg(feature = "cuda")]
@@ -136,6 +136,7 @@ const _: () = assert!(KernelFn::ShuffleConcat as usize + 1 == KERNEL_NAMES.len()
 #[cfg(feature = "cuda")]
 struct SharedResources {
     primary: PrimaryContext,
+    activations: SharedBuffers,
     _module: CudaModule,
     functions: [CUfunction; KERNEL_NAMES.len()],
     _weights32: DeviceBuffer,
@@ -175,9 +176,9 @@ pub struct Gaterv2Session {
     request: GaterShape,
     convolutions: BTreeMap<PlanShape, CudnnLegacyConv>,
     gemms: BTreeMap<PlanShape, CublasLtGemmPlan>,
-    arena: DeviceBuffer,
-    local_part: DeviceBuffer,
-    multiplier: DeviceBuffer,
+    arena: Arc<DeviceBuffer>,
+    local_part: Arc<DeviceBuffer>,
+    multiplier: Arc<DeviceBuffer>,
     stage_in: DeviceBuffer,
     stage_out: DeviceBuffer,
     scratch: DeviceBuffer,
@@ -287,6 +288,7 @@ impl Gaterv2Session {
         let ctx = primary.context;
         let shared = Arc::new(SharedResources {
             primary,
+            activations: SharedBuffers::default(),
             _module: module,
             functions,
             _weights32: weights32,
@@ -319,9 +321,9 @@ impl Gaterv2Session {
             request: GaterShape::default(),
             convolutions: BTreeMap::new(),
             gemms: BTreeMap::new(),
-            arena: DeviceBuffer::empty(ctx),
-            local_part: DeviceBuffer::empty(ctx),
-            multiplier: DeviceBuffer::empty(ctx),
+            arena: DeviceBuffer::empty(ctx).into(),
+            local_part: DeviceBuffer::empty(ctx).into(),
+            multiplier: DeviceBuffer::empty(ctx).into(),
             stage_in: DeviceBuffer::empty(ctx),
             stage_out: DeviceBuffer::empty(ctx),
             scratch: DeviceBuffer::empty(ctx),
@@ -659,9 +661,9 @@ impl KernelSession for Gaterv2Session {
             request: GaterShape::default(),
             convolutions: BTreeMap::new(),
             gemms: BTreeMap::new(),
-            arena: DeviceBuffer::empty(ctx),
-            local_part: DeviceBuffer::empty(ctx),
-            multiplier: DeviceBuffer::empty(ctx),
+            arena: DeviceBuffer::empty(ctx).into(),
+            local_part: DeviceBuffer::empty(ctx).into(),
+            multiplier: DeviceBuffer::empty(ctx).into(),
             stage_in: DeviceBuffer::empty(ctx),
             stage_out: DeviceBuffer::empty(ctx),
             scratch: DeviceBuffer::empty(ctx),

@@ -37,7 +37,8 @@ use pemulih_gambar_cuda::sys::cuda::{CUdeviceptr, CUfunction, CUstream};
 use pemulih_gambar_cuda::{
     CudaEvent, CudaGraphExec, CudaModule, CudaPlanCache, CudaStream, CudnnBackendPlan,
     CudnnDescriptor, CudnnHandleGuard, DeviceBuffer, PlanCacheStatus, PlanKeyBuilder, PlanShape,
-    PrimaryContext, cudnn_set_stream, device_vram_info, set_func_max_shared_carveout,
+    PrimaryContext, SharedBuffers, cudnn_set_stream, device_vram_info,
+    set_func_max_shared_carveout,
 };
 #[cfg(feature = "cuda")]
 use std::collections::{BTreeMap, HashMap};
@@ -186,6 +187,7 @@ const KERNEL_NAMES: [&str; 51] = [
 #[cfg(feature = "cuda")]
 struct SharedResources {
     primary: PrimaryContext,
+    activations: SharedBuffers,
     _module: CudaModule,
     functions: [CUfunction; 51],
     _weights: DeviceBuffer,
@@ -220,7 +222,7 @@ pub struct MosrSession {
     stage_in: DeviceBuffer,
     stage_out: DeviceBuffer,
     scratch: DeviceBuffer,
-    arena: DeviceBuffer,
+    arena: Arc<DeviceBuffer>,
     rgb_buf: CUdeviceptr,
     state: CUdeviceptr,
     norm_out: CUdeviceptr,
@@ -403,6 +405,7 @@ impl MosrSession {
         let ctx = primary.context;
         let shared = Arc::new(SharedResources {
             primary,
+            activations: SharedBuffers::default(),
             _module: module,
             functions,
             _weights: dev_weights,
@@ -430,7 +433,7 @@ impl MosrSession {
             stage_in: DeviceBuffer::empty(ctx),
             stage_out: DeviceBuffer::empty(ctx),
             scratch: DeviceBuffer::empty(ctx),
-            arena: DeviceBuffer::empty(ctx),
+            arena: DeviceBuffer::empty(ctx).into(),
             rgb_buf: 0,
             state: 0,
             norm_out: 0,
@@ -750,7 +753,7 @@ impl KernelSession for MosrSession {
             stage_in: DeviceBuffer::empty(ctx),
             stage_out: DeviceBuffer::empty(ctx),
             scratch: DeviceBuffer::empty(ctx),
-            arena: DeviceBuffer::empty(ctx),
+            arena: DeviceBuffer::empty(ctx).into(),
             rgb_buf: 0,
             state: 0,
             norm_out: 0,

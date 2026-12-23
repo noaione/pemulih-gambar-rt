@@ -30,8 +30,8 @@ pub use cufft::{CufftPlan, check_cufft, cufft_version, estimate_many_2d};
 pub use error::{CudaError, Result};
 pub use loader::{CudaRuntime, load_cuda_libraries};
 pub use memory::{
-    DeviceBuffer, PinnedBuffer, VramInfo, device_used_bytes, device_vram_info, float_to_half,
-    memcpy_d_to_d_async, memcpy_d_to_h_async, memcpy_h_to_d_async, memset_d8_async,
+    DeviceBuffer, PinnedBuffer, SharedBuffers, VramInfo, device_used_bytes, device_vram_info,
+    float_to_half, memcpy_d_to_d_async, memcpy_d_to_h_async, memcpy_h_to_d_async, memset_d8_async,
     memset_d16_async, memset_d32_async, require_device_memory,
 };
 pub use plan_cache::{

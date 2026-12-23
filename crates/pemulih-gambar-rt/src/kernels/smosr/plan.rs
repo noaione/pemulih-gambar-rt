@@ -6,12 +6,12 @@ use pemulih_gambar_cuda::sys::cudnn::{CUDNN_DATA_FLOAT, CUDNN_TENSOR_NCHW};
 use pemulih_gambar_cuda::{
     ConvGraphSpec, ConvShape, CudaError, CudaGraphExec, CudnnBackendPlan, CudnnConvGraph,
     DeviceBuffer, SiluFusion, cudnn_set_stream, device_used_bytes, device_vram_info,
-    memset_d8_async, require_device_memory,
+    memset_d8_async,
 };
 
+use super::SmosrSession;
 use super::memory::SmosrShape;
 use super::network::Filter;
-use super::{SCALE, SmosrSession};
 use crate::error::{InferError, Result};
 
 impl SmosrSession {
@@ -85,18 +85,14 @@ impl SmosrSession {
         let t0 = Instant::now();
         self.device_used[0] = device_used_bytes()?;
         self.activation_bytes = self.arena_bytes(padded);
-        let stage_bytes = if self.graph {
-            self.rgb_bytes(requested) * (1 + (SCALE as usize) * (SCALE as usize))
-        } else {
-            0
-        };
         let ctx = self.shared.primary.context;
-        require_device_memory(
-            self.activation_bytes + stage_bytes,
-            "SMoSR shape buffers",
+        self.arena = self.shared.activations.alloc(
+            ctx,
             self.shared.primary.device,
+            0,
+            self.activation_bytes,
+            "SMoSR arena",
         )?;
-        self.arena = DeviceBuffer::alloc_unchecked(ctx, self.activation_bytes, "SMoSR arena")?;
         self.shape = requested;
         self.device_used[1] = device_used_bytes()?;
         self.setup_ms[0] = t0.elapsed().as_secs_f64() * 1000.0;

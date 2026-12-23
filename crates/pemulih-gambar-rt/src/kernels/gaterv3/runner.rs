@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
+use std::sync::Arc;
 use std::time::Instant;
 
 use pemulih_gambar_common::{Digest, ModelFamily};
@@ -42,7 +43,7 @@ pub(super) struct ActiveRunner {
     pub(super) peak_workspace_bytes: usize,
     pub(super) scratch_limit_bytes: usize,
     pub(super) tuning_arena_cleared: bool,
-    pub(super) arena: DeviceBuffer,
+    pub(super) arena: Arc<DeviceBuffer>,
     pub(super) scratch: DeviceBuffer,
     stage_in: DeviceBuffer,
     stage_out: DeviceBuffer,
@@ -139,9 +140,10 @@ impl ActiveRunner {
         }
 
         let startup0 = device_used_bytes()?;
-        let arena = DeviceBuffer::alloc(
+        let arena = shared.activations.alloc(
             context,
             selected_device,
+            0,
             resolved.arena_bytes,
             "activation arena",
         )?;
