@@ -2,7 +2,8 @@
 
 Work through the backlog in `sandbox/cuda-fp16-mixed-ideas.md`. Phases 1-3
 (shared runtime, GateRV3 quick fixes, FP16 fidelity) and their follow-ups are
-done. Phase 4 (per-family kernels, items 7-14) is planned at the end.
+done. Phase 4 (per-family kernels, items 7-14) is done except for the rest of
+MoESR (item 10); its plan and results are at the end.
 Every claim below is measured on the host below or marked as computed.
 
 ## Tracker
@@ -90,10 +91,11 @@ workspaces and the FiGSR cap bug, the item 6 VRAM part), then the rest.
 | 12 GateRV3, both | **Done** | Batch-16 -10.4% fp16, -9.6% mixed; batch-1 tile latency -7.5% / -8.3%; PSNR flat |
 | 12 GateRV3 straight port of the GateRV2 kernels | Rejected (phase 4) | They run no faster than what GateRV3 had |
 | 14 ESRGAN 16-byte epilogue in `conv64_res` | **Landed** (phase 4) | Pages about -1% (4x) and -1 to -1.6% (2x) fp16; mixed level; bit-identical |
-| 14 ESRGAN 16-byte epilogue in `direct_3x3` | Rejected (phase 4) | 0 to 2% slower |
+| 14 ESRGAN 16-byte epilogue in `direct_3x3` | Rejected (phase 4) | Kernel 0.5-2% slower |
 | 14 ESRGAN FP16 accumulation in `upconv_nearest2x_leaky` | Rejected (phase 4) | -1% total for up to 0.2 dB; FP32 is better in 11 of 14 cases |
 | 14 ESRGAN tail strip batching, `hr_conv1` tile, `hr_conv0` / `conv_first` kernels | Not taken (phase 4) | Computed: no free memory, near the memory floor, under 0.6% |
-| 7-14 Per-family kernel rewrites | **Phase 4, done** | Every item landed, was rejected with a measurement, or was ruled out by a computed limit |
+| 10 MoESR `gate_branch_tiled` bank conflicts, transition and cuDNN convolutions, `8x16` `project` tile | **Open**, not tried | The first two are about 24-27% of MoESR's time, memory-bound, and not ruled out by the roofline check |
+| 7-14 Per-family kernel rewrites | **Phase 4, done except MoESR** | Items 7-9 and 11-14 are finished apart from the low-priority MoSR row above; item 10 is open as listed |
 | §2.5 FP16 cuFFT, custom FFT, Winograd | Open, experimental | |
 
 ## Host and method
@@ -1110,8 +1112,8 @@ showed no change. Diagnostic builds now use their own cache directory.
 
 ## Phase 4: per-family kernels (items 7-14)
 
-Plan only; nothing below is measured yet. Percentages quoted from the backlog
-are its claims until step 4.0 checks them.
+This is the plan as written before the work; the results follow it. Percentages
+quoted from the backlog are its claims, not measurements.
 
 ### Rules
 
@@ -2256,7 +2258,7 @@ disturbed by another GPU user and is dropped).
 
 **Rejected, measured:**
 
-- **The same epilogue in `direct_3x3`:** 0.5-1.8% slower. It has no residual to
+- **The same epilogue in `direct_3x3`:** 0.5-2% slower. It has no residual to
   read.
 - **FP16 accumulation in `upconv`:** the kernel is 33-36% faster (with the 16-byte
   epilogue and early weight fetch), 0.8-1.1% of the total. With the same plans, FP32
