@@ -90,20 +90,20 @@ workspaces and the FiGSR cap bug, the item 6 VRAM part), then the rest.
 | 12 GateRV3 `inception` in whole-pixel tiles, C = 32 and 64 | **Landed** (phase 4) | 32 channels about -48% to -53%, 64 about -24% to -36%; bit-identical |
 | 12 GateRV3, both | **Done** | Batch-16 -10.4% fp16, -9.6% mixed; batch-1 tile latency -7.5% / -8.3%; PSNR flat |
 | 12 GateRV3 straight port of the GateRV2 kernels | Rejected (phase 4) | They run no faster than what GateRV3 had |
-| 14 ESRGAN 16-byte epilogue in `conv64_res` | **Landed** (phase 4) | Pages about -1% (4x) and -1 to -1.6% (2x) fp16; mixed level; bit-identical |
+| 14 ESRGAN 16-byte epilogue in `conv64_res` | **Landed** (phase 4) | Page throughput fp16 +1.0% (4x), +0.5% (2x); mixed +0.1% / +0.8%; bit-identical |
 | 14 ESRGAN 16-byte epilogue in `direct_3x3` | Rejected (phase 4) | Kernel 0.5-2% slower |
 | 14 ESRGAN FP16 accumulation in `upconv_nearest2x_leaky` | Rejected (phase 4) | -1% total for up to 0.2 dB; FP32 is better in 11 of 14 cases |
 | 14 ESRGAN tail strip batching, `hr_conv1` tile, `hr_conv0` / `conv_first` kernels | Not taken (phase 4) | Computed: no free memory, near the memory floor, under 0.6% |
 | 10 MoESR `project_k16_3tap` in 16-byte accesses | **Landed** (phase 4) | Reduced kernels -11% fp16, -5% mixed; full ones about -2% |
 | 10 MoESR `gate_branch_tiled` shared tile in two planes | **Landed** (phase 4) | Kernel -8% full, -5% reduced; bit-identical |
-| 10 MoESR, both | **Done** | Batch-1 tile at 256 px: -1.3% fp16, -2.0% mixed; fp16 at 128 px -2.9%; PSNR flat |
+| 10 MoESR, both | **Done** | Page throughput +1.4% fp16, +0.8% mixed; batch-1 tile -1.3% / -2.0%, fp16 at 128 px -2.9%; PSNR flat |
 | 10 MoESR branch weights in tap order; 8-byte branch writes in `expand_gate` | Rejected (phase 4) | Weights: kernel 9-11% slower. Writes: -0.9% to +0.3% of a tile |
 | 10 MoESR transition and cuDNN convolutions, `8x16` `project` tile | Not taken (phase 4, computed) | The transitions are about 6% of fp16 and near their limits; the tile only matters below 128 px or on wide GPUs |
 | 7-14 Per-family kernel rewrites | **Phase 4, done** | Apart from the low-priority MoSR row above, every item landed, was rejected with a measurement, or was ruled out by a computed limit |
 | §5.10 SMoSR `stem` in 16-byte writes, 8-byte weight reads | **Landed** | Kernel -85%; it was 11-13% of fp16; bit-identical |
 | §5.10 `conv_gate` (SMoSR, SPAN) and FP16-accumulating SPAN/SMoSR `store_outputs` in 16-byte accesses | **Landed** | SMoSR gate -7.5% fp16, SPAN gate -11% fp16; FP32 accumulation -0.5% to -3% |
 | §5.10 SMoSR tail launched over the unpadded extent | **Landed** | Kernel -10%; bit-identical |
-| §5.10, all of it | **Done** | Tile latency at 256 px: SMoSR -11.5% fp16, -7.7% mixed; SPAN -3.6% fp16, mixed level |
+| §5.10, all of it | **Done** | Page throughput: SMoSR +13.5% fp16, +7.9% mixed; SPAN +6.2% fp16, +0.5% mixed |
 | §5.10 RGB convolution straight from the image, 27 inputs in 2 MMA steps | Not taken | Works: SMoSR kernel -12%, SPAN -31% with `pack`, but 1% or less of the total for a new kernel |
 | §5.10 taller tiles, one-tap tail weights, paired tail stores, 16-byte FP32 `conv_silu` | Rejected | No gain or slower |
 | §2.5 FP16 cuFFT, custom FFT, Winograd | Open, experimental | |
@@ -2414,3 +2414,30 @@ weights) made `gate_branch_tiled` 9-11% slower. Writing the depthwise channels o
 peak FP16 rate, and `expand_residual_norm` 425 us against 350 us to move its data.
 Fusing the two saves one write and read of the 256-channel buffer, at most about
 1% of the total, for a new kernel.
+
+### Page throughput: ESRGAN, SMoSR, SPAN, MoESR
+
+`run_tiled()` on whole pages, including tiling and the copy back, in input MPx/s:
+the build before these four changes (ff1a45a) against 0abf598. Two live processes
+take turns page by page; each figure uses the median time per page and is the mean
+of both start orders. 3 pages (`samples/2x-test` for SMoSR and SPAN,
+`samples/mscale` for the rest), 256 px tiles, batch 1 (MoESR 2), overlap 32
+(ESRGAN 48).
+
+| | Before | After | Change | Old first / new first |
+|---|---:|---:|---:|---:|
+| SMoSR 2x fp16 | 9.293 | 10.549 | **+13.5%** | +14.0% / +13.1% |
+| SMoSR 2x mixed | 6.927 | 7.473 | **+7.9%** | +7.3% / +8.4% |
+| SPAN 2x fp16 | 13.013 | 13.826 | **+6.2%** | +6.6% / +5.8% |
+| SPAN 2x mixed | 9.641 | 9.691 | +0.5% | +0.5% / +0.5% |
+| MoESR 4x fp16 | 0.543 | 0.550 | +1.4% | +1.4% / +1.3% |
+| MoESR 4x mixed | 0.343 | 0.346 | +0.8% | +1.4% / +0.3% |
+| ESRGAN 4x fp16 | 0.266 | 0.269 | +1.0% | +1.1% / +0.9% |
+| ESRGAN 4x mixed | 0.175 | 0.175 | +0.1% | -0.0% / +0.1% |
+| ESRGAN 2x fp16 | 0.991 | 0.996 | +0.5% | +0.6% / +0.5% |
+| ESRGAN 2x mixed | 0.702 | 0.708 | +0.8% | +0.6% / +1.0% |
+
+Read MoESR and ESRGAN as "about 1% or less": they rest on 12-26 page runs per
+build. The absolute rates are low, because desktop programs used about 25% of the
+GPU and two sessions were loaded. ESRGAN 2x fp16 gains less here than in its
+section above (-1.1% and -1.6% tile latency), and so does MoESR mixed.
