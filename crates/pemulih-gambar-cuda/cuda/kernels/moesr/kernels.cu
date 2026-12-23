@@ -972,19 +972,20 @@ __device__ void project_k16_3tap(half* state, half* normalized, const half* in, 
                     var = fmaf(v.y, v.y, fmaf(v.x, v.x, var));
                 }
                 const float inv = rsqrtf(quad_sum(var) * (1.f / 64.f) + 1e-6f);
-                if (!valid) continue;
+                if (valid) {
 #pragma unroll
-                for (int p = 0; p < 2; ++p) {
-                    const int c = 32 * p + 8 * q;
-                    uint4 packed;
+                    for (int p = 0; p < 2; ++p) {
+                        const int c = 32 * p + 8 * q;
+                        uint4 packed;
 #pragma unroll
-                    for (int i = 0; i < 4; ++i) {
-                        const float2 v = vals[p][i];
-                        const float2 nw = load_float2(norm_w + c + 2 * i), nb = load_float2(norm_b + c + 2 * i);
-                        reinterpret_cast<half2*>(&packed)[i] =
-                            __floats2half2_rn(fmaf(v.x * inv, nw.x, nb.x), fmaf(v.y * inv, nw.y, nb.y));
+                        for (int i = 0; i < 4; ++i) {
+                            const float2 v = vals[p][i];
+                            const float2 nw = load_float2(norm_w + c + 2 * i), nb = load_float2(norm_b + c + 2 * i);
+                            reinterpret_cast<half2*>(&packed)[i] =
+                                __floats2half2_rn(fmaf(v.x * inv, nw.x, nb.x), fmaf(v.y * inv, nw.y, nb.y));
+                        }
+                        *reinterpret_cast<uint4*>(normalized + at + c) = packed;
                     }
-                    *reinterpret_cast<uint4*>(normalized + at + c) = packed;
                 }
             }
         }
