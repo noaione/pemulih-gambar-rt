@@ -163,6 +163,29 @@ __device__ __forceinline__ void direct_3x3_strided_xy_leaky_impl(
     }
 }
 
+// Regroups one row of four n8 tiles, held two channels per lane, so quad lane q holds all 8 channels of tile q.
+template<bool HalfAccumulate>
+__device__ __forceinline__ void gather_n8(float2 (&v)[4], const Accumulator<HalfAccumulate>* acc, int half_row, int q) {
+    if constexpr (HalfAccumulate) {
+        const uint4 u = quad_transpose4(acc[0].c[half_row], acc[1].c[half_row], acc[2].c[half_row], acc[3].c[half_row], q);
+        const half2* pairs = reinterpret_cast<const half2*>(&u);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) v[i] = __half22float2(pairs[i]);
+    } else {
+        uint4 u[2];
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const int c = 2 * half_row + i;
+            u[i] = quad_transpose4(__float_as_uint(acc[0].c[c]), __float_as_uint(acc[1].c[c]),
+                                   __float_as_uint(acc[2].c[c]), __float_as_uint(acc[3].c[c]), q);
+        }
+        v[0] = make_float2(__uint_as_float(u[0].x), __uint_as_float(u[1].x));
+        v[1] = make_float2(__uint_as_float(u[0].y), __uint_as_float(u[1].y));
+        v[2] = make_float2(__uint_as_float(u[0].z), __uint_as_float(u[1].z));
+        v[3] = make_float2(__uint_as_float(u[0].w), __uint_as_float(u[1].w));
+    }
+}
+
 template<bool HalfAccumulate>
 __device__ __forceinline__ void conv64_res_impl(
     const half* x,
@@ -289,42 +312,45 @@ __device__ __forceinline__ void conv64_res_impl(
     }
 
     const size_t batch_pix = size_t(batch) * h * w;
-
+    const int q = lane & 3;
 #pragma unroll
     for (int m_tile = 0; m_tile < 2; ++m_tile) {
         const int gy = by0 + warp_id * 2 + m_tile;
-        if (gy >= h) continue;
 #pragma unroll
         for (int half_row = 0; half_row < 2; ++half_row) {
-            const int col = (lane >> 2) + 8 * half_row;
-            const int gx = bx0 + col;
-            if (gx < w) {
-                const size_t px_idx = batch_pix + size_t(gy) * w + gx;
+            const int gx = bx0 + (lane >> 2) + 8 * half_row;
+            const size_t px_idx = batch_pix + size_t(gy) * w + gx;
 #pragma unroll
-                for (int g = 0; g < 8; ++g) {
-                    const int out_c = g * 8 + (lane & 3) * 2;
-                    const float2 b_pair = *reinterpret_cast<const float2*>(bias + out_c);
-                    const int group_c = (g & 3) * 8 + (lane & 3) * 2;
-                    const size_t res_off = px_idx * res_stride + (g >> 2) * res_group + group_c;
-                    const float2 r_pair = __half22float2(*reinterpret_cast<const half2*>(res_in + res_off));
-                    float2 v = acc[m_tile][g].pair(half_row);
-                    const float y0 = (v.x + b_pair.x) * conv_scale + r_pair.x;
-                    const float y1 = (v.y + b_pair.y) * conv_scale + r_pair.y;
-                    if (rrdb_buf == nullptr) {
-                        const half2 h2 = __floats2half2_rn(y0, y1);
-                        *reinterpret_cast<unsigned*>(dst + res_off) =
-                            *reinterpret_cast<const unsigned*>(&h2);
-                    } else {
-                        half* rrdb_px = rrdb_buf + px_idx * 32 + (g >> 2) * plane + group_c;
-                        const float2 rr = __half22float2(*reinterpret_cast<const half2*>(rrdb_px));
-                        const half2 h2 = __floats2half2_rn(rr.x + 0.2f * y0, rr.y + 0.2f * y1);
-                        const unsigned packed = *reinterpret_cast<const unsigned*>(&h2);
-                        *reinterpret_cast<unsigned*>(rrdb_px) = packed;
-                        if (dst != nullptr) {
-                            *reinterpret_cast<unsigned*>(dst + res_off) = packed;
-                        }
-                    }
+            for (int p = 0; p < 2; ++p) {
+                float2 v[4];
+                gather_n8<HalfAccumulate>(v, acc[m_tile] + p * 4, half_row, q);
+                if (gy >= h || gx >= w) continue;
+                const size_t res_off = px_idx * res_stride + p * res_group + q * 8;
+                const uint4 r_raw = *reinterpret_cast<const uint4*>(res_in + res_off);
+                const half2* r = reinterpret_cast<const half2*>(&r_raw);
+                const float2* b8 = reinterpret_cast<const float2*>(bias + p * 32 + q * 8);
+                float2 y[4];
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const float2 bi = b8[i], ri = __half22float2(r[i]);
+                    y[i] = make_float2((v[i].x + bi.x) * conv_scale + ri.x, (v[i].y + bi.y) * conv_scale + ri.y);
                 }
+                half2 out[4];
+                if (rrdb_buf == nullptr) {
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) out[i] = __floats2half2_rn(y[i].x, y[i].y);
+                } else {
+                    uint4* rrdb_px = reinterpret_cast<uint4*>(rrdb_buf + px_idx * 32 + p * plane + q * 8);
+                    const uint4 rr_raw = *rrdb_px;
+                    const half2* rr = reinterpret_cast<const half2*>(&rr_raw);
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        const float2 s = __half22float2(rr[i]);
+                        out[i] = __floats2half2_rn(s.x + 0.2f * y[i].x, s.y + 0.2f * y[i].y);
+                    }
+                    *rrdb_px = *reinterpret_cast<const uint4*>(out);
+                }
+                if (dst != nullptr) *reinterpret_cast<uint4*>(dst + res_off) = *reinterpret_cast<const uint4*>(out);
             }
         }
     }

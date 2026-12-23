@@ -35,6 +35,7 @@
   - **GateRV3** (`fp16`, `mixed`): rewritten spatial gate and inception kernels (10% faster batches, 8% lower tile latency at 128 px; same PSNR), and the strided 48→32 1×1 kernel dropped in the Rust port is back (~1.5% lower `fp16` tile latency).
     - `fp16_conv_accum` is now on by default (5% faster batches, 4% lower tile latency; at most 0.011 dB lower raw PSNR on test pages). Set it to `0` for the previous output.
     - `fuse_gate_pool` and `fuse_silu` no longer have an effect, since built-in kernels already do both. The `fused_silu_count` diagnostic is removed.
+  - **ESRGAN** (`fp16`): coalesced residual reads and writes in the 64-channel trunk convolution (~1% faster, output unchanged).
 
 ### Fixed
 

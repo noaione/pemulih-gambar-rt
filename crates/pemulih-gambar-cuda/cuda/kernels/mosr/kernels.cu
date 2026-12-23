@@ -903,22 +903,6 @@ extern "C" __global__ void fill_noise_f32(float* out, int total) {
 // (dim = 64, hidden = 96)
 // ---------------------------------------------------------------------------
 
-__device__ __forceinline__ uint4 quad_transpose4(unsigned v0, unsigned v1, unsigned v2, unsigned v3, int q) {
-    const unsigned s1 = __shfl_xor_sync(0xffffffff, (q & 1) ? v0 : v1, 1);
-    if (q & 1) v0 = s1;
-    else v1 = s1;
-    const unsigned s3 = __shfl_xor_sync(0xffffffff, (q & 1) ? v2 : v3, 1);
-    if (q & 1) v2 = s3;
-    else v3 = s3;
-    const unsigned t0 = __shfl_xor_sync(0xffffffff, (q & 2) ? v0 : v2, 2);
-    if (q & 2) v0 = t0;
-    else v2 = t0;
-    const unsigned t1 = __shfl_xor_sync(0xffffffff, (q & 2) ? v1 : v3, 2);
-    if (q & 2) v1 = t1;
-    else v3 = t1;
-    return make_uint4(v0, v1, v2, v3);
-}
-
 template<bool HalfAccumulate, int Dim, int Hidden>
 __device__ void mosr_expand_gate_impl(half* gated_planar, half* dw_v, half* dw_g, const half* norm_out,
                                       const half* packed_weight, const float* packed_bias, int h, int w, int tiles_x,

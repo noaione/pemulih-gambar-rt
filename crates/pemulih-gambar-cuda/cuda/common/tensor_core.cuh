@@ -124,6 +124,23 @@ template<> struct Accumulator<true> {
     __device__ __forceinline__ unsigned packed_half2(int half_row) const { return c[half_row]; }
 };
 
+// 4x4 transpose across a quad: lane q gets element q of each lane's (v0, v1, v2, v3).
+__device__ __forceinline__ uint4 quad_transpose4(unsigned v0, unsigned v1, unsigned v2, unsigned v3, int q) {
+    const unsigned s1 = __shfl_xor_sync(0xffffffff, (q & 1) ? v0 : v1, 1);
+    if (q & 1) v0 = s1;
+    else v1 = s1;
+    const unsigned s3 = __shfl_xor_sync(0xffffffff, (q & 1) ? v2 : v3, 1);
+    if (q & 1) v2 = s3;
+    else v3 = s3;
+    const unsigned t0 = __shfl_xor_sync(0xffffffff, (q & 2) ? v0 : v2, 2);
+    if (q & 2) v0 = t0;
+    else v2 = t0;
+    const unsigned t1 = __shfl_xor_sync(0xffffffff, (q & 2) ? v1 : v3, 2);
+    if (q & 2) v1 = t1;
+    else v3 = t1;
+    return make_uint4(v0, v1, v2, v3);
+}
+
 __device__ __forceinline__ float quad_sum(float value) {
     value += __shfl_xor_sync(0xffffffff, value, 1);
     value += __shfl_xor_sync(0xffffffff, value, 2);

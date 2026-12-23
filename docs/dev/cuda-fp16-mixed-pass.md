@@ -89,7 +89,11 @@ workspaces and the FiGSR cap bug, the item 6 VRAM part), then the rest.
 | 12 GateRV3 `inception` in whole-pixel tiles, C = 32 and 64 | **Landed** (phase 4) | 32 channels about -48% to -53%, 64 about -24% to -36%; bit-identical |
 | 12 GateRV3, both | **Done** | Batch-16 -10.4% fp16, -9.6% mixed; batch-1 tile latency -7.5% / -8.3%; PSNR flat |
 | 12 GateRV3 straight port of the GateRV2 kernels | Rejected (phase 4) | They run no faster than what GateRV3 had |
-| 7-14 Per-family kernel rewrites | **Phase 4, in progress** | Re-ranked after the roofline check; see "Roofline summary" |
+| 14 ESRGAN 16-byte epilogue in `conv64_res` | **Landed** (phase 4) | Pages about -1% (4x) and -1 to -1.6% (2x) fp16; mixed level; bit-identical |
+| 14 ESRGAN 16-byte epilogue in `direct_3x3` | Rejected (phase 4) | 0 to 2% slower |
+| 14 ESRGAN FP16 accumulation in `upconv_nearest2x_leaky` | Rejected (phase 4) | -1% total for up to 0.2 dB; FP32 is better in 11 of 14 cases |
+| 14 ESRGAN tail strip batching, `hr_conv1` tile, `hr_conv0` / `conv_first` kernels | Not taken (phase 4) | Computed: no free memory, near the memory floor, under 0.6% |
+| 7-14 Per-family kernel rewrites | **Phase 4, done** | Every item landed, was rejected with a measurement, or was ruled out by a computed limit |
 | §2.5 FP16 cuFFT, custom FFT, Winograd | Open, experimental | |
 
 ## Host and method
@@ -2217,3 +2221,58 @@ another GPU may rank the candidates differently; that is not measured.
 Removing `fuse_silu` changed no output: 30 tensors are bit-identical to the
 previous build (GateRV3 digital and IDC with the options off and on, and ESRGAN,
 which shares the cuDNN graph code; all three precisions).
+
+### Landed: ESRGAN `conv64_res` epilogue (item 14)
+
+Item 14 was about the tail, but the profile puts most of the time elsewhere (4x,
+256 px, batch 1, fp16): `direct_3x3` 52.5%, `conv64_res` 39.5%, `upconv` 3.6%,
+`hr_conv0` (cuDNN) 3.0%, `hr_conv1` 0.8%, `conv_first` 0.1%.
+
+`conv64_res` read its one or two residuals and wrote its output 4 bytes at a
+time. Each quad now transposes its results, so a lane handles 8 channels in one
+16-byte access. Kernel alone, random data, 256x256 (median of 16 alternating
+pairs; the two numbers are two runs):
+
+| Use | fp16 | Mixed |
+|---|---:|---:|
+| RDB residual | -2.0% / -1.5% | +0.2% / -2.1% |
+| RRDB residual | -3.8% / -3.6% | -1.6% / -1.0% |
+| `conv_body` | -5.4% / -4.7% | -0.4% / -0.2% |
+
+Output is bit-identical at 256x256 and 2x77x91 in every mode.
+
+`benchmark_esrgan.py`, MangaJaNai 1300p, 3 pages, 256 px, batch 1, overlap 48,
+fp16, alternating rounds:
+
+| | 4x before | 4x after | 2x before | 2x after |
+|---|---:|---:|---:|---:|
+| Batch-1 tile latency (ms) | 108.55 / 109.34 | 107.79 / 107.83 | 31.42 / 31.57 | 31.07 / 31.05 |
+| Raw PSNR (dB) | 53.737 | 53.737 | 59.176 | 59.176 |
+| SSIMULACRA2 mean / min | 86.607 / 85.951 | 86.607 / 85.951 | 89.898 / 89.555 | 89.898 / 89.555 |
+| Peak page VRAM above background (MiB) | 82 | 82 | 52 | 52 |
+
+Mixed 4x is level (158.29 -> 157.89 ms in the one clean pair; the second was
+disturbed by another GPU user and is dropped).
+
+**Rejected, measured:**
+
+- **The same epilogue in `direct_3x3`:** 0.5-1.8% slower. It has no residual to
+  read.
+- **FP16 accumulation in `upconv`:** the kernel is 33-36% faster (with the 16-byte
+  epilogue and early weight fetch), 0.8-1.1% of the total. With the same plans, FP32
+  accumulation scores higher on all three 2x pages (0.06-0.15 dB) and all eight
+  synthetic inputs (2x 0.14-0.20 dB, 4x about 0.03 dB); the three 4x pages prefer
+  FP16 (0.01-0.28 dB). FP32 stays under the 1-2% rule. In FP32 the other two
+  changes give 1-2% of `upconv`, about 0.05% of the total.
+
+**Not taken, computed:**
+
+- **Batching tail strips:** the strip window already fills the free trunk memory
+  (`memory.rs`), so two strips at once need a larger arena.
+- **Taller `hr_conv1` tile:** 110 us per strip against 87 us to read its input at
+  peak bandwidth, in 0.8% of the time.
+- **Custom `hr_conv0`:** cuDNN takes 428 us per strip against 349 us at peak FP16
+  rate, so at most 0.6% of the total. `conv_first` is 0.1%.
+- **Dropping cuDNN for memory:** its workspace here is 0 MiB (the backlog says up to
+  512) and a handle takes 2 MiB. What it does cost is 3.6-4.5 s of plan tuning on
+  the first run of each shape, and 10-20 ms once cached.
