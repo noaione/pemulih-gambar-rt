@@ -263,6 +263,7 @@ INCEPTION(32, 128)
 INCEPTION(64, 64)
 INCEPTION(128, 32)
 INCEPTION(256, 16)
+#undef INCEPTION
 
 extern "C" __global__ void global_skip(half2* out, const half2* in, const half2* skip,
                                        const half2* gamma, int channels, int total) {
