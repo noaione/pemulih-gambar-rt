@@ -6,7 +6,7 @@ build-backend = "maturin"
 
 [project]
 name = "pemulih-gambar-rt"
-version = "0.2.1"
+version = "0.3.0"
 description = "Native CUDA, HIP and Vulkan inference runtime for image restoration and upscaling models"
 readme = "README.md"
 license = "MPL-2.0"

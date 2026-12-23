@@ -12,7 +12,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.2.1"
+version = "0.3.0"
 edition = "2024"
 license = "MPL-2.0"
 authors = ["noaione <hi@n4o.xyz>"]
@@ -27,11 +27,11 @@ pemulih-gambar-vulkan = { path = "crates/pemulih-gambar-vulkan" }
 pemulih-gambar-hip = { path = "crates/pemulih-gambar-hip" }
 
 libloading = "0.9.1"
-libc = "0.2.191"
+libc = "0.2.192"
 sha2 = "0.11.3"
 miniz_oxide = "0.9.1"
 tempfile = "3.27.0"
-thiserror = "2.0.21"
+thiserror = "2.0.23"
 clap = { version = "4.6.10", features = ["derive"] }
 pyo3 = { version = "0.30.1", features = ["abi3-py312"] }
 numpy = { version = "0.30.0", features = ["half"] }
@@ -41,7 +41,7 @@ candle-core = { version = "0.11.1", default-features = false }
 candle-nn = { version = "0.11.1", default-features = false }
 # Unreleased ash master: Vulkan 1.4.352 headers (cooperative_matrix2, cooperative_vector).
 ash = { git = "https://github.com/ash-rs/ash", rev = "262b731dca440eba411f2abd70cbfc3c7edec0d2", default-features = false, features = ["loaded", "debug", "std"] }
-zip = { version = "9.10.0", default-features = false }
+zip = { version = "9.10.1", default-features = false }
 png = "0.18.1"
 
 [workspace.lints.rust]

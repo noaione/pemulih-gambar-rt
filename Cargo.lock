@@ -189,7 +189,7 @@ dependencies = [
  "rand_distr",
  "rayon",
  "safetensors",
- "thiserror 2.0.21",
+ "thiserror 2.0.23",
  "tokenizers",
  "yoke",
  "zerocopy",
@@ -209,7 +209,7 @@ dependencies = [
  "rayon",
  "safetensors",
  "serde",
- "thiserror 2.0.21",
+ "thiserror 2.0.23",
 ]
 
 [[package]]
@@ -824,9 +824,9 @@ dependencies = [
 
 [[package]]
 name = "libc"
-version = "0.2.191"
+version = "0.2.192"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
+checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
 
 [[package]]
 name = "libloading"
@@ -1107,7 +1107,7 @@ checksum = "2ee67f1008b1ba2321834326597b8e186293b049a023cdef258527550b9935b4"
 
 [[package]]
 name = "pemulih-gambar-cli"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "clap",
  "half",
@@ -1119,29 +1119,29 @@ dependencies = [
 
 [[package]]
 name = "pemulih-gambar-common"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "sha2",
  "tempfile",
- "thiserror 2.0.21",
+ "thiserror 2.0.23",
 ]
 
 [[package]]
 name = "pemulih-gambar-cuda"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "libc",
  "libloading 0.9.1",
  "miniz_oxide 0.9.1",
  "pemulih-gambar-common",
  "sha2",
- "thiserror 2.0.21",
+ "thiserror 2.0.23",
  "windows-sys 0.101.0",
 ]
 
 [[package]]
 name = "pemulih-gambar-export"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "candle-core",
  "candle-nn",
@@ -1149,13 +1149,13 @@ dependencies = [
  "pemulih-gambar-common",
  "sha2",
  "tempfile",
- "thiserror 2.0.21",
+ "thiserror 2.0.23",
  "zip",
 ]
 
 [[package]]
 name = "pemulih-gambar-hip"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "libloading 0.9.1",
  "pemulih-gambar-common",
@@ -1163,7 +1163,7 @@ dependencies = [
 
 [[package]]
 name = "pemulih-gambar-py"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "half",
  "numpy",
@@ -1175,7 +1175,7 @@ dependencies = [
 
 [[package]]
 name = "pemulih-gambar-rt"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "half",
  "pemulih-gambar-common",
@@ -1183,15 +1183,15 @@ dependencies = [
  "pemulih-gambar-hip",
  "pemulih-gambar-vulkan",
  "sha2",
- "thiserror 2.0.21",
+ "thiserror 2.0.23",
 ]
 
 [[package]]
 name = "pemulih-gambar-vulkan"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "ash",
- "thiserror 2.0.21",
+ "thiserror 2.0.23",
 ]
 
 [[package]]
@@ -1708,11 +1708,11 @@ dependencies = [
 
 [[package]]
 name = "thiserror"
-version = "2.0.21"
+version = "2.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "09e52cb86a36cede5cb101bf8908837b3e4c6e5e59fe7fd85c23fb56200d189e"
+checksum = "9db61b622b9f55b89547fe01fd3aa62b9a706d134861ddb1756ee1ddab6749e2"
 dependencies = [
- "thiserror-impl 2.0.21",
+ "thiserror-impl 2.0.23",
 ]
 
 [[package]]
@@ -1728,9 +1728,9 @@ dependencies = [
 
 [[package]]
 name = "thiserror-impl"
-version = "2.0.21"
+version = "2.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fe5197923287db20a58125f0bc85c062f7f2c892de97b18c356f9efb14b28524"
+checksum = "647b465dac7ed29b9fc76840e98499e8923b0a8f4c559590c8a5aead4a78422b"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1764,7 +1764,7 @@ dependencies = [
  "serde",
  "serde_json",
  "spm_precompiled",
- "thiserror 2.0.21",
+ "thiserror 2.0.23",
  "unicode-normalization-alignments",
  "unicode-segmentation",
  "unicode_categories",
@@ -2015,9 +2015,9 @@ dependencies = [
 
 [[package]]
 name = "zip"
-version = "9.10.0"
+version = "9.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9fffaf455379727f22cc7e9c3cbb53957829e61d7d92d8462d626e7f9114d304"
+checksum = "2818a6b0a5ec71ca380f55ac6af397b26bfdb8e3764115e2e628245e096a6611"
 dependencies = [
  "constant_time_eq",
  "crc32fast",

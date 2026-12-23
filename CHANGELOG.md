@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+Nothing yet!
+
+## [0.3.0] - 2026-12-23
+
 ### Added
 
 - `get_session_info()["diagnostics"]["tiler_page_device_used_bytes"]` reports peak device memory in use during the last CUDA `run_tiled()` call.
