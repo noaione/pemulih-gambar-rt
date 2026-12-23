@@ -26,7 +26,7 @@ The build script resolves `hipcc` from `HIPCXX`, then `PGRT_HIP_ROOT`,
 `ROCM_PATH`, `HIP_PATH`, or `ROCM_HOME` (`bin/hipcc`), then `PATH`.
 
 The source tree mirrors the CUDA layout. `hip/kernels/gaterv3/` holds the model
-kernels, `hip/common/` holds shared device code, and `hip/tiling/` includes the
+kernels (`common.hpp` is shared by both variants and independent of CUDA), `hip/common/` holds shared device code, and `hip/tiling/` includes the
 shared CUDA tiling kernels. The HIP crate dynamically loads the runtime and exposes Rust types for modules, buffers, streams, and
 graphs. The GateRV3 runner in `pemulih-gambar-rt` resolves kernel symbols,
 binds arguments, and captures and replays the graph in Rust.

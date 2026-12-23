@@ -49,7 +49,7 @@ workspaces and the FiGSR cap bug, the item 6 VRAM part), then the rest.
 | 6a FDAT upsample strips `[23, 9]` -> `[16, 16]` | **Rejected** | Arena unchanged (the trunk sets the peak); mixed b16 about 1.5% slower |
 | 6b SM-adaptive Gram width (128 -> 256) | Open, not measurable here | Speed claim is for `sm_89`/`sm_120`; this host is `sm_86` |
 | §2.5 L2 persistence, `sm_120` `stmatrix` | Open, not measurable here | Ada/Blackwell only |
-| Decouple HIP from the CUDA sources | Open, for the next HIP session | HIP builds `cuda/kernels/gaterv3`, `cuda/common/resize_rgb.cuh` and `cuda/tiling` from the CUDA tree. Give HIP its own copies (rewritten on the HIP side) so CUDA changes stop reaching it |
+| Decouple HIP from the CUDA sources | **GateRV3 done**; tiling open | HIP has its own `gaterv3/common.hpp`, compiled output byte-identical. It still builds `cuda/tiling` from the CUDA tree |
 | 8 GFISRv2 `cp.async` wait split, `a_frag` spill fix | **Rejected** (phase 4) | No change measured; no spills exist; both kernels run at 75-94% of tensor-core peak |
 | 8 GFISRv2 mixed spectral projection loads | **Landed** (phase 4) | 16-byte loads: kernel -16%, mixed GPU time -1.3%, bit-identical |
 | 13 MoSR fp16 `project_res_norm` occupancy | **Landed** (phase 4) | `__launch_bounds__(256, 2)`: kernel -24.5%, batch-1 tile latency -6.3%, PSNR unchanged |
@@ -1124,12 +1124,9 @@ are its claims until step 4.0 checks them.
 - Claims about wide GPUs (SM fill, `sm_89`/`sm_120`) cannot be measured here.
   Such changes land only if they are neutral or better here, with the block
   counts computed, and are marked as unmeasured on wide GPUs.
-- HIP compiles `cuda/kernels/gaterv3`, `cuda/common/resize_rgb.cuh` and
-  `cuda/tiling` (`pemulih-gambar-hip/build.rs:200-202`). GateRV3 kernel changes
-  therefore reach HIP and cannot be built here (no hipcc). They may break the
-  HIP build; that is accepted and fixed later on HIP hardware. Each such commit
-  says so in the doc. The other families' CUDA kernels are CUDA-only. Vulkan is
-  unaffected.
+- HIP compiles `cuda/tiling` from the CUDA tree, so tiling changes reach it; all
+  model kernels are separate. HIP builds can be checked here by cross-compiling
+  (see "GateRV3 spatial kernels"), but not run. Vulkan is unaffected.
 - Respect the backlog's "Known Dead Ends" list (section 6).
 
 ### 4.0 Baseline profile
@@ -1195,7 +1192,7 @@ first.
    - Port GateRV2's register-weight `local_gate` and all-level `gate_pool`.
    - Branch-grouped `inception`.
 
-   These reach HIP and may break it (see Rules). Report against the GateRV3
+   These no longer reach HIP (see Rules). Report against the GateRV3
    baseline configuration (128 px, batch 16).
 9. **ESRGAN (item 14).**
    - Batch the tail strips, `HalfAccum` template for `upconv_nearest2x_leaky`,
@@ -2143,8 +2140,9 @@ at C = 32), because each pass fetches the same pixels again. Whole-pixel tiles
 without staging only match the old kernel (717-770 us fp16): the branch warps
 wait on 18 to 30 scattered loads in a row.
 
-**HIP is unaffected.** It includes this file, so the old gate, pooling and
-fine-level `inception` kernels stay behind `__HIPCC__`. Cross-compiled with the
+**HIP is unaffected.** It included this file at the time (split in the next
+section), so the old gate, pooling and fine-level `inception` kernels stayed
+behind `__HIPCC__`. Cross-compiled with the
 pinned ROCm 10.2.0 SDK for the four default targets, all of its `gaterv3` kernels
 (92 to 107 per target) have identical code, descriptors and metadata before and
 after; only their order in the file differs. A changed constant in `normalize_from`
@@ -2155,3 +2153,16 @@ To repeat it on Windows or Linux without an AMD GPU, install the SDK as CI does
 compare `hipcc -std=c++17 -O3 -fuse-cuid=none --offload-device-only -S
 --offload-arch=<target>` per kernel. Without `-fuse-cuid=none` every build
 differs, because clang adds a random unit ID.
+
+### Landed: GateRV3 HIP kernels split from CUDA
+
+HIP's GateRV3 included CUDA's `kernels.cu`, with 11 `__HIPCC__` switches between
+them. The HIP side of that file is now `hip/kernels/gaterv3/common.hpp`, with
+`resize_rgb` inlined; the CUDA file has no HIP branches left.
+
+- **HIP:** the uncompressed code objects are byte-identical before and after on all
+  four default targets (`-fuse-cuid=none`), compiled with CUDA's `gaterv3` and
+  `resize_rgb.cuh` absent from the tree.
+- **CUDA:** the `sm_86` cubin and both PTX targets are byte-identical, so cached
+  plans stay valid.
+- **Still shared:** `hip/tiling/kernels.hip` includes `cuda/tiling/kernels.cu`.

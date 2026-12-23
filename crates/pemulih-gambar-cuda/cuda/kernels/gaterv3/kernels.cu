@@ -1,10 +1,8 @@
-#if !defined(__HIPCC__)
 #include <cuda_fp16.h>
 #include <mma.h>
 #include "../../common/tensor_core.cuh"
 
 namespace wmma = nvcuda::wmma;
-#endif
 
 __device__ float read(const half* values, int index) { return __half2float(values[index]); }
 
@@ -81,74 +79,6 @@ extern "C" __global__ void bias(half* out, const half* b, int channels, int tota
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < total) out[i] = read(out, i) + read(b, i % channels);
 }
-
-// CUDA uses `local_gate_tile`, which also pools (tiles.cuh).
-#if defined(__HIPCC__)
-template<int channels, int square>
-__device__ __forceinline__ half2 local_gate_value(const half2* in, const half2* weight,
-                                                  const half2* bias, int pixel, int g, int h = square, int w = square) {
-    constexpr int groups = channels / 2;
-    int x = pixel % w, y = pixel / w % h;
-    float2 a = __half22float2(bias[g]), b = __half22float2(bias[g + groups]);
-    #pragma unroll
-    for (int ky = -1; ky <= 1; ++ky) {
-        #pragma unroll
-        for (int kx = -1; kx <= 1; ++kx) {
-            if (y + ky < 0 || y + ky >= h || x + kx < 0 || x + kx >= w) continue;
-            int pos = (pixel + ky * w + kx) * channels;
-            int k = ((ky + 1) * 3 + kx + 1) * 2 * channels;
-            float2 left = __half22float2(in[pos + g]);
-            float2 right = __half22float2(in[pos + g + groups]);
-            float2 wa0 = __half22float2(weight[k + g]);
-            float2 wa1 = __half22float2(weight[k + channels + g]);
-            float2 wb0 = __half22float2(weight[k + g + groups]);
-            float2 wb1 = __half22float2(weight[k + channels + g + groups]);
-            a.x = fmaf(left.y, wa1.x, fmaf(left.x, wa0.x, a.x));
-            a.y = fmaf(left.y, wa1.y, fmaf(left.x, wa0.y, a.y));
-            b.x = fmaf(right.y, wb1.x, fmaf(right.x, wb0.x, b.x));
-            b.y = fmaf(right.y, wb1.y, fmaf(right.x, wb0.y, b.y));
-        }
-    }
-    return __floats2half2_rn(a.x * b.x, a.y * b.y);
-}
-
-template<int channels, int square>
-__device__ void local_gate(half2* out, const half2* in, const half2* weight,
-                           const half2* bias, int total, int h = square, int w = square) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < total)
-        out[i] = local_gate_value<channels, square>(in, weight, bias, i / (channels / 2), i % (channels / 2), h, w);
-}
-
-template<bool Linear>
-__device__ void mean_partial_spatial(float* out, const half* in, int pixels,
-                                         int channels, int chunks) {
-    // Each warp reads 32 consecutive channels. Warps partition the spatial sum.
-    __shared__ float partial[8][32];
-    int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
-    int blocks = channels / 32;
-    int row = Linear ? blockIdx.x / blocks : blockIdx.y;
-    int c = (Linear ? blockIdx.x % blocks : blockIdx.x) * 32 + lane;
-    int n = row / chunks;
-    int start = row % chunks * 256;
-    float acc = 0.0f;
-    for (int p = start + warp; p < pixels && p < start + 256; p += 8)
-        acc += read(in, (n * pixels + p) * channels + c);
-    partial[warp][lane] = acc;
-    __syncthreads();
-    if (!warp) {
-        #pragma unroll
-        for (int i = 1; i < 8; ++i) acc += partial[i][lane];
-        out[row * channels + c] = acc;
-    }
-}
-extern "C" __global__ void mean_partial(float* y, const half* x, int pixels, int channels, int chunks) {
-    mean_partial_spatial<false>(y, x, pixels, channels, chunks);
-}
-extern "C" __global__ void mean_partial_dynamic(float* y, const half* x, int pixels, int channels, int chunks) {
-    mean_partial_spatial<true>(y, x, pixels, channels, chunks);
-}
-#endif
 
 template<int Threads>
 __device__ void mean_project_group(half* out, const float* partial, const half* weight,
@@ -243,18 +173,6 @@ __device__ void inception(half2* out, const half2* in, const half2* weight,
     out[inplace ? (pixel * stride + c) : i] = __floats2half2_rn(mish(g.x) * v.x, mish(g.y) * v.y);
 }
 
-#if defined(__HIPCC__)
-#define LOCAL_GATE(C, W) \
-extern "C" __global__ void local_gate##C(half2* y, const half2* x, const half2* k, \
-                                        const half2* b, int total) { local_gate<C, W>(y, x, k, b, total); } \
-extern "C" __global__ void local_gate##C##_dynamic(half2* y, const half2* x, const half2* k, \
-    const half2* b, int h, int w, int total) { local_gate<C, 0>(y, x, k, b, total, h, w); }
-LOCAL_GATE(32, 128)
-LOCAL_GATE(64, 64)
-LOCAL_GATE(128, 32)
-LOCAL_GATE(256, 16)
-#endif
-
 #define INCEPTION(C, W) \
 extern "C" __global__ void inception##C(half2* y, const half2* x, const half2* k, \
                                        const half2* b, int inplace, int total) { \
@@ -264,11 +182,7 @@ extern "C" __global__ void inception##C##_dynamic(half2* y, const half2* x, cons
     const half2* b, int h, int w, int inplace, int total) { \
     inception<C / 2, 0>(y, x, k, b, total, h, w, inplace != 0); \
 }
-// CUDA uses `inception_tile` for the two finest levels (tiles.cuh).
-#if defined(__HIPCC__)
-INCEPTION(32, 128)
-INCEPTION(64, 64)
-#endif
+// The two finest levels use `inception_tile` (tiles.cuh).
 INCEPTION(128, 32)
 INCEPTION(256, 16)
 
@@ -391,7 +305,6 @@ __device__ void attention_softmax(half* p, const half* scores, int query, int la
     p[query * 64 + lane + 32] = __high2half(probabilities);
 }
 
-#if !defined(PGRT_NO_MATMUL)
 template<class Acc>
 __device__ void attend(half* out, const half* in) {
     // A CTA owns one complete head: 64 spatial tokens, 32 channels per token.
@@ -444,10 +357,7 @@ __device__ void attend(half* out, const half* in) {
 }
 
 extern "C" __global__ void attention(half* y, const half* x) { attend<float>(y, x); }
-#if !defined(__HIPCC__)
 extern "C" __global__ void attention16(half* y, const half* x) { attend<half>(y, x); }
-#endif
-#endif
 
 extern "C" __global__ void gate(half* out, const half* in, const half* attn,
                                  int stride, int total) {
@@ -483,11 +393,9 @@ extern "C" __global__ void shuffle_concat(half2* out, const half2* in, const hal
     }
 }
 
-#if !defined(__HIPCC__)
 #include "fp16.cuh"
 #include "tiles.cuh"
 #include "fp32.cuh"
-#endif
 
 #include "../../common/resize_rgb.cuh"
 
@@ -555,55 +463,6 @@ extern "C" __global__ void attention16_dynamic(half* y, const half* x, int token
     attend_dynamic<half>(y, x, tokens);
 }
 
-#if defined(__HIPCC__)
-// Each half warp owns one pixel and all 32 gated channels. The gate is
-// materialized in FP16 because the later channel scaling also reads it.
-template<int Square>
-__device__ void gate_pool(half2* out, float2* partial, const half2* in,
-                           const half2* weights, const half2* bias,
-                           int h = Square, int w = Square, int chunks = 0) {
-    constexpr int groups = 16, pixels_per_step = 16, chunk = 64;
-    int g = threadIdx.x % groups, lane_pixel = threadIdx.x / groups;
-    int base = blockIdx.x * chunk;
-    int count = chunk;
-    if constexpr (Square == 0) {
-        // Lay out partials by image, including a final short chunk if needed.
-        const int pixels = h * w;
-        const int start = (blockIdx.x % chunks) * chunk;
-        base = (blockIdx.x / chunks) * pixels + start;
-        count = min(chunk, pixels - start);
-    }
-    __shared__ float2 sums[pixels_per_step][groups];
-    float2 acc{0.f, 0.f};
-    for (int p = lane_pixel; p < count; p += pixels_per_step) {
-        int pixel = base + p;
-        half2 value = local_gate_value<32, Square>(in, weights, bias, pixel, g, h, w);
-        out[pixel * groups + g] = value;
-        float2 rounded = __half22float2(value);
-        acc.x += rounded.x;
-        acc.y += rounded.y;
-    }
-    sums[lane_pixel][g] = acc;
-    __syncthreads();
-    if (!lane_pixel) {
-        for (int p = 1; p < pixels_per_step; ++p) {
-            acc.x += sums[p][g].x;
-            acc.y += sums[p][g].y;
-        }
-        partial[blockIdx.x * groups + g] = acc;
-    }
-}
-
-extern "C" __global__ void gate_pool32(half2* y, float2* p, const half2* x,
-                                        const half2* k, const half2* b) {
-    gate_pool<128>(y, p, x, k, b);
-}
-extern "C" __global__ void gate_pool32_dynamic(half2* y, float2* p, const half2* x,
-                                                const half2* k, const half2* b, int h, int w, int chunks) {
-    gate_pool<0>(y, p, x, k, b, h, w, chunks);
-}
-#endif
-
 template<int C, bool Local, bool Full>
 __device__ void residual_norm(half2* residual, half2* normalized, const half2* a,
                               const half2* b, const half2* skip, const half2* gamma,
@@ -612,7 +471,6 @@ __device__ void residual_norm(half2* residual, half2* normalized, const half2* a
     auto source = [=](int p, int c) {
         int index = p * pairs + c;
         half2 value;
-#if !defined(__HIPCC__)
         if constexpr (Full) {
             if constexpr (Local) {
                 half2 gate = __hmul2(a[index], b[(p / pixels) * pairs + c]);
@@ -622,7 +480,6 @@ __device__ void residual_norm(half2* residual, half2* normalized, const half2* a
                 value = b ? __hfma2(activation, gamma[c], b[index]) : activation;
             }
         } else
-#endif
         {
             float2 x = __half22float2(a[index]);
             if constexpr (Local) {
@@ -644,10 +501,8 @@ __device__ void residual_norm(half2* residual, half2* normalized, const half2* a
         residual[index] = value;
         return value;
     };
-#if !defined(__HIPCC__)
     if constexpr (Full) normalize16_from<C>(normalized, scale, offset, total_pixels, source);
     else
-#endif
     normalize_from<C>(normalized, scale, offset, total_pixels, source);
 }
 
@@ -657,27 +512,18 @@ extern "C" __global__ void NAME##C(half2* y, half2* z, const half2* a, const hal
                                     const half2* offset, int p, int total) { \
     residual_norm<C, LOCAL, FULL>(y, z, a, b, skip, gamma, scale, offset, p, total); \
 }
-#if defined(__HIPCC__)
-#define FUSED_NORM(C) \
-    RESIDUAL_NORM(local_norm, C, true, false) \
-    RESIDUAL_NORM(global_norm, C, false, false)
-#else
 #define FUSED_NORM(C) \
     RESIDUAL_NORM(local_norm, C, true, false) \
     RESIDUAL_NORM(global_norm, C, false, false) \
     RESIDUAL_NORM(local_norm16_, C, true, true) \
     RESIDUAL_NORM(global_norm16_, C, false, true)
-#endif
 FUSED_NORM(32)
 FUSED_NORM(64)
 FUSED_NORM(128)
 FUSED_NORM(256)
 RESIDUAL_NORM(global_norm, 512, false, false)
-#if !defined(__HIPCC__)
 RESIDUAL_NORM(global_norm16_, 512, false, true)
-#endif
 
-#if !defined(__HIPCC__)
 // One block owns a head. NHWC Q/K/V are transposed into [head_channel, HW].
 extern "C" __global__ void attention_channels(half* out, const half* in, const float* temperatures) {
     using namespace nvcuda::wmma;
@@ -1109,4 +955,3 @@ extern "C" __global__ void conv3x3_32_span_16(half* y, const half* x, const half
                                               int h, int w) {
     conv3x3_32_fused_impl<true, true>(y, x, skip, weight, h, w);
 }
-#endif

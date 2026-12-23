@@ -1,15 +1,9 @@
 // GateRV3 HIP variant without matrix-core instructions, for gfx10 and similar targets.
 #include <hip/hip_runtime.h>
 #include <hip/hip_fp16.h>
-
-__device__ half2 __hmax2(half2 a, half2 b) {
-    return __halves2half2(__hmax(a.x, b.x), __hmax(a.y, b.y));
-}
-#define __shfl_xor_sync(mask, value, delta) __shfl_xor(value, delta, 32)
 #define PGRT_NO_MATMUL
-#include "../../../../pemulih-gambar-cuda/cuda/kernels/gaterv3/kernels.cu"
+#include "common.hpp"
 #undef PGRT_NO_MATMUL
-#undef __shfl_xor_sync
 #include "../../common/non_matmul.hpp"
 
 namespace {
