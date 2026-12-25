@@ -105,6 +105,7 @@ enum BackendArg {
     Cuda,
     Vulkan,
     Hip,
+    Metal,
     Auto,
 }
 
@@ -161,6 +162,7 @@ impl From<BackendArg> for Backend {
             BackendArg::Cuda => Self::Cuda,
             BackendArg::Vulkan => Self::Vulkan,
             BackendArg::Hip => Self::Hip,
+            BackendArg::Metal => Self::Metal,
             BackendArg::Auto => Self::Auto,
         }
     }
@@ -350,6 +352,7 @@ fn backend_name(backend: Backend) -> &'static str {
         Backend::Cuda => "CUDA",
         Backend::Vulkan => "Vulkan",
         Backend::Hip => "HIP",
+        Backend::Metal => "Metal",
         Backend::Auto => "Auto",
     }
 }
@@ -432,7 +435,7 @@ fn benchmark_configuration(
     std::io::stdout().flush()?;
     if requested_backend == Backend::Auto && !backend_kernel_options.is_empty() {
         return Err(
-            "Backend-scoped kernel options require an explicit --backend (cuda, vulkan, or hip)"
+            "Backend-scoped kernel options require an explicit --backend (cuda, vulkan, hip, or metal)"
                 .into(),
         );
     }
@@ -441,6 +444,7 @@ fn benchmark_configuration(
         Backend::Cuda => Some("cuda"),
         Backend::Vulkan => Some("vulkan"),
         Backend::Hip => Some("hip"),
+        Backend::Metal => Some("metal"),
         Backend::Auto => None,
     };
     if let Some(scoped) = backend_key.and_then(|key| backend_kernel_options.get(key)) {
@@ -675,6 +679,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             for (name, backend) in [
                 ("CUDA", Backend::Cuda),
                 ("HIP", Backend::Hip),
+                ("Metal", Backend::Metal),
                 ("Vulkan", Backend::Vulkan),
             ] {
                 let is_compiled = compiled.contains(&backend);
@@ -750,9 +755,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 let (scope, assignment) = if let Some((backend, assignment)) = entry.split_once(':')
                 {
                     let backend = backend.to_ascii_lowercase();
-                    if !matches!(backend.as_str(), "cuda" | "vulkan" | "hip") {
+                    if !matches!(backend.as_str(), "cuda" | "vulkan" | "hip" | "metal") {
                         return Err(format!(
-                            "Unknown kernel-option backend '{backend}'; use cuda, vulkan, or hip"
+                            "Unknown kernel-option backend '{backend}'; use cuda, vulkan, hip, or metal"
                         )
                         .into());
                     }

@@ -218,6 +218,7 @@ const fn backend_str(backend: Backend) -> &'static str {
         Backend::Cuda => "cuda",
         Backend::Vulkan => "vulkan",
         Backend::Hip => "hip",
+        Backend::Metal => "metal",
         Backend::Auto => "auto",
     }
 }
@@ -291,10 +292,11 @@ impl InferenceSession {
             "cuda" => Backend::Cuda,
             "vulkan" => Backend::Vulkan,
             "hip" => Backend::Hip,
+            "metal" => Backend::Metal,
             "auto" => Backend::Auto,
             _ => {
                 return Err(PyValueError::new_err(
-                    "backend must be 'cuda', 'vulkan', 'hip', or 'auto'",
+                    "backend must be 'cuda', 'vulkan', 'hip', 'metal', or 'auto'",
                 ));
             }
         };
@@ -421,7 +423,7 @@ impl InferenceSession {
         Ok(dict)
     }
 
-    /// The backend that runs the session: "cuda", "vulkan", or "hip".
+    /// The backend that runs the session: "cuda", "vulkan", "hip", or "metal".
     fn get_backend(&self) -> PyResult<&'static str> {
         let guard = self.lock_session()?;
         Ok(backend_str(open_ref(&guard)?.backend()))
@@ -1191,6 +1193,45 @@ fn hip_device_memory(py: Python<'_>, device_id: i32) -> PyResult<Bound<'_, PyDic
     Ok(dict)
 }
 
+/// Lists Metal GPUs in `device_id` order for `backend="metal"` sessions; empty in a
+/// build without the Metal backend or outside macOS.
+#[cfg(not(all(feature = "metal", target_os = "macos")))]
+#[pyfunction]
+fn metal_devices(_py: Python<'_>) -> PyResult<Vec<Bound<'_, PyDict>>> {
+    Ok(Vec::new())
+}
+
+/// Lists Metal GPUs in `device_id` order for `backend="metal"` sessions.
+#[cfg(all(feature = "metal", target_os = "macos"))]
+#[pyfunction]
+fn metal_devices(py: Python<'_>) -> PyResult<Vec<Bound<'_, PyDict>>> {
+    let devices =
+        pemulih_gambar_rt::metal_adapters().map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+    devices
+        .into_iter()
+        .map(|d| {
+            let dict = PyDict::new(py);
+            dict.set_item("index", d.index)?;
+            dict.set_item("device_name", d.device_name)?;
+            dict.set_item("apple_family", d.apple_family)?;
+            dict.set_item("supports_metal3", d.supports_metal3)?;
+            dict.set_item("supports_metal4", d.supports_metal4)?;
+            dict.set_item("has_unified_memory", d.has_unified_memory)?;
+            dict.set_item(
+                "recommended_max_working_set_size",
+                d.recommended_max_working_set_size,
+            )?;
+            dict.set_item("current_allocated_size", d.current_allocated_size)?;
+            dict.set_item("max_buffer_length", d.max_buffer_length)?;
+            dict.set_item(
+                "max_threadgroup_memory_length",
+                d.max_threadgroup_memory_length,
+            )?;
+            Ok(dict)
+        })
+        .collect()
+}
+
 #[pymodule]
 fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
@@ -1219,6 +1260,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(peek_model, m)?)?;
     m.add_function(wrap_pyfunction!(whole_page_tile, m)?)?;
     m.add_function(wrap_pyfunction!(vulkan_devices, m)?)?;
+    m.add_function(wrap_pyfunction!(metal_devices, m)?)?;
     m.add_function(wrap_pyfunction!(hip_devices, m)?)?;
     m.add_function(wrap_pyfunction!(hip_device_memory, m)?)?;
     Ok(())

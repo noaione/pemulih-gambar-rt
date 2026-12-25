@@ -8,6 +8,8 @@ pub(crate) const BACKENDS: &[(Backend, &str)] = &[
     (Backend::Cuda, "CUDA"),
     #[cfg(all(feature = "hip", not(target_os = "macos")))]
     (Backend::Hip, "HIP"),
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    (Backend::Metal, "Metal"),
     #[cfg(feature = "vulkan")]
     (Backend::Vulkan, "Vulkan"),
 ];
@@ -27,6 +29,8 @@ pub fn available_providers() -> Vec<Backend> {
             Backend::Cuda => cuda_available().unwrap_or(false),
             #[cfg(all(feature = "hip", not(target_os = "macos")))]
             Backend::Hip => pemulih_gambar_hip::has_supported_device().unwrap_or(false),
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            Backend::Metal => pemulih_gambar_metal::has_supported_device().unwrap_or(false),
             #[cfg(feature = "vulkan")]
             Backend::Vulkan => vulkan_available().unwrap_or(false),
             _ => false,

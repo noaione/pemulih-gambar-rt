@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-description = "Native CUDA, HIP and Vulkan inference runtime for image restoration and upscaling models"
+description = "Native CUDA, HIP, Vulkan and Metal inference runtime for image restoration and upscaling models"
 
 [dependencies]
 sha2.workspace = true
@@ -18,12 +18,16 @@ pemulih-gambar-cuda = { workspace = true, optional = true }
 pemulih-gambar-vulkan = { workspace = true, optional = true }
 pemulih-gambar-hip = { workspace = true, optional = true, features = ["rocm"] }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+pemulih-gambar-metal = { workspace = true, optional = true }
+
 [features]
 default = ["cuda", "vulkan"]
 cuda = ["dep:pemulih-gambar-cuda"]
 # The Vulkan backend; its shaders are precompiled (scripts/compile_shaders.py).
 vulkan = ["dep:pemulih-gambar-vulkan"]
 hip = ["dep:pemulih-gambar-hip"]
+metal = ["dep:pemulih-gambar-metal"]
 
 [lints]
 workspace = true

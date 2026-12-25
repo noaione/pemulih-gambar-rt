@@ -53,6 +53,7 @@ pub fn open_kernel(
 ) -> Result<Box<dyn KernelSession>> {
     match options.backend {
         Backend::Hip => open_hip(package, options),
+        Backend::Metal => open_metal(package, options),
         Backend::Vulkan => open_vulkan(package, options),
         Backend::Cuda => open_cuda(package, options),
         Backend::Auto => {
@@ -75,7 +76,7 @@ pub(crate) fn open_auto<T>(
 
     if BACKENDS.is_empty() {
         return Err(InferError::InvalidArgument(
-            "This build of pemulih-gambar has no inference backends; rebuild with `cuda`, `hip`, or `vulkan`".into(),
+            "This build of pemulih-gambar has no inference backends; rebuild with `cuda`, `hip`, `metal`, or `vulkan`".into(),
         ));
     }
 
@@ -142,6 +143,18 @@ fn open_hip(package: &ModelPackage, options: &SessionOptions) -> Result<Box<dyn 
 fn open_hip(_: &ModelPackage, _: &SessionOptions) -> Result<Box<dyn KernelSession>> {
     Err(InferError::InvalidArgument(
         "This build of pemulih-gambar has no HIP backend; rebuild with the `hip` feature".into(),
+    ))
+}
+
+#[cfg(all(feature = "metal", target_os = "macos"))]
+fn open_metal(_: &ModelPackage, _: &SessionOptions) -> Result<Box<dyn KernelSession>> {
+    Err(InferError::Unimplemented("Metal backend kernels"))
+}
+
+#[cfg(not(all(feature = "metal", target_os = "macos")))]
+fn open_metal(_: &ModelPackage, _: &SessionOptions) -> Result<Box<dyn KernelSession>> {
+    Err(InferError::InvalidArgument(
+        "This build of pemulih-gambar has no Metal backend; rebuild on macOS with the `metal` feature".into(),
     ))
 }
 

@@ -62,6 +62,16 @@ impl From<pemulih_gambar_hip::Error> for InferError {
     }
 }
 
+#[cfg(all(feature = "metal", target_os = "macos"))]
+impl From<pemulih_gambar_metal::MetalError> for InferError {
+    fn from(err: pemulih_gambar_metal::MetalError) -> Self {
+        match err {
+            pemulih_gambar_metal::MetalError::OutOfMemory(message) => Self::OutOfMemory(message),
+            other => Self::InvalidArgument(other.to_string()),
+        }
+    }
+}
+
 #[cfg(feature = "cuda")]
 impl From<CudaError> for InferError {
     fn from(err: CudaError) -> Self {

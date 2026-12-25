@@ -25,6 +25,8 @@ pub fn load_cuda_libraries(_: &[&std::path::Path], _: bool) -> Result<Vec<std::p
 }
 #[cfg(feature = "hip")]
 pub use pemulih_gambar_hip::{DeviceInfo as HipAdapter, VramInfo as HipVramInfo};
+#[cfg(all(feature = "metal", target_os = "macos"))]
+pub use pemulih_gambar_metal::DeviceInfo as MetalAdapter;
 #[cfg(feature = "vulkan")]
 pub use pemulih_gambar_vulkan::{
     AdapterInfo as VulkanAdapter, enumerate_adapters as vulkan_adapters,
@@ -72,6 +74,11 @@ pub fn hip_device_vram_info(device_id: i32) -> Result<HipVramInfo> {
         .map_err(|error| InferError::InvalidArgument(error.to_string()))?;
     pemulih_gambar_hip::device_vram_info(device)
         .map_err(|error| InferError::InvalidArgument(error.to_string()))
+}
+
+#[cfg(all(feature = "metal", target_os = "macos"))]
+pub fn metal_adapters() -> Result<Vec<MetalAdapter>> {
+    pemulih_gambar_metal::enumerate_devices().map_err(Into::into)
 }
 pub use session::{
     Backend, CacheStatus, InferenceSession, MemoryInfo, SessionInfo, SessionOptions,

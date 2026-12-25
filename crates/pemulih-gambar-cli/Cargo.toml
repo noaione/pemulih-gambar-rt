@@ -24,6 +24,7 @@ default = ["cuda", "vulkan"]
 cuda = ["pemulih-gambar-rt/cuda"]
 vulkan = ["pemulih-gambar-rt/vulkan"]
 hip = ["pemulih-gambar-rt/hip"]
+metal = ["pemulih-gambar-rt/metal"]
 
 [lints]
 workspace = true

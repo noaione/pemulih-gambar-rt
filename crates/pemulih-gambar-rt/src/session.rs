@@ -56,8 +56,9 @@ pub enum Backend {
     Cuda,
     Vulkan,
     Hip,
-    /// Tries CUDA, AMD HIP, and Vulkan in that order when the session opens.
-    /// Skips backends disabled at build time. macOS opens Vulkan directly.
+    Metal,
+    /// Tries CUDA, AMD HIP, Metal (on macOS), and Vulkan in that order when the session opens.
+    /// Skips backends disabled at build time.
     /// Each backend interprets `device_id` as an index into its own devices.
     /// [`InferenceSession::backend`] tells which one opened.
     #[cfg_attr(not(all(feature = "cuda", not(target_os = "macos"))), default)]
