@@ -51,11 +51,11 @@ inline float round_binary16(float value) {
 }
 
 inline float sigmoid_f(float x) {
-    return 1.0f / (1.0f + precise::exp(-x));
+    return 1.0f / (1.0f + fast::exp(-x));
 }
 
 inline float mish_f(float x) {
-    float e = precise::exp(-fabs(x));
+    float e = fast::exp(-fabs(x));
     float square = e * e;
     float numerator = 2.0f * e + (x >= 0.0f ? 1.0f : square);
     return x * numerator / (numerator + (x >= 0.0f ? 2.0f * square : 2.0f));
@@ -99,18 +99,11 @@ template <bool FloatWeights>
 inline float4 param4(device const uint* packed, int byte_offset, int c) {
     if (byte_offset < 0) return float4(0.0f);
     if constexpr (FloatWeights) {
-        int base = (byte_offset >> 2) + c;
-        return float4(
-            as_type<float>(packed[base]),
-            as_type<float>(packed[base + 1]),
-            as_type<float>(packed[base + 2]),
-            as_type<float>(packed[base + 3])
-        );
+        return *reinterpret_cast<device const float4*>(packed + (byte_offset >> 2) + c);
     } else {
-        int base = (byte_offset >> 2) + (c >> 1);
-        half2 lo = as_type<half2>(packed[base]);
-        half2 hi = as_type<half2>(packed[base + 1]);
-        return float4(float(lo.x), float(lo.y), float(hi.x), float(hi.y));
+        device const half2* hp = reinterpret_cast<device const half2*>(packed + (byte_offset >> 2));
+        int base = c >> 1;
+        return float4(float2(hp[base]), float2(hp[base + 1]));
     }
 }
 
@@ -134,26 +127,25 @@ inline void store_act(device T* data, int index, float v, int mixed) {
 
 template <typename T>
 inline float4 load4(device const T* data, int index) {
-    return float4(
-        float(data[index]),
-        float(data[index + 1]),
-        float(data[index + 2]),
-        float(data[index + 3])
-    );
+    if constexpr (is_same_v<T, half>) {
+        half4 v = *reinterpret_cast<device const half4*>(data + index);
+        return float4(v);
+    } else {
+        return *reinterpret_cast<device const float4*>(data + index);
+    }
 }
 
 template <typename T>
 inline void store4(device T* data, int index, float4 v, int mixed) {
     if constexpr (is_same_v<T, half>) {
-        data[index] = half(v.x);
-        data[index + 1] = half(v.y);
-        data[index + 2] = half(v.z);
-        data[index + 3] = half(v.w);
+        *reinterpret_cast<device half4*>(data + index) = half4(v);
     } else {
-        data[index] = rounded_if_mixed(v.x, mixed);
-        data[index + 1] = rounded_if_mixed(v.y, mixed);
-        data[index + 2] = rounded_if_mixed(v.z, mixed);
-        data[index + 3] = rounded_if_mixed(v.w, mixed);
+        *reinterpret_cast<device float4*>(data + index) = float4(
+            rounded_if_mixed(v.x, mixed),
+            rounded_if_mixed(v.y, mixed),
+            rounded_if_mixed(v.z, mixed),
+            rounded_if_mixed(v.w, mixed)
+        );
     }
 }
 

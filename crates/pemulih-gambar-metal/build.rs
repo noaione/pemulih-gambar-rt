@@ -7,6 +7,8 @@ const HEADERS: &[&str] = &["shaders/common/math.h", "shaders/gaterv3/common.h"];
 const SOURCES: &[&str] = &[
     "shaders/tiling.metal",
     "shaders/common/conv.metal",
+    "shaders/common/conv_sg.metal",
+    "shaders/common/conv_winograd.metal",
     "shaders/gaterv3/ops.metal",
     "shaders/gaterv3/norm.metal",
     "shaders/gaterv3/local.metal",

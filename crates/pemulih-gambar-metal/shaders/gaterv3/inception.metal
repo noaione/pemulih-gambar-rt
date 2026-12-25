@@ -20,14 +20,17 @@ static float4 inception_band_conv(
     float4 result = param4<FloatWeights>(packed, op.weights.y, part * band + c % band);
     int base = op.offsets.x + pixel * op.channels.x + op.output_channels + c;
     int tap_base = offset * band + c % band;
-    for (int dy = -kh / 2; dy <= kh / 2; ++dy) {
-        if (y + dy < 0 || y + dy >= op.h) continue;
-        for (int dx = -kw / 2; dx <= kw / 2; ++dx) {
-            if (x + dx < 0 || x + dx >= op.w) continue;
-            int tap = (dy + kh / 2) * kw + dx + kw / 2;
+    int dy_start = max(-kh / 2, -y);
+    int dy_end = min(kh / 2, op.h - 1 - y);
+    int dx_start = max(-kw / 2, -x);
+    int dx_end = min(kw / 2, op.w - 1 - x);
+    for (int dy = dy_start; dy <= dy_end; ++dy) {
+        int row_off = base + dy * op.w * op.channels.x;
+        int tap_row = tap_base + (dy + kh / 2) * kw * band;
+        for (int dx = dx_start; dx <= dx_end; ++dx) {
             result = fma(
-                load4(data, base + (dy * op.w + dx) * op.channels.x),
-                param4<FloatWeights>(packed, op.weights.x, tap_base + tap * band),
+                load4(data, row_off + dx * op.channels.x),
+                param4<FloatWeights>(packed, op.weights.x, tap_row + (dx + kw / 2) * band),
                 result
             );
         }

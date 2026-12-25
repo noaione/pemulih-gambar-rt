@@ -138,6 +138,8 @@ struct PackedWeights {
     bytes: Vec<u8>,
     scale: i32,
     conv_bias: Vec<i32>,
+    /// Pre-transformed Winograd F(2x2, 3x3) filter byte offset per op, or -1 if ineligible.
+    winograd: Vec<i32>,
 }
 
 impl PackedWeights {
@@ -146,6 +148,39 @@ impl PackedWeights {
             -1
         } else {
             schedule * self.scale
+        }
+    }
+}
+
+fn transform_winograd_32x32(src: &[u8], base: usize, out: &mut Vec<u8>) {
+    // src holds [Cout=32, ky=3, kx=3, Cin=32] f16 weights in little-endian.
+    let read = |co: usize, ky: usize, kx: usize, ci: usize| -> f32 {
+        let idx = base + (((co * 3 + ky) * 3 + kx) * 32 + ci) * 2;
+        half::f16::from_le_bytes([src[idx], src[idx + 1]]).to_f32()
+    };
+    let start = out.len();
+    out.resize(start + 4 * 32 * 32 * 4 * 2, 0);
+    for co in 0..32 {
+        for ci in 0..32 {
+            let g = |y: usize, x: usize| read(co, y, x, ci);
+            let mut t = [[0.0f32; 3]; 4];
+            for x in 0..3 {
+                let (g0, g1, g2) = (g(0, x), g(1, x), g(2, x));
+                t[0][x] = g0;
+                t[1][x] = 0.5 * (g0 + g1 + g2);
+                t[2][x] = 0.5 * (g0 - g1 + g2);
+                t[3][x] = g2;
+            }
+            for (row, tr) in t.iter().enumerate() {
+                let (t0, t1, t2) = (tr[0], tr[1], tr[2]);
+                let u = [t0, 0.5 * (t0 + t1 + t2), 0.5 * (t0 - t1 + t2), t2];
+                let dst = start + (((row * 32 + ci) * 32 + co) * 4) * 2;
+                for (col, &val) in u.iter().enumerate() {
+                    let b = half::f16::from_f32(val).to_le_bytes();
+                    out[dst + col * 2] = b[0];
+                    out[dst + col * 2 + 1] = b[1];
+                }
+            }
         }
     }
 }
@@ -160,6 +195,7 @@ fn pack_weights(
             bytes: model.weights_fp32(package).into_owned(),
             scale: 2,
             conv_bias: Vec::new(),
+            winograd: vec![-1; model.ops.len()],
         };
         let conv_bias = model
             .ops
@@ -172,9 +208,35 @@ fn pack_weights(
         });
     }
     let mut bytes = model.weights_fp16(package).into_owned();
+    let w_src = if model.ops.iter().any(|op| {
+        op.kind == OpKind::Conv
+            && op.x == 3
+            && op.y == 0
+            && model.channels(op.input[0]) == 32
+            && model.channels(op.out) == 32
+    }) {
+        Some(bytes.clone())
+    } else {
+        None
+    };
     let mut conv_bias = Vec::with_capacity(model.ops.len());
-    for op in &model.ops {
+    let mut winograd = vec![-1i32; model.ops.len()];
+    for (idx, op) in model.ops.iter().enumerate() {
         let bias = op.weight[1];
+        if op.kind == OpKind::Conv && op.x == 3 && op.y == 0 {
+            let cin = model.channels(op.input[0]);
+            let cout = model.channels(op.out);
+            if cin == 32 && cout == 32 && op.weight[0] >= 0 {
+                let start = bytes.len().div_ceil(16) * 16;
+                bytes.resize(start, 0);
+                transform_winograd_32x32(
+                    w_src.as_deref().expect("checked above"),
+                    op.weight[0] as usize,
+                    &mut bytes,
+                );
+                winograd[idx] = narrow(start, "GateRV3 Metal Winograd weights")?;
+            }
+        }
         if op.kind != OpKind::Conv || bias < 0 || precision == MetalPrecision::Fp16 {
             conv_bias.push(bias);
             continue;
@@ -197,6 +259,7 @@ fn pack_weights(
         bytes,
         scale: 1,
         conv_bias,
+        winograd,
     })
 }
 
@@ -393,6 +456,8 @@ fn build_graph(
                         "GateRV3 convolution channel offsets",
                     ));
                 }
+                let cin = geoms[op.input[0] as usize].c;
+                let wino_off = weights.winograd[i];
                 push.kernel_size = op.x;
                 push.weights[1] = weights.conv_bias[i];
                 // Fuse Conv + Silu when the conv output is only consumed by the next Silu.
@@ -407,15 +472,111 @@ fn build_graph(
                     push.scratch = 1;
                     i += 1;
                 }
-                let output_blocks = ceil_div(out.c, 32);
-                let pixel_blocks = ceil_div(n * out.pixels(), 32);
-                dispatches.push(DispatchOp {
-                    kernel: precision.conv_kernel(),
-                    push,
-                    groups: (output_blocks * pixel_blocks) as usize,
-                    threads: [8, 8, 1],
-                    io_offsets: (0, 0),
-                });
+                let use_sg = precision != MetalPrecision::Fp32
+                    && (op.x == 1 || op.x == 3)
+                    && cin % 4 == 0
+                    && out.c % 4 == 0;
+                if wino_off >= 0 && precision != MetalPrecision::Fp32 {
+                    push.weights[0] = wino_off;
+                    let kernel = match precision {
+                        MetalPrecision::Mixed => "gaterv3_winograd_mixed",
+                        MetalPrecision::Fp16 => "gaterv3_winograd_f16",
+                        MetalPrecision::Fp32 => unreachable!(),
+                    };
+                    let tiles_wide = ceil_div(out.w, 2);
+                    let tiles_high = ceil_div(out.h, 2);
+                    let total_tiles = n * tiles_wide * tiles_high;
+                    dispatches.push(DispatchOp {
+                        kernel,
+                        push,
+                        groups: ceil_div(total_tiles, 4) as usize,
+                        threads: [32, 1, 1],
+                        io_offsets: (0, 0),
+                    });
+                } else if use_sg {
+                    let m = n * out.pixels();
+                    let can_direct = op.x == 1 && cin % 8 == 0;
+                    let (kernel, bn, bm, threads) = if can_direct
+                        && out.c % 128 == 0
+                        && m % 64 == 0
+                    {
+                        let k = match precision {
+                            MetalPrecision::Mixed => "gaterv3_gemm_direct_n128_mixed",
+                            MetalPrecision::Fp16 => "gaterv3_gemm_direct_n128_f16",
+                            MetalPrecision::Fp32 => unreachable!(),
+                        };
+                        (k, 128, 64, 256)
+                    } else if can_direct && out.c % 64 == 0 && m % 64 == 0 {
+                        let k = match precision {
+                            MetalPrecision::Mixed => "gaterv3_gemm_direct_n64_mixed",
+                            MetalPrecision::Fp16 => "gaterv3_gemm_direct_n64_f16",
+                            MetalPrecision::Fp32 => unreachable!(),
+                        };
+                        (k, 64, 64, 128)
+                    } else if can_direct && out.c % 32 == 0 && m % 128 == 0 {
+                        let k = match precision {
+                            MetalPrecision::Mixed => "gaterv3_gemm_direct_n32_mixed",
+                            MetalPrecision::Fp16 => "gaterv3_gemm_direct_n32_f16",
+                            MetalPrecision::Fp32 => unreachable!(),
+                        };
+                        (k, 32, 128, 128)
+                    } else {
+                        match (precision, op.x, out.c) {
+                            (MetalPrecision::Mixed, 1, c) if c <= 32 => {
+                                ("gaterv3_gemm_sg_n32_mixed", 32, 128, 128)
+                            }
+                            (MetalPrecision::Mixed, 1, c) if c >= 128 => {
+                                ("gaterv3_gemm_sg_n128_mixed", 128, 64, 256)
+                            }
+                            (MetalPrecision::Mixed, 1, _) => {
+                                ("gaterv3_gemm_sg_mixed", 64, 64, 128)
+                            }
+                            (MetalPrecision::Mixed, 3, c) if c <= 32 => {
+                                ("gaterv3_conv3_sg_n32_mixed", 32, 128, 128)
+                            }
+                            (MetalPrecision::Mixed, 3, c) if c >= 128 => {
+                                ("gaterv3_conv3_sg_n128_mixed", 128, 64, 256)
+                            }
+                            (MetalPrecision::Mixed, 3, _) => {
+                                ("gaterv3_conv3_sg_mixed", 64, 64, 128)
+                            }
+                            (MetalPrecision::Fp16, 1, c) if c <= 32 => {
+                                ("gaterv3_gemm_sg_n32_f16", 32, 128, 128)
+                            }
+                            (MetalPrecision::Fp16, 1, c) if c >= 128 => {
+                                ("gaterv3_gemm_sg_n128_f16", 128, 64, 256)
+                            }
+                            (MetalPrecision::Fp16, 1, _) => ("gaterv3_gemm_sg_f16", 64, 64, 128),
+                            (MetalPrecision::Fp16, 3, c) if c <= 32 => {
+                                ("gaterv3_conv3_sg_n32_f16", 32, 128, 128)
+                            }
+                            (MetalPrecision::Fp16, 3, c) if c >= 128 => {
+                                ("gaterv3_conv3_sg_n128_f16", 128, 64, 256)
+                            }
+                            (MetalPrecision::Fp16, 3, _) => ("gaterv3_conv3_sg_f16", 64, 64, 128),
+                            _ => unreachable!(),
+                        }
+                    };
+                    let output_blocks = ceil_div(out.c, bn);
+                    let pixel_blocks = ceil_div(n * out.pixels(), bm);
+                    dispatches.push(DispatchOp {
+                        kernel,
+                        push,
+                        groups: (output_blocks * pixel_blocks) as usize,
+                        threads: [threads, 1, 1],
+                        io_offsets: (0, 0),
+                    });
+                } else {
+                    let output_blocks = ceil_div(out.c, 32);
+                    let pixel_blocks = ceil_div(n * out.pixels(), 32);
+                    dispatches.push(DispatchOp {
+                        kernel: precision.conv_kernel(),
+                        push,
+                        groups: (output_blocks * pixel_blocks) as usize,
+                        threads: [8, 8, 1],
+                        io_offsets: (0, 0),
+                    });
+                }
             }
             OpKind::LocalSkip | OpKind::GlobalSkip
                 if ops
@@ -592,6 +753,19 @@ fn rgb_io(shape: Shape, bytes: u64) -> IoDesc {
     }
 }
 
+fn ensure_private_buffer(
+    context: &MetalContext,
+    slot: &mut Option<Buffer>,
+    bytes: usize,
+) -> Result<()> {
+    if slot.as_ref().is_some_and(|b| b.len() >= bytes) {
+        return Ok(());
+    }
+    *slot = None;
+    *slot = Some(context.new_private_buffer(bytes.max(16))?);
+    Ok(())
+}
+
 fn ensure_buffer(context: &MetalContext, slot: &mut Option<Buffer>, bytes: usize) -> Result<()> {
     if slot.as_ref().is_some_and(|b| b.len() >= bytes) {
         return Ok(());
@@ -600,6 +774,8 @@ fn ensure_buffer(context: &MetalContext, slot: &mut Option<Buffer>, bytes: usize
     *slot = Some(context.new_buffer(bytes.max(16))?);
     Ok(())
 }
+
+type ConvShapeKey = (i32, i32, i32, i32, i32);
 
 struct GraphBuffers<'a> {
     arena: &'a Buffer,
@@ -698,8 +874,8 @@ impl MetalGaterv3Session {
         for op in &graph.ops {
             pipelines.push(Retained::from(self.context.pipeline(op.kernel)?));
         }
-        ensure_buffer(&self.context, &mut self.arena, graph.arena_bytes)?;
-        ensure_buffer(&self.context, &mut self.scratch, graph.scratch_bytes)?;
+        ensure_private_buffer(&self.context, &mut self.arena, graph.arena_bytes)?;
+        ensure_private_buffer(&self.context, &mut self.scratch, graph.scratch_bytes)?;
         let io_bytes = (padded.n as usize) * 3 * (padded.h as usize) * (padded.w as usize) * 4;
         ensure_buffer(&self.context, &mut self.io_in, io_bytes)?;
         ensure_buffer(&self.context, &mut self.io_out, io_bytes)?;
@@ -817,22 +993,85 @@ impl KernelSession for MetalGaterv3Session {
         let weights_buf = &self.weights_buf;
         let context = &self.context;
 
-        context.submit_and_wait(|cmd| {
-            encode_graph(
-                cmd,
-                pipelines,
-                GraphBuffers {
-                    arena,
-                    weights: weights_buf,
-                    input: io_in,
-                    output: io_out,
-                    scratch,
-                    input_offset: 0,
-                    output_offset: 0,
-                },
-                graph,
-            )
-        })?;
+        let profile = std::env::var_os("PGRT_METAL_PROFILE").is_some_and(|v| v == "1");
+        if profile {
+            let mut by_kernel: std::collections::BTreeMap<&'static str, (usize, f64)> =
+                std::collections::BTreeMap::new();
+            let mut conv_shapes: std::collections::BTreeMap<ConvShapeKey, (usize, f64)> =
+                std::collections::BTreeMap::new();
+            let mut total_ms = 0.0;
+            for (op, pipeline) in graph.ops.iter().zip(pipelines) {
+                let push = op.push;
+                let (aux_in, aux_out) =
+                    if op.push.kind == OpKind::MeanProject as i32 && op.kernel.contains("mean") {
+                        (io_in, scratch)
+                    } else {
+                        (io_in, io_out)
+                    };
+                let ms = context.submit_and_time(|cmd| {
+                    let encoder = cmd.computeCommandEncoder().ok_or_else(|| {
+                        MetalError::Runtime("Failed to create Metal compute encoder".into())
+                    })?;
+                    unsafe {
+                        MetalContext::dispatch_with_bytes(
+                            &encoder,
+                            pipeline,
+                            &[arena.raw(), weights_buf.raw(), aux_in.raw(), aux_out.raw()],
+                            &push,
+                            [op.groups.max(1), 1, 1],
+                            op.threads,
+                        );
+                    }
+                    encoder.endEncoding();
+                    Ok(())
+                })?;
+                total_ms += ms;
+                let entry = by_kernel.entry(op.kernel).or_insert((0, 0.0));
+                entry.0 += 1;
+                entry.1 += ms;
+                if op.kernel.contains("conv") {
+                    let key = (op.push.h, op.push.w, op.push.channels[0], op.push.output_channels, op.push.kernel_size);
+                    let ce = conv_shapes.entry(key).or_insert((0, 0.0));
+                    ce.0 += 1;
+                    ce.1 += ms;
+                }
+            }
+            eprintln!(
+                "=== Metal profile ({:?}, {}x{}x{}) total_gpu={total_ms:.2} ms ===",
+                self.precision, dims.n, dims.h, dims.w
+            );
+            for (k, (cnt, ms)) in &by_kernel {
+                eprintln!(
+                    "  {k:28}  {cnt:3} ops  {ms:8.3} ms  ({:5.1}%)",
+                    100.0 * ms / total_ms
+                );
+            }
+            let mut cs: Vec<_> = conv_shapes.into_iter().collect();
+            cs.sort_by(|a, b| b.1.1.total_cmp(&a.1.1));
+            for ((h, w, cin, cout, k), (cnt, ms)) in cs.into_iter().take(15) {
+                eprintln!(
+                    "    conv {h:3}x{w:3} {cin:4}->{cout:4} k={k}  x{cnt:2}  {ms:8.3} ms  ({:5.1}%)",
+                    100.0 * ms / total_ms
+                );
+            }
+        } else {
+            context.submit_and_wait(|cmd| {
+                encode_graph(
+                    cmd,
+                    pipelines,
+                    GraphBuffers {
+                        arena,
+                        weights: weights_buf,
+                        input: io_in,
+                        output: io_out,
+                        scratch,
+                        input_offset: 0,
+                        output_offset: 0,
+                    },
+                    graph,
+                )
+            })?;
+        }
 
         let out_bytes = self.io_out.as_ref().expect("prepared above").contents();
         if dims.h == padded.h && dims.w == padded.w {
@@ -897,7 +1136,7 @@ impl KernelSession for MetalGaterv3Session {
             let tile_bytes =
                 (graph.padded.n as usize) * 3 * (graph.padded.h as usize) * (graph.padded.w as usize) * 4;
             let output_offset = tile_bytes.div_ceil(256) * 256;
-            let io_buf = self.context.new_buffer(output_offset + tile_bytes)?;
+            let io_buf = self.context.new_private_buffer(output_offset + tile_bytes)?;
             max_arena = max_arena.max(graph.arena_bytes);
             max_scratch = max_scratch.max(graph.scratch_bytes);
             model_batches.push(MetalModelBatch {
@@ -912,14 +1151,16 @@ impl KernelSession for MetalGaterv3Session {
             graph_pipelines.push(pipes);
         }
 
-        ensure_buffer(&self.context, &mut self.arena, max_arena)?;
-        ensure_buffer(&self.context, &mut self.scratch, max_scratch)?;
+        ensure_private_buffer(&self.context, &mut self.arena, max_arena)?;
+        ensure_private_buffer(&self.context, &mut self.scratch, max_scratch)?;
 
         let arena = self.arena.as_ref().expect("allocated above");
         let scratch = self.scratch.as_ref().expect("allocated above");
         let weights_buf = &self.weights_buf;
         let io_refs: Vec<&Buffer> = io_buffers.iter().collect();
 
+        let mut profiled = false;
+        let profile = std::env::var_os("PGRT_METAL_PROFILE").is_some_and(|v| v == "1");
         self.tiler.run(
             &mut self.context,
             &plan,
@@ -927,8 +1168,68 @@ impl KernelSession for MetalGaterv3Session {
             &io_refs,
             page.input,
             page.output,
-            |_ctx, cmd, model_idx| {
+            |ctx, cmd, model_idx| {
                 let batch = &model_batches[model_idx];
+                if profile && !profiled && model_idx == 0 {
+                    profiled = true;
+                    let mut by_kernel: std::collections::BTreeMap<&'static str, (usize, f64)> =
+                        std::collections::BTreeMap::new();
+                    let mut conv_shapes: std::collections::BTreeMap<ConvShapeKey, (usize, f64)> =
+                        std::collections::BTreeMap::new();
+                    let mut total_ms = 0.0;
+                    for (op, pipeline) in graphs[model_idx].ops.iter().zip(&graph_pipelines[model_idx]) {
+                        let mut push = op.push;
+                        let (aux_in, aux_out) =
+                            if op.push.kind == OpKind::MeanProject as i32 && op.kernel.contains("mean") {
+                                (&io_buffers[model_idx], scratch)
+                            } else {
+                                (&io_buffers[model_idx], &io_buffers[model_idx])
+                            };
+                        if op.push.kind == OpKind::Pack as i32 {
+                            push.offsets[0] = (batch.input_offset / 4) as i32;
+                        } else if op.push.kind == OpKind::Rgb as i32 {
+                            push.offsets[1] = (batch.input_offset / 4) as i32;
+                            push.output_offset = (batch.output_offset / 4) as i32;
+                        }
+                        let ms = ctx.submit_and_time(|pcmd| {
+                            let enc = pcmd.computeCommandEncoder().ok_or_else(|| {
+                                MetalError::Runtime("Failed to create compute encoder".into())
+                            })?;
+                            unsafe {
+                                MetalContext::dispatch_with_bytes(
+                                    &enc,
+                                    pipeline,
+                                    &[arena.raw(), weights_buf.raw(), aux_in.raw(), aux_out.raw()],
+                                    &push,
+                                    [op.groups.max(1), 1, 1],
+                                    op.threads,
+                                );
+                            }
+                            enc.endEncoding();
+                            Ok(())
+                        })?;
+                        total_ms += ms;
+                        let entry = by_kernel.entry(op.kernel).or_insert((0, 0.0));
+                        entry.0 += 1;
+                        entry.1 += ms;
+                        if op.kernel.contains("conv") || op.kernel.contains("gemm") || op.kernel.contains("winograd") {
+                            let key = (op.push.h, op.push.w, op.push.channels[0], op.push.output_channels, op.push.kernel_size);
+                            let ce = conv_shapes.entry(key).or_insert((0, 0.0));
+                            ce.0 += 1;
+                            ce.1 += ms;
+                        }
+                    }
+                    let d = graphs[model_idx].padded;
+                    eprintln!("=== Batch GPU profile ({:?}, {}x{}x{}) total_gpu={total_ms:.2} ms ===", self.precision, d.n, d.h, d.w);
+                    for (k, (cnt, ms)) in &by_kernel {
+                        eprintln!("  {k:28}  {cnt:3} ops  {ms:8.3} ms  ({:5.1}%)", 100.0 * ms / total_ms);
+                    }
+                    let mut cs: Vec<_> = conv_shapes.into_iter().collect();
+                    cs.sort_by(|a, b| b.1.1.total_cmp(&a.1.1));
+                    for ((h, w, cin, cout, k), (cnt, ms)) in cs.into_iter().take(12) {
+                        eprintln!("    conv {h:3}x{w:3} {cin:4}->{cout:4} k={k}  x{cnt:2}  {ms:8.3} ms  ({:5.1}%)", 100.0 * ms / total_ms);
+                    }
+                }
                 encode_graph(
                     cmd,
                     &graph_pipelines[model_idx],
@@ -986,7 +1287,7 @@ pub(in crate::kernels) fn open(
     let precision = MetalPrecision::from_precision(options.precision);
     let packed_weights = pack_weights(&model, package, precision)?;
     let context = MetalContext::open(options.device_id)?;
-    let weights_buf = context.new_buffer_with_data(&packed_weights.bytes)?;
+    let weights_buf = context.new_private_buffer_with_data(&packed_weights.bytes)?;
     let alignment = model.padded(GateShape { n: 1, h: 1, w: 1 }).h;
     Ok(Box::new(MetalGaterv3Session {
         context,

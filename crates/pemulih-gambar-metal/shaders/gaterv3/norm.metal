@@ -48,12 +48,22 @@ static void gaterv3_norm_impl(
             sum += dot(value, value);
         }
     }
-    partial[lane] = sum;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float total;
+    if (threads <= 32) {
+        total = sum;
+        for (int mask = threads >> 1; mask > 0; mask >>= 1) {
+            total += simd_shuffle_xor(total, ushort(mask));
+        }
+    } else {
+        // threads == 64 (2 simdgroups): reduce each simdgroup with simd_sum, then add.
+        float sg_sum = simd_sum(sum);
+        if ((lane & 31u) == 0u) {
+            partial[lane >> 5u] = sg_sum;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        total = partial[0] + partial[1];
+    }
     if (!inside) return;
-
-    float total = 0.0f;
-    for (int i = 0; i < threads; ++i) total += partial[slot * threads + i];
     float inverse = 1.0f / (sqrt(total / float(op.output_channels)) + 1e-6f);
     int scale_off = fused ? op.weights.y : op.weights.x;
     int shift_off = fused ? op.weights.z : op.weights.y;

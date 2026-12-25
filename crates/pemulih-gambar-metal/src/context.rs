@@ -109,6 +109,14 @@ impl MetalContext {
     }
 
     pub fn new_buffer(&self, bytes: usize) -> Result<Buffer> {
+        self.new_buffer_mode(bytes, MTLResourceOptions::StorageModeShared)
+    }
+
+    pub fn new_private_buffer(&self, bytes: usize) -> Result<Buffer> {
+        self.new_buffer_mode(bytes, MTLResourceOptions::StorageModePrivate)
+    }
+
+    fn new_buffer_mode(&self, bytes: usize, options: MTLResourceOptions) -> Result<Buffer> {
         let alloc_bytes = bytes.max(16);
         let limit = self.device.maxBufferLength();
         if alloc_bytes > limit {
@@ -118,14 +126,39 @@ impl MetalContext {
         }
         let raw = self
             .device
-            .newBufferWithLength_options(alloc_bytes, MTLResourceOptions::StorageModeShared)
+            .newBufferWithLength_options(alloc_bytes, options)
             .ok_or_else(|| {
-                MetalError::OutOfMemory(format!("Failed to allocate Metal buffer ({alloc_bytes} bytes)"))
+                MetalError::OutOfMemory(format!(
+                    "Failed to allocate Metal buffer ({alloc_bytes} bytes)"
+                ))
             })?;
         Ok(Buffer {
             raw,
             bytes: alloc_bytes,
         })
+    }
+
+    pub fn new_private_buffer_with_data(&self, data: &[u8]) -> Result<Buffer> {
+        let staging = self.new_buffer_with_data(data)?;
+        let dst = self.new_private_buffer(data.len())?;
+        self.submit_and_wait(|cmd| {
+            let blit = cmd.blitCommandEncoder().ok_or_else(|| {
+                MetalError::Runtime("Failed to create Metal blit command encoder".into())
+            })?;
+            // SAFETY: staging and dst remain alive until submit_and_wait returns.
+            unsafe {
+                blit.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(
+                    staging.raw(),
+                    0,
+                    dst.raw(),
+                    0,
+                    data.len(),
+                );
+            }
+            blit.endEncoding();
+            Ok(())
+        })?;
+        Ok(dst)
     }
 
     pub fn new_buffer_with_data(&self, data: &[u8]) -> Result<Buffer> {
@@ -182,6 +215,31 @@ impl MetalContext {
                 )));
             }
             Ok(())
+        })
+    }
+
+    /// Records commands inside an autorelease pool, submits once, waits, and returns GPU ms.
+    pub fn submit_and_time<F>(&self, record: F) -> Result<f64>
+    where
+        F: FnOnce(&ProtocolObject<dyn MTLCommandBuffer>) -> Result<()>,
+    {
+        autoreleasepool(|_| {
+            let cmd = self.queue.commandBuffer().ok_or_else(|| {
+                MetalError::Runtime("Failed to create Metal command buffer".into())
+            })?;
+            record(&cmd)?;
+            cmd.commit();
+            cmd.waitUntilCompleted();
+            if cmd.status() == MTLCommandBufferStatus::Error {
+                let detail = cmd
+                    .error()
+                    .map(|e| e.to_string())
+                    .unwrap_or_else(|| "unknown error".into());
+                return Err(MetalError::Runtime(format!(
+                    "Metal command buffer failed: {detail}"
+                )));
+            }
+            Ok((cmd.GPUEndTime() - cmd.GPUStartTime()) * 1000.0)
         })
     }
 
