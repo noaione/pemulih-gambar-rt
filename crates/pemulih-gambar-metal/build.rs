@@ -72,4 +72,37 @@ fn main() {
     if !status.success() {
         panic!("failed to link shaders.metallib (status: {status})");
     }
+
+    // Build Metal 4 MPP TensorOps library separately so base MSL 3.1 stays macOS 14+.
+    println!("cargo:rerun-if-changed=shaders/mpp/gemm.metal");
+    let mpp_src = manifest_dir.join("shaders/mpp/gemm.metal");
+    let mpp_air = out_dir.join("mpp_gemm.air");
+    let mpp_lib = out_dir.join("mpp.metallib");
+    let compiled = Command::new("xcrun")
+        .args([
+            "--sdk",
+            "macosx",
+            "metal",
+            "-std=metal4.0",
+            "-mmacosx-version-min=26.0",
+            "-c",
+        ])
+        .arg(&mpp_src)
+        .arg("-o")
+        .arg(&mpp_air)
+        .status()
+        .is_ok_and(|s| s.success())
+        && Command::new("xcrun")
+            .args(["--sdk", "macosx", "metal"])
+            .arg(&mpp_air)
+            .arg("-o")
+            .arg(&mpp_lib)
+            .status()
+            .is_ok_and(|s| s.success());
+    if !compiled {
+        std::fs::write(&mpp_lib, []).expect("failed to write empty mpp.metallib placeholder");
+        println!(
+            "cargo:warning=Metal 4 MPP library failed to build; TensorOps path disabled"
+        );
+    }
 }

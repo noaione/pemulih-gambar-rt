@@ -17,6 +17,8 @@ use crate::{DeviceInfo, MetalError, Result, device_info, open_device};
 
 /// Embedded AOT-compiled Metal IR library for baseline (MSL 3.1) kernels.
 pub const METALLIB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shaders.metallib"));
+/// Embedded separate Metal 4 MPP TensorOps library (may be empty if SDK lacks MSL 4.0).
+pub const MPP_METALLIB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/mpp.metallib"));
 
 /// A retained Metal buffer allocated in shared memory on Apple Silicon.
 pub struct Buffer {
@@ -66,6 +68,7 @@ pub struct MetalContext {
     device: Retained<ProtocolObject<dyn MTLDevice>>,
     queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
     library: Retained<ProtocolObject<dyn MTLLibrary>>,
+    mpp_library: Option<Retained<ProtocolObject<dyn MTLLibrary>>>,
     pipelines: HashMap<&'static str, Retained<ProtocolObject<dyn MTLComputePipelineState>>>,
     pub info: DeviceInfo,
 }
@@ -86,10 +89,17 @@ impl MetalContext {
             let library = device.newLibraryWithData_error(&data).map_err(|err| {
                 MetalError::Runtime(format!("Failed to load Metal shader library: {err}"))
             })?;
+            let mpp_library = if info.supports_metal4 && !MPP_METALLIB.is_empty() {
+                let mpp_data = DispatchData::from_static_bytes(MPP_METALLIB);
+                device.newLibraryWithData_error(&mpp_data).ok()
+            } else {
+                None
+            };
             Ok(Self {
                 device,
                 queue,
                 library,
+                mpp_library,
                 pipelines: HashMap::new(),
                 info,
             })
@@ -169,15 +179,28 @@ impl MetalContext {
         Ok(buf)
     }
 
+    pub fn supports_tensor_ops(&self) -> bool {
+        self.mpp_library.is_some()
+    }
+
     /// Looks up or compiles a compute pipeline state by entry point name.
     pub fn pipeline(
         &mut self,
         name: &'static str,
     ) -> Result<&ProtocolObject<dyn MTLComputePipelineState>> {
         if !self.pipelines.contains_key(name) {
+            let lib = if name.contains("_mpp_") {
+                self.mpp_library.as_ref().ok_or_else(|| {
+                    MetalError::Unsupported(format!(
+                        "Metal 4 MPP TensorOps library is unavailable for '{name}'"
+                    ))
+                })?
+            } else {
+                &self.library
+            };
             let state = autoreleasepool(|_| {
                 let ns_name = NSString::from_str(name);
-                let function = self.library.newFunctionWithName(&ns_name).ok_or_else(|| {
+                let function = lib.newFunctionWithName(&ns_name).ok_or_else(|| {
                     MetalError::Runtime(format!("Metal kernel function not found: {name}"))
                 })?;
                 self.device

@@ -386,6 +386,7 @@ fn build_graph(
     weights: &PackedWeights,
     precision: MetalPrecision,
     shape: GateShape,
+    use_tensor_ops: bool,
 ) -> Result<CompiledGraph> {
     let padded = model.padded(shape);
     model.check_shape(padded)?;
@@ -496,10 +497,30 @@ fn build_graph(
                 } else if use_sg {
                     let m = n * out.pixels();
                     let can_direct = op.x == 1 && cin % 8 == 0;
-                    let (kernel, bn, bm, threads) = if can_direct
-                        && out.c % 128 == 0
-                        && m % 64 == 0
-                    {
+                    let (kernel, bn, bm, threads) = if use_tensor_ops && can_direct {
+                        if out.c % 128 == 0 {
+                            let k = match precision {
+                                MetalPrecision::Mixed => "gaterv3_mpp_gemm_64x128_mixed",
+                                MetalPrecision::Fp16 => "gaterv3_mpp_gemm_64x128_f16",
+                                MetalPrecision::Fp32 => unreachable!(),
+                            };
+                            (k, 128, 64, 128)
+                        } else if out.c % 64 == 0 {
+                            let k = match precision {
+                                MetalPrecision::Mixed => "gaterv3_mpp_gemm_64x64_mixed",
+                                MetalPrecision::Fp16 => "gaterv3_mpp_gemm_64x64_f16",
+                                MetalPrecision::Fp32 => unreachable!(),
+                            };
+                            (k, 64, 64, 128)
+                        } else {
+                            let k = match precision {
+                                MetalPrecision::Mixed => "gaterv3_mpp_gemm_64x32_mixed",
+                                MetalPrecision::Fp16 => "gaterv3_mpp_gemm_64x32_f16",
+                                MetalPrecision::Fp32 => unreachable!(),
+                            };
+                            (k, 32, 64, 128)
+                        }
+                    } else if can_direct && out.c % 128 == 0 && m % 64 == 0 {
                         let k = match precision {
                             MetalPrecision::Mixed => "gaterv3_gemm_direct_n128_mixed",
                             MetalPrecision::Fp16 => "gaterv3_gemm_direct_n128_f16",
@@ -834,6 +855,7 @@ pub(in crate::kernels) struct MetalGaterv3Session {
     packed_weights: PackedWeights,
     weights_buf: Buffer,
     precision: MetalPrecision,
+    use_tensor_ops: bool,
     alignment: i32,
     active: Option<CompiledGraph>,
     active_pipelines: Vec<Retained<ProtocolObject<dyn MTLComputePipelineState>>>,
@@ -869,7 +891,13 @@ impl MetalGaterv3Session {
             return Ok(());
         }
         let start = Instant::now();
-        let graph = build_graph(&self.model, &self.packed_weights, self.precision, shape)?;
+        let graph = build_graph(
+            &self.model,
+            &self.packed_weights,
+            self.precision,
+            shape,
+            self.use_tensor_ops,
+        )?;
         let mut pipelines = Vec::with_capacity(graph.ops.len());
         for op in &graph.ops {
             pipelines.push(Retained::from(self.context.pipeline(op.kernel)?));
@@ -920,7 +948,13 @@ impl KernelSession for MetalGaterv3Session {
         let dims = Self::checked_shape(shape)?;
         let padded = self.model.padded(dims);
         self.model.check_shape(padded)?;
-        let graph = build_graph(&self.model, &self.packed_weights, self.precision, dims)?;
+        let graph = build_graph(
+            &self.model,
+            &self.packed_weights,
+            self.precision,
+            dims,
+            self.use_tensor_ops,
+        )?;
         let io_bytes = (padded.n as u64) * 3 * (padded.h as u64) * (padded.w as u64) * 4;
         let total = self.context.recommended_max_working_set_size();
         let used = self.context.current_allocated_size();
@@ -1128,7 +1162,13 @@ impl KernelSession for MetalGaterv3Session {
                 continue;
             }
             let dims = Self::checked_shape(group.shape)?;
-            let graph = build_graph(&self.model, &self.packed_weights, self.precision, dims)?;
+            let graph = build_graph(
+            &self.model,
+            &self.packed_weights,
+            self.precision,
+            dims,
+            self.use_tensor_ops,
+        )?;
             let mut pipes = Vec::with_capacity(graph.ops.len());
             for op in &graph.ops {
                 pipes.push(Retained::from(self.context.pipeline(op.kernel)?));
@@ -1283,10 +1323,20 @@ pub(in crate::kernels) fn open(
     package: &ModelPackage,
     options: &SessionOptions,
 ) -> Result<Box<dyn KernelSession>> {
+    let use_tensor_ops = match options.kernel_options.get("tensor_ops") {
+        Some(&v) => crate::kernels::flag_option("Metal GateRV3 option", "tensor_ops", v)?,
+        None => false,
+    };
     let model = ModelFile::parse(package)?;
     let precision = MetalPrecision::from_precision(options.precision);
     let packed_weights = pack_weights(&model, package, precision)?;
     let context = MetalContext::open(options.device_id)?;
+    if use_tensor_ops && !context.supports_tensor_ops() {
+        return Err(InferError::InvalidArgument(format!(
+            "Metal 4 MPP TensorOps requested on '{}', but Metal4={}/library unavailable",
+            context.info.device_name, context.info.supports_metal4
+        )));
+    }
     let weights_buf = context.new_private_buffer_with_data(&packed_weights.bytes)?;
     let alignment = model.padded(GateShape { n: 1, h: 1, w: 1 }).h;
     Ok(Box::new(MetalGaterv3Session {
@@ -1295,6 +1345,7 @@ pub(in crate::kernels) fn open(
         packed_weights,
         weights_buf,
         precision,
+        use_tensor_ops,
         alignment,
         active: None,
         active_pipelines: Vec::new(),
