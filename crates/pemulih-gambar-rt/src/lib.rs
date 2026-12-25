@@ -4,8 +4,10 @@ pub mod kernels;
 mod providers;
 pub mod session;
 pub mod tiler;
-#[cfg(any(feature = "cuda", feature = "hip", feature = "vulkan"))]
+#[cfg(any(feature = "cuda", feature = "hip", feature = "vulkan", feature = "metal"))]
 mod tiling;
+#[cfg(all(feature = "metal", target_os = "macos"))]
+mod metal_tiler;
 #[cfg(feature = "vulkan")]
 mod vulkan_tiler;
 

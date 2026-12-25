@@ -595,7 +595,7 @@ impl ModelFile {
         self.resolve_with(shape, 2, true, true)
     }
 
-    #[cfg(any(feature = "hip", feature = "vulkan"))]
+    #[cfg(any(feature = "hip", feature = "vulkan", feature = "metal"))]
     pub(super) fn channels(&self, tensor: i32) -> i32 {
         self.specs[tensor as usize].channels
     }

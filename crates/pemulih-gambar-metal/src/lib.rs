@@ -1,8 +1,22 @@
-//! Native Metal compute backend scaffolding for Apple Silicon.
+//! Native Metal compute backend for Apple Silicon.
 //!
 //! Uses `objc2-metal` on macOS and compiles as a dependency-free stub on other targets.
 
 use thiserror::Error;
+
+#[cfg(target_os = "macos")]
+mod context;
+
+#[cfg(target_os = "macos")]
+pub use context::{Buffer, METALLIB, MetalContext};
+#[cfg(target_os = "macos")]
+pub use objc2::rc::Retained;
+#[cfg(target_os = "macos")]
+pub use objc2::runtime::ProtocolObject;
+#[cfg(target_os = "macos")]
+pub use objc2_metal::{
+    MTLCommandBuffer, MTLCommandEncoder, MTLComputeCommandEncoder, MTLComputePipelineState,
+};
 
 #[derive(Debug, Error)]
 pub enum MetalError {
@@ -64,7 +78,7 @@ mod macos {
             .find_map(|&(family, version)| device.supportsFamily(family).then_some(version))
     }
 
-    fn device_info(index: usize, device: &ProtocolObject<dyn MTLDevice>) -> DeviceInfo {
+    pub(crate) fn device_info(index: usize, device: &ProtocolObject<dyn MTLDevice>) -> DeviceInfo {
         DeviceInfo {
             index,
             device_name: device.name().to_string(),
@@ -101,9 +115,8 @@ mod macos {
     }
 
     pub fn open_device(device_id: i32) -> Result<Retained<ProtocolObject<dyn MTLDevice>>> {
-        let index = usize::try_from(device_id).map_err(|_| {
-            MetalError::Unsupported(format!("Invalid Metal device_id: {device_id}"))
-        })?;
+        let index = usize::try_from(device_id)
+            .map_err(|_| MetalError::Unsupported(format!("Invalid Metal device_id: {device_id}")))?;
         autoreleasepool(|_| {
             let devices = all_devices();
             if let Some(device) = devices.iter().nth(index) {
@@ -121,6 +134,8 @@ mod macos {
     }
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) use macos::device_info;
 #[cfg(target_os = "macos")]
 pub use macos::{enumerate_devices, has_supported_device, open_device};
 
