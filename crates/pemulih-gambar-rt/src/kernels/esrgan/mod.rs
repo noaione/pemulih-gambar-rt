@@ -8,6 +8,8 @@ mod forward_fp32;
 pub(super) mod hip;
 #[cfg(feature = "cuda")]
 mod memory;
+#[cfg(all(feature = "metal", target_os = "macos"))]
+pub(super) mod metal;
 mod network;
 #[cfg(feature = "cuda")]
 mod plan;
@@ -54,7 +56,7 @@ use weights::pack_half_weights;
 
 #[cfg(feature = "cuda")]
 const RGB_OUT_LANES_I32: i32 = 8;
-#[cfg(any(feature = "cuda", feature = "vulkan"))]
+#[cfg(any(feature = "cuda", feature = "vulkan", feature = "metal"))]
 const THREADS: i32 = 256;
 #[cfg(feature = "cuda")]
 const DEFAULT_WORKSPACE_MIB: u64 = 512;

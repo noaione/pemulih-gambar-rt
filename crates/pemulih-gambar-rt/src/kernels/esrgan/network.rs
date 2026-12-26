@@ -1,6 +1,6 @@
 //! ESRGAN architecture metadata, device weight layout, and request shape checking.
 
-#[cfg(any(feature = "cuda", feature = "vulkan"))]
+#[cfg(any(feature = "cuda", feature = "vulkan", feature = "metal"))]
 use super::THREADS;
 use super::lanes;
 use crate::error::{InferError, Result, narrow};
@@ -340,7 +340,7 @@ impl Network {
 }
 
 impl Architecture {
-    #[cfg(any(feature = "cuda", feature = "vulkan"))]
+    #[cfg(any(feature = "cuda", feature = "vulkan", feature = "metal"))]
     pub(super) fn checked_shape(self, req: Shape) -> Result<EsrganShape> {
         let d = req.dimensions;
         let n = d[0];
