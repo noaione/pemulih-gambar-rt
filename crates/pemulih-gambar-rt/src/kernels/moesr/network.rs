@@ -125,6 +125,7 @@ impl Network {
         Self::build(false, false, if schema == 1 { 2 } else { 4 })
     }
 
+    #[allow(dead_code, reason = "Unused in some features")]
     fn gated_fp32_fused(bytes: &mut usize, hidden: usize) -> Block {
         let passes = hidden.div_ceil(16);
         Block {
@@ -142,10 +143,12 @@ impl Network {
         }
     }
 
+    #[allow(dead_code, reason = "Unused in some features")]
     pub(super) fn fp32() -> Self {
         Self::build(false, false, 4)
     }
 
+    #[allow(dead_code, reason = "Unused in some features")]
     pub(super) fn fp32_fused() -> Self {
         let mut bytes = 0usize;
         let first = Self::dense(&mut bytes, 3, CHANNELS, 4);
