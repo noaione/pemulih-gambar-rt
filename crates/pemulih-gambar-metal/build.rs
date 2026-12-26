@@ -35,6 +35,7 @@ const MPP_HEADERS: &[&str] = &["shaders/mpp/common.h"];
 const MPP_SOURCES: &[&str] = &[
     "shaders/gaterv3/mpp.metal",
     "shaders/smosr/mpp.metal",
+    "shaders/figsr/mpp.metal",
 ];
 
 fn main() {
