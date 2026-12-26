@@ -41,7 +41,7 @@ pub(crate) fn vk_err(err: VulkanError) -> InferError {
     }
 }
 
-#[cfg(any(feature = "cuda", feature = "hip", feature = "vulkan", test))]
+#[cfg(any(feature = "cuda", feature = "hip", feature = "vulkan", feature = "metal", test))]
 pub(crate) fn narrow<T, U>(value: T, what: &str) -> Result<U>
 where
     T: Copy + std::fmt::Display,

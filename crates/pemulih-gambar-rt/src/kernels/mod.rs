@@ -24,7 +24,7 @@ mod metal;
 pub mod moesr;
 #[cfg(any(feature = "cuda", feature = "hip", feature = "vulkan", feature = "metal"))]
 pub mod mosr;
-#[cfg(any(feature = "cuda", feature = "hip", feature = "vulkan"))]
+#[cfg(any(feature = "cuda", feature = "hip", feature = "vulkan", feature = "metal"))]
 pub mod smosr;
 #[cfg(any(feature = "cuda", feature = "hip", feature = "vulkan", feature = "metal"))]
 pub mod span;
@@ -227,7 +227,7 @@ pub(crate) struct ConvDims {
 }
 
 /// Reads a 0/1 kernel option; `prefix` starts the error text, e.g. "MoSR option".
-#[cfg(any(feature = "cuda", feature = "vulkan", test))]
+#[cfg(any(feature = "cuda", feature = "vulkan", feature = "metal", test))]
 pub(crate) fn flag_option(prefix: &str, name: &str, value: i64) -> Result<bool> {
     match value {
         0 => Ok(false),
