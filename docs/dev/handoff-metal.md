@@ -46,6 +46,7 @@ Commits `4cf16c1` / `a51f8c5`:
 - `ov=16`: Metal FP16 `8,557.91 ms` vs VK `10,491.86 ms` (`61.17 dB`, `46.0/255`).
 - GPU alloc (`ov=0`): FP16 `128.0 MB` (arena `47.9 MB`), FP32 `182.1 MB` (arena `95.7 MB`).
 - Profile (`93.11 ms/tile` FP16, `136.53 ms/tile` FP32): `expand` `34.3/41.5 ms`, `project` `17.3/27.8 ms`, `spatial 13×13` `12.6/~23 ms`, `MulBranchesInPlace` `8.3/17.0 ms`, `FFT` `10.0/10.5 ms`.
+- FP32 occupancy pass: `project_f32` K-tiled (`KT=16`, `10.5 KB`) → `11,147.78 → 10,130.14 ms` (`1.10×`, same-session baseline; `project` `28.14 → 19.03 ms/tile`). `expand_f32` K-tiling (`KT=16`, `10.5 KB`) regressed (`42.05 → 45.06 ms/tile`) and was reverted; it stays at `21.0 KB`.
 
 ### SPAN (`2x_IllustrationJaNai_V3detail_SPAN_S_40k_fp16.safetensors`, `9798855404661.png`, `tile=256, batch=1, ov=32`)
 Commits `9a995ea` / `757484b` / `36b8c46`:
@@ -61,6 +62,7 @@ Commits `9a995ea` / `757484b` / `36b8c46`:
 - `ov=0` (before `757484b`): Metal FP16 `943.82 ms` (`4.79 MPx/s`).
 - GPU alloc (`ov=32`): FP16 `134.4 MB` (arena `37.0 MB`, tiler `91.6 MB`), FP32 `172.8 MB` (arena `74.0 MB`).
 - Profile (`11.46 ms/tile` FP16, `17.84 ms/tile` FP32): `winograd48` `10.23/15.73 ms` (`89.2%/88.1%`), `span_winograd_up` `0.40/1.00 ms`, `span_mix_add48` `0.42/0.64 ms`, `conv_1` `0.38/0.42 ms`.
+- FP32 occupancy pass: `winograd48_f32` + `span_winograd_up_f32` K-tiled (`KT=24`, `15.7 KB`) → `1,795.03 → 1,430.82 ms` (`1.25×`, same-session baseline). Profile (`26.70 → 14.73 ms/tile`): `winograd48` `scratch=1` `12.75 → 8.05 ms`, `scratch=2` `7.51 → 4.35 ms`, `scratch=0` `0.95 → 0.66 ms`, `span_winograd_up` `1.12 → 0.53 ms`.
 
 ### SMoSR FP32 (`2x_enhancr_da_smosr_v1.safetensors`, `9798855404661.png`, `tile=256, batch=1, ov=0`)
 Commit `757484b` (inherited `simdgroup_float8x8` upgrade in `shaders/common/winograd_48.metal`):
@@ -68,6 +70,8 @@ Commit `757484b` (inherited `simdgroup_float8x8` upgrade in `shaders/common/wino
 | Precision | MoltenVK | Metal v1 | Metal opt (`757484b`) | Speedup vs VK | Metal PSNR vs VK FP32 |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | FP32 | 4,678.31 ms (`0.96 MPx/s`) | 2,593.74 ms | **1,870.73 ms** (`2.41 MPx/s`) | **2.50×** | 91.33 dB (`1.0/255`) |
+
+- FP32 occupancy pass: `winograd48_f32` K-tiled (`KT=24`, `15.7 KB`) → `1,826.48 → 1,563.31 ms` (`1.17×`, same-session baseline). Profile (`22.98 → 19.84 ms/tile`): `winograd48_96_tanh` `10.67 → 9.01 ms`, `winograd48` `9.32 → 7.98 ms`.
 
 ### ESRGAN (`models/mjn/`, `samples/mscale/lb-page-003.png` `900×1350`, `tile=256, batch=1`, even tiling)
 Commits `9de12f0` / `2958358` / `36b8c46`:
@@ -210,11 +214,14 @@ Shares `shaders/common/token_ops.metal` with FDAT, adds `shaders/dat2/ops.metal`
 6. **SPAN Winograd upsampler** (`757484b`): `span_winograd_up` (`48→16`, 2 SGs / 64 threads, zero 32-ch padding).
 7. **Always-on GPS ensemble folding** (`mosr/metal.rs`, uncommitted): folds 8× ensemble `384→48` into one `3*s*s` conv.
 
-### Known remaining FP32 occupancy opportunities
-While all FP16/Mixed kernels are already `≤ 15.7 KB`, two older FP32 Winograd kernels still exceed `16 KB` TG memory:
-- `common/winograd_48.metal` FP32 (SPAN & SMoSR): `31.5 KB` (`KT=24` would be `15.7 KB`).
-- `span/ops.metal` `span_winograd_up_f32`: `31.5 KB`.
-- `figsr/winograd.metal` FP32: `expand` `21.0 KB` (`KT=16` = `10.5 KB`), `project` `26.2 KB` (`KT=20` = `13.1 KB`; re-test now that `project_f32` uses `simdgroup_float8x8`).
+### FP32 occupancy pass (K-tiling to ≤ 16 KB)
+All FP16/Mixed kernels were already `≤ 15.7 KB`; the remaining FP32 Winograd kernels exceeded `16 KB` TG memory. Splitting the input channels into `KT`-channel passes (accumulating the inverse transform per pass, which is linear) brings them under `16 KB`:
+- `common/winograd_48.metal` FP32 (SPAN & SMoSR): `31.5 KB` → `KT=24` (`15.7 KB`). SMoSR `1,826.48 → 1,563.31 ms` (`1.17×`), SPAN `1,795.03 → 1,430.82 ms` (`1.25×`).
+- `span/ops.metal` `span_winograd_up_f32`: `31.5 KB` → `KT=24` (`15.7 KB`); `1.12 → 0.53 ms/tile`.
+- `figsr/winograd.metal` `project_f32`: `26.2 KB` → `KT=16` (`10.5 KB`, 5 passes); `28.14 → 19.03 ms/tile`, FiGSR FP32 `11,147.78 → 10,130.14 ms` (`1.10×`).
+- `figsr/winograd.metal` `expand_f32`: `21.0 KB`; `KT=16` (`10.5 KB`) regressed (`42.05 → 45.06 ms/tile`) and was reverted.
+- `winograd48_f32` `KT=16` (`10.5 KB`, 3 passes) regressed vs `KT=24` (SMoSR `1,554 → 1,627 ms`), so `KT=24` is kept.
+- `figsr_spatial_conv_f32` (`24.5 KB`) was left as-is: it already runs near the measured M4 FP32 peak (~`3.4 TFLOPS`), so occupancy is not the bottleneck.
 
 ## 4. Rejected Experiments (Do NOT Retry)
 
@@ -226,6 +233,8 @@ While all FP16/Mixed kernels are already `≤ 15.7 KB`, two older FP32 Winograd 
 - **`N_TILE=64` (`N_BLOCKS=2`) with `if (v1)` inside unrolled K loop in MoESR Winograd**: regressed FP16 `8,678 → 10,967 ms` and FP32 `10,916 → 13,995 ms`.
 - **`TailK` branch (`if (k0 + k < cin)`) inside unrolled K loop in MoESR `176→64`**: regressed `106.06 → 124.04 ms`. Padding `176→192` to use branchless `KT=32` won cleanly instead.
 - **`PROJ_KT=20` before `simdgroup_float8x8` on FiGSR `project_f32`**: regressed `47.46 → 63.08 ms` (under old non-SG path).
+- **`KT=16` on FiGSR `expand_f32`**: `10.5 KB` TG mem, but 2 K-passes double the transform latency and barrier count → `42.05 → 45.06 ms/tile`. Keep `expand_f32` at `21.0 KB`.
+- **`KT=16` on `winograd48_f32`**: `10.5 KB` TG mem, 3 passes → SMoSR `1,554 → 1,627 ms` vs `KT=24` (`15.7 KB`, 2 passes).
 - **8 SGs on FiGSR `project_f16`**: `17.22 → 21.71 ms` (doubled `U` loads).
 - **Removing `mv[]` array in FiGSR `expand_f16`**: `33.32 → 35.92 ms`.
 - **FP16 accumulation (`simdgroup_half8x8` or non-`simdgroup_matrix` `half4`/`half2` ALU)**: M4 (`Apple9`) `simdgroup_half8x8` accumulators were **4.3× slower** (`155.62` vs `36.30 ms/batch` on GateRV3), and raw M4 vector ALU peak is effectively **1:1** (`peak_f32` `3.72 TFLOPS` vs `peak_f16` `3.89` / `peak_f16_x16` `3.92 TFLOPS`; `half4` GEMM matched `sg_n64` within 0–4% on DAT2/FDAT shapes while sacrificing 5–12 dB PSNR).
@@ -274,7 +283,6 @@ Note: `output/` was wiped clean (~1.6 GB reclaimed) on 2026-12-26; source images
    - ~~Run Metal vs MoltenVK (`fp32, mixed, fp16`, `tile=512, batch=1, overlap=0` on `samples/4x-test/image_001.jpg` → PNG) and verify PSNR.~~
    - ~~Check `mosr_dw_conv` (`k=7, k=17`) and `fc1` (`64→192`) / `fc2` (`96→64`) profile; consider fusing plain `MishGate` into `fc1` like MoESR (`97d5436`) if `gate_split` shows up hot.~~
    - ~~Add `shaders/mosr/mpp.metal` if desired.~~
-2. **Optional FP32 occupancy pass** on older kernels (`winograd_48` `KT=24`, `span_winograd_up_f32`, `figsr/winograd` `KT=16/20`).
+2. ~~**Optional FP32 occupancy pass** on older kernels (`winograd_48` `KT=24`, `span_winograd_up_f32`, `figsr/winograd` `KT=16/20`) (done: see §3).~~
 3. ~~**Add `shaders/moesr/mpp.metal`** for M5 if testing MoESR on M5 (done: `316c467`).~~
 4. ~~**Remaining kernels**: `fdat`, `gaterv2`, `gfisrv2`, `dat2` (done: `c417b00`, `b06d72a`, `b69afbf`, `e0a658e`, `dcff71c`).~~
-5. **Rebuild M5 test bundle** once ready to benchmark `tensor_ops=1` across all 11 models on Apple10 / M5 hardware.

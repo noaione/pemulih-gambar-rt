@@ -18,8 +18,9 @@
 //   project (Cin=80, Cout=32, K_TILE=40 x 2 passes):
 //     FP16/Mixed: patch (8,000 B) + V[4][16][40] (5,120 B) = 13,120 B (< 16 KB).
 //                 4 simdgroups (128 threads), each handles N=8 x M=16 (2 x 8-row).
-//     FP32:       patch (16,000 B) + V[4][16][40] (10,240 B) = 26,240 B (< 32 KB).
-//                 128 threads (4 simdgroups), 16 ch-pairs x 8 tile-pairs, uniform U broadcast.
+//     FP32:       K-tiled in KT=16 channel chunks (5 passes):
+//                 patch (6,400 B) + V[4][16][16] (4,096 B) = 10,496 B (< 16 KB).
+//                 128 threads (4 simdgroups), each handles N=8 x M=16.
 
 constexpr constant int FW_TX = 4;
 constexpr constant int FW_TY = 4;
@@ -32,6 +33,7 @@ constexpr constant int EXP_COUT = 160;
 
 constexpr constant int PROJ_CIN = 80;
 constexpr constant int PROJ_KT = 40;
+constexpr constant int PROJ_F32_KT = 16; // divides PROJ_CIN and is a multiple of 8
 constexpr constant int PROJ_COUT = 32;
 
 static inline float4 fw_bt_col(float4 d0, float4 d1, float4 d2, float4 d3, int u) {
@@ -653,6 +655,8 @@ static void figsr_winograd_project_f32_impl(
     threadgroup float* V_raw
 ) {
     constexpr int THREADS = 128;
+    // FP32 K-tile: patch (6,400 B) + V[4][16][16] (4,096 B) = 10,496 B (< 16 KB).
+    constexpr int KT = PROJ_F32_KT;
     int tiles_x = (op.w + 1) / 2;
     int tiles_y = (op.h + 1) / 2;
     int bx = (tiles_x + FW_TX - 1) / FW_TX;
@@ -668,10 +672,10 @@ static void figsr_winograd_project_f32_impl(
     int in_base = op.offsets.x + image * op.h * op.w * PROJ_CIN;
     int row_stride = op.w * PROJ_CIN;
 
-    threadgroup float (*patch)[FW_IN_W][PROJ_KT] =
-        reinterpret_cast<threadgroup float (*)[FW_IN_W][PROJ_KT]>(patch_raw);
-    threadgroup float (*V)[FW_T][PROJ_KT] =
-        reinterpret_cast<threadgroup float (*)[FW_T][PROJ_KT]>(V_raw);
+    threadgroup float (*patch)[FW_IN_W][KT] =
+        reinterpret_cast<threadgroup float (*)[FW_IN_W][KT]>(patch_raw);
+    threadgroup float (*V)[FW_T][KT] =
+        reinterpret_cast<threadgroup float (*)[FW_T][KT]>(V_raw);
 
     constexpr int SLICE_ELEMS = PROJ_CIN * PROJ_COUT;
     device const float* U_base = reinterpret_cast<device const float*>(packed + (op.weights.x >> 2));
@@ -682,13 +686,13 @@ static void figsr_winograd_project_f32_impl(
     float o10[2][2] = {{0, 0}, {0, 0}};
     float o11[2][2] = {{0, 0}, {0, 0}};
 
-    constexpr int TOTAL_F4 = FW_IN_H * FW_IN_W * (PROJ_KT / 4);
-    constexpr int TX_ITEMS = FW_T * (PROJ_KT / 4);
+    constexpr int TOTAL_F4 = FW_IN_H * FW_IN_W * (KT / 4);
+    constexpr int TX_ITEMS = FW_T * (KT / 4);
 
-    for (int k0 = 0; k0 < PROJ_CIN; k0 += PROJ_KT) {
+    for (int k0 = 0; k0 < PROJ_CIN; k0 += KT) {
         for (int i = int(tid); i < TOTAL_F4; i += THREADS) {
-            int c4 = i % (PROJ_KT / 4);
-            int px_idx = i / (PROJ_KT / 4);
+            int c4 = i & 3;
+            int px_idx = i >> 2;
             int lx = px_idx % FW_IN_W;
             int ly = px_idx / FW_IN_W;
             int y = origin_y + ly - 1;
@@ -703,9 +707,9 @@ static void figsr_winograd_project_f32_impl(
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         for (int u = 0; u < 4; ++u) {
-            for (int item = int(tid); item < TX_ITEMS; item += THREADS) {
-                int t_idx = item / (PROJ_KT / 4);
-                int c4_t = item % (PROJ_KT / 4);
+            if (int(tid) < TX_ITEMS) {
+                int t_idx = int(tid) >> 2;
+                int c4_t = int(tid) & 3;
                 int ty_l = (t_idx / FW_TX) * 2;
                 int tx_l = (t_idx % FW_TX) * 2;
                 int tch = c4_t * 4;
@@ -742,10 +746,10 @@ static void figsr_winograd_project_f32_impl(
                 simdgroup_float8x8 acc1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
                 device const float* U_slice = U_base + (u * 4 + v) * SLICE_ELEMS + k0 * PROJ_COUT + sg_n;
                 #pragma clang loop unroll(full)
-                for (int k = 0; k < PROJ_KT; k += 8) {
+                for (int k = 0; k < KT; k += 8) {
                     simdgroup_float8x8 a0, a1, b;
-                    simdgroup_load(a0, &V[v][0][k], PROJ_KT, ulong2(0, 0), false);
-                    simdgroup_load(a1, &V[v][8][k], PROJ_KT, ulong2(0, 0), false);
+                    simdgroup_load(a0, &V[v][0][k], KT, ulong2(0, 0), false);
+                    simdgroup_load(a1, &V[v][8][k], KT, ulong2(0, 0), false);
                     simdgroup_load(b, U_slice + k * PROJ_COUT, PROJ_COUT, ulong2(0, 0), false);
                     simdgroup_multiply_accumulate(acc0, a0, b, acc0);
                     simdgroup_multiply_accumulate(acc1, a1, b, acc1);
@@ -761,7 +765,7 @@ static void figsr_winograd_project_f32_impl(
                 fw_accum_row(mv[mi][0][1], mv[mi][1][1], mv[mi][2][1], mv[mi][3][1], u,
                              o00[mi][1], o01[mi][1], o10[mi][1], o11[mi][1]);
             }
-            if (!(k0 + PROJ_KT >= PROJ_CIN && u == 3)) {
+            if (!(k0 + KT >= PROJ_CIN && u == 3)) {
                 threadgroup_barrier(mem_flags::mem_threadgroup);
             }
         }
@@ -904,7 +908,7 @@ kernel void figsr_winograd_project_f32(
     uint lane [[thread_index_in_simdgroup]]
 ) {
     (void)rgb_in; (void)rgb_out;
-    threadgroup float patch[FW_IN_H * FW_IN_W * PROJ_KT];
-    threadgroup float V[4 * FW_T * PROJ_KT];
+    threadgroup float patch[FW_IN_H * FW_IN_W * PROJ_F32_KT];
+    threadgroup float V[4 * FW_T * PROJ_F32_KT];
     figsr_winograd_project_f32_impl(data, packed, op, tg, tid, sg_id, lane, patch, V);
 }

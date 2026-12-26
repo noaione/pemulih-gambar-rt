@@ -11,9 +11,9 @@
 // Halo input patch: 10x10 pixels x 48 channels.
 //   FP16/Mixed: input_patch (9,600 B) + V[4][16][48] (6,144 B) = 15,744 B (< 16 KB, high occupancy!).
 //               6 simdgroups (192 threads), 1 N=8 block per simdgroup, hardware simdgroup_float8x8.
-//   FP32:       input_patch (19,200 B) + V[16][48] (3,072 B) = 22,272 B (< 32 KB).
-//               3 simdgroups (96 threads), 2x4 float4 register-blocked outer product
-//               (uses regular float4 FMA at 3.85 TFLOPS on M4 instead of 1.88 TFLOPS simdgroup_f32).
+//   FP32:       K-tiled in W48_F32_KT=24 channel chunks: input_patch (9,600 B) + V[4][16][24] (6,144 B)
+//               = 15,744 B (< 16 KB, double occupancy vs the 31,488 B full-Cin layout).
+//               6 simdgroups (192 threads), hardware simdgroup_float8x8, 2 K-passes.
 
 constexpr constant int W48_TX = 4;
 constexpr constant int W48_TY = 4;
@@ -21,6 +21,7 @@ constexpr constant int W48_T = W48_TX * W48_TY; // 16 tiles
 constexpr constant int W48_IN_W = 2 * W48_TX + 2; // 10
 constexpr constant int W48_IN_H = 2 * W48_TY + 2; // 10
 constexpr constant int W48_C = 48;
+constexpr constant int W48_F32_KT = 24; // divides W48_C and is a multiple of 8
 
 static inline float4 wino_bt_col(float4 d0, float4 d1, float4 d2, float4 d3, int u) {
     if (u == 0) return d0 - d2;
@@ -315,8 +316,10 @@ static void winograd48_f32_impl(
     threadgroup float* V_raw
 ) {
     // 192 threads (6 simdgroups): hardware simdgroup_float8x8 (much faster than manual dot() on M4).
-    // V[4][16][48] (12,288 B) + patch (19,200 B) = 31,488 B (< 32 KB), 8 barriers total.
+    // K-tiled in W48_F32_KT=24 channel chunks: patch (9,600 B) + V[4][16][24] (6,144 B)
+    // = 15,744 B (< 16 KB, double occupancy vs the 31,488 B full-Cin layout).
     constexpr int THREADS = 192;
+    constexpr int KT = W48_F32_KT;
     int tiles_x = (op.w + 1) / 2;
     int tiles_y = (op.h + 1) / 2;
     int bx = (tiles_x + W48_TX - 1) / W48_TX;
@@ -332,34 +335,10 @@ static void winograd48_f32_impl(
     int in_base = op.offsets.x + image * op.h * op.w * W48_C;
     int row_stride = op.w * W48_C;
 
-    threadgroup float (*patch)[W48_IN_W][W48_C] =
-        reinterpret_cast<threadgroup float (*)[W48_IN_W][W48_C]>(patch_raw);
-    threadgroup float (*V)[W48_T][W48_C] =
-        reinterpret_cast<threadgroup float (*)[W48_T][W48_C]>(V_raw);
-
-    constexpr int TOTAL_F4 = W48_IN_H * W48_IN_W * (W48_C / 4);
-    for (int i = int(tid); i < TOTAL_F4; i += THREADS) {
-        int c4 = i % (W48_C / 4);
-        int px_idx = i / (W48_C / 4);
-        int lx = px_idx % W48_IN_W;
-        int ly = px_idx / W48_IN_W;
-        int y = origin_y + ly - 1;
-        int x = origin_x + lx - 1;
-        float4 val = float4(0.0f);
-        if (y >= 0 && y < op.h && x >= 0 && x < op.w) {
-            int addr = in_base + y * row_stride + x * W48_C + c4 * 4;
-            val = *reinterpret_cast<device const float4*>(data + addr);
-        }
-        *reinterpret_cast<threadgroup float4*>(&patch[ly][lx][c4 * 4]) = val;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    // Transform mapping: 192 threads = 16 tiles x 12 float4 groups (1 item/thread).
-    int t_idx = int(tid) / 12;
-    int c4_idx = int(tid) % 12;
-    int ty_l = (t_idx / W48_TX) * 2;
-    int tx_l = (t_idx % W48_TX) * 2;
-    int tch = c4_idx * 4;
+    threadgroup float (*patch)[W48_IN_W][KT] =
+        reinterpret_cast<threadgroup float (*)[W48_IN_W][KT]>(patch_raw);
+    threadgroup float (*V)[W48_T][KT] =
+        reinterpret_cast<threadgroup float (*)[W48_T][KT]>(V_raw);
 
     constexpr int COUT = FuseTanh ? 96 : 48;
     constexpr int SLICE_ELEMS = COUT * W48_C;
@@ -375,85 +354,114 @@ static void winograd48_f32_impl(
     float g10[2][2] = {{0, 0}, {0, 0}};
     float g11[2][2] = {{0, 0}, {0, 0}};
 
-    for (int u = 0; u < 4; ++u) {
-        float4 b0 = wino_bt_col(
-            *reinterpret_cast<threadgroup float4*>(&patch[ty_l + 0][tx_l + 0][tch]),
-            *reinterpret_cast<threadgroup float4*>(&patch[ty_l + 1][tx_l + 0][tch]),
-            *reinterpret_cast<threadgroup float4*>(&patch[ty_l + 2][tx_l + 0][tch]),
-            *reinterpret_cast<threadgroup float4*>(&patch[ty_l + 3][tx_l + 0][tch]), u);
-        float4 b1 = wino_bt_col(
-            *reinterpret_cast<threadgroup float4*>(&patch[ty_l + 0][tx_l + 1][tch]),
-            *reinterpret_cast<threadgroup float4*>(&patch[ty_l + 1][tx_l + 1][tch]),
-            *reinterpret_cast<threadgroup float4*>(&patch[ty_l + 2][tx_l + 1][tch]),
-            *reinterpret_cast<threadgroup float4*>(&patch[ty_l + 3][tx_l + 1][tch]), u);
-        float4 b2 = wino_bt_col(
-            *reinterpret_cast<threadgroup float4*>(&patch[ty_l + 0][tx_l + 2][tch]),
-            *reinterpret_cast<threadgroup float4*>(&patch[ty_l + 1][tx_l + 2][tch]),
-            *reinterpret_cast<threadgroup float4*>(&patch[ty_l + 2][tx_l + 2][tch]),
-            *reinterpret_cast<threadgroup float4*>(&patch[ty_l + 3][tx_l + 2][tch]), u);
-        float4 b3 = wino_bt_col(
-            *reinterpret_cast<threadgroup float4*>(&patch[ty_l + 0][tx_l + 3][tch]),
-            *reinterpret_cast<threadgroup float4*>(&patch[ty_l + 1][tx_l + 3][tch]),
-            *reinterpret_cast<threadgroup float4*>(&patch[ty_l + 2][tx_l + 3][tch]),
-            *reinterpret_cast<threadgroup float4*>(&patch[ty_l + 3][tx_l + 3][tch]), u);
-        *reinterpret_cast<threadgroup float4*>(&V[0][t_idx][tch]) = b0 - b2;
-        *reinterpret_cast<threadgroup float4*>(&V[1][t_idx][tch]) = b1 + b2;
-        *reinterpret_cast<threadgroup float4*>(&V[2][t_idx][tch]) = b2 - b1;
-        *reinterpret_cast<threadgroup float4*>(&V[3][t_idx][tch]) = b1 - b3;
+    constexpr int TOTAL_F4 = W48_IN_H * W48_IN_W * (KT / 4);
+    constexpr int TX_ITEMS = W48_T * (KT / 4);
+
+    for (int k0 = 0; k0 < W48_C; k0 += KT) {
+        for (int i = int(tid); i < TOTAL_F4; i += THREADS) {
+            int c4 = i % (KT / 4);
+            int px_idx = i / (KT / 4);
+            int lx = px_idx % W48_IN_W;
+            int ly = px_idx / W48_IN_W;
+            int y = origin_y + ly - 1;
+            int x = origin_x + lx - 1;
+            float4 val = float4(0.0f);
+            if (y >= 0 && y < op.h && x >= 0 && x < op.w) {
+                int addr = in_base + y * row_stride + x * W48_C + k0 + c4 * 4;
+                val = *reinterpret_cast<device const float4*>(data + addr);
+            }
+            *reinterpret_cast<threadgroup float4*>(&patch[ly][lx][c4 * 4]) = val;
+        }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        float mv[2][4][2];
-        float mg[2][4][2];
-        for (int v = 0; v < 4; ++v) {
-            simdgroup_float8x8 acc0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-            simdgroup_float8x8 acc1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-            device const float* U_slice = U_base + (u * 4 + v) * SLICE_ELEMS + sg_n * W48_C;
-            #pragma clang loop unroll(full)
-            for (int k = 0; k < W48_C; k += 8) {
-                simdgroup_float8x8 a0, a1, b;
-                simdgroup_load(a0, &V[v][0][k], W48_C, ulong2(0, 0), false);
-                simdgroup_load(a1, &V[v][8][k], W48_C, ulong2(0, 0), false);
-                simdgroup_load(b, U_slice + k, W48_C, ulong2(0, 0), true);
-                simdgroup_multiply_accumulate(acc0, a0, b, acc0);
-                simdgroup_multiply_accumulate(acc1, a1, b, acc1);
+        for (int u = 0; u < 4; ++u) {
+            // Transform mapping: 96 items = 16 tiles x 6 float4 groups (threads 0..95).
+            if (int(tid) < TX_ITEMS) {
+                int t_idx = int(tid) & (W48_T - 1);
+                int c4_idx = int(tid) >> 4;
+                int ty_l = (t_idx / W48_TX) * 2;
+                int tx_l = (t_idx % W48_TX) * 2;
+                int tch = c4_idx * 4;
+                float4 b0 = wino_bt_col(
+                    *reinterpret_cast<threadgroup float4*>(&patch[ty_l + 0][tx_l + 0][tch]),
+                    *reinterpret_cast<threadgroup float4*>(&patch[ty_l + 1][tx_l + 0][tch]),
+                    *reinterpret_cast<threadgroup float4*>(&patch[ty_l + 2][tx_l + 0][tch]),
+                    *reinterpret_cast<threadgroup float4*>(&patch[ty_l + 3][tx_l + 0][tch]), u);
+                float4 b1 = wino_bt_col(
+                    *reinterpret_cast<threadgroup float4*>(&patch[ty_l + 0][tx_l + 1][tch]),
+                    *reinterpret_cast<threadgroup float4*>(&patch[ty_l + 1][tx_l + 1][tch]),
+                    *reinterpret_cast<threadgroup float4*>(&patch[ty_l + 2][tx_l + 1][tch]),
+                    *reinterpret_cast<threadgroup float4*>(&patch[ty_l + 3][tx_l + 1][tch]), u);
+                float4 b2 = wino_bt_col(
+                    *reinterpret_cast<threadgroup float4*>(&patch[ty_l + 0][tx_l + 2][tch]),
+                    *reinterpret_cast<threadgroup float4*>(&patch[ty_l + 1][tx_l + 2][tch]),
+                    *reinterpret_cast<threadgroup float4*>(&patch[ty_l + 2][tx_l + 2][tch]),
+                    *reinterpret_cast<threadgroup float4*>(&patch[ty_l + 3][tx_l + 2][tch]), u);
+                float4 b3 = wino_bt_col(
+                    *reinterpret_cast<threadgroup float4*>(&patch[ty_l + 0][tx_l + 3][tch]),
+                    *reinterpret_cast<threadgroup float4*>(&patch[ty_l + 1][tx_l + 3][tch]),
+                    *reinterpret_cast<threadgroup float4*>(&patch[ty_l + 2][tx_l + 3][tch]),
+                    *reinterpret_cast<threadgroup float4*>(&patch[ty_l + 3][tx_l + 3][tch]), u);
+                *reinterpret_cast<threadgroup float4*>(&V[0][t_idx][tch]) = b0 - b2;
+                *reinterpret_cast<threadgroup float4*>(&V[1][t_idx][tch]) = b1 + b2;
+                *reinterpret_cast<threadgroup float4*>(&V[2][t_idx][tch]) = b2 - b1;
+                *reinterpret_cast<threadgroup float4*>(&V[3][t_idx][tch]) = b1 - b3;
             }
-            auto te0 = acc0.thread_elements();
-            auto te1 = acc1.thread_elements();
-            mv[0][v][0] = te0[0]; mv[0][v][1] = te0[1];
-            mv[1][v][0] = te1[0]; mv[1][v][1] = te1[1];
-            if constexpr (FuseTanh) {
-                simdgroup_float8x8 gacc0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-                simdgroup_float8x8 gacc1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-                device const float* Ug_slice = U_slice + 48 * W48_C;
-                #pragma clang loop unroll(full)
-                for (int k = 0; k < W48_C; k += 8) {
-                    simdgroup_float8x8 a0, a1, b;
-                    simdgroup_load(a0, &V[v][0][k], W48_C, ulong2(0, 0), false);
-                    simdgroup_load(a1, &V[v][8][k], W48_C, ulong2(0, 0), false);
-                    simdgroup_load(b, Ug_slice + k, W48_C, ulong2(0, 0), true);
-                    simdgroup_multiply_accumulate(gacc0, a0, b, gacc0);
-                    simdgroup_multiply_accumulate(gacc1, a1, b, gacc1);
-                }
-                auto gte0 = gacc0.thread_elements();
-                auto gte1 = gacc1.thread_elements();
-                mg[0][v][0] = gte0[0]; mg[0][v][1] = gte0[1];
-                mg[1][v][0] = gte1[0]; mg[1][v][1] = gte1[1];
-            }
-        }
-        for (int mi = 0; mi < 2; ++mi) {
-            wino_accum_row(mv[mi][0][0], mv[mi][1][0], mv[mi][2][0], mv[mi][3][0], u, o00[mi][0], o01[mi][0], o10[mi][0], o11[mi][0]);
-            wino_accum_row(mv[mi][0][1], mv[mi][1][1], mv[mi][2][1], mv[mi][3][1], u, o00[mi][1], o01[mi][1], o10[mi][1], o11[mi][1]);
-            if constexpr (FuseTanh) {
-                wino_accum_row(mg[mi][0][0], mg[mi][1][0], mg[mi][2][0], mg[mi][3][0], u, g00[mi][0], g01[mi][0], g10[mi][0], g11[mi][0]);
-                wino_accum_row(mg[mi][0][1], mg[mi][1][1], mg[mi][2][1], mg[mi][3][1], u, g00[mi][1], g01[mi][1], g10[mi][1], g11[mi][1]);
-            }
-        }
-        if (u < 3) {
             threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            float mv[2][4][2];
+            float mg[2][4][2];
+            for (int v = 0; v < 4; ++v) {
+                simdgroup_float8x8 acc0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+                simdgroup_float8x8 acc1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+                device const float* U_slice = U_base + (u * 4 + v) * SLICE_ELEMS + sg_n * W48_C + k0;
+                #pragma clang loop unroll(full)
+                for (int k = 0; k < KT; k += 8) {
+                    simdgroup_float8x8 a0, a1, b;
+                    simdgroup_load(a0, &V[v][0][k], KT, ulong2(0, 0), false);
+                    simdgroup_load(a1, &V[v][8][k], KT, ulong2(0, 0), false);
+                    simdgroup_load(b, U_slice + k, W48_C, ulong2(0, 0), true);
+                    simdgroup_multiply_accumulate(acc0, a0, b, acc0);
+                    simdgroup_multiply_accumulate(acc1, a1, b, acc1);
+                }
+                auto te0 = acc0.thread_elements();
+                auto te1 = acc1.thread_elements();
+                mv[0][v][0] = te0[0]; mv[0][v][1] = te0[1];
+                mv[1][v][0] = te1[0]; mv[1][v][1] = te1[1];
+                if constexpr (FuseTanh) {
+                    simdgroup_float8x8 gacc0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+                    simdgroup_float8x8 gacc1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+                    device const float* Ug_slice = U_slice + 48 * W48_C;
+                    #pragma clang loop unroll(full)
+                    for (int k = 0; k < KT; k += 8) {
+                        simdgroup_float8x8 a0, a1, b;
+                        simdgroup_load(a0, &V[v][0][k], KT, ulong2(0, 0), false);
+                        simdgroup_load(a1, &V[v][8][k], KT, ulong2(0, 0), false);
+                        simdgroup_load(b, Ug_slice + k, W48_C, ulong2(0, 0), true);
+                        simdgroup_multiply_accumulate(gacc0, a0, b, gacc0);
+                        simdgroup_multiply_accumulate(gacc1, a1, b, gacc1);
+                    }
+                    auto gte0 = gacc0.thread_elements();
+                    auto gte1 = gacc1.thread_elements();
+                    mg[0][v][0] = gte0[0]; mg[0][v][1] = gte0[1];
+                    mg[1][v][0] = gte1[0]; mg[1][v][1] = gte1[1];
+                }
+            }
+            for (int mi = 0; mi < 2; ++mi) {
+                wino_accum_row(mv[mi][0][0], mv[mi][1][0], mv[mi][2][0], mv[mi][3][0], u, o00[mi][0], o01[mi][0], o10[mi][0], o11[mi][0]);
+                wino_accum_row(mv[mi][0][1], mv[mi][1][1], mv[mi][2][1], mv[mi][3][1], u, o00[mi][1], o01[mi][1], o10[mi][1], o11[mi][1]);
+                if constexpr (FuseTanh) {
+                    wino_accum_row(mg[mi][0][0], mg[mi][1][0], mg[mi][2][0], mg[mi][3][0], u, g00[mi][0], g01[mi][0], g10[mi][0], g11[mi][0]);
+                    wino_accum_row(mg[mi][0][1], mg[mi][1][1], mg[mi][2][1], mg[mi][3][1], u, g00[mi][1], g01[mi][1], g10[mi][1], g11[mi][1]);
+                }
+            }
+            if (!(k0 + KT >= W48_C && u == 3)) {
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
         }
     }
 
-    // Reuse patch_raw (19,200 B, dead now) for staging: 6 SGs * 128 floats = 3,072 B.
+    // Reuse patch_raw (9,600 B, dead now) for staging: 6 SGs * 128 floats = 3,072 B.
     threadgroup_barrier(mem_flags::mem_threadgroup);
     threadgroup float* sg_stage = patch_raw + sg_id * 128;
     bool apply_silu = !FuseTanh && (op.scratch == 1);
@@ -611,8 +619,8 @@ kernel void smosr_winograd48_f32(
     uint lane [[thread_index_in_simdgroup]]
 ) {
     (void)rgb_in; (void)rgb_out;
-    threadgroup float patch[W48_IN_H * W48_IN_W * W48_C];
-    threadgroup float V[4 * W48_T * W48_C];
+    threadgroup float patch[W48_IN_H * W48_IN_W * W48_F32_KT];
+    threadgroup float V[4 * W48_T * W48_F32_KT];
     winograd48_f32_impl<false>(data, packed, op, tg, tid, sg_id, lane, patch, V);
 }
 
@@ -628,7 +636,7 @@ kernel void smosr_winograd48_96_tanh_f32(
     uint lane [[thread_index_in_simdgroup]]
 ) {
     (void)rgb_in; (void)rgb_out;
-    threadgroup float patch[W48_IN_H * W48_IN_W * W48_C];
-    threadgroup float V[4 * W48_T * W48_C];
+    threadgroup float patch[W48_IN_H * W48_IN_W * W48_F32_KT];
+    threadgroup float V[4 * W48_T * W48_F32_KT];
     winograd48_f32_impl<true>(data, packed, op, tg, tid, sg_id, lane, patch, V);
 }

@@ -430,6 +430,8 @@ static void span_winograd_up_impl(
     threadgroup T* V_raw
 ) {
     constexpr int TX = 4, TY = 4, TILES = 16, IN = 10, CIN = 48, COUT = 16, THREADS = 64;
+    // FP32 K-tile: patch (9,600 B) + V[4][16][24] (6,144 B) = 15,744 B (< 16 KB).
+    constexpr int KT = is_same_v<T, half> ? CIN : 24;
     int tiles_x = (op.w + 1) / 2;
     int tiles_y = (op.h + 1) / 2;
     int bx = (tiles_x + TX - 1) / TX;
@@ -445,25 +447,8 @@ static void span_winograd_up_impl(
     int in_base = op.offsets.x + image * op.h * op.w * CIN;
     int row_stride = op.w * CIN;
 
-    threadgroup T (*patch)[IN][CIN] = reinterpret_cast<threadgroup T (*)[IN][CIN]>(patch_raw);
-    threadgroup T (*V)[TILES][CIN] = reinterpret_cast<threadgroup T (*)[TILES][CIN]>(V_raw);
-
-    constexpr int TOTAL_V4 = IN * IN * (CIN / 4); // 1200
-    for (int i = int(tid); i < TOTAL_V4; i += THREADS) {
-        int c4 = i % (CIN / 4);
-        int px_idx = i / (CIN / 4);
-        int lx = px_idx % IN;
-        int ly = px_idx / IN;
-        int y = origin_y + ly - 1;
-        int x = origin_x + lx - 1;
-        vec<T, 4> val = vec<T, 4>(0);
-        if (y >= 0 && y < op.h && x >= 0 && x < op.w) {
-            int addr = in_base + y * row_stride + x * CIN + c4 * 4;
-            val = *reinterpret_cast<device const vec<T, 4>*>(data + addr);
-        }
-        *reinterpret_cast<threadgroup vec<T, 4>*>(&patch[ly][lx][c4 * 4]) = val;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup T (*patch)[IN][KT] = reinterpret_cast<threadgroup T (*)[IN][KT]>(patch_raw);
+    threadgroup T (*V)[TILES][KT] = reinterpret_cast<threadgroup T (*)[TILES][KT]>(V_raw);
 
     constexpr int SLICE_ELEMS = COUT * CIN;
     device const T* U_base = reinterpret_cast<device const T*>(packed + (op.weights.x >> 2));
@@ -474,55 +459,75 @@ static void span_winograd_up_impl(
     float o10[2][2] = {{0, 0}, {0, 0}};
     float o11[2][2] = {{0, 0}, {0, 0}};
 
-    constexpr int TX_ITEMS = TILES * (CIN / 4); // 192
-    for (int u = 0; u < 4; ++u) {
-        for (int item = int(tid); item < TX_ITEMS; item += THREADS) {
-            int t_idx = item / 12;
-            int tch = (item % 12) * 4;
-            int ty_l = (t_idx / TX) * 2;
-            int tx_l = (t_idx % TX) * 2;
-            float4 b[4];
-            for (int ix = 0; ix < 4; ++ix) {
-                float4 r = float4(*reinterpret_cast<threadgroup vec<T, 4>*>(&patch[ty_l + 0][tx_l + ix][tch]));
-                float4 s = float4(*reinterpret_cast<threadgroup vec<T, 4>*>(&patch[ty_l + 1][tx_l + ix][tch]));
-                float4 q = float4(*reinterpret_cast<threadgroup vec<T, 4>*>(&patch[ty_l + 2][tx_l + ix][tch]));
-                float4 p = float4(*reinterpret_cast<threadgroup vec<T, 4>*>(&patch[ty_l + 3][tx_l + ix][tch]));
-                b[ix] = up_bt_col(r, s, q, p, u);
+    constexpr int TOTAL_V4 = IN * IN * (KT / 4);
+    constexpr int TX_ITEMS = TILES * (KT / 4);
+
+    for (int k0 = 0; k0 < CIN; k0 += KT) {
+        for (int i = int(tid); i < TOTAL_V4; i += THREADS) {
+            int c4 = i % (KT / 4);
+            int px_idx = i / (KT / 4);
+            int lx = px_idx % IN;
+            int ly = px_idx / IN;
+            int y = origin_y + ly - 1;
+            int x = origin_x + lx - 1;
+            vec<T, 4> val = vec<T, 4>(0);
+            if (y >= 0 && y < op.h && x >= 0 && x < op.w) {
+                int addr = in_base + y * row_stride + x * CIN + k0 + c4 * 4;
+                val = *reinterpret_cast<device const vec<T, 4>*>(data + addr);
             }
-            *reinterpret_cast<threadgroup vec<T, 4>*>(&V[0][t_idx][tch]) = vec<T, 4>(b[0] - b[2]);
-            *reinterpret_cast<threadgroup vec<T, 4>*>(&V[1][t_idx][tch]) = vec<T, 4>(b[1] + b[2]);
-            *reinterpret_cast<threadgroup vec<T, 4>*>(&V[2][t_idx][tch]) = vec<T, 4>(b[2] - b[1]);
-            *reinterpret_cast<threadgroup vec<T, 4>*>(&V[3][t_idx][tch]) = vec<T, 4>(b[1] - b[3]);
+            *reinterpret_cast<threadgroup vec<T, 4>*>(&patch[ly][lx][c4 * 4]) = val;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        float mv[2][4][2];
-        for (int v = 0; v < 4; ++v) {
-            simdgroup_float8x8 acc0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-            simdgroup_float8x8 acc1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-            device const T* U_slice = U_base + (u * 4 + v) * SLICE_ELEMS + sg_n * CIN;
-            #pragma clang loop unroll(full)
-            for (int k = 0; k < CIN; k += 8) {
-                SGMat a0, a1, b;
-                simdgroup_load(a0, &V[v][0][k], CIN, ulong2(0, 0), false);
-                simdgroup_load(a1, &V[v][8][k], CIN, ulong2(0, 0), false);
-                simdgroup_load(b, U_slice + k, CIN, ulong2(0, 0), true);
-                simdgroup_multiply_accumulate(acc0, a0, b, acc0);
-                simdgroup_multiply_accumulate(acc1, a1, b, acc1);
+        for (int u = 0; u < 4; ++u) {
+            for (int item = int(tid); item < TX_ITEMS; item += THREADS) {
+                int t_idx = item / (KT / 4);
+                int tch = (item % (KT / 4)) * 4;
+                int ty_l = (t_idx / TX) * 2;
+                int tx_l = (t_idx % TX) * 2;
+                float4 b[4];
+                for (int ix = 0; ix < 4; ++ix) {
+                    float4 r = float4(*reinterpret_cast<threadgroup vec<T, 4>*>(&patch[ty_l + 0][tx_l + ix][tch]));
+                    float4 s = float4(*reinterpret_cast<threadgroup vec<T, 4>*>(&patch[ty_l + 1][tx_l + ix][tch]));
+                    float4 q = float4(*reinterpret_cast<threadgroup vec<T, 4>*>(&patch[ty_l + 2][tx_l + ix][tch]));
+                    float4 p = float4(*reinterpret_cast<threadgroup vec<T, 4>*>(&patch[ty_l + 3][tx_l + ix][tch]));
+                    b[ix] = up_bt_col(r, s, q, p, u);
+                }
+                *reinterpret_cast<threadgroup vec<T, 4>*>(&V[0][t_idx][tch]) = vec<T, 4>(b[0] - b[2]);
+                *reinterpret_cast<threadgroup vec<T, 4>*>(&V[1][t_idx][tch]) = vec<T, 4>(b[1] + b[2]);
+                *reinterpret_cast<threadgroup vec<T, 4>*>(&V[2][t_idx][tch]) = vec<T, 4>(b[2] - b[1]);
+                *reinterpret_cast<threadgroup vec<T, 4>*>(&V[3][t_idx][tch]) = vec<T, 4>(b[1] - b[3]);
             }
-            auto t0 = acc0.thread_elements();
-            auto t1 = acc1.thread_elements();
-            mv[0][v][0] = t0[0]; mv[0][v][1] = t0[1];
-            mv[1][v][0] = t1[0]; mv[1][v][1] = t1[1];
-        }
-        for (int mi = 0; mi < 2; ++mi) {
-            up_accum_row(mv[mi][0][0], mv[mi][1][0], mv[mi][2][0], mv[mi][3][0], u,
-                         o00[mi][0], o01[mi][0], o10[mi][0], o11[mi][0]);
-            up_accum_row(mv[mi][0][1], mv[mi][1][1], mv[mi][2][1], mv[mi][3][1], u,
-                         o00[mi][1], o01[mi][1], o10[mi][1], o11[mi][1]);
-        }
-        if (u < 3) {
             threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            float mv[2][4][2];
+            for (int v = 0; v < 4; ++v) {
+                simdgroup_float8x8 acc0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+                simdgroup_float8x8 acc1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+                device const T* U_slice = U_base + (u * 4 + v) * SLICE_ELEMS + sg_n * CIN + k0;
+                #pragma clang loop unroll(full)
+                for (int k = 0; k < KT; k += 8) {
+                    SGMat a0, a1, b;
+                    simdgroup_load(a0, &V[v][0][k], KT, ulong2(0, 0), false);
+                    simdgroup_load(a1, &V[v][8][k], KT, ulong2(0, 0), false);
+                    simdgroup_load(b, U_slice + k, CIN, ulong2(0, 0), true);
+                    simdgroup_multiply_accumulate(acc0, a0, b, acc0);
+                    simdgroup_multiply_accumulate(acc1, a1, b, acc1);
+                }
+                auto t0 = acc0.thread_elements();
+                auto t1 = acc1.thread_elements();
+                mv[0][v][0] = t0[0]; mv[0][v][1] = t0[1];
+                mv[1][v][0] = t1[0]; mv[1][v][1] = t1[1];
+            }
+            for (int mi = 0; mi < 2; ++mi) {
+                up_accum_row(mv[mi][0][0], mv[mi][1][0], mv[mi][2][0], mv[mi][3][0], u,
+                             o00[mi][0], o01[mi][0], o10[mi][0], o11[mi][0]);
+                up_accum_row(mv[mi][0][1], mv[mi][1][1], mv[mi][2][1], mv[mi][3][1], u,
+                             o00[mi][1], o01[mi][1], o10[mi][1], o11[mi][1]);
+            }
+            if (!(k0 + KT >= CIN && u == 3)) {
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
         }
     }
 
@@ -611,7 +616,7 @@ kernel void span_winograd_up_f32(
     uint lane [[thread_index_in_simdgroup]]
 ) {
     (void)rgb_in; (void)rgb_out;
-    threadgroup float patch[10 * 10 * 48];
-    threadgroup float V[4 * 16 * 48];
+    threadgroup float patch[10 * 10 * 24];
+    threadgroup float V[4 * 16 * 24];
     span_winograd_up_impl<float, simdgroup_float8x8, true>(data, packed, op, tg, tid, sg_id, lane, patch, V);
 }
