@@ -15,8 +15,8 @@ Updated 2026-12-26 on branch `metallurgy` (HEAD `97d5436`). Native Metal compute
 | `mosr` | Done | Done | Done | `0c5a3f5` + MPP |
 | `gaterv2` | Done | Done | Done | `c417b00` + opt/MPP |
 | `gfisrv2` | Done | Done | Done | `b06d72a` + MPP |
-| `fdat` | Done | Baseline (reuse Winograd/GEMM) | Done | pending commit |
-| `dat2` | Done | Baseline (reuse Winograd/GEMM) | Done | pending commit |
+| `fdat` | Done | Done | Done | `e0a658e` + opt |
+| `dat2` | Done | Done | Done | `e0a658e` + opt |
 
 Supporting infrastructure committed on `metallurgy`:
 - `e8c9d31` — Scaffold `pemulih-gambar-metal` crate and runtime wiring.
@@ -158,29 +158,31 @@ Commit `b06d72a` + MPP: reuses `fft_run_stockham` (with `packed_inverse` boundar
 - MPP reuses `moesr_mpp_winograd_{k32,k16}_{f16,mixed}` for all 3×3 convs — zero new `.metal` files.
 
 ### FDAT (`fdat_m_4x`, `fdat_m_2x` unshuffle, `fdat_xl_4x` 6 heads; `crop512.png` `512×512 → 2048×2048`, `tile=256, batch=1, ov=0`)
-Shares `shaders/common/token_ops.metal` with DAT2 (1-simdgroup-per-token `simd_sum` LayerNorm, `float4` depthwise/row_sum/gram/softmax/apply/interact, 8×8 window attention, clamped `tanh(clamp(z, -10, 10))` in `fast_gelu_f`), reuses `gaterv3_gemm_direct_*` / `gaterv3_mpp_gemm_*` (1×1) and `moesr_winograd_*` / `moesr_mpp_winograd_*` (3×3 including folded transposed `up0`/`up1`).
+Shares `shaders/common/token_ops.metal` with DAT2 (1-simdgroup-per-token `simd_sum` LayerNorm and channel interact, coalesced spatial interact, 16×8 halo `token_depthwise` with 4-row/2-row vertical reuse at 11.52 KB TG mem, `simdgroup_matrix` `token_gram` and `fdat_window_attn` at 12.0 KB TG mem, clamped `tanh(clamp(z, -10, 10))` in `common/math.h::fast_gelu_f`). Reuses `gaterv3_gemm_direct_*` (with fused GELU / residual add for FFN `fc1`/`fc2`) and `gaterv3_mpp_gemm_*` (1×1), plus `moesr_winograd_*` / `moesr_mpp_winograd_*` (3×3 including folded transposed `up0`/`up1`).
 
-| Precision | MoltenVK | Metal | Speedup vs VK | Metal PSNR vs VK FP32 | VK PSNR vs VK FP32 |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| FP32 | 3,217.77 ms (`0.08 MPx/s`) | **2,469.22 ms** (`0.11 MPx/s`) | **1.30×** | 80.97 dB (`1.0/255`) | ref |
-| Mixed | 2,250.35 ms (`0.12 MPx/s`) | **1,356.30 ms** (`0.19 MPx/s`) | **1.66×** | 64.14 dB (`2.0/255`) | 64.16 dB (`2.0/255`) |
-| FP16 | 2,009.60 ms (`0.13 MPx/s`) | **1,366.87 ms** (`0.19 MPx/s`) | **1.47×** | 64.14 dB (`2.0/255`) | 58.72 dB (`4.0/255`) |
-| MPP (`tensor_ops=1`) | — | Mixed: 1,490.18 ms / FP16: 1,483.37 ms (`0.18 MPx/s`) | — | 64.14 / 64.13 dB (`2.0/255`) | — |
+| Precision | MoltenVK | Metal v1 (`e0a658e`) | Metal opt | Speedup vs VK | Metal PSNR vs VK FP32 | VK PSNR vs VK FP32 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| FP32 | 3,217.77 ms (`0.08 MPx/s`) | 2,469.22 ms | **2,049.49 ms** (`0.13 MPx/s`) | **1.57×** | 80.96 dB (`1.0/255`) | ref |
+| Mixed | 2,250.35 ms (`0.12 MPx/s`) | 1,356.30 ms | **1,110.28 ms** (`0.24 MPx/s`) | **2.03×** | 64.14 dB (`2.0/255`) | 64.16 dB (`2.0/255`) |
+| FP16 | 2,009.60 ms (`0.13 MPx/s`) | 1,366.87 ms | **1,130.12 ms** (`0.23 MPx/s`) | **1.78×** | 64.13 dB (`2.0/255`) | 58.72 dB (`4.0/255`) |
+| MPP (`tensor_ops=1`) | — | FP16: 1,483.37 ms | FP16: **1,363.30 ms** (`0.19 MPx/s`) | — | 64.14 dB (`2.0/255`) | — |
 
-- Parity on `crop256.png` (`tile=128, ov=0`): `fdat_m_4x` FP32 `80.30 dB` (`1.0/255`), Mixed `62.97 dB`, FP16 `62.93 dB`, MPP `62.95 dB`; `fdat_m_2x` (unshuffle) FP32 `79.58 dB` (`1.0/255`), FP16 `64.12 dB` (`1.0/255`); `fdat_xl_4x` (6 heads) FP32 `79.01 dB` (`1.0/255`), FP16 `62.98 dB` (`2.0/255`).
-- FP16 profile (`tile=256`): `128→256` `33.30 ms` (`9.7%`), `256→128` `32.36 ms` (`9.4%`), `token_depthwise` `30.02 ms` (`8.7%`), `moesr_winograd_k32 128→128` `19.82 ms` (`5.8%`), `token_norm` `17.20 ms` (`5.0%`), `token_gelu` `16.19 ms` (`4.7%`), `up0 128→512` `15.70 ms` (`4.6%`), `fdat_window_attn` `15.58 ms` (`4.5%`).
+- Parity on `crop256.png` (`tile=128, ov=0`): `fdat_m_2x` (unshuffle) FP32 `79.63 dB` (`1.0/255`), FP16 `64.12 dB` (`1.0/255`); `fdat_xl_4x` (6 heads) FP32 `79.01 dB` (`1.0/255`), FP16 `62.99 dB` (`2.0/255`).
+- FP16 profile (`tile=256`, `391.00 ms/tile` profiled / `~283 ms/tile` batched): `128→128` `105.91 ms` (`27.1%`), `128→256` `55.13 ms` (`14.1%`), `256→128` `50.64 ms` (`13.0%`), `token_depthwise` `32.88 ms` (`8.4%`, down from `41.49 ms`), `moesr_winograd_k32 128→128` `29.19 ms` (`7.5%`), `up0 128→512` `20.20 ms` (`5.2%`), `token_norm` `18.53 ms` (`4.7%`), `fdat_window_attn` `17.10 ms` (`4.4%`, down from `23.51 ms`), `token_apply` `14.76 ms` (`3.8%`), `token_gram` `5.84 ms` (`1.5%`).
+- Checked `n64` vs `n128` for FDAT 1×1 direct GEMM: `n128` won (`1,110.28 / 1,130.12 ms` vs `1,126.43 / 1,145.82 ms`).
 
 ### DAT2 (`dat2_4x`, `crop256.png` `256×256 → 1024×1024`, `tile=128, batch=1, ov=0`)
-Shares `shaders/common/token_ops.metal` with FDAT, adds `shaders/dat2/ops.metal` (`8×32`/`32×8` shifted/unshifted window attention, `dat2_interact`, `dat2_gate`), reuses `gaterv3_gemm_direct_*` / `gaterv3_mpp_gemm_*` (1×1) and `moesr_winograd_*` / `moesr_mpp_winograd_*` (3×3). Uses `RESIDUAL_SCALE = 64.0` so Mixed/FP16 residuals fit in FP16.
+Shares `shaders/common/token_ops.metal` with FDAT, adds `shaders/dat2/ops.metal` (FlashAttention-style `simdgroup_matrix` `8×32`/`32×8` shifted/unshifted window attention with `sg_p` aliased into `sg_s` and single KV buffer in FP32 to hold TG mem at **12.0 KB** in both FP16 and FP32, plus coalesced `simd_sum` `dat2_interact`). Fuses `dat2_gate` directly into `token_depthwise` (`op.offsets.y >= 0`), GELU into `fc1`, and scaled residual add into `proj` (`bi > 0`) / `fc2`. Reuses `gaterv3_gemm_direct_*` / `gaterv3_mpp_gemm_*` (1×1) and `moesr_winograd_*` / `moesr_mpp_winograd_*` (3×3). Uses `RESIDUAL_SCALE = 64.0` so Mixed/FP16 residuals fit in FP16.
 
-| Precision | MoltenVK | Metal | Speedup vs VK | Metal PSNR vs VK FP32 | VK PSNR vs VK FP32 |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| FP32 | 2,253.51 ms (`0.03 MPx/s`) | **2,042.90 ms** (`0.03 MPx/s`) | **1.10×** | 87.58 dB (`1.0/255`) | ref |
-| Mixed | 1,569.18 ms (`0.04 MPx/s`) | **1,052.96 ms** (`0.06 MPx/s`) | **1.49×** | 63.93 dB (`2.0/255`) | 64.19 dB (`2.0/255`) |
-| FP16 | 1,415.06 ms (`0.05 MPx/s`) | **1,064.37 ms** (`0.06 MPx/s`) | **1.33×** | 63.92 dB (`2.0/255`) | 57.68 dB (`3.0/255`) |
-| MPP (`tensor_ops=1`) | — | Mixed: 1,063.84 ms / FP16: 1,061.92 ms (`0.06 MPx/s`) | — | 63.92 / 63.93 dB (`2.0 / 1.0/255`) | — |
+| Precision | MoltenVK | Metal v1 (`e0a658e`) | Metal opt | Speedup vs VK | Metal PSNR vs VK FP32 | VK PSNR vs VK FP32 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| FP32 | 2,253.51 ms (`0.03 MPx/s`) | 2,042.90 ms | **1,523.61 ms** (`0.04 MPx/s`) | **1.48×** | 87.62 dB (`1.0/255`) | ref |
+| Mixed | 1,569.18 ms (`0.04 MPx/s`) | 1,052.96 ms | **848.00 ms** (`0.08 MPx/s`) | **1.85×** | 63.61 dB (`2.0/255`) | 64.19 dB (`2.0/255`) |
+| FP16 | 1,415.06 ms (`0.05 MPx/s`) | 1,064.37 ms | **838.52 ms** (`0.08 MPx/s`) | **1.69×** | 63.62 dB (`2.0/255`) | 57.68 dB (`3.0/255`) |
+| MPP (`tensor_ops=1`) | — | Mixed: 1,063.84 ms / FP16: 1,061.92 ms | FP16: **926.28 ms** (`0.07 MPx/s`) | — | 63.59 dB (`2.0/255`) | — |
 
-- Solid-tile check (`0, 64, 128, 192, 255`): all pass after clamping `tanh` input in `fast_gelu_f` / `d2_fast_gelu` to `[-10.0, 10.0]` (Apple MSL `tanh(x)` returned `NaN` for large `|x|`). `tile=256` FP32 vs VK FP32: `87.03 dB` (`1.0/255`).
+- FP16 profile (`tile=128`, `210.30 ms/tile`, down from `224.17 ms`): `gaterv3_gemm_direct_n64 192→192 ×252` `102.25 ms` (`48.6%`, ~`2.98 TFLOPS`), `dat2_window_attn` `29.78 ms` (`14.2%`, down from `35.43 ms` after dropping `16.25 → 12.0 KB` TG mem), `moesr_winograd_k32 192→192` `15.54 ms` (`7.4%`), `token_depthwise` `14.08 ms` (`6.7%`, absorbed `7.59 ms` `dat2_gate`), `token_norm` `12.18 ms` (`5.8%`), `dat2_interact` `10.53 ms` (`5.0%`), `token_apply` `5.48 ms` (`2.6%`), `token_gram` `4.78 ms` (`2.3%`).
+- Solid-tile check (`s0, s128, s255`): all finite and accurate after clamping `tanh` input in `common/math.h::fast_gelu_f` to `[-10.0, 10.0]`.
 
 ## 3. Optimizations Applied (What Worked)
 

@@ -102,7 +102,7 @@ fn push_wino_3x3(
     cout: usize,
     precision: MetalPrecision,
 ) -> Result<Option<i32>> {
-    if !cin.is_multiple_of(16) || !cout.is_multiple_of(16) {
+    if !cin.is_multiple_of(16) || !cout.is_multiple_of(8) {
         return Ok(None);
     }
     if precision == MetalPrecision::Fp32 {
@@ -349,7 +349,7 @@ fn pack_weights(
         src.conv_3x3(net.up0_w, net.up0_b, 64, 256, 1.0, true)?,
         src.conv_3x3(net.up1_w, net.up1_b, 64, 256, 1.0, true)?,
     ];
-    let last = src.conv_3x3(net.last_w, net.last_b, 64, 8, 1.0, false)?;
+    let last = src.conv_3x3(net.last_w, net.last_b, 64, 8, 1.0, true)?;
     Ok(PackedWeights {
         mean,
         identity,
@@ -431,10 +431,37 @@ impl Builder {
         ksize: i32,
         cw: ConvW,
     ) {
+        self.push_conv_fused(x_off, cin, out_off, cout, h, w, ksize, cw, 0, 0.0);
+    }
+
+    fn can_fuse_gemm(&self, h: i32, w: i32, cin: i32, cout: i32) -> bool {
+        let m = (self.n as usize) * (h as usize) * (w as usize);
+        let is_f32 = self.precision == MetalPrecision::Fp32;
+        let bm = if is_f32 { 64 } else { 128 };
+        (!self.use_tensor_ops || is_f32)
+            && (cin as usize).is_multiple_of(8)
+            && (((cout as usize).is_multiple_of(64) && m.is_multiple_of(64))
+                || ((cout as usize).is_multiple_of(32) && m.is_multiple_of(bm)))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_conv_fused(
+        &mut self,
+        x_off: i32,
+        cin: i32,
+        out_off: i32,
+        cout: i32,
+        h: i32,
+        w: i32,
+        ksize: i32,
+        cw: ConvW,
+        fused_scratch: i32,
+        res_scale: f32,
+    ) -> bool {
         let m = (self.n as usize) * (h as usize) * (w as usize);
         let is_f32 = self.precision == MetalPrecision::Fp32;
         let bm32 = if is_f32 || self.use_tensor_ops { 64 } else { 128 };
-        let (kernel, w_off, groups, threads) = if ksize == 3 && let Some(wino) = cw.wino {
+        let (kernel, w_off, groups, threads, did_fuse) = if ksize == 3 && let Some(wino) = cw.wino {
             let k = match (self.precision, self.use_tensor_ops) {
                 (MetalPrecision::Fp32, _) => "moesr_winograd_k16_f32",
                 (MetalPrecision::Mixed, true) if cin % 32 == 0 => "moesr_mpp_winograd_k32_mixed",
@@ -453,6 +480,7 @@ impl Builder {
                 wino,
                 [(self.n * tx * ty) as usize, (cout as usize).div_ceil(32), 1],
                 [128, 1, 1],
+                false,
             )
         } else if ksize == 1
             && self.use_tensor_ops
@@ -471,6 +499,7 @@ impl Builder {
                 cw.w as i32,
                 [((cout as usize) / 128) * (m / 64), 1, 1],
                 [128, 1, 1],
+                false,
             )
         } else if ksize == 1
             && (cout as usize).is_multiple_of(64)
@@ -489,6 +518,7 @@ impl Builder {
                 cw.w as i32,
                 [((cout as usize) / 64) * (m / 64), 1, 1],
                 [128, 1, 1],
+                !self.use_tensor_ops || is_f32,
             )
         } else if ksize == 1
             && (cout as usize).is_multiple_of(32)
@@ -507,6 +537,7 @@ impl Builder {
                 cw.w as i32,
                 [((cout as usize) / 32) * (m / bm32), 1, 1],
                 [th, 1, 1],
+                !self.use_tensor_ops || is_f32,
             )
         } else {
             let k = match self.precision {
@@ -519,7 +550,17 @@ impl Builder {
                 cw.w as i32,
                 [m.div_ceil(32) * (cout as usize).div_ceil(32), 1, 1],
                 [8, 8, 1],
+                false,
             )
+        };
+        let mut more = [0i32; 8];
+        let scratch = if did_fuse && fused_scratch != 0 {
+            if fused_scratch == 3 {
+                more[0] = res_scale.to_bits() as i32;
+            }
+            fused_scratch
+        } else {
+            0
         };
         self.ops.push(DispatchOp {
             kernel,
@@ -535,11 +576,14 @@ impl Builder {
                 batch: self.n,
                 kernel_size: ksize,
                 mixed: self.mixed,
+                scratch,
+                more,
                 ..Push::default()
             },
             groups,
             threads,
         });
+        did_fuse && fused_scratch != 0
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -575,13 +619,23 @@ impl Builder {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn push_dw(&mut self, x_off: i32, out_off: i32, h: i32, w: i32, dw: [usize; 2], gelu: bool) {
-        let quads = (self.n * h * w * (S / 4)) as usize;
+    fn push_dw(
+        &mut self,
+        x_off: i32,
+        mul_off: i32,
+        out_off: i32,
+        h: i32,
+        w: i32,
+        dw: [usize; 2],
+        gelu: bool,
+    ) {
+        let qt = if self.precision == MetalPrecision::Fp32 { 4 } else { 8 };
+        let q_groups = ((S / 4) / qt) as usize;
         self.ops.push(DispatchOp {
             kernel: self.k("token_depthwise_f16", "token_depthwise_f32"),
             mode: OpMode::Standard,
             push: Push {
-                offsets: [x_off, -1, -1, -1],
+                offsets: [x_off, mul_off, -1, -1],
                 channels: [S, 0, 0, 0],
                 weights: [dw[0] as i32, dw[1] as i32, 0, 0],
                 output_offset: out_off,
@@ -593,8 +647,12 @@ impl Builder {
                 mixed: self.mixed,
                 ..Push::default()
             },
-            groups: [quads.div_ceil(64), 1, 1],
-            threads: [64, 1, 1],
+            groups: [
+                (w as usize).div_ceil(16),
+                (h as usize).div_ceil(8),
+                (self.n as usize) * q_groups,
+            ],
+            threads: [256, 1, 1],
         });
     }
 
@@ -788,7 +846,7 @@ fn build_graph(
             b.push_conv(norm_buf, S, v, S, h, w, 1, blk.qkv[0]);
             b.push_conv(norm_buf, S, k, S, h, w, 1, blk.qkv[1]);
             b.push_conv(norm_buf, S, q, S, h, w, 1, blk.qkv[2]);
-            b.push_dw(v, branch, h, w, blk.branch, true);
+            b.push_dw(v, -1, branch, h, w, blk.branch, true);
 
             let (in0, in1) = if blk.spatial {
                 for (half, width) in [(0i32, 32i32), (1i32, 8i32)] {
@@ -811,7 +869,7 @@ fn build_graph(
                             ..Push::default()
                         },
                         groups: [(n * win_cnt * 12) as usize, 1, 1],
-                        threads: [64, 1, 1],
+                        threads: [128, 1, 1],
                     });
                 }
                 let rs_quads = (n * h * (S / 4)) as usize;
@@ -852,7 +910,7 @@ fn build_graph(
                         ..Push::default()
                     },
                     groups: [(n * HEADS) as usize * GRAM_SPLITS, 1, 1],
-                    threads: [64, 1, 1],
+                    threads: [128, 1, 1],
                 });
                 b.ops.push(DispatchOp {
                     kernel: b.k("token_softmax_f16", "token_softmax_f32"),
@@ -909,41 +967,35 @@ fn build_graph(
                     mixed: b.mixed,
                     ..Push::default()
                 },
-                groups: [tokens.div_ceil(64), 1, 1],
-                threads: [64, 1, 1],
+                groups: [tokens.div_ceil(4), 1, 1],
+                threads: [128, 1, 1],
             });
-            b.push_conv(norm_buf, S, q, S, h, w, 1, blk.proj);
-            b.push_add_scaled(q, inv_res, bx, block_out, h, w);
+            // Fuse scaled residual add into proj when direct GEMM is selected and bi > 0
+            // (bi == 0 preserves `shortcut` in `block_out != bx`!).
+            if bi > 0 && b.can_fuse_gemm(h, w, S, S) {
+                b.push_conv_fused(norm_buf, S, bx, S, h, w, 1, blk.proj, 3, inv_res);
+            } else {
+                b.push_conv(norm_buf, S, q, S, h, w, 1, blk.proj);
+                b.push_add_scaled(q, inv_res, bx, block_out, h, w);
+            }
             bx = block_out;
 
-            // FFN
+            // FFN (fuse GELU into fc1, dat2_gate into dw, and scaled residual add into fc2)
             b.push_norm(bx, norm_buf, h, w, p.identity, RESIDUAL_EPSILON);
-            b.push_conv(norm_buf, S, fc1_a, S, h, w, 1, blk.fc1[0]);
-            b.push_gelu(fc1_a, h, w);
-            b.push_conv(norm_buf, S, fc1_b, S, h, w, 1, blk.fc1[1]);
-            b.push_gelu(fc1_b, h, w);
+            if !b.push_conv_fused(norm_buf, S, fc1_a, S, h, w, 1, blk.fc1[0], 2, 0.0) {
+                b.push_gelu(fc1_a, h, w);
+            }
+            if !b.push_conv_fused(norm_buf, S, fc1_b, S, h, w, 1, blk.fc1[1], 2, 0.0) {
+                b.push_gelu(fc1_b, h, w);
+            }
             b.push_norm(fc1_b, norm_buf, h, w, blk.norm, EPSILON);
-            b.push_dw(norm_buf, fc1_b, h, w, blk.gate, false);
-            let quads = (n * h * w * (S / 4)) as usize;
-            b.ops.push(DispatchOp {
-                kernel: b.k("dat2_gate_f16", "dat2_gate_f32"),
-                mode: OpMode::Standard,
-                push: Push {
-                    offsets: [fc1_a, fc1_b, -1, -1],
-                    channels: [S, S, 0, 0],
-                    output_offset: norm_buf,
-                    output_channels: S,
-                    h,
-                    w,
-                    batch: n,
-                    mixed: b.mixed,
-                    ..Push::default()
-                },
-                groups: [quads.div_ceil(64), 1, 1],
-                threads: [64, 1, 1],
-            });
-            b.push_conv(norm_buf, S, q, S, h, w, 1, blk.fc2);
-            b.push_add_scaled(q, inv_res, bx, bx, h, w);
+            b.push_dw(norm_buf, fc1_a, fc1_b, h, w, blk.gate, false);
+            if b.can_fuse_gemm(h, w, S, S) {
+                b.push_conv_fused(fc1_b, S, bx, S, h, w, 1, blk.fc2, 3, inv_res);
+            } else {
+                b.push_conv(fc1_b, S, q, S, h, w, 1, blk.fc2);
+                b.push_add_scaled(q, inv_res, bx, bx, h, w);
+            }
         }
         b.push_conv(bx, S, norm_buf, S, h, w, 3, *gconv);
         b.push_add_scaled(norm_buf, 1.0, shortcut, shortcut, h, w);

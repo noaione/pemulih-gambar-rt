@@ -69,6 +69,17 @@ inline float4 sigmoid4(float4 v) {
     return float4(sigmoid_f(v.x), sigmoid_f(v.y), sigmoid_f(v.z), sigmoid_f(v.w));
 }
 
+inline float fast_gelu_f(float x) {
+    float x2 = min(x * x, 100.0f);
+    // Clamp tanh arg: Apple MSL tanh(x) returns NaN for large |x|.
+    float z = clamp(x * (0.797704294f + x2 * (0.0368194288f - 0.000320606758f * x2)), -10.0f, 10.0f);
+    return 0.5f * x * (1.0f + tanh(z));
+}
+
+inline float4 fast_gelu4(float4 v) {
+    return float4(fast_gelu_f(v.x), fast_gelu_f(v.y), fast_gelu_f(v.z), fast_gelu_f(v.w));
+}
+
 // Reflect padding that falls back to edge replication when the pad exceeds the image.
 inline int pad_index(int i, int size, int padded) {
     if (i < size) return i;

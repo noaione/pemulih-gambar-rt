@@ -14,16 +14,6 @@ constexpr constant int TOK_PARTIAL = 1088;
 constexpr constant int TOK_WINDOW_SIDE = 8;
 constexpr constant float TOK_ATTN_SCALE = 0.18257418583505536f; // 30^-0.5
 
-static inline float fast_gelu_f(float x) {
-    float x2 = min(x * x, 100.0f);
-    float z = clamp(x * (0.797704294f + x2 * (0.0368194288f - 0.000320606758f * x2)), -10.0f, 10.0f);
-    return 0.5f * x * (1.0f + tanh(z));
-}
-
-static inline float4 fast_gelu4(float4 v) {
-    return float4(fast_gelu_f(v.x), fast_gelu_f(v.y), fast_gelu_f(v.z), fast_gelu_f(v.w));
-}
-
 static inline float4 real_slots(int q) {
     return (q & 7) == 7 ? float4(1.0f, 1.0f, 0.0f, 0.0f) : float4(1.0f);
 }
@@ -185,32 +175,96 @@ static void tok_norm_impl(
     }
 }
 
-template <typename T>
+// Coalesced spatial-halo depthwise 3x3 with 4-row vertical reuse per thread (loads 6x3 vs 4x9).
+// Tile: TW=16 x TH=8 px x QT=8 quads (32 ch = 64B FP16 / 128B FP32). 256 thr = (q=0..7, tx=0..15, ty0=0|4).
+// TG mem (FP16): 10*18*8 quads = 11.52 KB (< 16 KB). FP32: TW=16, TH=8, QT=4 = 5.76 KB*2 = 11.52 KB.
+// Optional fused elementwise multiply when op.offsets.y >= 0 (replaces dat2_gate).
+template <typename T, int QT>
 static void tok_depthwise_impl(
-    device T* data, device const uint* packed, constant Push& op, uint tid
+    device T* data, device const uint* packed, constant Push& op,
+    uint3 tg, uint tid, threadgroup T* stage_raw
 ) {
+    constexpr int TW = 16, TH = 8, SW = 18, SH = 10;
+    constexpr int TX_PER_ROW = TW;
+    constexpr int ROW_STRIDE = QT * TX_PER_ROW;
     int c = op.output_channels;
     int quads = c / 4;
-    int i = int(tid);
-    if (i >= op.batch * op.h * op.w * quads) return;
-    int token = i / quads;
-    int q = i % quads;
-    int hw = op.h * op.w;
-    int n = token / hw;
-    int y = (token / op.w) % op.h;
-    int x = token % op.w;
-    float4 v = op.weights.y >= 0 ? param4<true>(packed, op.weights.y, 4 * q) : float4(0.0f);
-    #pragma clang loop unroll(full)
-    for (int tap = 0; tap < 9; ++tap) {
-        int sy = y + tap / 3 - 1;
-        int sx = x + tap % 3 - 1;
+    int x0 = int(tg.x) * TW;
+    int y0 = int(tg.y) * TH;
+    int z = int(tg.z);
+    int q_groups = quads / QT;
+    int q0 = (z % q_groups) * QT;
+    int n = z / q_groups;
+    int img_base = op.offsets.x + n * op.h * op.w * c + q0 * 4;
+    int out_base = op.output_offset + n * op.h * op.w * c + q0 * 4;
+    bool has_mul = op.offsets.y >= 0;
+    int mul_base = has_mul ? (op.offsets.y + n * op.h * op.w * c + q0 * 4) : 0;
+
+    for (int i = int(tid); i < SH * SW * QT; i += 256) {
+        int q = i & (QT - 1);
+        int p = i / QT;
+        int sy = y0 + (p / SW) - 1;
+        int sx = x0 + (p % SW) - 1;
+        float4 v = float4(0.0f);
         if (sy >= 0 && sy < op.h && sx >= 0 && sx < op.w) {
-            float4 in_v = load4(data, op.offsets.x + ((n * op.h + sy) * op.w + sx) * c + 4 * q);
-            float4 w_v = param4<true>(packed, op.weights.x, (tap * quads + q) * 4);
-            v = fma(in_v, w_v, v);
+            v = load4(data, img_base + (sy * op.w + sx) * c + q * 4);
+        }
+        if constexpr (is_same_v<T, half>) {
+            *reinterpret_cast<threadgroup half4*>(stage_raw + i * 4) = half4(v);
+        } else {
+            *reinterpret_cast<threadgroup float4*>(stage_raw + i * 4) = v;
         }
     }
-    store4(data, op.output_offset + i * 4, op.kernel_size == 1 ? fast_gelu4(v) : v, op.mixed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    int q = int(tid) & (QT - 1);
+    int tx = (int(tid) / QT) & (TX_PER_ROW - 1);
+    int ty_blk = int(tid) / ROW_STRIDE; // 0..1 (FP16) or 0..3 (FP32)
+    constexpr int ROWS_PER_THR = is_same_v<T, half> ? 4 : 2;
+    int ty0 = ty_blk * ROWS_PER_THR;
+    int x = x0 + tx;
+    if (x >= op.w) return;
+
+    int fq = q0 + q;
+    float4 bias = op.weights.y >= 0 ? param4<true>(packed, op.weights.y, fq * 4) : float4(0.0f);
+    float4 w[9];
+    #pragma clang loop unroll(full)
+    for (int tap = 0; tap < 9; ++tap) {
+        w[tap] = param4<true>(packed, op.weights.x, (tap * quads + fq) * 4);
+    }
+
+    float4 acc[ROWS_PER_THR];
+    #pragma clang loop unroll(full)
+    for (int r = 0; r < ROWS_PER_THR; ++r) acc[r] = bias;
+
+    #pragma clang loop unroll(full)
+    for (int sy = 0; sy < ROWS_PER_THR + 2; ++sy) {
+        #pragma clang loop unroll(full)
+        for (int kx = 0; kx < 3; ++kx) {
+            int idx = ((ty0 + sy) * SW + (tx + kx)) * QT + q;
+            float4 sv = is_same_v<T, half>
+                ? float4(*reinterpret_cast<threadgroup const half4*>(stage_raw + idx * 4))
+                : *reinterpret_cast<threadgroup const float4*>(stage_raw + idx * 4);
+            #pragma clang loop unroll(full)
+            for (int r = 0; r < ROWS_PER_THR; ++r) {
+                int ky = sy - r;
+                if (ky >= 0 && ky < 3) {
+                    acc[r] = fma(sv, w[ky * 3 + kx], acc[r]);
+                }
+            }
+        }
+    }
+
+    #pragma clang loop unroll(full)
+    for (int r = 0; r < ROWS_PER_THR; ++r) {
+        int y = y0 + ty0 + r;
+        if (y < op.h) {
+            float4 v = op.kernel_size == 1 ? fast_gelu4(acc[r]) : acc[r];
+            int off = (y * op.w + x) * c + q * 4;
+            if (has_mul) v *= load4(data, mul_base + off);
+            store4(data, out_base + off, v, op.mixed);
+        }
+    }
 }
 
 template <typename T>
@@ -278,41 +332,110 @@ static void tok_channel_map_impl(
     }
 }
 
-template <typename T>
+// Simdgroup-accelerated channel Gram matrix: 128 threads (4 SGs, 2x2 covering 32x32).
+// Computes Q^T @ K with hardware simdgroup_multiply_accumulate while staging Q, K once.
+template <typename T, typename SGMat>
 static void tok_gram_impl(
-    device const T* data, device float* fp32_buf, constant Push& op, uint3 tg, uint tid
+    device const T* data, device float* fp32_buf, constant Push& op,
+    uint3 tg, uint tid, uint sg_id,
+    threadgroup T* s_q, threadgroup T* s_k, threadgroup float4* s_acc
 ) {
+    constexpr int TK = 16;
     int group = int(tg.x);
     int heads = op.channels.x / 32;
     int split = group % TOK_SPLITS;
     int head = (group / TOK_SPLITS) % heads;
     int n = group / (TOK_SPLITS * heads);
     if (n >= op.batch) return;
+
     int area = op.input_h * op.input_w;
     int start = split * (area / TOK_SPLITS) + (split * (area % TOK_SPLITS)) / TOK_SPLITS;
     int end = (split + 1) * (area / TOK_SPLITS) + ((split + 1) * (area % TOK_SPLITS)) / TOK_SPLITS;
     int to = op.output_offset + ((n * heads + head) * TOK_SPLITS + split) * TOK_PARTIAL;
     int stride = op.channels.x;
     int img_off = n * area * stride + head * 32;
+    bool has_v = op.offsets.z >= 0;
 
-    for (int i = int(tid); i < 256 + 16; i += 64) {
-        int row = i >> 3;
-        int quad = i & 7;
-        float4 sum = float4(0.0f);
-        for (int t = start; t < end; ++t) {
-            int at = img_off + t * stride;
-            if (row == 31 && op.offsets.z >= 0) {
-                sum += load4(data, op.offsets.z + at + 4 * quad);
-            } else if (row < 32) {
-                float qv = load_act(data, op.offsets.x + at + row);
-                sum = fma(float4(qv), load4(data, op.offsets.y + at + 4 * quad), sum);
-            } else {
-                int src = row == 32 ? op.offsets.x : op.offsets.y;
-                float4 v = load4(data, src + at + 4 * quad);
-                sum = fma(v, v, sum);
-            }
+    int sg_r = int(sg_id >> 1) * 16;
+    int sg_c = int(sg_id & 1) * 16;
+
+    simdgroup_float8x8 acc[2][2];
+    #pragma clang loop unroll(full)
+    for (int mi = 0; mi < 2; ++mi) {
+        #pragma clang loop unroll(full)
+        for (int ni = 0; ni < 2; ++ni) acc[mi][ni] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    }
+
+    int load_r = int(tid) >> 3;     // 0..15
+    int load_q = int(tid) & 7;      // 0..7 (x4 channels = 0..31)
+    float4 q2 = float4(0.0f);
+    float4 k2 = float4(0.0f);
+    float4 vs = float4(0.0f);
+
+    for (int t0 = start; t0 < end; t0 += TK) {
+        int t = t0 + load_r;
+        float4 qv = float4(0.0f);
+        float4 kv = float4(0.0f);
+        if (t < end) {
+            int at = img_off + t * stride + load_q * 4;
+            qv = load4(data, op.offsets.x + at);
+            kv = load4(data, op.offsets.y + at);
+            q2 = fma(qv, qv, q2);
+            k2 = fma(kv, kv, k2);
+            if (has_v) vs += load4(data, op.offsets.z + at);
         }
-        *reinterpret_cast<device float4*>(fp32_buf + to + i * 4) = sum;
+        int sidx = load_r * 32 + load_q * 4;
+        if constexpr (is_same_v<T, half>) {
+            *reinterpret_cast<threadgroup half4*>(s_q + sidx) = half4(qv);
+            *reinterpret_cast<threadgroup half4*>(s_k + sidx) = half4(kv);
+        } else {
+            *reinterpret_cast<threadgroup float4*>(s_q + sidx) = qv;
+            *reinterpret_cast<threadgroup float4*>(s_k + sidx) = kv;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        #pragma clang loop unroll(full)
+        for (int kk = 0; kk < TK; kk += 8) {
+            SGMat qm[2], km[2];
+            simdgroup_load(qm[0], s_q + kk * 32 + sg_r, 32, ulong2(0, 0), true);
+            simdgroup_load(qm[1], s_q + kk * 32 + sg_r + 8, 32, ulong2(0, 0), true);
+            simdgroup_load(km[0], s_k + kk * 32 + sg_c, 32, ulong2(0, 0), false);
+            simdgroup_load(km[1], s_k + kk * 32 + sg_c + 8, 32, ulong2(0, 0), false);
+            simdgroup_multiply_accumulate(acc[0][0], qm[0], km[0], acc[0][0]);
+            simdgroup_multiply_accumulate(acc[0][1], qm[0], km[1], acc[0][1]);
+            simdgroup_multiply_accumulate(acc[1][0], qm[1], km[0], acc[1][0]);
+            simdgroup_multiply_accumulate(acc[1][1], qm[1], km[1], acc[1][1]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    #pragma clang loop unroll(full)
+    for (int mi = 0; mi < 2; ++mi) {
+        #pragma clang loop unroll(full)
+        for (int ni = 0; ni < 2; ++ni) {
+            simdgroup_store(acc[mi][ni], fp32_buf + to + (sg_r + mi * 8) * 32 + sg_c + ni * 8, 32, ulong2(0, 0), false);
+        }
+    }
+
+    // Reduce q2, k2, and optional V_sum across the 16 row lanes into 8 quads.
+    s_acc[load_r * 8 + load_q] = q2;
+    s_acc[128 + load_r * 8 + load_q] = k2;
+    if (has_v) s_acc[256 + load_r * 8 + load_q] = vs;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (int(tid) < 8) {
+        int q = int(tid);
+        float4 sq = float4(0.0f), sk = float4(0.0f), sv = float4(0.0f);
+        #pragma clang loop unroll(full)
+        for (int r = 0; r < 16; ++r) {
+            sq += s_acc[r * 8 + q];
+            sk += s_acc[128 + r * 8 + q];
+            if (has_v) sv += s_acc[256 + r * 8 + q];
+        }
+        *reinterpret_cast<device float4*>(fp32_buf + to + 32 * 32 + q * 4) = sq;
+        *reinterpret_cast<device float4*>(fp32_buf + to + 33 * 32 + q * 4) = sk;
+        if (has_v) {
+            *reinterpret_cast<device float4*>(fp32_buf + to + 31 * 32 + q * 4) = sv;
+        }
     }
 }
 
@@ -391,41 +514,59 @@ static void tok_apply_impl(device T* data, constant Push& op, uint tid) {
     store4(data, op.output_offset + i * 4, v, op.mixed);
 }
 
-template <typename T, bool ChannelMode>
-static void tok_interact_impl(
-    device T* data, device const uint* packed, device const float* fp32_buf,
-    constant Push& op, uint tid
+// Coalesced interact: spatial runs 1 thread/quad; channel runs 1 simdgroup (32 thr)/token with simd_sum.
+template <typename T>
+static void tok_interact_spatial_impl(
+    device T* data, device const float* fp32_buf, constant Push& op, uint tid
 ) {
-    int token = int(tid);
-    if (token >= op.batch * op.h * op.w) return;
     int c = op.output_channels;
-    int at = token * c;
+    int quads = c / 4;
+    int i = int(tid);
+    if (i >= op.batch * op.h * op.w * quads) return;
+    int token = i / quads;
+    int q = i % quads;
     int n = token / (op.h * op.w);
-    float map = 0.0f;
-    if constexpr (ChannelMode) {
-        for (int q = 0; q < c / 4; ++q) {
-            map += dot(load4(data, op.offsets.y + at + 4 * q), param4<true>(packed, op.weights.x, 4 * q));
-        }
-        map = sigmoid_f(map);
-    }
-    for (int q = 0; q < c / 4; ++q) {
-        float4 p = load4(data, op.offsets.y + at + 4 * q);
-        float4 side = load4(data, op.offsets.z + at + 4 * q);
-        if constexpr (ChannelMode) {
-            side *= map;
-        } else {
-            float4 cm = *reinterpret_cast<device const float4*>(fp32_buf + op.offsets.w + n * c + 4 * q);
-            p *= cm;
-        }
-        float4 x = load4(data, op.offsets.x + at + 4 * q);
-        store4(data, op.output_offset + at + 4 * q, x + p + side, op.mixed);
-    }
+    int at = i * 4;
+    float4 p = load4(data, op.offsets.y + at);
+    float4 side = load4(data, op.offsets.z + at);
+    float4 cm = *reinterpret_cast<device const float4*>(fp32_buf + op.offsets.w + n * c + 4 * q);
+    float4 x = load4(data, op.offsets.x + at);
+    store4(data, op.output_offset + at, fma(p, cm, x + side), op.mixed);
 }
 
 template <typename T>
+static void tok_interact_channel_impl(
+    device T* data, device const uint* packed, constant Push& op, uint3 tg, uint tid
+) {
+    int sg_id = int(tid) >> 5;
+    int lane = int(tid) & 31;
+    int token = int(tg.x) * 4 + sg_id;
+    if (token >= op.batch * op.h * op.w) return;
+    int c = op.output_channels;
+    int quads = c / 4;
+    int at = token * c;
+    float local_dot = 0.0f;
+    for (int q = lane; q < quads; q += 32) {
+        local_dot += dot(load4(data, op.offsets.y + at + 4 * q), param4<true>(packed, op.weights.x, 4 * q));
+    }
+    float map = sigmoid_f(simd_sum(local_dot));
+    for (int q = lane; q < quads; q += 32) {
+        float4 p = load4(data, op.offsets.y + at + 4 * q);
+        float4 side = load4(data, op.offsets.z + at + 4 * q);
+        float4 x = load4(data, op.offsets.x + at + 4 * q);
+        store4(data, op.output_offset + at + 4 * q, fma(side, float4(map), x + p), op.mixed);
+    }
+}
+
+// FlashAttention-style simdgroup_matrix 8x8 window attention (64 tokens x 32 dims).
+// 128 threads (4 SGs), each SG computes 16 queries x 32 dims over 64 keys in 2 chunks of 32.
+// TG mem: 12.0 KB total in BOTH FP16 and FP32 (cleanly under 16 KB occupancy cliff).
+template <typename T, typename SGMat>
 static void fdat_window_attn_impl(
     device T* data, device const uint* packed, constant Push& op,
-    uint3 tg, uint tid, threadgroup T* stage_k_raw, threadgroup T* stage_v_raw
+    uint3 tg, uint tid, uint sg_id, uint lane,
+    threadgroup T* stage_k_raw, threadgroup T* stage_v_raw,
+    threadgroup float* sg_s_all
 ) {
     int group = int(tg.x);
     int heads = op.output_channels / 32;
@@ -437,66 +578,229 @@ static void fdat_window_attn_impl(
     if (n >= op.batch) return;
     int ox = (window % cols) * TOK_WINDOW_SIDE;
     int oy = ((window / cols) % rows) * TOK_WINDOW_SIDE;
-    int query = int(tid);
 
-    for (int i = query; i < 512; i += 64) {
-        int slot_t = i >> 3;
-        int ax = ox + (slot_t & 7);
-        int ay = oy + (slot_t >> 3);
-        bool valid = ax < op.w && ay < op.h;
-        int tok = ((n * op.h + ay) * op.w + ax) * op.output_channels + head * 32 + (i & 7) * 4;
-        float4 kv = valid ? load4(data, op.offsets.y + tok) : float4(0.0f);
-        float4 vv = valid ? load4(data, op.offsets.z + tok) : float4(0.0f);
-        if constexpr (is_same_v<T, half>) {
-            *reinterpret_cast<threadgroup half4*>(stage_k_raw + i * 4) = half4(kv);
-            *reinterpret_cast<threadgroup half4*>(stage_v_raw + i * 4) = half4(vv);
-        } else {
-            *reinterpret_cast<threadgroup float4*>(stage_k_raw + i * 4) = kv;
-            *reinterpret_cast<threadgroup float4*>(stage_v_raw + i * 4) = vv;
+    int me = int(tid);
+    threadgroup float* sg_s = sg_s_all + sg_id * 512;
+    threadgroup T* sg_p = reinterpret_cast<threadgroup T*>(sg_s);
+
+    // Load Q[64, 32] into SG registers.
+    SGMat q_mat[2][4];
+    for (int chunk = 0; chunk < (is_same_v<T, half> ? 1 : 2); ++chunk) {
+        int r_start = chunk * 32;
+        int r_count = is_same_v<T, half> ? 64 : 32;
+        for (int i = me; i < r_count * 8; i += 128) {
+            int r = i >> 3;
+            int qq = r_start + r;
+            int ax = ox + (qq & 7);
+            int ay = oy + (qq >> 3);
+            bool valid = ax < op.w && ay < op.h;
+            int tok = ((n * op.h + ay) * op.w + ax) * op.output_channels + head * 32 + (i & 7) * 4;
+            float4 qv = valid ? load4(data, op.offsets.x + tok) : float4(0.0f);
+            threadgroup T* dst = (is_same_v<T, half> && r >= 32 ? stage_v_raw : stage_k_raw)
+                + ((r & 31) * 32 + (i & 7) * 4);
+            if constexpr (is_same_v<T, half>) {
+                *reinterpret_cast<threadgroup half4*>(dst) = half4(qv);
+            } else {
+                *reinterpret_cast<threadgroup float4*>(dst) = qv;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (is_same_v<T, half> || (sg_id >> 1) == uint(chunk)) {
+            threadgroup T* my_q_src = (is_same_v<T, half> && sg_id >= 2 ? stage_v_raw : stage_k_raw)
+                + (sg_id & 1) * 16 * 32;
+            #pragma clang loop unroll(full)
+            for (int mi = 0; mi < 2; ++mi) {
+                #pragma clang loop unroll(full)
+                for (int ki = 0; ki < 4; ++ki) {
+                    simdgroup_load(q_mat[mi][ki], my_q_src + mi * 8 * 32 + ki * 8, 32, ulong2(0, 0), false);
+                }
+            }
+        }
+        if constexpr (!is_same_v<T, half>) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
         }
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    int qx = ox + (query & 7);
-    int qy = oy + (query >> 3);
-    if (qx >= op.w || qy >= op.h) return;
-    int tok = ((n * op.h + qy) * op.w + qx) * op.output_channels + head * 32;
-    float4 q[8], acc[8];
+    simdgroup_float8x8 acc_o[2][4];
     #pragma clang loop unroll(full)
-    for (int k = 0; k < 8; ++k) {
-        q[k] = load4(data, op.offsets.x + tok + 4 * k);
-        acc[k] = float4(0.0f);
+    for (int mi = 0; mi < 2; ++mi) {
+        #pragma clang loop unroll(full)
+        for (int ni = 0; ni < 4; ++ni) acc_o[mi][ni] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     }
-    int bias_base = (head * 64 + query) * 64;
+
+    int lr = int(lane) >> 1;      // 0..15 within SG
+    int half_k = int(lane) & 1;   // 0..1 (16 keys each)
+    int q_idx = int(sg_id) * 16 + lr;
+    int bias_base = (head * 64 + q_idx) * 64;
     float top = -1e30f;
     float total = 0.0f;
-    for (int j = 0; j < 64; ++j) {
-        float s = 0.0f;
-        #pragma clang loop unroll(full)
-        for (int k = 0; k < 8; ++k) {
-            float4 kv = is_same_v<T, half>
-                ? float4(*reinterpret_cast<threadgroup const half4*>(stage_k_raw + (j * 8 + k) * 4))
-                : *reinterpret_cast<threadgroup const float4*>(stage_k_raw + (j * 8 + k) * 4);
-            s += dot(q[k], kv);
+    constexpr float LOG2E = 1.4426950408889634f;
+
+    for (int start = 0; start < 64; start += 32) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int i = me; i < 32 * 8; i += 128) {
+            int slot_t = start + (i >> 3);
+            int ax = ox + (slot_t & 7);
+            int ay = oy + (slot_t >> 3);
+            bool valid = ax < op.w && ay < op.h;
+            int tok = ((n * op.h + ay) * op.w + ax) * op.output_channels + head * 32 + (i & 7) * 4;
+            float4 kv = valid ? load4(data, op.offsets.y + tok) : float4(0.0f);
+            if constexpr (is_same_v<T, half>) {
+                float4 vv = valid ? load4(data, op.offsets.z + tok) : float4(0.0f);
+                *reinterpret_cast<threadgroup half4*>(stage_k_raw + i * 4) = half4(kv);
+                *reinterpret_cast<threadgroup half4*>(stage_v_raw + i * 4) = half4(vv);
+            } else {
+                *reinterpret_cast<threadgroup float4*>(stage_k_raw + i * 4) = kv;
+            }
         }
-        s = fma(s, TOK_ATTN_SCALE, param_f32(packed, op.weights.x, bias_base + j));
-        float next = max(top, s);
-        float scale = exp(top - next);
-        float p = exp(s - next);
-        top = next;
-        total = fma(total, scale, p);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // S[16, 32] = Q[16, 32] @ K[32, 32]^T
+        simdgroup_float8x8 acc_s[2][4];
         #pragma clang loop unroll(full)
-        for (int k = 0; k < 8; ++k) {
-            float4 vv = is_same_v<T, half>
-                ? float4(*reinterpret_cast<threadgroup const half4*>(stage_v_raw + (j * 8 + k) * 4))
-                : *reinterpret_cast<threadgroup const float4*>(stage_v_raw + (j * 8 + k) * 4);
-            acc[k] = fma(acc[k], float4(scale), p * vv);
+        for (int mi = 0; mi < 2; ++mi) {
+            #pragma clang loop unroll(full)
+            for (int ni = 0; ni < 4; ++ni) acc_s[mi][ni] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        }
+        #pragma clang loop unroll(full)
+        for (int ki = 0; ki < 4; ++ki) {
+            SGMat km[4];
+            #pragma clang loop unroll(full)
+            for (int ni = 0; ni < 4; ++ni) {
+                simdgroup_load(km[ni], stage_k_raw + ni * 8 * 32 + ki * 8, 32, ulong2(0, 0), true);
+            }
+            #pragma clang loop unroll(full)
+            for (int mi = 0; mi < 2; ++mi) {
+                #pragma clang loop unroll(full)
+                for (int ni = 0; ni < 4; ++ni) {
+                    simdgroup_multiply_accumulate(acc_s[mi][ni], q_mat[mi][ki], km[ni], acc_s[mi][ni]);
+                }
+            }
+        }
+        #pragma clang loop unroll(full)
+        for (int mi = 0; mi < 2; ++mi) {
+            #pragma clang loop unroll(full)
+            for (int ni = 0; ni < 4; ++ni) {
+                simdgroup_store(acc_s[mi][ni], sg_s + mi * 8 * 32 + ni * 8, 32, ulong2(0, 0), false);
+            }
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+
+        float sv[16];
+        float local_max = -1e30f;
+        int k_off = half_k * 16;
+        #pragma clang loop unroll(full)
+        for (int j = 0; j < 16; ++j) {
+            float s = fma(sg_s[lr * 32 + k_off + j], TOK_ATTN_SCALE,
+                          param_f32(packed, op.weights.x, bias_base + start + k_off + j));
+            sv[j] = s;
+            local_max = max(local_max, s);
+        }
+        float row_max = max(local_max, simd_shuffle_xor(local_max, 1));
+        float next = max(top, row_max);
+        float rescale = fast::exp2((top - next) * LOG2E);
+        float local_sum = 0.0f;
+        #pragma clang loop unroll(full)
+        for (int j = 0; j < 16; ++j) {
+            sv[j] = fast::exp2((sv[j] - next) * LOG2E);
+            local_sum += sv[j];
+        }
+        float row_sum = local_sum + simd_shuffle_xor(local_sum, 1);
+        top = next;
+        total = fma(total, rescale, row_sum);
+        bool need_rescale = (start > 0) && simd_any(rescale < 1.0f);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (need_rescale) {
+            #pragma clang loop unroll(full)
+            for (int mi = 0; mi < 2; ++mi) {
+                #pragma clang loop unroll(full)
+                for (int ni = 0; ni < 4; ++ni) {
+                    simdgroup_store(acc_o[mi][ni], sg_s + mi * 8 * 32 + ni * 8, 32, ulong2(0, 0), false);
+                }
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            #pragma clang loop unroll(full)
+            for (int j = 0; j < 16; ++j) {
+                sg_s[lr * 32 + k_off + j] *= rescale;
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            #pragma clang loop unroll(full)
+            for (int mi = 0; mi < 2; ++mi) {
+                #pragma clang loop unroll(full)
+                for (int ni = 0; ni < 4; ++ni) {
+                    simdgroup_load(acc_o[mi][ni], sg_s + mi * 8 * 32 + ni * 8, 32, ulong2(0, 0), false);
+                }
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        #pragma clang loop unroll(full)
+        for (int j = 0; j < 16; ++j) {
+            sg_p[lr * 32 + k_off + j] = T(sv[j]);
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+
+        if constexpr (!is_same_v<T, half>) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (int i = me; i < 32 * 8; i += 128) {
+                int slot_t = start + (i >> 3);
+                int ax = ox + (slot_t & 7);
+                int ay = oy + (slot_t >> 3);
+                bool valid = ax < op.w && ay < op.h;
+                int tok = ((n * op.h + ay) * op.w + ax) * op.output_channels + head * 32 + (i & 7) * 4;
+                float4 vv = valid ? load4(data, op.offsets.z + tok) : float4(0.0f);
+                *reinterpret_cast<threadgroup float4*>(stage_v_raw + i * 4) = vv;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        #pragma clang loop unroll(full)
+        for (int ki = 0; ki < 4; ++ki) {
+            SGMat pm[2], vm[4];
+            #pragma clang loop unroll(full)
+            for (int mi = 0; mi < 2; ++mi) {
+                simdgroup_load(pm[mi], sg_p + mi * 8 * 32 + ki * 8, 32, ulong2(0, 0), false);
+            }
+            #pragma clang loop unroll(full)
+            for (int ni = 0; ni < 4; ++ni) {
+                simdgroup_load(vm[ni], stage_v_raw + ki * 8 * 32 + ni * 8, 32, ulong2(0, 0), false);
+            }
+            #pragma clang loop unroll(full)
+            for (int mi = 0; mi < 2; ++mi) {
+                #pragma clang loop unroll(full)
+                for (int ni = 0; ni < 4; ++ni) {
+                    simdgroup_multiply_accumulate(acc_o[mi][ni], pm[mi], vm[ni], acc_o[mi][ni]);
+                }
+            }
         }
     }
-    float inv = 1.0f / total;
+
     #pragma clang loop unroll(full)
-    for (int k = 0; k < 8; ++k) {
-        store4(data, op.output_offset + tok + 4 * k, acc[k] * inv, op.mixed);
+    for (int mi = 0; mi < 2; ++mi) {
+        #pragma clang loop unroll(full)
+        for (int ni = 0; ni < 4; ++ni) {
+            simdgroup_store(acc_o[mi][ni], sg_s + mi * 8 * 32 + ni * 8, 32, ulong2(0, 0), false);
+        }
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+
+    int qx = ox + (q_idx & 7);
+    int qy = oy + (q_idx >> 3);
+    if (qx < op.w && qy < op.h) {
+        float inv = 1.0f / total;
+        int tok = ((n * op.h + qy) * op.w + qx) * op.output_channels + head * 32;
+        int k_off = half_k * 16;
+        #pragma clang loop unroll(full)
+        for (int j = 0; j < 4; ++j) {
+            float4 v = float4(
+                sg_s[lr * 32 + k_off + j * 4 + 0],
+                sg_s[lr * 32 + k_off + j * 4 + 1],
+                sg_s[lr * 32 + k_off + j * 4 + 2],
+                sg_s[lr * 32 + k_off + j * 4 + 3]
+            ) * inv;
+            store4(data, op.output_offset + tok + k_off + j * 4, v, op.mixed);
+        }
     }
 }
 
@@ -504,7 +808,7 @@ static void fdat_window_attn_impl(
 // Entry points (FP16 / FP32)
 // ============================================================================
 
-#define DEFINE_TOK_ENTRY(SUFFIX, T) \
+#define DEFINE_TOK_ENTRY(SUFFIX, T, SGMAT, DW_QT, KV_SINGLE) \
 kernel void token_pack_##SUFFIX( \
     device T* data [[buffer(0)]], device const uint* packed [[buffer(1)]], \
     device const float* rgb_in [[buffer(2)]], device float* fp32_buf [[buffer(3)]], \
@@ -551,8 +855,11 @@ kernel void token_norm_##SUFFIX( \
 kernel void token_depthwise_##SUFFIX( \
     device T* data [[buffer(0)]], device const uint* packed [[buffer(1)]], \
     device const float* rgb_in [[buffer(2)]], device float* fp32_buf [[buffer(3)]], \
-    constant Push& op [[buffer(4)]], uint tid [[thread_position_in_grid]]) { \
-    (void)rgb_in; (void)fp32_buf; tok_depthwise_impl<T>(data, packed, op, tid); \
+    constant Push& op [[buffer(4)]], uint3 tg [[threadgroup_position_in_grid]], \
+    uint tid [[thread_index_in_threadgroup]]) { \
+    (void)rgb_in; (void)fp32_buf; \
+    threadgroup T stage[10 * 18 * (DW_QT) * 4]; \
+    tok_depthwise_impl<T, DW_QT>(data, packed, op, tg, tid, stage); \
 } \
 kernel void token_row_sum_##SUFFIX( \
     device const T* data [[buffer(0)]], device const uint* packed [[buffer(1)]], \
@@ -564,8 +871,13 @@ kernel void token_gram_##SUFFIX( \
     device const T* data [[buffer(0)]], device const uint* packed [[buffer(1)]], \
     device const float* rgb_in [[buffer(2)]], device float* fp32_buf [[buffer(3)]], \
     constant Push& op [[buffer(4)]], uint3 tg [[threadgroup_position_in_grid]], \
-    uint tid [[thread_index_in_threadgroup]]) { \
-    (void)packed; (void)rgb_in; tok_gram_impl<T>(data, fp32_buf, op, tg, tid); \
+    uint tid [[thread_index_in_threadgroup]], \
+    uint sg_id [[simdgroup_index_in_threadgroup]]) { \
+    (void)packed; (void)rgb_in; \
+    threadgroup T s_q[16 * 32]; \
+    threadgroup T s_k[16 * 32]; \
+    threadgroup float4 s_acc[384]; \
+    tok_gram_impl<T, SGMAT>(data, fp32_buf, op, tg, tid, sg_id, s_q, s_k, s_acc); \
 } \
 kernel void token_softmax_##SUFFIX( \
     device T* data [[buffer(0)]], device const uint* packed [[buffer(1)]], \
@@ -585,27 +897,31 @@ kernel void token_interact_spatial_##SUFFIX( \
     device T* data [[buffer(0)]], device const uint* packed [[buffer(1)]], \
     device const float* rgb_in [[buffer(2)]], device float* fp32_buf [[buffer(3)]], \
     constant Push& op [[buffer(4)]], uint tid [[thread_position_in_grid]]) { \
-    (void)rgb_in; tok_interact_impl<T, false>(data, packed, fp32_buf, op, tid); \
+    (void)packed; (void)rgb_in; tok_interact_spatial_impl<T>(data, fp32_buf, op, tid); \
 } \
 kernel void token_interact_channel_##SUFFIX( \
     device T* data [[buffer(0)]], device const uint* packed [[buffer(1)]], \
     device const float* rgb_in [[buffer(2)]], device float* fp32_buf [[buffer(3)]], \
-    constant Push& op [[buffer(4)]], uint tid [[thread_position_in_grid]]) { \
-    (void)rgb_in; tok_interact_impl<T, true>(data, packed, fp32_buf, op, tid); \
+    constant Push& op [[buffer(4)]], uint3 tg [[threadgroup_position_in_grid]], \
+    uint tid [[thread_index_in_threadgroup]]) { \
+    (void)rgb_in; (void)fp32_buf; tok_interact_channel_impl<T>(data, packed, op, tg, tid); \
 } \
 kernel void fdat_window_attn_##SUFFIX( \
     device T* data [[buffer(0)]], device const uint* packed [[buffer(1)]], \
     device const float* rgb_in [[buffer(2)]], device float* fp32_buf [[buffer(3)]], \
     constant Push& op [[buffer(4)]], uint3 tg [[threadgroup_position_in_grid]], \
-    uint tid [[thread_index_in_threadgroup]]) { \
+    uint tid [[thread_index_in_threadgroup]], \
+    uint sg_id [[simdgroup_index_in_threadgroup]], \
+    uint lane [[thread_index_in_simdgroup]]) { \
     (void)rgb_in; (void)fp32_buf; \
-    threadgroup T stage_k[512 * 4]; \
-    threadgroup T stage_v[512 * 4]; \
-    fdat_window_attn_impl<T>(data, packed, op, tg, tid, stage_k, stage_v); \
+    threadgroup T stage_k[32 * 32]; \
+    threadgroup T stage_v[(KV_SINGLE) ? 1 : (32 * 32)]; \
+    threadgroup float sg_s[4 * 512]; \
+    fdat_window_attn_impl<T, SGMAT>(data, packed, op, tg, tid, sg_id, lane, stage_k, (KV_SINGLE) ? stage_k : stage_v, sg_s); \
 }
 
-DEFINE_TOK_ENTRY(f16, half)
-DEFINE_TOK_ENTRY(f32, float)
+DEFINE_TOK_ENTRY(f16, half, simdgroup_half8x8, 8, false)
+DEFINE_TOK_ENTRY(f32, float, simdgroup_float8x8, 4, true)
 
 kernel void token_channel_map(
     device const uint* packed [[buffer(1)]], device float* fp32_buf [[buffer(3)]],

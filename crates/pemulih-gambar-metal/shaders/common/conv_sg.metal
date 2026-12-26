@@ -386,7 +386,10 @@ static void gemm_sg_direct_impl(
     int base_n = (int(group) % out_blocks) * BN;
     int cin = op.channels.x;
     int cout = op.output_channels;
-    bool apply_silu = op.scratch != 0;
+    bool apply_silu = op.scratch == 1;
+    bool apply_gelu = op.scratch == 2;
+    bool add_res = op.scratch == 3;
+    float res_scale = add_res ? as_type<float>(op.more[0].x) : 0.0f;
 
     int sg_m = int(sg_id / SG_COLS) * 32;
     int sg_n = int(sg_id % SG_COLS) * 32;
@@ -437,13 +440,20 @@ static void gemm_sg_direct_impl(
             int row = base_m + sg_m + mi * 8 + lr;
             float v0 = my_stage[stage_idx] + b0;
             float v1 = my_stage[stage_idx + 1] + b1;
+            int out_idx = op.output_offset + row * cout + col;
             if (apply_silu) {
                 v0 = round_binary16(v0);
                 v0 *= sigmoid_f(v0);
                 v1 = round_binary16(v1);
                 v1 *= sigmoid_f(v1);
+            } else if (apply_gelu) {
+                v0 = fast_gelu_f(v0);
+                v1 = fast_gelu_f(v1);
+            } else if (add_res) {
+                half2 prev = *reinterpret_cast<device const half2*>(data + out_idx);
+                v0 = fma(v0, res_scale, float(prev.x));
+                v1 = fma(v1, res_scale, float(prev.y));
             }
-            int out_idx = op.output_offset + row * cout + col;
             *reinterpret_cast<device half2*>(data + out_idx) = half2(half(v0), half(v1));
             if (!(ni == 3 && mi == 3)) {
                 simdgroup_barrier(mem_flags::mem_threadgroup);

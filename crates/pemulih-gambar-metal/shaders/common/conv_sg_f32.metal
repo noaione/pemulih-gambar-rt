@@ -25,7 +25,10 @@ static void gemm_f32_tiled_impl(
     int base_n = (int(group) % out_blocks) * BN;
     int cin = op.channels.x;
     int cout = op.output_channels;
-    bool apply_silu = op.scratch != 0;
+    bool apply_silu = op.scratch == 1;
+    bool apply_gelu = op.scratch == 2;
+    bool add_res = op.scratch == 3;
+    float res_scale = add_res ? as_type<float>(op.more[0].x) : 0.0f;
 
     int tm = int(tid / N_THREADS) * 4;
     int tn = int(tid % N_THREADS) * 8;
@@ -104,11 +107,19 @@ static void gemm_f32_tiled_impl(
     for (int i = 0; i < 4; ++i) {
         float4 v0 = acc[i][0] + bias0;
         float4 v1 = acc[i][1] + bias1;
+        int out_idx = op.output_offset + (base_m + tm + i) * cout + col;
         if (apply_silu) {
             v0 *= sigmoid4(v0);
             v1 *= sigmoid4(v1);
+        } else if (apply_gelu) {
+            v0 = fast_gelu4(v0);
+            v1 = fast_gelu4(v1);
+        } else if (add_res) {
+            float4 prev0 = *reinterpret_cast<device const float4*>(data + out_idx);
+            float4 prev1 = *reinterpret_cast<device const float4*>(data + out_idx + 4);
+            v0 = fma(v0, float4(res_scale), prev0);
+            v1 = fma(v1, float4(res_scale), prev1);
         }
-        int out_idx = op.output_offset + (base_m + tm + i) * cout + col;
         *reinterpret_cast<device float4*>(data + out_idx) = v0;
         *reinterpret_cast<device float4*>(data + out_idx + 4) = v1;
     }
@@ -165,7 +176,10 @@ kernel void gaterv3_gemm_direct_f32_n32(
     int base_n = (int(tg.x) % out_blocks) * BN;
     int cin = op.channels.x;
     int cout = op.output_channels;
-    bool apply_silu = op.scratch != 0;
+    bool apply_silu = op.scratch == 1;
+    bool apply_gelu = op.scratch == 2;
+    bool add_res = op.scratch == 3;
+    float res_scale = add_res ? as_type<float>(op.more[0].x) : 0.0f;
 
     int tm = int(tid >> 2) * 4;
     int tn = int(tid & 3) * 8;
@@ -217,11 +231,19 @@ kernel void gaterv3_gemm_direct_f32_n32(
     for (int i = 0; i < 4; ++i) {
         float4 v0 = acc[i][0] + bias0;
         float4 v1 = acc[i][1] + bias1;
+        int out_idx = op.output_offset + (base_m + tm + i) * cout + col;
         if (apply_silu) {
             v0 *= sigmoid4(v0);
             v1 *= sigmoid4(v1);
+        } else if (apply_gelu) {
+            v0 = fast_gelu4(v0);
+            v1 = fast_gelu4(v1);
+        } else if (add_res) {
+            float4 prev0 = *reinterpret_cast<device const float4*>(data + out_idx);
+            float4 prev1 = *reinterpret_cast<device const float4*>(data + out_idx + 4);
+            v0 = fma(v0, float4(res_scale), prev0);
+            v1 = fma(v1, float4(res_scale), prev1);
         }
-        int out_idx = op.output_offset + (base_m + tm + i) * cout + col;
         *reinterpret_cast<device float4*>(data + out_idx) = v0;
         *reinterpret_cast<device float4*>(data + out_idx + 4) = v1;
     }
