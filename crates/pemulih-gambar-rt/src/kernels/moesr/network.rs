@@ -125,7 +125,52 @@ impl Network {
         Self::build(false, false, if schema == 1 { 2 } else { 4 })
     }
 
+    fn gated_fp32_fused(bytes: &mut usize, hidden: usize) -> Block {
+        let passes = hidden.div_ceil(16);
+        Block {
+            norm_weight: Self::take(bytes, CHANNELS * 4),
+            norm_bias: Self::take(bytes, CHANNELS * 4),
+            expand: Filter {
+                weight: Self::take(bytes, passes * 9 * CHANNELS * 32 * 4),
+                bias: Self::take(bytes, 2 * hidden * 4),
+            },
+            square: Self::depthwise(bytes, 9),
+            row: Self::depthwise(bytes, 11),
+            column: Self::depthwise(bytes, 11),
+            project: Self::dense(bytes, hidden, CHANNELS, 4),
+            gamma: Self::take(bytes, CHANNELS * 4),
+        }
+    }
+
     pub(super) fn fp32() -> Self {
         Self::build(false, false, 4)
+    }
+
+    pub(super) fn fp32_fused() -> Self {
+        let mut bytes = 0usize;
+        let first = Self::dense(&mut bytes, 3, CHANNELS, 4);
+        let mut groups = [Group::default(); 9];
+        for group in &mut groups {
+            for block in &mut group.full {
+                *block = Self::gated_fp32_fused(&mut bytes, FULL_HIDDEN);
+            }
+            group.down = Self::dense(&mut bytes, CHANNELS, CHANNELS / 4, 4);
+            for block in &mut group.reduced {
+                *block = Self::gated_fp32_fused(&mut bytes, REDUCED_HIDDEN);
+            }
+            group.up = Self::dense(&mut bytes, CHANNELS, 4 * CHANNELS, 4);
+        }
+        let last = Self::dense(
+            &mut bytes,
+            CHANNELS,
+            3 * (SCALE as usize) * (SCALE as usize),
+            4,
+        );
+        Self {
+            first,
+            last,
+            groups,
+            bytes,
+        }
     }
 }

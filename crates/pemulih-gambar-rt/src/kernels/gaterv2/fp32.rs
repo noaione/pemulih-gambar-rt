@@ -364,7 +364,11 @@ impl Gaterv2Session {
             let mut w_arg = w;
             self.launch3(
                 stream,
-                KernelFn::LocalGateFp32,
+                if dim == 32 {
+                    KernelFn::LocalGate32Fp32
+                } else {
+                    KernelFn::LocalGateFp32
+                },
                 grid,
                 THREADS as u32,
                 &mut [
@@ -449,24 +453,59 @@ impl Gaterv2Session {
             let mut dim_arg = dim;
             let mut h_arg = h;
             let mut w_arg = w;
-            self.elementwise(
-                stream,
-                KernelFn::InceptionGateFp32,
-                rows * hidden,
-                &mut [
-                    (&mut g_ptr as *mut u64).cast(),
-                    (&mut ex_ptr as *mut u64).cast(),
-                    (&mut sq_w as *mut u64).cast(),
-                    (&mut sq_b as *mut u64).cast(),
-                    (&mut rw_w as *mut u64).cast(),
-                    (&mut rw_b as *mut u64).cast(),
-                    (&mut cl_w as *mut u64).cast(),
-                    (&mut cl_b as *mut u64).cast(),
-                    (&mut dim_arg as *mut i32).cast(),
-                    (&mut h_arg as *mut i32).cast(),
-                    (&mut w_arg as *mut i32).cast(),
-                ],
-            )?;
+            if dim % 64 == 0 {
+                let branch_vecs = u64::from(rows as u32) * u64::from((dim / 32) as u32);
+                let mut direct: u32 = narrow(
+                    (9 * branch_vecs).div_ceil(THREADS as u64),
+                    "GateRV2 FP32 inception grid",
+                )?;
+                let mut branch: u32 = narrow(
+                    branch_vecs.div_ceil(THREADS as u64),
+                    "GateRV2 FP32 inception grid",
+                )?;
+                let mut rows_arg = rows;
+                self.launch3(
+                    stream,
+                    KernelFn::InceptionGateAlignedFp32,
+                    (direct + 3 * branch, 1, 1),
+                    THREADS as u32,
+                    &mut [
+                        (&mut g_ptr as *mut u64).cast(),
+                        (&mut ex_ptr as *mut u64).cast(),
+                        (&mut sq_w as *mut u64).cast(),
+                        (&mut sq_b as *mut u64).cast(),
+                        (&mut rw_w as *mut u64).cast(),
+                        (&mut rw_b as *mut u64).cast(),
+                        (&mut cl_w as *mut u64).cast(),
+                        (&mut cl_b as *mut u64).cast(),
+                        (&mut dim_arg as *mut i32).cast(),
+                        (&mut h_arg as *mut i32).cast(),
+                        (&mut w_arg as *mut i32).cast(),
+                        (&mut rows_arg as *mut i32).cast(),
+                        (&mut direct as *mut u32).cast(),
+                        (&mut branch as *mut u32).cast(),
+                    ],
+                )?;
+            } else {
+                self.elementwise(
+                    stream,
+                    KernelFn::InceptionGateFp32,
+                    rows * hidden,
+                    &mut [
+                        (&mut g_ptr as *mut u64).cast(),
+                        (&mut ex_ptr as *mut u64).cast(),
+                        (&mut sq_w as *mut u64).cast(),
+                        (&mut sq_b as *mut u64).cast(),
+                        (&mut rw_w as *mut u64).cast(),
+                        (&mut rw_b as *mut u64).cast(),
+                        (&mut cl_w as *mut u64).cast(),
+                        (&mut cl_b as *mut u64).cast(),
+                        (&mut dim_arg as *mut i32).cast(),
+                        (&mut h_arg as *mut i32).cast(),
+                        (&mut w_arg as *mut i32).cast(),
+                    ],
+                )?;
+            }
         }
 
         self.gemm_fp32(

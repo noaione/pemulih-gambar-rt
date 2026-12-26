@@ -97,7 +97,13 @@ impl MoesrSession {
                 pixels * CHANNELS * 4,
                 (pixels / 4) * CHANNELS * 4,
                 pixels * CHANNELS * 4,
-                pixels * (2 * FULL_HIDDEN) * 4,
+                pixels
+                    * if self.fused_gate {
+                        CHANNELS
+                    } else {
+                        2 * FULL_HIDDEN
+                    }
+                    * 4,
                 pixels * FULL_HIDDEN * 4,
             ];
         }

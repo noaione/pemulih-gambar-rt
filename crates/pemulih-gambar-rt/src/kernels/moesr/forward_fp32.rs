@@ -8,18 +8,26 @@ use pemulih_gambar_cuda::sys::cuda::{CUdeviceptr, CUstream};
 use pemulih_gambar_cuda::sys::cudnn::{CUDNN_DATA_FLOAT, CUDNN_TENSOR_NHWC};
 use pemulih_gambar_cuda::{
     ConvGraphSpec, ConvShape, CudnnBackendPlan, CudnnConvGraph, CudnnConvRun, JsonPlanChoice,
-    SiluFusion, device_used_bytes, restore_cudnn_plan_json, select_fastest_cudnn_plan,
+    SiluFusion, device_used_bytes, launch_kernel, restore_cudnn_plan_json,
+    select_fastest_cudnn_plan,
 };
 
 use super::network::Block;
 use super::{
-    CHANNELS, FULL_HIDDEN, KernelFn, MoesrSession, REDUCED_HIDDEN, SAVED_PLAN_MARKER, SCALE,
-    count_per_pixel,
+    CHANNELS, EXPAND_FP32_SHARED_BYTES, FULL_HIDDEN, KernelFn, MoesrSession,
+    PROJECT_FP32_SHARED_BYTES, REDUCED_HIDDEN, SAVED_PLAN_MARKER, SCALE, count_per_pixel,
 };
 use crate::error::{InferError, Result, narrow};
 use crate::kernels::ConvDims;
 
 const FP32_CONV_CANDIDATES: usize = 4;
+
+#[derive(Clone, Copy)]
+struct Fp32BlockDims {
+    h: i32,
+    w: i32,
+    hidden: usize,
+}
 
 impl MoesrSession {
     pub(super) fn make_plan_fp32(&mut self, h: i32, w: i32, cin: usize, cout: usize) -> Result<()> {
@@ -141,13 +149,127 @@ impl MoesrSession {
 
     pub(super) fn prepare_plans_fp32(&mut self, h: i32, w: i32) -> Result<()> {
         self.make_plan_fp32(h, w, 3, CHANNELS)?;
-        self.make_plan_fp32(h, w, CHANNELS, 2 * FULL_HIDDEN)?;
-        self.make_plan_fp32(h, w, FULL_HIDDEN, CHANNELS)?;
+        if !self.fused_gate {
+            self.make_plan_fp32(h, w, CHANNELS, 2 * FULL_HIDDEN)?;
+            self.make_plan_fp32(h, w, FULL_HIDDEN, CHANNELS)?;
+        }
         self.make_plan_fp32(h, w, CHANNELS, CHANNELS / 4)?;
-        self.make_plan_fp32(h / 2, w / 2, CHANNELS, 2 * REDUCED_HIDDEN)?;
-        self.make_plan_fp32(h / 2, w / 2, REDUCED_HIDDEN, CHANNELS)?;
+        if !self.fused_gate {
+            self.make_plan_fp32(h / 2, w / 2, CHANNELS, 2 * REDUCED_HIDDEN)?;
+            self.make_plan_fp32(h / 2, w / 2, REDUCED_HIDDEN, CHANNELS)?;
+        }
         self.make_plan_fp32(h / 2, w / 2, CHANNELS, 4 * CHANNELS)?;
         self.make_plan_fp32(h, w, CHANNELS, 3 * (SCALE as usize) * (SCALE as usize))?;
+        Ok(())
+    }
+
+    fn run_block_fp32_fused(
+        &self,
+        stream: CUstream,
+        block: &Block,
+        next: Option<&Block>,
+        value: CUdeviceptr,
+        dims: Fp32BlockDims,
+    ) -> Result<()> {
+        let Fp32BlockDims { h, w, hidden } = dims;
+        let pixels = self.padded.n * h * w;
+        let mut tiles_x = (w + 7) / 8;
+        let mut tiles_y = (h + 7) / 8;
+        let blocks: u32 = narrow(tiles_x * tiles_y * self.padded.n, "MoESR FP32 tile count")?;
+        let mut hid = narrow::<usize, i32>(hidden, "MoESR hidden channels")?;
+        let mut hh = h;
+        let mut ww = w;
+
+        let mut g_ptr = self.gated.as_ptr();
+        let mut br_ptr = self.projected.as_ptr();
+        let mut n_ptr = self.normalized.as_ptr();
+        let mut ew = self.weights + (block.expand.weight as u64);
+        let mut eb = self.weights + (block.expand.bias as u64);
+        let mut expand_params: [*mut c_void; 10] = [
+            (&mut g_ptr as *mut u64).cast(),
+            (&mut br_ptr as *mut u64).cast(),
+            (&mut n_ptr as *mut u64).cast(),
+            (&mut ew as *mut u64).cast(),
+            (&mut eb as *mut u64).cast(),
+            (&mut hid as *mut i32).cast(),
+            (&mut hh as *mut i32).cast(),
+            (&mut ww as *mut i32).cast(),
+            (&mut tiles_x as *mut i32).cast(),
+            (&mut tiles_y as *mut i32).cast(),
+        ];
+        launch_kernel(
+            self.shared.functions[KernelFn::ExpandGateFp32 as usize],
+            stream,
+            (blocks, 1, 1),
+            (256, 1, 1),
+            EXPAND_FP32_SHARED_BYTES,
+            &mut expand_params,
+        )?;
+
+        {
+            let mut sq_w = self.weights + (block.square.weight as u64);
+            let mut sq_b = self.weights + (block.square.bias as u64);
+            let mut rw_w = self.weights + (block.row.weight as u64);
+            let mut rw_b = self.weights + (block.row.bias as u64);
+            let mut cl_w = self.weights + (block.column.weight as u64);
+            let mut cl_b = self.weights + (block.column.bias as u64);
+            let mut px = pixels;
+            let mut branch_params: [*mut c_void; 12] = [
+                (&mut g_ptr as *mut u64).cast(),
+                (&mut br_ptr as *mut u64).cast(),
+                (&mut sq_w as *mut u64).cast(),
+                (&mut sq_b as *mut u64).cast(),
+                (&mut rw_w as *mut u64).cast(),
+                (&mut rw_b as *mut u64).cast(),
+                (&mut cl_w as *mut u64).cast(),
+                (&mut cl_b as *mut u64).cast(),
+                (&mut hid as *mut i32).cast(),
+                (&mut hh as *mut i32).cast(),
+                (&mut ww as *mut i32).cast(),
+                (&mut px as *mut i32).cast(),
+            ];
+            self.launch(
+                stream,
+                KernelFn::GateBranchFp32,
+                pixels * 24,
+                &mut branch_params,
+            )?;
+        }
+
+        let mut v_ptr = value;
+        let mut pw = self.weights + (block.project.weight as u64);
+        let mut pb = self.weights + (block.project.bias as u64);
+        let mut gamma = self.weights + (block.gamma as u64);
+        let mut nw = next.map_or(0, |b| self.weights + (b.norm_weight as u64));
+        let mut nb = next.map_or(0, |b| self.weights + (b.norm_bias as u64));
+        let kernel = if next.is_some() {
+            KernelFn::ProjectNormFp32
+        } else {
+            KernelFn::ProjectResFp32
+        };
+        let mut proj_params: [*mut c_void; 13] = [
+            (&mut v_ptr as *mut u64).cast(),
+            (&mut n_ptr as *mut u64).cast(),
+            (&mut g_ptr as *mut u64).cast(),
+            (&mut pw as *mut u64).cast(),
+            (&mut pb as *mut u64).cast(),
+            (&mut gamma as *mut u64).cast(),
+            (&mut nw as *mut u64).cast(),
+            (&mut nb as *mut u64).cast(),
+            (&mut hid as *mut i32).cast(),
+            (&mut hh as *mut i32).cast(),
+            (&mut ww as *mut i32).cast(),
+            (&mut tiles_x as *mut i32).cast(),
+            (&mut tiles_y as *mut i32).cast(),
+        ];
+        launch_kernel(
+            self.shared.functions[kernel as usize],
+            stream,
+            (blocks, 1, 1),
+            (256, 1, 1),
+            PROJECT_FP32_SHARED_BYTES,
+            &mut proj_params,
+        )?;
         Ok(())
     }
 
@@ -172,6 +294,16 @@ impl MoesrSession {
             } else {
                 None
             };
+            if self.fused_gate {
+                self.run_block_fp32_fused(
+                    stream,
+                    &block,
+                    next,
+                    value,
+                    Fp32BlockDims { h, w, hidden },
+                )?;
+                continue;
+            }
             self.conv(
                 proj_ptr,
                 norm_ptr,

@@ -396,3 +396,160 @@ extern "C" __global__ void shuffle_concat_fp32(
     }
     *reinterpret_cast<float4*>(out + size_t(pixel) * 2 * half_channels + c0) = *reinterpret_cast<const float4*>(source);
 }
+
+// ---------------------------------------------------------------------------
+// Optimized strict-FP32 GateRV2 kernels (no TF32, no half rounding).
+
+// Compile-time specialized local_gate_fp32 for C=32 (level 0).
+extern "C" __global__ void local_gate32_fp32(
+    float* out, float* partial, const float* in, const float* weight,
+    const float* bias, int channels, int height, int width
+) {
+    constexpr int C = 32, pairs = 16, columns = 16, stride = 64;
+    __shared__ float2 sums[256];
+    const int p = threadIdx.x % pairs, column = threadIdx.x / pairs;
+    const int x = blockIdx.x * columns + column, y0 = blockIdx.y * gate_rows, n = blockIdx.z;
+    float w1[2][18], w2[2][18];
+#pragma unroll
+    for (int t = 0; t < 18; ++t) {
+        const float4 pair = reinterpret_cast<const float4*>(weight)[t * pairs + p];
+        w1[0][t] = pair.x;
+        w1[1][t] = pair.y;
+        w2[0][t] = pair.z;
+        w2[1][t] = pair.w;
+    }
+    float a1[gate_rows][2], a2[gate_rows][2];
+#pragma unroll
+    for (int r = 0; r < gate_rows; ++r) a1[r][0] = a1[r][1] = a2[r][0] = a2[r][1] = 0.f;
+    const float* image = in + size_t(n) * height * width * stride;
+    if (x < width) {
+#pragma unroll
+        for (int i = 0; i < gate_rows + 2; ++i) {
+            const int yy = y0 + i - 1;
+            if (yy < 0 || yy >= height) continue;
+#pragma unroll
+            for (int kx = 0; kx < 3; ++kx) {
+                const int xx = x + kx - 1;
+                if (xx < 0 || xx >= width) continue;
+                const float* at = image + (size_t(yy) * width + xx) * stride;
+                const float2 a = *reinterpret_cast<const float2*>(at + 2 * p);
+                const float2 b = *reinterpret_cast<const float2*>(at + C + 2 * p);
+#pragma unroll
+                for (int ky = 0; ky < 3; ++ky) {
+                    const int r = i - ky;
+                    if (r < 0 || r >= gate_rows) continue;
+                    const int tap = ky * 3 + kx;
+#pragma unroll
+                    for (int o = 0; o < 2; ++o) {
+                        a1[r][o] = fmaf(w1[o][9 + tap], a.y, fmaf(w1[o][tap], a.x, a1[r][o]));
+                        a2[r][o] = fmaf(w2[o][9 + tap], b.y, fmaf(w2[o][tap], b.x, a2[r][o]));
+                    }
+                }
+            }
+        }
+    }
+    const float b10 = bias[2 * p], b11 = bias[2 * p + 1];
+    const float b20 = bias[C + 2 * p], b21 = bias[C + 2 * p + 1];
+    float2 total = make_float2(0.f, 0.f);
+#pragma unroll
+    for (int r = 0; r < gate_rows; ++r) {
+        const int y = y0 + r;
+        if (x >= width || y >= height) continue;
+        const float g0 = (a1[r][0] + b10) * (a2[r][0] + b20);
+        const float g1 = (a1[r][1] + b11) * (a2[r][1] + b21);
+        *reinterpret_cast<float2*>(out + ((size_t(n) * height + y) * width + x) * C + 2 * p) = make_float2(g0, g1);
+        total.x += g0;
+        total.y += g1;
+    }
+    sums[threadIdx.x] = total;
+    __syncthreads();
+    if (threadIdx.x < pairs) {
+        float2 s = make_float2(0.f, 0.f);
+#pragma unroll
+        for (int c = 0; c < columns; ++c) {
+            s.x += sums[c * pairs + threadIdx.x].x;
+            s.y += sums[c * pairs + threadIdx.x].y;
+        }
+        const size_t tile = size_t(blockIdx.y) * gridDim.x + blockIdx.x;
+        const size_t tiles = size_t(gridDim.x) * gridDim.y;
+        *reinterpret_cast<float2*>(partial + ((size_t(n) * tiles + tile) * C + 2 * threadIdx.x)) = s;
+    }
+}
+
+// Vectorized float4 inception_gate_fp32 for C divisible by 64 (levels 1, 2, 3).
+// Separate identity/square/row/column thread blocks eliminate warp divergence.
+extern "C" __global__ void inception_gate_aligned_fp32(
+    float* out, const float* projected, const float* square, const float* square_bias,
+    const float* row, const float* row_bias, const float* column, const float* column_bias,
+    int channels, int height, int width, int pixels,
+    unsigned identity_blocks, unsigned branch_blocks
+) {
+    const int branch = channels / 8;
+    const int branch_vecs = branch / 4; // 4 floats per thread
+    unsigned block = blockIdx.x;
+    int vec_offset = 0;
+    int vecs = 9 * branch_vecs;
+    int kind = -1;
+    if (block >= identity_blocks) {
+        block -= identity_blocks;
+        kind = int(block / branch_blocks);
+        block %= branch_blocks;
+        vec_offset = (9 + kind) * branch_vecs;
+        vecs = branch_vecs;
+    }
+    const int index = block * blockDim.x + threadIdx.x;
+    if (index >= pixels * vecs) return;
+    const int pixel = index / vecs;
+    const int vec = index % vecs;
+    const int ch = 4 * (vec_offset + vec);
+    const int hidden = 3 * channels / 2, stride = 2 * hidden;
+    const float* here = projected + size_t(pixel) * stride;
+    const float4 g = *reinterpret_cast<const float4*>(here + ch);
+    float4 val;
+    if (kind < 0) {
+        val = *reinterpret_cast<const float4*>(here + hidden + ch);
+    } else {
+        const int k = 4 * vec;
+        const int plane = height * width, rest = pixel % plane;
+        const int y = rest / width, x = rest % width;
+        const float* image = projected + size_t(pixel - rest) * stride + hidden + ch;
+        if (kind == 0) {
+            float acc[4] = {square_bias[k], square_bias[k + 1], square_bias[k + 2], square_bias[k + 3]};
+            for (int ky = 0; ky < 3; ++ky) {
+                const int yy = y + ky - 1;
+                if (unsigned(yy) >= unsigned(height)) continue;
+                for (int kx = 0; kx < 3; ++kx) {
+                    const int xx = x + kx - 1;
+                    if (unsigned(xx) >= unsigned(width)) continue;
+                    const float4 s = *reinterpret_cast<const float4*>(image + (size_t(yy) * width + xx) * stride);
+                    const int tap = ky * 3 + kx;
+                    acc[0] = fmaf(square[k * 9 + tap], s.x, acc[0]);
+                    acc[1] = fmaf(square[(k + 1) * 9 + tap], s.y, acc[1]);
+                    acc[2] = fmaf(square[(k + 2) * 9 + tap], s.z, acc[2]);
+                    acc[3] = fmaf(square[(k + 3) * 9 + tap], s.w, acc[3]);
+                }
+            }
+            val = make_float4(acc[0], acc[1], acc[2], acc[3]);
+        } else {
+            const float* kern = kind == 1 ? row : column;
+            const float* bptr = kind == 1 ? row_bias : column_bias;
+            float acc[4] = {bptr[k], bptr[k + 1], bptr[k + 2], bptr[k + 3]};
+            for (int t = -5; t <= 5; ++t) {
+                const int yy = kind == 1 ? y : y + t, xx = kind == 1 ? x + t : x;
+                if (unsigned(yy) >= unsigned(height) || unsigned(xx) >= unsigned(width)) continue;
+                const float4 s = *reinterpret_cast<const float4*>(image + (size_t(yy) * width + xx) * stride);
+                const int tap = t + 5;
+                acc[0] = fmaf(kern[k * 11 + tap], s.x, acc[0]);
+                acc[1] = fmaf(kern[(k + 1) * 11 + tap], s.y, acc[1]);
+                acc[2] = fmaf(kern[(k + 2) * 11 + tap], s.z, acc[2]);
+                acc[3] = fmaf(kern[(k + 3) * 11 + tap], s.w, acc[3]);
+            }
+            val = make_float4(acc[0], acc[1], acc[2], acc[3]);
+        }
+    }
+    *reinterpret_cast<float4*>(out + size_t(pixel) * hidden + ch) = make_float4(
+        mish_f32(g.x) * val.x,
+        mish_f32(g.y) * val.y,
+        mish_f32(g.z) * val.z,
+        mish_f32(g.w) * val.w);
+}

@@ -163,6 +163,142 @@ pub(super) fn fp32_weights(from: &Network, to: &Network, src: &[u8], src_elem: u
     out
 }
 
+fn copy_block_fp32_fused(
+    out: &mut [u8],
+    src: &[u8],
+    target: &Block,
+    source: &Block,
+    hidden: usize,
+    src_elem: usize,
+) {
+    out[target.norm_weight..target.norm_weight + CHANNELS * 4]
+        .copy_from_slice(&src[source.norm_weight..source.norm_weight + CHANNELS * 4]);
+    out[target.norm_bias..target.norm_bias + CHANNELS * 4]
+        .copy_from_slice(&src[source.norm_bias..source.norm_bias + CHANNELS * 4]);
+
+    // Expand weights: [pass (16 pairs), tap (0..9), ki (0..64), g(0..16)|v(16..32)].
+    let passes = hidden.div_ceil(16);
+    for pass in 0..passes {
+        let p_dst = target.expand.weight + pass * 9 * CHANNELS * 32 * 4;
+        for slot in 0..16 {
+            let pair = pass * 16 + slot;
+            if pair >= hidden {
+                break;
+            }
+            for (co_off, dst_slot) in [(0usize, slot), (hidden, 16 + slot)] {
+                let co = co_off + pair;
+                for tap in 0..9 {
+                    for ki in 0..CHANNELS {
+                        let s_off =
+                            source.expand.weight + ((co * 9 + tap) * CHANNELS + ki) * src_elem;
+                        let d_off = p_dst + ((tap * CHANNELS + ki) * 32 + dst_slot) * 4;
+                        copy_weight_to_f32(
+                            &mut out[d_off..d_off + 4],
+                            &src[s_off..s_off + src_elem],
+                            src_elem,
+                        );
+                    }
+                }
+            }
+        }
+    }
+    out[target.expand.bias..target.expand.bias + hidden * 2 * 4]
+        .copy_from_slice(&src[source.expand.bias..source.expand.bias + hidden * 2 * 4]);
+
+    for (t, s, taps) in [
+        (target.square, source.square, 9usize),
+        (target.row, source.row, 11usize),
+        (target.column, source.column, 11usize),
+    ] {
+        out[t.weight..t.weight + 8 * taps * 4]
+            .copy_from_slice(&src[s.weight..s.weight + 8 * taps * 4]);
+        out[t.bias..t.bias + 8 * 4].copy_from_slice(&src[s.bias..s.bias + 8 * 4]);
+    }
+
+    // Project weights: [pass (0..2), tap (0..9), ki (0..hidden), co_in_pass (0..32)].
+    for pass in 0..2 {
+        let p_dst = target.project.weight + pass * 9 * hidden * 32 * 4;
+        for c_sub in 0..32 {
+            let co = pass * 32 + c_sub;
+            for tap in 0..9 {
+                for ki in 0..hidden {
+                    let s_off = source.project.weight + ((co * 9 + tap) * hidden + ki) * src_elem;
+                    let d_off = p_dst + ((tap * hidden + ki) * 32 + c_sub) * 4;
+                    copy_weight_to_f32(
+                        &mut out[d_off..d_off + 4],
+                        &src[s_off..s_off + src_elem],
+                        src_elem,
+                    );
+                }
+            }
+        }
+    }
+    out[target.project.bias..target.project.bias + CHANNELS * 4]
+        .copy_from_slice(&src[source.project.bias..source.project.bias + CHANNELS * 4]);
+    out[target.gamma..target.gamma + CHANNELS * 4]
+        .copy_from_slice(&src[source.gamma..source.gamma + CHANNELS * 4]);
+}
+
+/// Packs MoESR weights for the fused strict-FP32 CUDA expand/gate/project kernels.
+pub(super) fn fp32_fused_weights(
+    from: &Network,
+    to: &Network,
+    src: &[u8],
+    src_elem: usize,
+) -> Vec<u8> {
+    let mut out = vec![0u8; to.bytes];
+    copy_dense_f32(
+        &mut out,
+        src,
+        to.first,
+        from.first,
+        3 * CHANNELS * 9,
+        src_elem,
+    );
+    out[to.first.bias..to.first.bias + CHANNELS * 4]
+        .copy_from_slice(&src[from.first.bias..from.first.bias + CHANNELS * 4]);
+    for (fg, tg) in from.groups.iter().zip(&to.groups) {
+        for (fb, tb) in fg.full.iter().zip(&tg.full) {
+            copy_block_fp32_fused(&mut out, src, tb, fb, FULL_HIDDEN, src_elem);
+        }
+        copy_dense_f32(
+            &mut out,
+            src,
+            tg.down,
+            fg.down,
+            CHANNELS * (CHANNELS / 4) * 9,
+            src_elem,
+        );
+        out[tg.down.bias..tg.down.bias + (CHANNELS / 4) * 4]
+            .copy_from_slice(&src[fg.down.bias..fg.down.bias + (CHANNELS / 4) * 4]);
+        for (fb, tb) in fg.reduced.iter().zip(&tg.reduced) {
+            copy_block_fp32_fused(&mut out, src, tb, fb, REDUCED_HIDDEN, src_elem);
+        }
+        copy_dense_f32(
+            &mut out,
+            src,
+            tg.up,
+            fg.up,
+            CHANNELS * (4 * CHANNELS) * 9,
+            src_elem,
+        );
+        out[tg.up.bias..tg.up.bias + (4 * CHANNELS) * 4]
+            .copy_from_slice(&src[fg.up.bias..fg.up.bias + (4 * CHANNELS) * 4]);
+    }
+    copy_dense_f32(
+        &mut out,
+        src,
+        to.last,
+        from.last,
+        CHANNELS * 3 * (SCALE as usize) * (SCALE as usize) * 9,
+        src_elem,
+    );
+    out[to.last.bias..to.last.bias + 3 * (SCALE as usize) * (SCALE as usize) * 4].copy_from_slice(
+        &src[from.last.bias..from.last.bias + 3 * (SCALE as usize) * (SCALE as usize) * 4],
+    );
+    out
+}
+
 fn copy_dense<FOut, FIn>(
     out: &mut [u8],
     src: &[u8],
@@ -527,16 +663,24 @@ impl MoesrSession {
                 "The pemulih-gambar model package changed while the MoESR session was open".into(),
             ));
         }
-        let layout = Network::new(true, false);
+        let layout = if self.fp32 {
+            Network::fp32()
+        } else {
+            Network::new(true, false)
+        };
         let src_elem = if self.schema == 1 { 2 } else { 4 };
-        let packed = device_weights(
-            &self.model,
-            &layout,
-            pkg.section(3),
-            false,
-            self.accumulate_fp16,
-            src_elem,
-        );
+        let packed = if self.fp32 {
+            fp32_weights(&self.model, &layout, pkg.section(3), src_elem)
+        } else {
+            device_weights(
+                &self.model,
+                &layout,
+                pkg.section(3),
+                false,
+                self.accumulate_fp16,
+                src_elem,
+            )
+        };
         let raw_buf = DeviceBuffer::alloc(
             self.shared.primary.context,
             self.shared.primary.device,

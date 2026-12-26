@@ -57,7 +57,7 @@ use self::memory::checked_shape;
 #[cfg(feature = "cuda")]
 use self::network::Network;
 #[cfg(feature = "cuda")]
-use self::weights::{device_weights, fp32_weights};
+use self::weights::{device_weights, fp32_fused_weights, fp32_weights};
 
 // The architecture constants are defined as `u32` because the model file stores them as `u32`;
 // the `usize` forms widen losslessly.
@@ -87,11 +87,15 @@ const FUSED_SHARED_REDUCED_F32: u32 = (HALO_HALVES + 3 * 96 * 32) * 2;
 #[cfg(feature = "cuda")]
 const PROJECT_SHARED_BYTES: u32 = (2 * 324 * 16 + 2 * 3 * 64 * 16) * 2;
 #[cfg(feature = "cuda")]
+const EXPAND_FP32_SHARED_BYTES: u32 = (16 * 8 * 16 + 16 * 8 * 32) * 4; // 24 KiB
+#[cfg(feature = "cuda")]
+const PROJECT_FP32_SHARED_BYTES: u32 = (16 * 8 * 16 + 16 * 8 * 32 + 64 * 64) * 4; // 40 KiB
+#[cfg(feature = "cuda")]
 const DEFAULT_WORKSPACE_MIB: u64 = 512;
 #[cfg(feature = "cuda")]
 const MAX_WORKSPACE_MIB: u64 = 4096;
 #[cfg(feature = "cuda")]
-const PLAN_SCHEMA: u32 = 9;
+const PLAN_SCHEMA: u32 = 11;
 #[cfg(feature = "cuda")]
 const SAVED_PLAN_MARKER: u32 = 0x4d42;
 const CONFIGURATION: [u32; 10] = [
@@ -166,10 +170,14 @@ enum KernelFn {
     ExpandResidualNormFp32 = 34,
     ExpandResidualAddFp32 = 35,
     OutputFp32 = 36,
+    ExpandGateFp32 = 37,
+    GateBranchFp32 = 38,
+    ProjectNormFp32 = 39,
+    ProjectResFp32 = 40,
 }
 
 #[cfg(feature = "cuda")]
-const KERNEL_NAMES: [&str; 37] = [
+const KERNEL_NAMES: [&str; 41] = [
     "pack_rgb_f32",
     "pack_rgb_f16",
     "input_bias_norm",
@@ -207,6 +215,10 @@ const KERNEL_NAMES: [&str; 37] = [
     "expand_residual_norm_fp32",
     "expand_residual_add_fp32",
     "output_fp32",
+    "expand_gate_fp32",
+    "gate_branch_fp32",
+    "project_norm_fp32",
+    "project_res_fp32",
 ];
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -269,7 +281,7 @@ struct SharedResources {
     primary: PrimaryContext,
     activations: SharedBuffers,
     _module: CudaModule,
-    functions: [CUfunction; 37],
+    functions: [CUfunction; 41],
     _weights: DeviceBuffer,
     cudnn_shared: Option<CudnnHandleGuard>,
 }
@@ -385,11 +397,12 @@ impl MoesrSession {
         let fp16 = options.precision == Precision::Fp16;
         let fp32 = options.precision == Precision::Fp32;
         let accumulate_fp16 = fp16;
-        if fp32 {
-            fused_gate = false;
-        }
         let device_model = if fp32 {
-            Network::fp32()
+            if fused_gate {
+                Network::fp32_fused()
+            } else {
+                Network::fp32()
+            }
         } else {
             Network::new(true, fused_gate)
         };
@@ -398,7 +411,7 @@ impl MoesrSession {
         let _scope = primary.scope()?;
         let (cubins, ptx) = kernel_images(ModelFamily::MoESR);
         let (module, image) = primary.load_kernel_module(cubins, ptx)?;
-        let mut functions = [CUfunction::NULL; 37];
+        let mut functions = [CUfunction::NULL; 41];
         for (i, name) in KERNEL_NAMES.iter().enumerate() {
             functions[i] = module.function(name)?;
         }
@@ -415,6 +428,9 @@ impl MoesrSession {
             (KernelFn::ProjectReducedResF16, PROJECT_SHARED_BYTES),
             (KernelFn::ProjectReducedNormF32, PROJECT_SHARED_BYTES),
             (KernelFn::ProjectReducedResF32, PROJECT_SHARED_BYTES),
+            (KernelFn::ExpandGateFp32, EXPAND_FP32_SHARED_BYTES),
+            (KernelFn::ProjectNormFp32, PROJECT_FP32_SHARED_BYTES),
+            (KernelFn::ProjectResFp32, PROJECT_FP32_SHARED_BYTES),
         ] {
             set_func_max_dynamic_shared_size(functions[kernel as usize], shared_bytes as usize)?;
         }
@@ -428,7 +444,11 @@ impl MoesrSession {
         let cudnn_shared = CudnnHandleGuard::create()?;
 
         let packed = if fp32 {
-            fp32_weights(&model, &device_model, data, src_elem)
+            if fused_gate {
+                fp32_fused_weights(&model, &device_model, data, src_elem)
+            } else {
+                fp32_weights(&model, &device_model, data, src_elem)
+            }
         } else {
             device_weights(
                 &model,
@@ -755,7 +775,11 @@ impl KernelSession for MoesrSession {
 
     fn kernel_message(&self) -> String {
         let base = if self.fp32 {
-            "MoESR NHWC FP32 (strict IEEE, no TF32)"
+            if self.fused_gate {
+                "MoESR fused NHWC FP32 (strict IEEE, no TF32)"
+            } else {
+                "MoESR NHWC FP32 (strict IEEE, no TF32)"
+            }
         } else if self.fp16 {
             if self.fused_gate {
                 "MoESR fused NHWC FP16"

@@ -115,10 +115,12 @@ enum KernelFn {
     InceptionGateFp32,
     AttentionGateFp32,
     ShuffleConcatFp32,
+    LocalGate32Fp32,
+    InceptionGateAlignedFp32,
 }
 
 #[cfg(feature = "cuda")]
-const KERNEL_NAMES: [&str; 31] = [
+const KERNEL_NAMES: [&str; 33] = [
     "input_conv_f32",
     "input_conv_f16",
     "output_conv_f32",
@@ -150,10 +152,12 @@ const KERNEL_NAMES: [&str; 31] = [
     "inception_gate_fp32",
     "attention_gate_fp32",
     "shuffle_concat_fp32",
+    "local_gate32_fp32",
+    "inception_gate_aligned_fp32",
 ];
 
 #[cfg(feature = "cuda")]
-const _: () = assert!(KernelFn::ShuffleConcatFp32 as usize + 1 == KERNEL_NAMES.len());
+const _: () = assert!(KernelFn::InceptionGateAlignedFp32 as usize + 1 == KERNEL_NAMES.len());
 
 #[cfg(feature = "cuda")]
 struct SharedResources {
