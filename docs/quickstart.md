@@ -114,7 +114,7 @@ The options below apply to the **CUDA** backend (`0` or `1` unless a range is sh
 | `fp16_conv_accum` | `1` | `"fp16"` only: FP16 accumulation in fused 32-channel 3×3 convolutions. `0` is about 5% slower with slightly higher raw PSNR. |
 
 ### GateRV2
-- **Scale & precisions:** 1× · `"mixed"`, `"fp16"`
+- **Scale & precisions:** 1× · `"fp32"`, `"mixed"`, `"fp16"`
 
 | Option | Default | Effect |
 | --- | ---: | --- |
@@ -122,7 +122,7 @@ The options below apply to the **CUDA** backend (`0` or `1` unless a range is sh
 | `workspace_mib` | `64` | Max tuning scratch workspace in MiB (`0`–`1024`). |
 
 ### MoESR
-- **Scale & precisions:** 4× · `"mixed"`, `"fp16"` (min `2×2` input)
+- **Scale & precisions:** 4× · `"fp32"` (needs schema 2 package for exact FP32 weights), `"mixed"`, `"fp16"` (min `2×2` input)
 
 | Option | Default | Effect |
 | --- | ---: | --- |

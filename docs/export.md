@@ -40,7 +40,7 @@ pemulih-gambar-cli export checkpoint.safetensors -o model.ummodel
 | `fdat` | 2×, 4× | `transpose+conv` upsampler, 8×8 windows, 30 ch/head; 120 ch (FDAT-M) or 180 ch (FDAT-XL) |
 
 > [!NOTE]
-> GateRV3 and SMoSR schema 2 packages store FP32 weights for exact `"fp32"` inference. Re-export older schema 1 packages if you need exact `"fp32"` output.
+> GateRV3, MoESR, and SMoSR schema 2 packages store FP32 weights for exact `"fp32"` inference. Re-export older schema 1 packages if you need exact `"fp32"` output.
 
 ## Inspect a package
 

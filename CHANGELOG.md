@@ -2,7 +2,13 @@
 
 ## [Unreleased]
 
-Nothing yet!
+### Added
+
+- **CUDA `fp32` precision for GateRV2 and MoESR** (strict IEEE FP32, no TF32). Every model family now supports `fp32`, `mixed`, and `fp16` on CUDA, HIP, and Vulkan.
+
+### Changed
+
+- **MoESR packages are now schema 2** and store dense convolution weights in FP32 (converted to FP16 at load for `fp16`/`mixed`, no duplicate weights). Schema 1 packages still load in every precision; re-export the checkpoint for exact `fp32` output on CUDA, HIP, and Vulkan.
 
 ## [0.3.0] - 2026-12-23
 

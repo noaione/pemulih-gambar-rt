@@ -1,6 +1,22 @@
 # CUDA FP32 for GateRV2 and MoESR handoff
 
-Status: not started (written 2026-12-15). GateRV2 and MoESR are the only families whose CUDA session rejects `precision="fp32"`. Both already run FP32 on Vulkan.
+Status: implemented (2026-12-26). Both GateRV2 and MoESR now support strict IEEE `precision="fp32"` on CUDA (no TF32, no half operands). MoESR packages are now schema 2 with FP32 dense weights (single copy; converted to FP16 at load for `fp16`/`mixed`), while schema 1 packages still load in every precision.
+
+## Measured results (RTX 3050 Laptop, 2026-12-26)
+
+| Family | Workload | Total s | Mean batch-1 ms/tile | Pooled PSNR dB | Max abs | SSIMULACRA2 mean | Peak VRAM above bg MiB |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| GateRV2 | batch 16, 128×128, `samples/halftone` | 4.292 | 9.06 | 138.70 | 4.35e-6 | 92.55 | 492.0 |
+| MoESR (schema 2) | batch 2, 256×256, `samples/mscale` | 36.682 | 498.51 | 138.32 | 9.30e-6 | 89.47 | 1040.0 |
+
+Notes:
+- GateRV2 keeps latent `fc1` tail unfolded in FP32 (no QKV folding); raw PSNR is 138.70 dB against Torch CUDA FP32 (within 1.17 dB of Vulkan FP32's 139.87 dB; pure IEEE FP32 summation-order difference across NHWC cuDNN/cuBLASLt).
+- GateRV2 stress cases: all 12 finite (104.36 dB on checkerboard, 133.57–151.28 dB on the rest).
+- MoESR stress cases: all 13 finite (135.49–161.75 dB).
+- MoESR macOS spike tile (`samples/input/page-001.jpg` @ 1408, 128, 128×128): reference range `(-11885.415, 26893.281)`, CUDA FP32 schema 2 range `(-11885.412, 26893.275)`, finite, max abs error `0.143` (relative ~5.3e-6).
+- MoESR schema 1 vs schema 2 section 3 bytes: every dense weight tensor in schema 2 converts via `f16::from_f32` to the exact bytes in schema 1 (0 mismatches).
+- Verified for both families: `run` vs `run_tiled` max diff `0.0`, CUDA graph on vs off max diff `0.0`, plan-cache `hit` on second session, `estimate_memory` matches runtime buffers.
+- Benchmarks ran with `scripts/benchmark_architectures.py {gaterv2,moesr} native-fp32 --output target/tmp-fp32-bench` (fresh Torch FP32 reference with `.npy` outputs).
 
 Goal: `SessionOptions(precision="fp32")` on CUDA for both, with FP32 NumPy I/O, FP32 weights, activations and accumulation, and no TF32. It is a reference-quality mode, so match Torch CUDA FP32 first and tune speed second.
 

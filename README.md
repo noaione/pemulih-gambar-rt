@@ -16,8 +16,8 @@ Native GPU inference runtime for some image restoration and upscaling models (CU
 | Family | Scale | CUDA precision | Notes |
 | --- | ---: | --- | --- |
 | **GateRV3** | 1× | `fp32`, `mixed`, `fp16` | Original (16 px alignment) and IDC (8 px alignment) |
-| **GateRV2** | 1× | `mixed`, `fp16` | 16–64 base channels |
-| **MoESR** | 4× | `mixed`, `fp16` | Direct pixel shuffle |
+| **GateRV2** | 1× | `fp32`, `mixed`, `fp16` | 16–64 base channels |
+| **MoESR** | 4× | `fp32`, `mixed`, `fp16` | Direct pixel shuffle |
 | **GFISRv2** | 4× | `fp32`, `mixed`, `fp16` | Requires cuFFT 12 (CUDA) / hipFFT (HIP) |
 | **SMoSR** | 2× | `fp32`, `mixed`, `fp16` | Direct pixel shuffle |
 | **FiGSR** | 2× | `fp32`, `mixed`, `fp16` | Requires cuFFT 12 (CUDA) / hipFFT (HIP) |
