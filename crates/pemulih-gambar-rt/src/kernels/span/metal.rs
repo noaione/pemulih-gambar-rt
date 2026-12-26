@@ -12,8 +12,8 @@ use pemulih_gambar_common::model::{Dtype, IoDesc, TensorDesc};
 use pemulih_gambar_common::schema::SPAN_CONFIG;
 use pemulih_gambar_common::{ModelInfo, ModelPackage, Shape, TilingConstraints, TilingOptions};
 use pemulih_gambar_metal::{
-    Buffer, MTLCommandBuffer, MTLCommandEncoder, MTLComputeCommandEncoder,
-    MTLComputePipelineState, MetalContext, MetalError, ProtocolObject, Retained,
+    Buffer, MTLCommandBuffer, MTLCommandEncoder, MTLComputeCommandEncoder, MTLComputePipelineState,
+    MetalContext, MetalError, ProtocolObject, Retained,
 };
 
 use super::memory::checked_shape;
@@ -178,7 +178,11 @@ fn pack_weights(raw: &[u8], precision: MetalPrecision) -> Result<(Vec<u8>, Packe
     // Merged conv_2 + conv_cat: [cout=48, tap=12, cin=48].
     let (merged_w, merged_b) = net.merge_conv_cat(raw);
     let mut w2_3x3 = Vec::with_capacity(C * 9 * C);
-    let mut taps = [vec![0.0f32; C * C], vec![0.0f32; C * C], vec![0.0f32; C * C]];
+    let mut taps = [
+        vec![0.0f32; C * C],
+        vec![0.0f32; C * C],
+        vec![0.0f32; C * C],
+    ];
     for oc in 0..C {
         let base = oc * 12 * C;
         w2_3x3.extend_from_slice(&merged_w[base..base + 9 * C]);
@@ -874,8 +878,7 @@ impl KernelSession for MetalSpanSession {
             let io_buf = if options.overlap == 0 && !plan.raw && plan.grid.context == 0 {
                 self.context.new_private_buffer(16)?
             } else {
-                self.context
-                    .new_private_buffer(output_offset + out_bytes)?
+                self.context.new_private_buffer(output_offset + out_bytes)?
             };
             max_arena = max_arena.max(graph.arena_bytes);
             model_batches.push(MetalModelBatch {

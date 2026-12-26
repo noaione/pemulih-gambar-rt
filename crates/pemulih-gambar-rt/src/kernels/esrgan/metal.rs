@@ -438,7 +438,7 @@ fn build_graph(
                     ..Push::default()
                 },
                 groups: body_groups,
-                threads: [256, 1, 1],
+                threads: [128, 1, 1],
             });
             cur = dst;
         }
@@ -465,7 +465,7 @@ fn build_graph(
             ..Push::default()
         },
         groups: body_groups,
-        threads: [256, 1, 1],
+        threads: [128, 1, 1],
     });
 
     // Upsample stages: nearest2x + winograd64 + LeakyReLU(0.2)
@@ -513,7 +513,7 @@ fn build_graph(
                 ..Push::default()
             },
             groups: wino_groups(n, nh, nw),
-            threads: [256, 1, 1],
+            threads: [128, 1, 1],
         });
         cur = tail_b;
         ch = nh;
@@ -539,7 +539,7 @@ fn build_graph(
             ..Push::default()
         },
         groups: wino_groups(n, ch, cw),
-        threads: [256, 1, 1],
+        threads: [128, 1, 1],
     });
 
     // hr_conv1: 64 -> 8 (3 used) -> tail_b
@@ -970,6 +970,9 @@ impl KernelSession for MetalEsrganSession {
         let unpack_copy_tiled = Retained::from(self.context.pipeline(copy_name)?);
         let unpack_planar_tiled = Retained::from(self.context.pipeline(planar_name)?);
 
+        let profile = std::env::var_os("PGRT_METAL_PROFILE").is_some_and(|v| v == "1");
+        let mut profiled = false;
+
         self.tiler.run_fused(
             &mut self.context,
             &plan,
@@ -977,8 +980,139 @@ impl KernelSession for MetalEsrganSession {
             &io_refs,
             page.input,
             page.output,
-            |_ctx, _cmd, encoder, model_idx, tiled| {
+            |ctx, _cmd, encoder, model_idx, tiled| {
                 let batch = &model_batches[model_idx];
+                if profile && !profiled && model_idx == 0 {
+                    profiled = true;
+                    let mut by_key: std::collections::BTreeMap<String, (usize, f64)> =
+                        std::collections::BTreeMap::new();
+                    let mut total_ms = 0.0;
+                    for (op, pipeline) in
+                        graphs[model_idx].ops.iter().zip(&graph_pipelines[model_idx])
+                    {
+                        let mut push = op.push;
+                        let ms = ctx.submit_and_time(|pcmd| {
+                            let enc = pcmd.computeCommandEncoder().ok_or_else(|| {
+                                MetalError::Runtime("Failed to create compute encoder".into())
+                            })?;
+                            match op.mode {
+                                OpMode::Standard => unsafe {
+                                    MetalContext::dispatch_with_bytes(
+                                        &enc,
+                                        pipeline,
+                                        &[
+                                            arena.raw(),
+                                            weights_buf.raw(),
+                                            io_buffers[model_idx].raw(),
+                                            io_buffers[model_idx].raw(),
+                                        ],
+                                        &push,
+                                        [op.groups.max(1), 1, 1],
+                                        op.threads,
+                                    );
+                                },
+                                OpMode::PackRgb => {
+                                    push.more[0] = tiled.extract_record;
+                                    unsafe {
+                                        MetalContext::dispatch_with_bytes(
+                                            &enc,
+                                            &pack_tiled,
+                                            &[
+                                                arena.raw(),
+                                                weights_buf.raw(),
+                                                tiled.arena.raw(),
+                                                tiled.args.raw(),
+                                            ],
+                                            &push,
+                                            [op.groups.max(1), 1, 1],
+                                            op.threads,
+                                        );
+                                    }
+                                }
+                                OpMode::UnpackRgb => {
+                                    push.more[0] = tiled.extract_record;
+                                    let pixels = (push.batch * push.h * push.w) as usize;
+                                    let groups = pixels.div_ceil(64);
+                                    if tiled.skip_copy {
+                                        push.scratch = 0;
+                                        unsafe {
+                                            MetalContext::dispatch_with_bytes(
+                                                &enc,
+                                                &unpack_copy_tiled,
+                                                &[
+                                                    arena.raw(),
+                                                    weights_buf.raw(),
+                                                    tiled.arena.raw(),
+                                                    tiled.args.raw(),
+                                                ],
+                                                &push,
+                                                [groups.max(1), 1, 1],
+                                                [64, 1, 1],
+                                            );
+                                        }
+                                    } else {
+                                        push.scratch = 1;
+                                        push.output_offset = (batch.output_offset / 4) as i32;
+                                        unsafe {
+                                            enc.setBuffer_offset_atIndex(
+                                                Some(tiled.args.raw()),
+                                                0,
+                                                5,
+                                            );
+                                            MetalContext::dispatch_with_bytes(
+                                                &enc,
+                                                &unpack_planar_tiled,
+                                                &[
+                                                    arena.raw(),
+                                                    weights_buf.raw(),
+                                                    tiled.arena.raw(),
+                                                    io_buffers[model_idx].raw(),
+                                                ],
+                                                &push,
+                                                [groups.max(1), 1, 1],
+                                                [64, 1, 1],
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                            enc.endEncoding();
+                            Ok(())
+                        })?;
+                        total_ms += ms;
+                        let key = format!(
+                            "{} {}->{} {}x{} s={}",
+                            op.kernel,
+                            op.push.channels[0],
+                            op.push.output_channels,
+                            op.push.h,
+                            op.push.w,
+                            op.push.scratch
+                        );
+                        let entry = by_key.entry(key).or_insert((0, 0.0));
+                        entry.0 += 1;
+                        entry.1 += ms;
+                    }
+                    let mut rows: Vec<_> = by_key.into_iter().collect();
+                    rows.sort_by(|a, b| b.1.1.total_cmp(&a.1.1));
+                    eprintln!(
+                        "[esrgan metal profile] tile={}x{} total={:.2} ms (arena={:.1} MB, alloc={:.1} MB)",
+                        graphs[model_idx].h,
+                        graphs[model_idx].w,
+                        total_ms,
+                        graphs[model_idx].arena_bytes as f64 / (1024.0 * 1024.0),
+                        ctx.current_allocated_size() as f64 / (1024.0 * 1024.0),
+                    );
+                    for (k, (cnt, ms)) in rows {
+                        eprintln!(
+                            "  {:46} x{:<3} {:6.2} ms ({:5.1}%)",
+                            k,
+                            cnt,
+                            ms,
+                            ms * 100.0 / total_ms
+                        );
+                    }
+                }
                 encode_graph(
                     encoder,
                     &graph_pipelines[model_idx],
