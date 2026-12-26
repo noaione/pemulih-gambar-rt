@@ -44,6 +44,8 @@ const MPP_SOURCES: &[&str] = &[
     "shaders/figsr/mpp.metal",
     "shaders/span/mpp.metal",
     "shaders/esrgan/mpp.metal",
+    "shaders/moesr/mpp.metal",
+    "shaders/mosr/mpp.metal",
 ];
 
 fn main() {

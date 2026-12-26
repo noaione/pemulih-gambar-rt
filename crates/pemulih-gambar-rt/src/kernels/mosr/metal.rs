@@ -19,7 +19,9 @@ use pemulih_gambar_metal::{
 use super::network::{Architecture, Filter, Network, UpsamplerKind, parse_architecture};
 use crate::error::{InferError, Result, narrow};
 use crate::kernel::KernelSession;
-use crate::kernels::metal::winograd::{append_ohwi_winograd_f16, append_ohwi_winograd_f32};
+use crate::kernels::metal::winograd::{
+    append_ohwi_winograd_f16, append_ohwi_winograd_f32, check_tensor_ops, parse_tensor_ops,
+};
 use crate::kernels::metal::{MetalPrecision, Push, ensure_buffer, ensure_private_buffer};
 use crate::metal_tiler::{MetalModelBatch, MetalTiler, TiledIo};
 use crate::session::{CacheStatus, MemoryInfo, SessionInfo, SessionOptions};
@@ -463,6 +465,7 @@ fn wino_groups(n: i32, h: i32, w: i32, cout: i32) -> [usize; 3] {
 fn build_graph(
     p: &PackedWeights,
     precision: MetalPrecision,
+    use_tensor_ops: bool,
     n: i32,
     h: i32,
     w: i32,
@@ -531,12 +534,16 @@ fn build_graph(
     } else {
         "mosr_norm_f16"
     };
-    let fc1_k = match precision {
-        MetalPrecision::Fp32 => "mosr_winograd_fc1_k16_f32",
-        MetalPrecision::Mixed if dim % 32 == 0 => "mosr_winograd_fc1_k32_mixed",
-        MetalPrecision::Mixed => "mosr_winograd_fc1_k16_mixed",
-        MetalPrecision::Fp16 if dim % 32 == 0 => "mosr_winograd_fc1_k32_f16",
-        MetalPrecision::Fp16 => "mosr_winograd_fc1_k16_f16",
+    let fc1_k = match (precision, use_tensor_ops) {
+        (MetalPrecision::Fp32, _) => "mosr_winograd_fc1_k16_f32",
+        (MetalPrecision::Mixed, true) if dim % 32 == 0 => "mosr_mpp_winograd_fc1_k32_mixed",
+        (MetalPrecision::Mixed, true) => "mosr_mpp_winograd_fc1_k16_mixed",
+        (MetalPrecision::Mixed, false) if dim % 32 == 0 => "mosr_winograd_fc1_k32_mixed",
+        (MetalPrecision::Mixed, false) => "mosr_winograd_fc1_k16_mixed",
+        (MetalPrecision::Fp16, true) if dim % 32 == 0 => "mosr_mpp_winograd_fc1_k32_f16",
+        (MetalPrecision::Fp16, true) => "mosr_mpp_winograd_fc1_k16_f16",
+        (MetalPrecision::Fp16, false) if dim % 32 == 0 => "mosr_winograd_fc1_k32_f16",
+        (MetalPrecision::Fp16, false) => "mosr_winograd_fc1_k16_f16",
     };
     let (dw_k, dw_groups, dw_threads) = if is_f32 {
         if k == 17 {
@@ -565,12 +572,16 @@ fn build_graph(
             [256, 1, 1],
         )
     };
-    let wino_kernel = |cin: i32| match precision {
-        MetalPrecision::Fp32 => "moesr_winograd_k16_f32",
-        MetalPrecision::Mixed if cin % 32 == 0 => "moesr_winograd_k32_mixed",
-        MetalPrecision::Mixed => "moesr_winograd_k16_mixed",
-        MetalPrecision::Fp16 if cin % 32 == 0 => "moesr_winograd_k32_f16",
-        MetalPrecision::Fp16 => "moesr_winograd_k16_f16",
+    let wino_kernel = |cin: i32| match (precision, use_tensor_ops) {
+        (MetalPrecision::Fp32, _) => "moesr_winograd_k16_f32",
+        (MetalPrecision::Mixed, true) if cin % 32 == 0 => "moesr_mpp_winograd_k32_mixed",
+        (MetalPrecision::Mixed, true) => "moesr_mpp_winograd_k16_mixed",
+        (MetalPrecision::Mixed, false) if cin % 32 == 0 => "moesr_winograd_k32_mixed",
+        (MetalPrecision::Mixed, false) => "moesr_winograd_k16_mixed",
+        (MetalPrecision::Fp16, true) if cin % 32 == 0 => "moesr_mpp_winograd_k32_f16",
+        (MetalPrecision::Fp16, true) => "moesr_mpp_winograd_k16_f16",
+        (MetalPrecision::Fp16, false) if cin % 32 == 0 => "moesr_winograd_k32_f16",
+        (MetalPrecision::Fp16, false) => "moesr_winograd_k16_f16",
     };
 
     let mut ops = Vec::with_capacity(p.blocks.len() * 5 + 16);
@@ -1148,6 +1159,7 @@ pub(in crate::kernels) struct MetalMosrSession {
     weights: PackedWeights,
     weights_buf: Buffer,
     precision: MetalPrecision,
+    use_tensor_ops: bool,
     active: Option<CompiledGraph>,
     active_pipelines: Vec<Retained<ProtocolObject<dyn MTLComputePipelineState>>>,
     active_tiled_in: Vec<Option<Retained<ProtocolObject<dyn MTLComputePipelineState>>>>,
@@ -1168,7 +1180,7 @@ impl MetalMosrSession {
             return Ok(());
         }
         let start = Instant::now();
-        let graph = build_graph(&self.weights, self.precision, n, h, w)?;
+        let graph = build_graph(&self.weights, self.precision, self.use_tensor_ops, n, h, w)?;
         let mut pipelines = Vec::with_capacity(graph.ops.len());
         let mut tiled_in = Vec::with_capacity(graph.ops.len());
         for op in &graph.ops {
@@ -1237,7 +1249,7 @@ impl KernelSession for MetalMosrSession {
 
     fn estimate_memory(&self, shape: Shape) -> Result<MemoryInfo> {
         let (n, h, w) = checked_mosr_shape(self.arch, shape)?;
-        let graph = build_graph(&self.weights, self.precision, n, h, w)?;
+        let graph = build_graph(&self.weights, self.precision, self.use_tensor_ops, n, h, w)?;
         let in_bytes = (n as u64) * 3 * (h as u64) * (w as u64) * 4;
         let s = self.arch.scale as u64;
         let out_bytes = in_bytes * s * s;
@@ -1335,7 +1347,7 @@ impl KernelSession for MetalMosrSession {
                 continue;
             }
             let (n, h, w) = checked_mosr_shape(self.arch, group.shape)?;
-            let graph = build_graph(&self.weights, self.precision, n, h, w)?;
+            let graph = build_graph(&self.weights, self.precision, self.use_tensor_ops, n, h, w)?;
             let mut pipes = Vec::with_capacity(graph.ops.len());
             let mut t_in = Vec::with_capacity(graph.ops.len());
             for op in &graph.ops {
@@ -1593,9 +1605,14 @@ impl KernelSession for MetalMosrSession {
 
     fn kernel_message(&self) -> String {
         format!(
-            "{} (Metal, {:?}, Apple{:?}, Metal4={})",
+            "{} (Metal, {:?}{}, Apple{:?}, Metal4={})",
             self.context.info.device_name,
             self.precision,
+            if self.use_tensor_ops {
+                ", tensor_ops=1"
+            } else {
+                ""
+            },
             self.context.info.apple_family,
             self.context.info.supports_metal4
         )
@@ -1630,9 +1647,11 @@ pub(in crate::kernels) fn open(
             "MoSR Metal requires dim <= 128 multiple of 16, plain hidden multiple of 4, and k=7 or 17".into(),
         ));
     }
+    let use_tensor_ops = parse_tensor_ops(options)?;
     let precision = MetalPrecision::from_precision(options.precision);
     let (packed, weights) = pack_weights(arch, &net, package.section(3), precision)?;
     let context = MetalContext::open(options.device_id)?;
+    check_tensor_ops(&context, use_tensor_ops)?;
     let weights_buf = context.new_private_buffer_with_data(&packed)?;
     Ok(Box::new(MetalMosrSession {
         context,
@@ -1640,6 +1659,7 @@ pub(in crate::kernels) fn open(
         weights,
         weights_buf,
         precision,
+        use_tensor_ops,
         active: None,
         active_pipelines: Vec::new(),
         active_tiled_in: Vec::new(),

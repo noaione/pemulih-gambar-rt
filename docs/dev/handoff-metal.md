@@ -11,8 +11,8 @@ Updated 2026-12-26 on branch `metallurgy` (HEAD `97d5436`). Native Metal compute
 | `figsr` | Done | Done | Done | `a51f8c5` (opt: `4cf16c1`) |
 | `span` | Done | Done | Done | `36b8c46` (opt: `757484b`) |
 | `esrgan` | Done | Done | Done | `36b8c46` (opt: `2958358`) |
-| `moesr` | Done | Done | Not yet | `97d5436` |
-| `mosr` | Done | Done | Not yet | `e05cf1a` + opt |
+| `moesr` | Done | Done | Done | `97d5436` + MPP |
+| `mosr` | Done | Done | Done | `0c5a3f5` + MPP |
 | `fdat` | Not started | — | — | — |
 | `gaterv2` | Not started | — | — | — |
 | `gfisrv2` | Not started | — | — | — |
@@ -102,6 +102,7 @@ Commits `5f62fcb` / `97d5436`:
 | FP32 | 25,780.35 ms (`0.05 MPx/s`) | 10,916.44 ms | **9,980.50 ms** (`0.12 MPx/s`) | **2.58×** | 94.50 dB (`1.0/255`) |
 | Mixed | 16,648.75 ms (`0.07 MPx/s`, `43.20 dB`) | 8,670.54 ms | **8,566.91 ms** (`0.14 MPx/s`, warm `8,411 ms`) | **1.94×** | 42.66 dB (`mean 0.0326/255`) |
 | FP16 | 13,413.18 ms (`0.09 MPx/s`, `35.50 dB`) | 8,678.32 ms | **8,315.60 ms** (`0.15 MPx/s`, best `8,283 ms`) | **1.61×** | **43.44 dB** (`mean 0.0303/255`) |
+| MPP (`tensor_ops=1`) | — | — | FP16: 11,660.76 ms / Mixed: 11,643.69 ms | — | 41.97 / 41.95 dB (`mean 0.035/255`, `46.99 dB` vs MSL 3.1 FP16) |
 
 *(MoESR's extreme FP16 outliers cap both VK and Metal around 42.5–43.4 dB; Metal FP16 beats VK FP16 by **+7.94 dB** because of FP32 `simdgroup_float8x8` accumulation.)*
 - GPU arena (`240×240` FP16): `108.1 MB → 74.7 MB` after fused plain `MishGate` (before slight bump for `176→192` pad).
@@ -122,6 +123,8 @@ All 3 variants fold the 8× GPS ensemble into one `3*s*s` conv, fuse `fc1` Winog
 | `mosr_t` (`k=7, dys`) | FP32 | 1,881.66 ms | 974.26 ms | **824.51 ms** (`1.47 MPx/s`, best `788 ms`) | **2.28×** | 100.68 dB (`1.0/255`) |
 | `mosr_t` (`k=7, dys`) | Mixed | — | 732.32 ms | **701.94 ms** (`1.73 MPx/s`) | — | 70.57 dB (`1.0/255`) |
 | `mosr_t` (`k=7, dys`) | FP16 | 1,040.20 ms | 731.31 ms | **707.25 ms** (`1.72 MPx/s`, best `689 ms`) | **1.47×** | 70.57 dB (`1.0/255`) |
+
+- Metal 4 MPP (`tensor_ops=1`, `shaders/mosr/mpp.metal` + `moesr_mpp_winograd_*`): `mosr_v2` FP16 `4,463.29 ms` / Mixed `4,511.08 ms` (`66.12/66.14 dB`, `2.0/255`), `mosr_l` FP16 `4,854.21 ms` / Mixed `4,794.61 ms` (`64.55/64.53 dB`, `3.0/255`), `mosr_t` FP16 `1,157.92 ms` / Mixed `1,148.38 ms` (`70.54/70.60 dB`, `1.0/255`).
 
 - Key kernel wins (512×512 tile): `mosr_dw_conv_k17_f32` `517.39 → 143.85 ms` (**3.60×**, `1.62 TFLOPS`), `mosr_dw_conv_k17_f16` `144.95 → 92.57 ms` (**1.57×**, `2.51 TFLOPS`), `mosr_dw_conv_k7_f32` `106.81 → 65.50 ms` (**1.63×**), `mosr_winograd_fc1_k32_f16` `313.95 → 303.46 ms` (scalar `mish_f`), and both `mosr_gate_split` passes (`78 ms/tile` FP16, `157–163 ms/tile` FP32) eliminated completely.
 - `mosr_v2` FP16 profile (`558.11 ms/tile`): `fc1` `303.46 ms` (`54.4%`), `fc2` `142.78 ms` (`25.6%`), `dw_k7` `34.41 ms` (`6.2%`), `norm` `32.22 ms` (`5.8%`, `~95 GB/s` DRAM-bound).

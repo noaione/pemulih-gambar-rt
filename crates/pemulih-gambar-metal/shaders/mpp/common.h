@@ -42,6 +42,13 @@ inline float sigmoid_f(float x) {
     return 1.0f / (1.0f + fast::exp(-x));
 }
 
+inline float mish_f(float x) {
+    float e = fast::exp(-fabs(x));
+    float square = e * e;
+    float numerator = 2.0f * e + (x >= 0.0f ? 1.0f : square);
+    return x * numerator / (numerator + (x >= 0.0f ? 2.0f * square : 2.0f));
+}
+
 inline float load_bias_f32(device const uint* packed, int byte_offset, int col) {
     return as_type<float>(packed[(byte_offset >> 2) + col]);
 }
