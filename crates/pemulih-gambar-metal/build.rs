@@ -23,6 +23,7 @@ const SOURCES: &[&str] = &[
     "shaders/gaterv3/inception.metal",
     "shaders/gaterv3/attention.metal",
     "shaders/smosr/ops.metal",
+    "shaders/span/ops.metal",
     "shaders/figsr/ops.metal",
     "shaders/figsr/norm.metal",
     "shaders/figsr/spectral.metal",

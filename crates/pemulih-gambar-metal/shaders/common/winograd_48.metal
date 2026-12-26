@@ -225,7 +225,8 @@ static void winograd48_sg_impl(
     // for 48->96 store val + gate one pixel-corner at a time: 6 SGs x 2 x 64 floats = 3,072 B.
     threadgroup_barrier(mem_flags::mem_threadgroup);
     threadgroup float* sg_stage = reinterpret_cast<threadgroup float*>(patch_raw) + sg_id * 128;
-    bool apply_silu = !FuseTanh && (op.scratch != 0);
+    bool apply_silu = !FuseTanh && (op.scratch == 1);
+    bool apply_span_gate = !FuseTanh && (op.scratch == 2);
     int lr = int(lane) / 4;
     int lc = int(lane % 4) * 2;
     int st_idx = lr * 8 + lc;
@@ -286,6 +287,11 @@ static void winograd48_sg_impl(
                     v0 *= sigmoid_f(v0);
                     v1 = round_binary16(v1);
                     v1 *= sigmoid_f(v1);
+                } else if (apply_span_gate) {
+                    float s0 = float(data[skip_base + rel]);
+                    float s1 = float(data[skip_base + rel + 1]);
+                    v0 = (v0 + s0) * 0.5f * tanh(0.5f * v0);
+                    v1 = (v1 + s1) * 0.5f * tanh(0.5f * v1);
                 }
                 *reinterpret_cast<device half2*>(data + out_base + rel) = half2(half(v0), half(v1));
             }
@@ -452,7 +458,8 @@ static void winograd48_f32_impl(
             bg = *reinterpret_cast<device const float2*>(packed + (op.weights.y >> 2) + 48 + ch);
         }
     }
-    bool apply_silu = !FuseTanh && (op.scratch != 0);
+    bool apply_silu = !FuseTanh && (op.scratch == 1);
+    bool apply_span_gate = !FuseTanh && (op.scratch == 2);
     int skip_base = op.offsets.y + image * op.h * op.w * W48_C;
     int mid_base = op.offsets.z >= 0 ? (op.offsets.z + image * op.h * op.w * W48_C) : -1;
     int out_base = op.output_offset + image * op.h * op.w * W48_C;
@@ -479,6 +486,9 @@ static void winograd48_f32_impl(
                 } else if (apply_silu) {
                     v.x *= sigmoid_f(v.x);
                     v.y *= sigmoid_f(v.y);
+                } else if (apply_span_gate) {
+                    float2 sc = *reinterpret_cast<device const float2*>(data + skip_base + rel);
+                    v = (v + sc) * 0.5f * tanh(0.5f * v);
                 }
                 *reinterpret_cast<device float2*>(data + out_base + rel) = v;
             }
