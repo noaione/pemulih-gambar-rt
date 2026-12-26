@@ -6,16 +6,19 @@ Status: implemented (2026-12-26). Both GateRV2 and MoESR now support strict IEEE
 
 | Family | Workload | Total s | Mean batch-1 ms/tile | Pooled PSNR dB | Max abs | SSIMULACRA2 mean | Peak VRAM above bg MiB |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| GateRV2 | batch 16, 128×128, `samples/halftone` | 4.292 | 9.06 | 138.70 | 4.35e-6 | 92.55 | 492.0 |
-| MoESR (schema 2) | batch 2, 256×256, `samples/mscale` | 36.682 | 498.51 | 138.32 | 9.30e-6 | 89.47 | 1040.0 |
+| GateRV2 | batch 16, 128×128, `samples/halftone` | 4.195 | 8.99 | 138.70 | 4.35e-6 | 92.55 | 516.0 |
+| MoESR (schema 2, `fused_gate=1`) | batch 2, 256×256, `samples/mscale` | 41.031 | 558.57 | 138.36 | 1.04e-5 | 89.51 | 632.9 |
+| MoESR (schema 2, `fused_gate=0`) | batch 2, 256×256, `samples/mscale` | 36.682 | 498.51 | 138.32 | 9.30e-6 | 89.47 | 1040.0 |
 
 Notes:
-- GateRV2 keeps latent `fc1` tail unfolded in FP32 (no QKV folding); raw PSNR is 138.70 dB against Torch CUDA FP32 (within 1.17 dB of Vulkan FP32's 139.87 dB; pure IEEE FP32 summation-order difference across NHWC cuDNN/cuBLASLt).
-- GateRV2 stress cases: all 12 finite (104.36 dB on checkerboard, 133.57–151.28 dB on the rest).
-- MoESR stress cases: all 13 finite (135.49–161.75 dB).
-- MoESR macOS spike tile (`samples/input/page-001.jpg` @ 1408, 128, 128×128): reference range `(-11885.415, 26893.281)`, CUDA FP32 schema 2 range `(-11885.412, 26893.275)`, finite, max abs error `0.143` (relative ~5.3e-6).
+- **MoESR FP32 fused Winograd `F(2×2, 3×3)`** (`fused_gate=1`, default): transforms filters on the fly in shared memory (only +1.0 MiB weights), shrinks `projected` from 340→64 channels (`activations` 359→221 MiB at batch 2), and drops `expand`/`project` cuDNN plans (`workspace` 204.9→56.5 MiB at batch 2). Single-session VRAM drops 359.3→215.8 MiB (batch 1) and 652.6→367.0 MiB (batch 2, −43.8%); dual B1+B2 peak drops 1040.0→632.9 MiB (−39.1%). An initial direct-3×3 fused draft hit 54.7s / 754 ms/tile (135.77 dB); switching to exact IEEE `F(2×2, 3×3)` improved speed by 25% to 41.03s / 558.6 ms/tile and restored 138.36 dB PSNR. `fused_gate=0` keeps cuDNN Winograd available (36.68s, higher VRAM).
+- **MoESR `workspace_mib` sweep (batch 1, 256×256, `fused_gate=0` vs `1`):** `fg=1 ws=512`: 765.5 ms / 218.4 MiB; `fg=1 ws=0`: 809.0 ms / 189.9 MiB (direct draft); `fg=0 ws=512`: 497.8 ms / 359.3 MiB; `fg=0 ws=64`: 1171.3 ms / 315.4 MiB; `fg=0 ws=16`: 1462.6 ms / 266.2 MiB; `fg=0 ws=0`: 1518.8 ms / 255.5 MiB.
+- **GateRV2 FP32** keeps latent `fc1` tail unfolded in FP32 and adds `local_gate32_fp32` (compile-time C=32) and `inception_gate_aligned_fp32` (`float4`, zero-divergence blocks for `dim % 64 == 0`), improving batch-16 from 4.292s / 9.06 ms/tile to 4.195s / 8.99 ms/tile at 138.70 dB raw PSNR (within 1.17 dB of Vulkan FP32's 139.87 dB; pure IEEE FP32 reduction-order difference). Note: `share_norm=true` aliases `self.norm == self.gated`, so fusing `fc1` into `self.gated` is unsafe without unaliasing (and a prototype was also slower than cuBLASLt: 10.4 vs 9.06 ms/tile).
+- GateRV2 stress cases: all 12 finite (104.36 dB on checkerboard, 133.56–151.30 dB on the rest).
+- MoESR stress cases: all 13 finite (135.48–161.78 dB).
+- MoESR macOS spike tile (`samples/input/page-001.jpg` @ 1408, 128, 128×128): reference range `(-11885.415, 26893.281)`, fused Winograd schema 2 range `(-11885.448, 26893.307)`, finite, max abs error `0.212` (relative ~7.9e-6).
 - MoESR schema 1 vs schema 2 section 3 bytes: every dense weight tensor in schema 2 converts via `f16::from_f32` to the exact bytes in schema 1 (0 mismatches).
-- Verified for both families: `run` vs `run_tiled` max diff `0.0`, CUDA graph on vs off max diff `0.0`, plan-cache `hit` on second session, `estimate_memory` matches runtime buffers.
+- Verified for both families: `run` vs `run_tiled` max diff `0.0`, CUDA graph on vs off max diff `0.0` (MoESR) / `3.0e-7` (GateRV2, uncached cuBLASLt plan choice), plan-cache `hit` on second session, `estimate_memory` matches runtime buffers.
 - Benchmarks ran with `scripts/benchmark_architectures.py {gaterv2,moesr} native-fp32 --output target/tmp-fp32-bench` (fresh Torch FP32 reference with `.npy` outputs).
 
 Goal: `SessionOptions(precision="fp32")` on CUDA for both, with FP32 NumPy I/O, FP32 weights, activations and accumulation, and no TF32. It is a reference-quality mode, so match Torch CUDA FP32 first and tune speed second.
