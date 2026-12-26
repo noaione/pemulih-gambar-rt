@@ -118,10 +118,10 @@ All 3 variants fold the 8× GPS ensemble into one `3*s*s` conv, fuse `fc1` Winog
 | `mosr_v2` (`k=7, gps`) | Mixed | 7,192.24 ms | 3,871.96 ms | **3,332.23 ms** (`0.36 MPx/s`) | **2.16×** | 66.13 dB (`2.0/255`) |
 | `mosr_v2` (`k=7, gps`) | FP16 | 5,706.86 ms | 4,041.06 ms | **3,386.40 ms** (`0.36 MPx/s`, best `3,345 ms`) | **1.68×** | 66.12 dB (`2.0/255`) |
 | `mosr_l` (`k=17, gps`) | FP32 | — | 7,735.51 ms | **4,743.44 ms** (`0.26 MPx/s`) | — | 97.14 dB (`1.0/255`) |
-| `mosr_l` (`k=17, gps`) | Mixed | — | 4,474.04 ms | **3,655.72 ms** (`0.33 MPx/s`) | — | 64.54 dB (`3.0/255`) |
+| `mosr_l` (`k=17, gps`) | Mixed | 7,622.94 ms (`0.16 MPx/s`, `65.17 dB`) | 4,474.04 ms | **3,655.72 ms** (`0.33 MPx/s`) | **2.09×** | 64.54 dB (`3.0/255`) |
 | `mosr_l` (`k=17, gps`) | FP16 | 6,583.53 ms | 4,534.12 ms | **3,660.93 ms** (`0.33 MPx/s`) | **1.80×** | 64.54 dB (`2.0/255`) |
 | `mosr_t` (`k=7, dys`) | FP32 | 1,881.66 ms | 974.26 ms | **824.51 ms** (`1.47 MPx/s`, best `788 ms`) | **2.28×** | 100.68 dB (`1.0/255`) |
-| `mosr_t` (`k=7, dys`) | Mixed | — | 732.32 ms | **701.94 ms** (`1.73 MPx/s`) | — | 70.57 dB (`1.0/255`) |
+| `mosr_t` (`k=7, dys`) | Mixed | 1,239.58 ms (`0.98 MPx/s`, `70.77 dB`) | 732.32 ms | **701.94 ms** (`1.73 MPx/s`) | **1.77×** | 70.57 dB (`1.0/255`) |
 | `mosr_t` (`k=7, dys`) | FP16 | 1,040.20 ms | 731.31 ms | **707.25 ms** (`1.72 MPx/s`, best `689 ms`) | **1.47×** | 70.57 dB (`1.0/255`) |
 
 - Metal 4 MPP (`tensor_ops=1`, `shaders/mosr/mpp.metal` + `moesr_mpp_winograd_*`): `mosr_v2` FP16 `4,463.29 ms` / Mixed `4,511.08 ms` (`66.12/66.14 dB`, `2.0/255`), `mosr_l` FP16 `4,854.21 ms` / Mixed `4,794.61 ms` (`64.55/64.53 dB`, `3.0/255`), `mosr_t` FP16 `1,157.92 ms` / Mixed `1,148.38 ms` (`70.54/70.60 dB`, `1.0/255`).
@@ -136,7 +136,7 @@ Commit `c417b00`: reuses `gaterv3_gemm_direct_*` for 1×1 convs, `moesr_winograd
 | Precision | MoltenVK | Metal v1 | Metal opt (`c417b00`) | Speedup vs VK | Metal PSNR vs VK FP32 |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | FP32 | 2,585.47 ms (`1.09 MPx/s`) | 3,200.29 ms | **2,276.49 ms** (`1.23 MPx/s`) | **1.14×** | 93.34 dB (`1.0/255`) |
-| Mixed | — | 2,391.89 ms | **1,380.79 ms** (`2.03 MPx/s`) | — | 64.51 dB (`1.0/255`) |
+| Mixed | 1,819.25 ms (`1.54 MPx/s`, `64.53 dB`) | 2,391.89 ms | **1,380.79 ms** (`2.03 MPx/s`) | **1.32×** | 64.51 dB (`1.0/255`) |
 | FP16 | 1,690.28 ms (`1.66 MPx/s`, `62.99 dB`) | 2,403.19 ms | **1,390.16 ms** (`2.02 MPx/s`) | **1.22×** | 64.59 dB (`1.0/255`) |
 
 - `ov=16, tile=256` FP16 vs VK FP32: `64.72 dB` (`1.0/255`). `gater2_sharp` FP16 vs VK FP32: `64.65 dB` (`1.0/255`).
@@ -147,7 +147,7 @@ Reuses `fft_run_stockham` (with `packed_inverse` boundary parity), `moesr_winogr
 | Precision | MoltenVK | Metal v1 | Metal opt | Speedup vs VK | Metal PSNR vs VK FP32 |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | FP32 | 10,652.25 ms (`0.11 MPx/s`) | 10,606.18 ms | **5,274.12 ms** (`0.23 MPx/s`) | **2.02×** | 77.80 dB (`6.0/255`, `mean 0.0011`) |
-| Mixed | — | 9,970.13 ms | **4,602.74 ms** (`0.26 MPx/s`) | — | 43.14 dB (`mean 0.2756`) |
+| Mixed | 7,547.51 ms (`0.16 MPx/s`, `43.21 dB`) | 9,970.13 ms | **4,602.74 ms** (`0.26 MPx/s`) | **1.64×** | 43.14 dB (`mean 0.2756`) |
 | FP16 | 6,798.88 ms (`0.18 MPx/s`, `42.18 dB`) | 10,129.54 ms | **4,596.93 ms** (`0.26 MPx/s`) | **1.48×** | 43.13 dB (`mean 0.2760`) |
 
 - FP16 profile (`198.42 ms/tile`): `48→256` Winograd `94.78 ms` (`47.8%`), `128→48` Winograd `39.88 ms` (`20.1%`), `gfisrv2_gate_f16` `20.96 ms` (`10.6%`), `gfisrv2_spec_dw_gemm` `6.26 ms` (`3.2%`).
