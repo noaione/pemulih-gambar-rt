@@ -31,6 +31,43 @@ static inline void mw_accum_row(
     else { o10 -= t0; o11 -= t1; }
 }
 
+template <typename T>
+static inline void mw_emit(
+    device T* data,
+    threadgroup float* sg_stage,
+    int py, int px, int h, int w, int s,
+    bool is_plain, int lc,
+    float b0, float b1, float bv0, float bv1,
+    int out_base, int out_stride, int out_col
+) {
+    if (py >= h || px >= w) return;
+    if (is_plain) {
+        if (lc >= 4) return;
+        float4 g_v = float4(sg_stage[s] + b0, sg_stage[s + 1] + b1, 0.0f, 0.0f);
+        float4 v_v = float4(sg_stage[s + 4] + bv0, sg_stage[s + 5] + bv1, 0.0f, 0.0f);
+        if constexpr (is_same_v<T, half>) {
+            g_v = float4(half4(g_v));
+            v_v = float4(half4(v_v));
+        }
+        float4 r = mish4(g_v) * v_v;
+        int rel = (py * w + px) * out_stride + out_col;
+        if constexpr (is_same_v<T, half>) {
+            *reinterpret_cast<device half2*>(data + out_base + rel) = half2(half(r.x), half(r.y));
+        } else {
+            *reinterpret_cast<device float2*>(data + out_base + rel) = float2(r.x, r.y);
+        }
+    } else {
+        float v0 = sg_stage[s] + b0;
+        float v1 = sg_stage[s + 1] + b1;
+        int rel = (py * w + px) * out_stride + out_col;
+        if constexpr (is_same_v<T, half>) {
+            *reinterpret_cast<device half2*>(data + out_base + rel) = half2(half(v0), half(v1));
+        } else {
+            *reinterpret_cast<device float2*>(data + out_base + rel) = float2(v0, v1);
+        }
+    }
+}
+
 template <typename T, typename SGMat, bool FloatBias, int KT>
 static void moesr_winograd_impl(
     device T* data,
@@ -89,8 +126,9 @@ static void moesr_winograd_impl(
             int y = origin_y + ly - 1;
             int x = origin_x + lx - 1;
             vec<T, 4> val = vec<T, 4>(0);
+            int ch = k0 + c4 * 4;
             if (y >= 0 && y < op.h && x >= 0 && x < op.w) {
-                int addr = in_base + (y * op.w + x) * cin + k0 + c4 * 4;
+                int addr = in_base + (y * op.w + x) * cin + ch;
                 if constexpr (is_same_v<T, half>) {
                     device const half2* p = reinterpret_cast<device const half2*>(data + addr);
                     val = vec<T, 4>(p[0], p[1]);
@@ -157,16 +195,34 @@ static void moesr_winograd_impl(
     }
 
     threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (!sg_valid) return;
     constexpr int STAGE_CORNERS = (MW_IN * MW_IN * KT * int(sizeof(T)) >= 4 * 256 * 4) ? 4 : 2;
     threadgroup float* sg_stage = reinterpret_cast<threadgroup float*>(patch_raw) + sg_id * (STAGE_CORNERS * 64);
     int lr = int(lane) / 4;
     int lc = int(lane % 4) * 2;
     int st_idx = lr * 8 + lc;
-    if (!sg_valid) return;
     int col = sg_n + lc;
     float b0 = op.weights.y >= 0 ? param<FloatBias>(packed, op.weights.y, col) : 0.0f;
     float b1 = op.weights.y >= 0 ? param<FloatBias>(packed, op.weights.y, col + 1) : 0.0f;
-    int out_base = op.output_offset + image * hw * cout;
+
+    // Fused plain MishGate mode (op.scratch == 1):
+    //   - plain_exp = cout - 48 = 2 * plain_pad (304 for full, 144 for reduced).
+    //   - For sg_n < plain_exp: each 8-ch SG holds (g0..g3, v0..v3); lanes 0,1 compute
+    //     mish(g) * v from sg_stage and write to gate_buf (op.offsets.y, stride gate_c).
+    //   - For sg_n >= plain_exp: write branch channels [g_br(24), v_br(24)] to exp_buf
+    //     (op.output_offset, stride 48).
+    bool fuse_gate = (op.scratch == 1);
+    int plain_exp = cout - 48;
+    bool is_plain = fuse_gate && (sg_n < plain_exp);
+    int gate_c = op.channels.y > 0 ? op.channels.y : (cout >> 1);
+    int out_stride = fuse_gate ? (is_plain ? gate_c : 48) : cout;
+    int out_base = (is_plain ? op.offsets.y : op.output_offset) + image * hw * out_stride;
+    int out_col = fuse_gate ? (is_plain ? ((sg_n >> 1) + lc) : (col - plain_exp)) : col;
+    float bv0 = 0.0f, bv1 = 0.0f;
+    if (is_plain && lc < 4 && op.weights.y >= 0) {
+        bv0 = param<FloatBias>(packed, op.weights.y, col + 4);
+        bv1 = param<FloatBias>(packed, op.weights.y, col + 5);
+    }
 
     for (int mi = 0; mi < 2; ++mi) {
         int tile = mi * 8 + lr;
@@ -184,19 +240,8 @@ static void moesr_winograd_impl(
             simdgroup_store(m3, sg_stage + 192, 8, ulong2(0, 0), false);
             simdgroup_barrier(mem_flags::mem_threadgroup);
             for (int corner = 0; corner < 4; ++corner) {
-                int py = py_t + (corner >> 1);
-                int px = px_t + (corner & 1);
-                if (py < op.h && px < op.w) {
-                    int s = corner * 64 + st_idx;
-                    float v0 = sg_stage[s] + b0;
-                    float v1 = sg_stage[s + 1] + b1;
-                    int rel = (py * op.w + px) * cout + col;
-                    if constexpr (is_same_v<T, half>) {
-                        *reinterpret_cast<device half2*>(data + out_base + rel) = half2(half(v0), half(v1));
-                    } else {
-                        *reinterpret_cast<device float2*>(data + out_base + rel) = float2(v0, v1);
-                    }
-                }
+                mw_emit(data, sg_stage, py_t + (corner >> 1), px_t + (corner & 1), op.h, op.w,
+                        corner * 64 + st_idx, is_plain, lc, b0, b1, bv0, bv1, out_base, out_stride, out_col);
             }
             if (mi == 0) simdgroup_barrier(mem_flags::mem_threadgroup);
         } else {
@@ -214,19 +259,8 @@ static void moesr_winograd_impl(
                 simdgroup_barrier(mem_flags::mem_threadgroup);
                 for (int ci = 0; ci < 2; ++ci) {
                     int corner = half_idx * 2 + ci;
-                    int py = py_t + (corner >> 1);
-                    int px = px_t + (corner & 1);
-                    if (py < op.h && px < op.w) {
-                        int s = ci * 64 + st_idx;
-                        float v0 = sg_stage[s] + b0;
-                        float v1 = sg_stage[s + 1] + b1;
-                        int rel = (py * op.w + px) * cout + col;
-                        if constexpr (is_same_v<T, half>) {
-                            *reinterpret_cast<device half2*>(data + out_base + rel) = half2(half(v0), half(v1));
-                        } else {
-                            *reinterpret_cast<device float2*>(data + out_base + rel) = float2(v0, v1);
-                        }
-                    }
+                    mw_emit(data, sg_stage, py_t + (corner >> 1), px_t + (corner & 1), op.h, op.w,
+                            ci * 64 + st_idx, is_plain, lc, b0, b1, bv0, bv1, out_base, out_stride, out_col);
                 }
                 if (!(mi == 1 && half_idx == 1)) simdgroup_barrier(mem_flags::mem_threadgroup);
             }

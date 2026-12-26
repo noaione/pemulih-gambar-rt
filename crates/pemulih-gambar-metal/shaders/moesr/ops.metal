@@ -543,32 +543,27 @@ kernel void moesr_gate_fused_f32(
 }
 
 // ============================================================================
-// GateMish: exp + dw -> gate
+// GateMish (branch-only after fused plain MishGate in moesr_winograd):
+//   exp_buf[48] (g_br[0..24], v_br[24..48]) + dw_buf[24] -> gate_buf[plain_pad..gate_c]
 // ============================================================================
 template <typename T>
 static void moesr_gate_mish_impl(device T* data, constant Push& op, uint3 tg, uint lane) {
     int q8 = int(lane) & 7;
     int p = int(tg.x) * 8 + (int(lane) >> 3);
     if (p >= op.batch * op.h * op.w) return;
-    int exp_c = op.channels.x;
     int dst_c = op.output_channels;
-    int dst_q = dst_c >> 2;
-    int plain_q = dst_q - 6;
-    int exp_base = op.offsets.x + p * exp_c;
-    int dw_base = op.offsets.y + p * 24;
-    int dst_base = op.output_offset + p * dst_c;
-    for (int q = q8; q < dst_q; q += 8) {
-        float4 gv, vv;
-        if (q < plain_q) {
-            int off = q * 8;
-            gv = float4(moesr_load4(data, exp_base + off));
-            vv = float4(moesr_load4(data, exp_base + off + 4));
-        } else {
-            int bq = q - plain_q;
-            gv = float4(moesr_load4(data, exp_base + plain_q * 8 + bq * 4));
-            vv = float4(moesr_load4(data, dw_base + bq * 4));
-        }
-        moesr_store4(data, dst_base + q * 4, moesr_mish4(gv) * vv, op.mixed);
+    int pad_q = (op.channels.z >> 2); // extra zero-padding quartets at the end of gate_buf (4 for 176->192)
+    int plain_q = (dst_c >> 2) - 6 - pad_q;
+    int dst_base = op.output_offset + p * dst_c + plain_q * 4;
+    if (q8 < 6) {
+        int exp_base = op.offsets.x + p * 48;
+        int dw_base = op.offsets.y + p * 24;
+        float4 gv = float4(moesr_load4(data, exp_base + q8 * 4));
+        float4 vv = float4(moesr_load4(data, dw_base + q8 * 4));
+        moesr_store4(data, dst_base + q8 * 4, moesr_mish4(gv) * vv, op.mixed);
+    }
+    for (int pq = q8; pq < pad_q; pq += 8) {
+        moesr_store4(data, dst_base + (6 + pq) * 4, float4(0.0f), op.mixed);
     }
 }
 
