@@ -47,7 +47,42 @@ Pass via `SessionOptions(kernel_options={...})` (or `--kernel-option metal:NAME=
 
 | Option | Default | Effect |
 | --- | ---: | --- |
-| `tensor_ops` | `0` | Use Metal 4 MPP TensorOps kernels (requires macOS 26+ and embedded `mpp.metallib`; slower on M4/Apple9, intended for M5+/Apple10). |
+| `tensor_ops` | `0` | Use Metal 4 MPP TensorOps kernels (requires macOS 26+ and embedded `mpp.metallib`; slower on M4/`apple_family == 9`, intended for M5+/`apple_family >= 10`). |
+
+Check for M5 / Apple10+ via `apple_family` (do **not** rely on `supports_metal4`, which is already `True` on M4):
+
+```python
+import pemulih_gambar as pg
+
+devs = pg.metal_devices()
+has_m5_tensor_ops = bool(devs) and (devs[0]["apple_family"] or 0) >= 10 and devs[0]["supports_metal4"]
+options = pg.SessionOptions(
+    backend="metal",
+    precision="fp16",
+    kernel_options={"tensor_ops": int(has_m5_tensor_ops)},
+)
+```
+
+In Rust (`pemulih_gambar_rt`, with `--features metal` on macOS):
+
+```rust
+use pemulih_gambar_rt::{Backend, Precision, SessionOptions, metal_adapters};
+
+let devs = metal_adapters()?;
+let has_m5_tensor_ops = devs
+    .first()
+    .is_some_and(|d| d.apple_family.is_some_and(|f| f >= 10) && d.supports_metal4);
+let mut options = SessionOptions {
+    backend: Backend::Metal,
+    precision: Precision::Fp16,
+    ..Default::default()
+};
+options
+    .kernel_options
+    .insert("tensor_ops".into(), i64::from(has_m5_tensor_ops));
+```
+
+`apple_family` maps to `MTLGPUFamily` (`10` = Apple10/M5+, `9` = Apple9/M3–M4, `8` = Apple8/M2, `7` = Apple7/M1).
 
 ## Rebuilding shaders
 

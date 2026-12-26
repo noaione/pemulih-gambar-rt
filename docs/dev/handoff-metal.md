@@ -228,6 +228,7 @@ While all FP16/Mixed kernels are already `≤ 15.7 KB`, two older FP32 Winograd 
 - **`PROJ_KT=20` before `simdgroup_float8x8` on FiGSR `project_f32`**: regressed `47.46 → 63.08 ms` (under old non-SG path).
 - **8 SGs on FiGSR `project_f16`**: `17.22 → 21.71 ms` (doubled `U` loads).
 - **Removing `mv[]` array in FiGSR `expand_f16`**: `33.32 → 35.92 ms`.
+- **FP16 accumulation (`simdgroup_half8x8` or non-`simdgroup_matrix` `half4`/`half2` ALU)**: M4 (`Apple9`) `simdgroup_half8x8` accumulators were **4.3× slower** (`155.62` vs `36.30 ms/batch` on GateRV3), and raw M4 vector ALU peak is effectively **1:1** (`peak_f32` `3.72 TFLOPS` vs `peak_f16` `3.89` / `peak_f16_x16` `3.92 TFLOPS`; `half4` GEMM matched `sg_n64` within 0–4% on DAT2/FDAT shapes while sacrificing 5–12 dB PSNR).
 - **Auto-enabling `tensor_ops` when `supports_metal4 == true`**: `Apple9` (M4) reports `supports_metal4 = true` yet has no M5 neural accelerators, making MPP 1.3–1.7× slower on M4. Keep `metal:tensor_ops=1` opt-in until verified on `apple_family >= Some(10)` (M5+).
 
 ## 5. Key Architectural Decisions
