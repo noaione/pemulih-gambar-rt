@@ -18,6 +18,8 @@ pub(crate) mod hip_common;
 pub(crate) mod hip_page;
 #[cfg(feature = "hip")]
 pub(crate) mod hip_staging;
+#[cfg(all(feature = "metal", target_os = "macos"))]
+mod metal;
 #[cfg(any(feature = "cuda", feature = "hip", feature = "vulkan"))]
 pub mod moesr;
 #[cfg(any(feature = "cuda", feature = "hip", feature = "vulkan"))]

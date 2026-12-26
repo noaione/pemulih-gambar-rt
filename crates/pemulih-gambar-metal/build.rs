@@ -14,6 +14,7 @@ const SOURCES: &[&str] = &[
     "shaders/common/conv_sg.metal",
     "shaders/common/conv_sg_f32.metal",
     "shaders/common/conv_winograd.metal",
+    "shaders/common/winograd_48.metal",
     "shaders/gaterv3/ops.metal",
     "shaders/gaterv3/norm.metal",
     "shaders/gaterv3/local.metal",

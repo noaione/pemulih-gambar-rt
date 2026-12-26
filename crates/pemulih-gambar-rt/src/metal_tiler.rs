@@ -219,7 +219,7 @@ impl MetalTiler {
     /// Runs one planned page with a model callback for each unique tile shape.
     /// Reuses a single `MTLComputeCommandEncoder` across all tiling and model dispatches
     /// and zeroes overlap buffers on the GPU via blit `fillBuffer`.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(dead_code, clippy::too_many_arguments)]
     pub fn run<F>(
         &mut self,
         context: &mut MetalContext,
