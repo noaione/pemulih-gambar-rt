@@ -1173,3 +1173,5 @@ extern "C" __global__ void output_nhwc_f16(half* out, const half* in, const floa
                                            int ph, int pw, int total) {
     output_nhwc(out, in, bias, h, w, ph, pw, total);
 }
+
+#include "fp32.cuh"

@@ -57,8 +57,8 @@ impl Packer {
             )));
         }
         if groups == 1 {
-            // OIHW to OHWI.
-            self.add(&layer.weight().permute((0, 2, 3, 1))?, DType::F16)?;
+            // OIHW to OHWI, stored in FP32 so FP32 sessions match the checkpoint.
+            self.add(&layer.weight().permute((0, 2, 3, 1))?, DType::F32)?;
         } else {
             self.add(layer.weight(), DType::F32)?;
         }

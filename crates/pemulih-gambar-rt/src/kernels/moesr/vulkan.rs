@@ -80,7 +80,9 @@ fn ceil_div(value: i32, divisor: i32) -> i32 {
 }
 
 fn validate_package(package: &ModelPackage, expected_bytes: usize) -> Result<()> {
-    if package.family != ModelFamily::MoESR || package.schema != 1 {
+    if package.family != ModelFamily::MoESR
+        || (package.schema != 1 && package.schema != ModelFamily::MoESR.expected_schema())
+    {
         return Err(InferError::InvalidArgument(
             "Unsupported MoESR model payload version".into(),
         ));
@@ -121,6 +123,14 @@ fn read_f16_as_f32(data: &[u8], byte_offset: usize, count: usize) -> Vec<f32> {
             f16::from_le_bytes([data[start], data[start + 1]]).to_f32()
         })
         .collect()
+}
+
+fn read_dense_as_f32(data: &[u8], byte_offset: usize, count: usize, src_is_f32: bool) -> Vec<f32> {
+    if src_is_f32 {
+        read_f32_slice(data, byte_offset, count)
+    } else {
+        read_f16_as_f32(data, byte_offset, count)
+    }
 }
 
 fn push_f32_slice(out: &mut Vec<u8>, values: &[f32]) -> usize {
@@ -175,8 +185,9 @@ fn pack_dense_filter(
     cin: usize,
     cout: usize,
     precision: WeightPrecision,
+    src_is_f32: bool,
 ) -> Result<(usize, usize)> {
-    let w_vals = read_f16_as_f32(raw, f.weight, cout * 9 * cin);
+    let w_vals = read_dense_as_f32(raw, f.weight, cout * 9 * cin, src_is_f32);
     let b_vals = read_f32_slice(raw, f.bias, cout);
     let w_off = push_conv_weights(out, &w_vals, precision);
     let b_off = push_conv_bias(out, &b_vals, precision)?;
@@ -189,6 +200,7 @@ fn pack_block(
     b: &Block,
     hidden: usize,
     precision: WeightPrecision,
+    src_is_f32: bool,
 ) -> Result<BlockOffsets> {
     let norm_w = push_f32_slice(out, &read_f32_slice(raw, b.norm_weight, CHANNELS));
     let norm_b = push_f32_slice(out, &read_f32_slice(raw, b.norm_bias, CHANNELS));
@@ -197,7 +209,7 @@ fn pack_block(
     let plain_pad = plain.div_ceil(8) * 8;
     let exp_cout = 2 * (plain_pad + 24);
     let row_elems = 9 * CHANNELS;
-    let src_exp_w = read_f16_as_f32(raw, b.expand.weight, 2 * hidden * row_elems);
+    let src_exp_w = read_dense_as_f32(raw, b.expand.weight, 2 * hidden * row_elems, src_is_f32);
     let src_exp_b = read_f32_slice(raw, b.expand.bias, 2 * hidden);
     let mut dst_exp_w = vec![0.0f32; exp_cout * row_elems];
     let mut dst_exp_b = vec![0.0f32; exp_cout];
@@ -234,7 +246,7 @@ fn pack_block(
     let dw_b = push_f32_slice(out, &dw_b_vals);
 
     let gate_cin = plain_pad + 24;
-    let src_proj_w = read_f16_as_f32(raw, b.project.weight, CHANNELS * 9 * hidden);
+    let src_proj_w = read_dense_as_f32(raw, b.project.weight, CHANNELS * 9 * hidden, src_is_f32);
     let mut dst_proj_w = vec![0.0f32; CHANNELS * 9 * gate_cin];
     for oc in 0..CHANNELS {
         for tap in 0..9 {
@@ -270,11 +282,16 @@ fn pack_block(
     })
 }
 
-fn pack_weights(net: &Network, raw: &[u8], precision: WeightPrecision) -> Result<PackedWeights> {
+fn pack_weights(
+    net: &Network,
+    raw: &[u8],
+    precision: WeightPrecision,
+    src_is_f32: bool,
+) -> Result<PackedWeights> {
     let mut bytes = Vec::with_capacity(net.bytes);
 
     // Reorder first (3 -> 64, 3x3) from [o, tap(ky*3+kx), c] -> [o, c, ky, kx] in FP32
-    let first_src = read_f16_as_f32(raw, net.first.weight, CHANNELS * 9 * 3);
+    let first_src = read_dense_as_f32(raw, net.first.weight, CHANNELS * 9 * 3, src_is_f32);
     let mut first_reordered = vec![0.0f32; CHANNELS * 27];
     for o in 0..CHANNELS {
         for tap in 0..9 {
@@ -290,16 +307,44 @@ fn pack_weights(net: &Network, raw: &[u8], precision: WeightPrecision) -> Result
     for g in &net.groups {
         let mut full = Vec::with_capacity(g.full.len());
         for b in &g.full {
-            full.push(pack_block(&mut bytes, raw, b, FULL_HIDDEN, precision)?);
+            full.push(pack_block(
+                &mut bytes,
+                raw,
+                b,
+                FULL_HIDDEN,
+                precision,
+                src_is_f32,
+            )?);
         }
-        let (down_w, down_b) =
-            pack_dense_filter(&mut bytes, raw, g.down, CHANNELS, CHANNELS / 4, precision)?;
+        let (down_w, down_b) = pack_dense_filter(
+            &mut bytes,
+            raw,
+            g.down,
+            CHANNELS,
+            CHANNELS / 4,
+            precision,
+            src_is_f32,
+        )?;
         let mut reduced = Vec::with_capacity(g.reduced.len());
         for b in &g.reduced {
-            reduced.push(pack_block(&mut bytes, raw, b, REDUCED_HIDDEN, precision)?);
+            reduced.push(pack_block(
+                &mut bytes,
+                raw,
+                b,
+                REDUCED_HIDDEN,
+                precision,
+                src_is_f32,
+            )?);
         }
-        let (up_w, up_b) =
-            pack_dense_filter(&mut bytes, raw, g.up, CHANNELS, 4 * CHANNELS, precision)?;
+        let (up_w, up_b) = pack_dense_filter(
+            &mut bytes,
+            raw,
+            g.up,
+            CHANNELS,
+            4 * CHANNELS,
+            precision,
+            src_is_f32,
+        )?;
         groups.push(GroupOffsets {
             full,
             down_w,
@@ -317,6 +362,7 @@ fn pack_weights(net: &Network, raw: &[u8], precision: WeightPrecision) -> Result
         CHANNELS,
         3 * (SCALE as usize) * (SCALE as usize),
         precision,
+        src_is_f32,
     )?;
 
     Ok(PackedWeights {
@@ -597,12 +643,13 @@ pub(in crate::kernels) fn open(
     package: &ModelPackage,
     options: &SessionOptions,
 ) -> Result<Box<dyn KernelSession>> {
-    let net = Network::new(false, false);
+    let net = Network::source(package.schema);
     validate_package(package, net.bytes)?;
     let raw = package.section(3);
+    let src_is_f32 = package.schema >= 2;
 
     let session = NhwcSession::open(options, |precision, _| {
-        let weights = Arc::new(pack_weights(&net, raw, precision)?);
+        let weights = Arc::new(pack_weights(&net, raw, precision, src_is_f32)?);
         let graph_weights = Arc::clone(&weights);
         Ok(NhwcModel {
             info: ModelInfo {

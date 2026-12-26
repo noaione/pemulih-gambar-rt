@@ -427,7 +427,7 @@ pub fn gaterv2_parameter_counts(
     counts
 }
 
-pub fn moesr_parameter_sizes() -> Vec<u64> {
+pub fn moesr_parameter_sizes_for(schema: u32) -> Vec<u64> {
     let dim = u64::from(MOESR_CONFIG[4]);
     let groups = MOESR_CONFIG[5];
     let full = MOESR_CONFIG[6];
@@ -435,8 +435,9 @@ pub fn moesr_parameter_sizes() -> Vec<u64> {
     let full_hidden = u64::from(MOESR_CONFIG[8]);
     let reduced_hidden = u64::from(MOESR_CONFIG[9]);
     let branch = dim / 8;
+    let elem = if schema >= 2 { 4 } else { 2 };
 
-    let conv = |cin: u64, cout: u64| [cin * cout * 9 * 2, cout * 4];
+    let conv = |cin: u64, cout: u64| [cin * cout * 9 * elem, cout * 4];
     let block = |hidden: u64| {
         let mut v = vec![dim * 4, dim * 4];
         v.extend_from_slice(&conv(dim, 2 * hidden));
@@ -465,6 +466,10 @@ pub fn moesr_parameter_sizes() -> Vec<u64> {
     }
     sizes.extend_from_slice(&conv(dim, 48));
     sizes
+}
+
+pub fn moesr_parameter_sizes() -> Vec<u64> {
+    moesr_parameter_sizes_for(crate::model::ModelFamily::MoESR.expected_schema())
 }
 
 pub fn figsr_parameter_sizes() -> Vec<u64> {

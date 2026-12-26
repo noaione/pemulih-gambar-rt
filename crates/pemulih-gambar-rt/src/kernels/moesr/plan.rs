@@ -18,12 +18,14 @@ impl MoesrSession {
         image: &KernelImage,
         device: i32,
         fp16: bool,
+        fp32: bool,
         fused_gate: bool,
         workspace_limit: u64,
     ) -> Result<Digest> {
         Ok(
             PlanKeyBuilder::new(ModelFamily::MoESR.id(), PLAN_SCHEMA, digest, image, device)?
                 .flag(fp16)
+                .flag(fp32)
                 .flag(fused_gate)
                 .u64(workspace_limit)
                 .finish(),

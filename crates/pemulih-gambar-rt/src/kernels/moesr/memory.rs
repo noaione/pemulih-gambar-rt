@@ -91,6 +91,16 @@ impl MoesrSession {
 
     pub(super) fn activation_sizes(&self, padded: MoesrShape) -> [usize; 6] {
         let pixels = padded.pixels();
+        if self.fp32 {
+            return [
+                pixels * CHANNELS * 4,
+                pixels * CHANNELS * 4,
+                (pixels / 4) * CHANNELS * 4,
+                pixels * CHANNELS * 4,
+                pixels * (2 * FULL_HIDDEN) * 4,
+                pixels * FULL_HIDDEN * 4,
+            ];
+        }
         [
             pixels * CHANNELS * 2,
             pixels * CHANNELS * 2,
@@ -169,29 +179,41 @@ impl MoesrSession {
         let t1 = Instant::now();
         let stream_raw = self.stream.raw();
         self.bind_stream(stream_raw)?;
-        let count = self.padded.pixels_i32() * count_per_pixel(lanes(FULL_HIDDEN))?;
-        self.elementwise(
-            stream_raw,
-            KernelFn::FillNoise,
-            count,
-            &mut [(&mut self.gated.as_ptr() as *mut u64).cast()],
-        )?;
-        self.load_plan_cache();
+        if self.fp32 {
+            let count = self.padded.pixels_i32() * count_per_pixel(FULL_HIDDEN)?;
+            self.elementwise(
+                stream_raw,
+                KernelFn::FillNoiseFp32,
+                count,
+                &mut [(&mut self.gated.as_ptr() as *mut u64).cast()],
+            )?;
+            self.load_plan_cache();
+            self.prepare_plans_fp32(self.padded.h, self.padded.w)?;
+        } else {
+            let count = self.padded.pixels_i32() * count_per_pixel(lanes(FULL_HIDDEN))?;
+            self.elementwise(
+                stream_raw,
+                KernelFn::FillNoise,
+                count,
+                &mut [(&mut self.gated.as_ptr() as *mut u64).cast()],
+            )?;
+            self.load_plan_cache();
 
-        let h = self.padded.h;
-        let w = self.padded.w;
-        self.make_plan(h, w, RGB_LANES, CHANNELS)?;
-        if !self.fused_gate {
-            self.make_plan(h, w, CHANNELS, expand_width(FULL_HIDDEN))?;
-            self.make_plan(h, w, lanes(FULL_HIDDEN), CHANNELS)?;
+            let h = self.padded.h;
+            let w = self.padded.w;
+            self.make_plan(h, w, RGB_LANES, CHANNELS)?;
+            if !self.fused_gate {
+                self.make_plan(h, w, CHANNELS, expand_width(FULL_HIDDEN))?;
+                self.make_plan(h, w, lanes(FULL_HIDDEN), CHANNELS)?;
+            }
+            self.make_plan(h, w, CHANNELS, CHANNELS / 4)?;
+            if !self.fused_gate {
+                self.make_plan(h / 2, w / 2, CHANNELS, expand_width(REDUCED_HIDDEN))?;
+                self.make_plan(h / 2, w / 2, lanes(REDUCED_HIDDEN), CHANNELS)?;
+            }
+            self.make_plan(h / 2, w / 2, CHANNELS, 4 * CHANNELS)?;
+            self.make_plan(h, w, CHANNELS, 3 * (SCALE as usize) * (SCALE as usize))?;
         }
-        self.make_plan(h, w, CHANNELS, CHANNELS / 4)?;
-        if !self.fused_gate {
-            self.make_plan(h / 2, w / 2, CHANNELS, expand_width(REDUCED_HIDDEN))?;
-            self.make_plan(h / 2, w / 2, lanes(REDUCED_HIDDEN), CHANNELS)?;
-        }
-        self.make_plan(h / 2, w / 2, CHANNELS, 4 * CHANNELS)?;
-        self.make_plan(h, w, CHANNELS, 3 * (SCALE as usize) * (SCALE as usize))?;
 
         self.stream.synchronize()?;
         self.device_used[2] = device_used_bytes()?;
@@ -215,13 +237,13 @@ impl MoesrSession {
             let st_in = self.stage_in.as_ptr();
             let st_out = self.stage_out.as_ptr();
             memset_d8_async(st_in, 0, requested.rgb_len(self.fp16), stream_raw)?;
-            self.forward(st_in, st_out, stream_raw)?;
+            self.run_forward(st_in, st_out, stream_raw)?;
             self.stream.synchronize()?;
             self.setup_ms[2] = t2.elapsed().as_secs_f64() * 1000.0;
 
             let t3 = Instant::now();
             let exec = CudaGraphExec::capture(ctx, stream_raw, || {
-                self.forward(st_in, st_out, stream_raw)
+                self.run_forward(st_in, st_out, stream_raw)
                     .map_err(|e| CudaError::Unsupported(e.to_string()))
             })?;
             self.executable = Some(exec);

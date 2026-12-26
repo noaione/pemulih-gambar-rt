@@ -14,7 +14,7 @@ use pemulih_gambar_hip::{Device, DeviceBuffer, GraphExec, Module, Stream};
 
 use super::memory::checked_shape;
 use super::network::{Block, Filter, Network};
-use super::weights::device_weights;
+use super::weights::{device_weights, fp32_weights};
 use super::{CHANNELS, CONFIGURATION, FULL_HIDDEN, MoesrShape, RGB_LANES, SCALE};
 use crate::error::{InferError, Result};
 use crate::kernel::KernelSession;
@@ -32,70 +32,6 @@ const REDUCED_GATED: usize = 96;
 const FULL_GROUPS: usize = 43;
 const REDUCED_GROUPS: usize = 24;
 const BRANCH_CHANNELS: usize = 48;
-
-fn copy_f32(dst: &mut [u8], src: &[u8], from: usize, to: usize, bytes: usize) {
-    dst[to..to + bytes].copy_from_slice(&src[from..from + bytes]);
-}
-
-fn convert_dense(out: &mut [u8], raw: &[u8], from: Filter, to: Filter, elements: usize) {
-    for i in 0..elements {
-        let at = from.weight + i * 2;
-        let value = half::f16::from_bits(u16::from_le_bytes([raw[at], raw[at + 1]])).to_f32();
-        let dst = to.weight + i * 4;
-        out[dst..dst + 4].copy_from_slice(&value.to_le_bytes());
-    }
-}
-
-fn convert_block(out: &mut [u8], raw: &[u8], from: &Block, to: &Block, hidden: usize) {
-    copy_f32(out, raw, from.norm_weight, to.norm_weight, CHANNELS * 4);
-    copy_f32(out, raw, from.norm_bias, to.norm_bias, CHANNELS * 4);
-    convert_dense(out, raw, from.expand, to.expand, hidden * 2 * 9 * CHANNELS);
-    copy_f32(out, raw, from.expand.bias, to.expand.bias, hidden * 2 * 4);
-    for (source, target, taps) in [
-        (from.square, to.square, 9usize),
-        (from.row, to.row, 11usize),
-        (from.column, to.column, 11usize),
-    ] {
-        copy_f32(out, raw, source.weight, target.weight, 8 * taps * 4);
-        copy_f32(out, raw, source.bias, target.bias, 8 * 4);
-    }
-    convert_dense(out, raw, from.project, to.project, hidden * CHANNELS * 9);
-    copy_f32(out, raw, from.project.bias, to.project.bias, CHANNELS * 4);
-    copy_f32(out, raw, from.gamma, to.gamma, CHANNELS * 4);
-}
-
-fn pack_fp32_weights(from: &Network, to: &Network, raw: &[u8]) -> Vec<u8> {
-    let mut out = vec![0u8; to.bytes];
-    convert_dense(&mut out, raw, from.first, to.first, 3 * CHANNELS * 9);
-    copy_f32(&mut out, raw, from.first.bias, to.first.bias, CHANNELS * 4);
-    for (fg, tg) in from.groups.iter().zip(&to.groups) {
-        for (fb, tb) in fg.full.iter().zip(&tg.full) {
-            convert_block(&mut out, raw, fb, tb, 170);
-        }
-        convert_dense(
-            &mut out,
-            raw,
-            fg.down,
-            tg.down,
-            CHANNELS * (CHANNELS / 4) * 9,
-        );
-        copy_f32(
-            &mut out,
-            raw,
-            fg.down.bias,
-            tg.down.bias,
-            (CHANNELS / 4) * 4,
-        );
-        for (fb, tb) in fg.reduced.iter().zip(&tg.reduced) {
-            convert_block(&mut out, raw, fb, tb, 96);
-        }
-        convert_dense(&mut out, raw, fg.up, tg.up, CHANNELS * (4 * CHANNELS) * 9);
-        copy_f32(&mut out, raw, fg.up.bias, tg.up.bias, (4 * CHANNELS) * 4);
-    }
-    convert_dense(&mut out, raw, from.last, to.last, CHANNELS * 48 * 9);
-    copy_f32(&mut out, raw, from.last.bias, to.last.bias, 48 * 4);
-    out
-}
 
 struct Layout {
     initial: usize,
@@ -1180,7 +1116,9 @@ pub(in crate::kernels) fn open(
             "MoESR HIP requires FP16, mixed, or FP32 precision".into(),
         ));
     }
-    if package.schema != 1 {
+    if package.schema != 1
+        && package.schema != pemulih_gambar_common::ModelFamily::MoESR.expected_schema()
+    {
         return Err(InferError::InvalidArgument(
             "Unsupported MoESR model payload version".into(),
         ));
@@ -1196,7 +1134,8 @@ pub(in crate::kernels) fn open(
     if reader.remaining_len() != 0 || package.section(4).len() != 32 {
         return Err(InferError::InvalidArgument("Invalid MoESR metadata".into()));
     }
-    let source = Network::new(false, false);
+    let source = Network::source(package.schema);
+    let src_elem = if package.schema == 1 { 2 } else { 4 };
     let data = package.section(3);
     if !package.section(2).is_empty() || data.len() != source.bytes {
         return Err(InferError::InvalidArgument(
@@ -1206,11 +1145,11 @@ pub(in crate::kernels) fn open(
     let fp32 = options.precision == Precision::Fp32;
     let (net, packed) = if fp32 {
         let net = Network::fp32();
-        let packed = pack_fp32_weights(&source, &net, data);
+        let packed = fp32_weights(&source, &net, data, src_elem);
         (net, packed)
     } else {
         let net = Network::new(true, false);
-        let packed = device_weights(&source, &net, data, false, false);
+        let packed = device_weights(&source, &net, data, false, false, src_elem);
         (net, packed)
     };
     let device = Device::open(options.device_id).map_err(InferError::from)?;

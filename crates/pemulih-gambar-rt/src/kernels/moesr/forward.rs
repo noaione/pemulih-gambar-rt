@@ -24,7 +24,7 @@ impl MoesrSession {
         narrow(tiles_x * tiles_y * self.padded.n, "MoESR tile count")
     }
 
-    fn launch(
+    pub(super) fn launch(
         &self,
         stream: CUstream,
         kernel: KernelFn,
@@ -62,7 +62,7 @@ impl MoesrSession {
         self.launch(stream, kernel, count, &mut params)
     }
 
-    fn conv(
+    pub(super) fn conv(
         &mut self,
         out: CUdeviceptr,
         input: CUdeviceptr,
@@ -601,6 +601,19 @@ impl MoesrSession {
         Ok(())
     }
 
+    pub(super) fn run_forward(
+        &mut self,
+        input: CUdeviceptr,
+        output: CUdeviceptr,
+        stream: CUstream,
+    ) -> Result<()> {
+        if self.fp32 {
+            self.forward_fp32(input, output, stream)
+        } else {
+            self.forward(input, output, stream)
+        }
+    }
+
     pub(super) fn execute(
         &mut self,
         input: CUdeviceptr,
@@ -624,7 +637,7 @@ impl MoesrSession {
             return Ok(());
         }
         self.bind_stream(target)?;
-        self.forward(input, output, target)
+        self.run_forward(input, output, target)
     }
 }
 

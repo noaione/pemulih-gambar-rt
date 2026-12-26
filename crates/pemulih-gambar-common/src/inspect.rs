@@ -11,7 +11,7 @@ use crate::schema::{
     GATERV2_MAX_LEVELS, GFISRV2_CONFIG, GateRV3Op, MOESR_CONFIG, MosrLayoutSpec, MosrUpsampler,
     SMOSR_CONFIG, SMOSR_FILTERS, SPAN_CONFIG, SPAN_FILTERS, dat2_parameter_sizes,
     esrgan_parameter_sizes, figsr_parameter_sizes, gaterv2_parameter_counts,
-    gfisrv2_parameter_sizes, moesr_parameter_sizes, mosr_parameter_sizes,
+    gfisrv2_parameter_sizes, moesr_parameter_sizes_for, mosr_parameter_sizes,
 };
 
 const MAGIC: &[u8; 8] = b"UMZINPKG";
@@ -888,7 +888,7 @@ fn read_moesr(
     checkpoint: Option<&[u8]>,
     problems: &mut Vec<String>,
 ) -> Option<MoESRMetadata> {
-    if schema != ModelFamily::MoESR.expected_schema() {
+    if schema != 1 && schema != ModelFamily::MoESR.expected_schema() {
         problems.push("Unsupported MoESR model payload version".to_string());
         return None;
     }
@@ -901,7 +901,7 @@ fn read_moesr(
     }
     // Validated just above.
     let checkpoint = checkpoint?;
-    let expected = sum_aligned_256(&moesr_parameter_sizes());
+    let expected = sum_aligned_256(&moesr_parameter_sizes_for(schema));
     if table.is_none() && expected == Some(weight_bytes) {
         return Some(MoESRMetadata {
             input_channels: MOESR_CONFIG[0],
@@ -1393,22 +1393,29 @@ mod tests {
     #[test]
     fn inspect_matches_written_moesr_package() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("moesr.ummodel");
         let arch: Vec<u8> = MOESR_CONFIG.iter().flat_map(|v| v.to_le_bytes()).collect();
-        let weight_len = sum_aligned_256(&moesr_parameter_sizes()).unwrap() as usize;
-        let weights = vec![0u8; weight_len];
         let ckpt = vec![0xabu8; DIGEST_SIZE];
-        let bytes = build_package_bytes(
-            ModelFamily::MoESR.id(),
-            1,
-            &[(1, &arch), (3, &weights), (4, &ckpt)],
-        );
-        std::fs::write(&path, bytes).unwrap();
+        for schema in [1, ModelFamily::MoESR.expected_schema()] {
+            let path = dir.path().join(format!("moesr-s{schema}.ummodel"));
+            let weight_len = sum_aligned_256(&moesr_parameter_sizes_for(schema)).unwrap() as usize;
+            let weights = vec![0u8; weight_len];
+            let bytes = build_package_bytes(
+                ModelFamily::MoESR.id(),
+                schema,
+                &[(1, &arch), (3, &weights), (4, &ckpt)],
+            );
+            std::fs::write(&path, bytes).unwrap();
 
-        let info = inspect_model(&path).unwrap();
-        assert!(info.supported(), "problems: {:?}", info.problems);
-        assert_eq!(info.family_name, Some("moesr"));
-        assert!(matches!(info.payload, Some(ModelPayload::MoESR(_))));
+            let info = inspect_model(&path).unwrap();
+            assert!(
+                info.supported(),
+                "schema {schema} problems: {:?}",
+                info.problems
+            );
+            assert_eq!(info.family_name, Some("moesr"));
+            assert_eq!(info.schema, schema);
+            assert!(matches!(info.payload, Some(ModelPayload::MoESR(_))));
+        }
     }
 
     #[test]

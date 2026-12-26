@@ -73,7 +73,8 @@ impl ModelFamily {
     pub const fn expected_schema(self) -> u32 {
         match self {
             // GateRV3 2: section 3 holds FP32 weights at twice the schedule's FP16 offsets.
-            Self::SMoSR | Self::GateRV3 => 2,
+            // MoESR 2: dense convolution weights are stored as FP32 instead of FP16.
+            Self::SMoSR | Self::GateRV3 | Self::MoESR => 2,
             _ => 1,
         }
     }

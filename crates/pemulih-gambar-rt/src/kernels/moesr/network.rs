@@ -121,10 +121,10 @@ impl Network {
         Self::build(padded, fused, 2)
     }
 
-    #[allow(
-        dead_code,
-        reason = "used by HIP backend mostly, and can be unused if HIP disabled"
-    )]
+    pub(super) fn source(schema: u32) -> Self {
+        Self::build(false, false, if schema == 1 { 2 } else { 4 })
+    }
+
     pub(super) fn fp32() -> Self {
         Self::build(false, false, 4)
     }

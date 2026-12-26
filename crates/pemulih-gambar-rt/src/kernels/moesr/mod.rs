@@ -2,6 +2,8 @@
 
 #[cfg(feature = "cuda")]
 mod forward;
+#[cfg(feature = "cuda")]
+mod forward_fp32;
 #[cfg(feature = "hip")]
 pub(super) mod hip;
 mod memory;
@@ -55,7 +57,7 @@ use self::memory::checked_shape;
 #[cfg(feature = "cuda")]
 use self::network::Network;
 #[cfg(feature = "cuda")]
-use self::weights::device_weights;
+use self::weights::{device_weights, fp32_weights};
 
 // The architecture constants are defined as `u32` because the model file stores them as `u32`;
 // the `usize` forms widen losslessly.
@@ -89,7 +91,7 @@ const DEFAULT_WORKSPACE_MIB: u64 = 512;
 #[cfg(feature = "cuda")]
 const MAX_WORKSPACE_MIB: u64 = 4096;
 #[cfg(feature = "cuda")]
-const PLAN_SCHEMA: u32 = 8;
+const PLAN_SCHEMA: u32 = 9;
 #[cfg(feature = "cuda")]
 const SAVED_PLAN_MARKER: u32 = 0x4d42;
 const CONFIGURATION: [u32; 10] = [
@@ -154,10 +156,20 @@ enum KernelFn {
     ProjectReducedResF16 = 24,
     ProjectReducedNormF32 = 25,
     ProjectReducedResF32 = 26,
+    FillNoiseFp32 = 27,
+    PackRgbFp32 = 28,
+    InputBiasNormFp32 = 29,
+    MishGateFp32 = 30,
+    ResidualFp32 = 31,
+    ResidualNormFp32 = 32,
+    ReduceNormFp32 = 33,
+    ExpandResidualNormFp32 = 34,
+    ExpandResidualAddFp32 = 35,
+    OutputFp32 = 36,
 }
 
 #[cfg(feature = "cuda")]
-const KERNEL_NAMES: [&str; 27] = [
+const KERNEL_NAMES: [&str; 37] = [
     "pack_rgb_f32",
     "pack_rgb_f16",
     "input_bias_norm",
@@ -185,6 +197,16 @@ const KERNEL_NAMES: [&str; 27] = [
     "project_reduced_res_f16",
     "project_reduced_norm_f32",
     "project_reduced_res_f32",
+    "fill_noise_fp32",
+    "pack_rgb_fp32",
+    "input_bias_norm_fp32",
+    "mish_gate_fp32",
+    "residual_fp32",
+    "residual_norm_fp32",
+    "reduce_norm_fp32",
+    "expand_residual_norm_fp32",
+    "expand_residual_add_fp32",
+    "output_fp32",
 ];
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -247,7 +269,7 @@ struct SharedResources {
     primary: PrimaryContext,
     activations: SharedBuffers,
     _module: CudaModule,
-    functions: [CUfunction; 27],
+    functions: [CUfunction; 37],
     _weights: DeviceBuffer,
     cudnn_shared: Option<CudnnHandleGuard>,
 }
@@ -271,7 +293,9 @@ pub struct MoesrSession {
     device_model: Network,
     model_path: Option<PathBuf>,
     model_digest: Digest,
+    schema: u32,
     fp16: bool,
+    fp32: bool,
     accumulate_fp16: bool,
     fused_gate: bool,
     graph: bool,
@@ -308,7 +332,7 @@ pub struct MoesrSession {
 #[cfg(feature = "cuda")]
 impl MoesrSession {
     pub fn open(package: &ModelPackage, options: &SessionOptions) -> Result<Self> {
-        if package.schema != 1 {
+        if package.schema != 1 && package.schema != ModelFamily::MoESR.expected_schema() {
             return Err(InferError::InvalidArgument(
                 "Unsupported MoESR model payload version".into(),
             ));
@@ -324,14 +348,19 @@ impl MoesrSession {
         if reader.remaining_len() != 0 || package.section(4).len() != 32 {
             return Err(InferError::InvalidArgument("Invalid MoESR metadata".into()));
         }
-        let model = Network::new(false, false);
+        let schema = package.schema;
+        let src_elem = if schema == 1 { 2 } else { 4 };
+        let model = Network::source(schema);
         let data = package.section(3);
         if !package.section(2).is_empty() || data.len() != model.bytes {
             return Err(InferError::InvalidArgument(
                 "Invalid MoESR weight layout".into(),
             ));
         }
-        if !matches!(options.precision, Precision::Mixed | Precision::Fp16) {
+        if !matches!(
+            options.precision,
+            Precision::Mixed | Precision::Fp16 | Precision::Fp32
+        ) {
             return Err(InferError::InvalidArgument(
                 "Unsupported MoESR session precision".into(),
             ));
@@ -354,14 +383,22 @@ impl MoesrSession {
         }
 
         let fp16 = options.precision == Precision::Fp16;
+        let fp32 = options.precision == Precision::Fp32;
         let accumulate_fp16 = fp16;
-        let device_model = Network::new(true, fused_gate);
+        if fp32 {
+            fused_gate = false;
+        }
+        let device_model = if fp32 {
+            Network::fp32()
+        } else {
+            Network::new(true, fused_gate)
+        };
 
         let primary = PrimaryContext::retain(options.device_id)?;
         let _scope = primary.scope()?;
         let (cubins, ptx) = kernel_images(ModelFamily::MoESR);
         let (module, image) = primary.load_kernel_module(cubins, ptx)?;
-        let mut functions = [CUfunction::NULL; 27];
+        let mut functions = [CUfunction::NULL; 37];
         for (i, name) in KERNEL_NAMES.iter().enumerate() {
             functions[i] = module.function(name)?;
         }
@@ -390,7 +427,18 @@ impl MoesrSession {
         ];
         let cudnn_shared = CudnnHandleGuard::create()?;
 
-        let packed = device_weights(&model, &device_model, data, fused_gate, accumulate_fp16);
+        let packed = if fp32 {
+            fp32_weights(&model, &device_model, data, src_elem)
+        } else {
+            device_weights(
+                &model,
+                &device_model,
+                data,
+                fused_gate,
+                accumulate_fp16,
+                src_elem,
+            )
+        };
         let dev_weights = DeviceBuffer::alloc(
             primary.context,
             primary.device,
@@ -408,6 +456,7 @@ impl MoesrSession {
                 image,
                 primary.device,
                 fp16,
+                fp32,
                 fused_gate,
                 workspace_limit,
             ) {
@@ -440,7 +489,9 @@ impl MoesrSession {
             device_model,
             model_path: package.path.clone(),
             model_digest: package.digest,
+            schema,
             fp16,
+            fp32,
             accumulate_fp16,
             fused_gate,
             graph: options.enable_cuda_graph,
@@ -703,7 +754,9 @@ impl KernelSession for MoesrSession {
     }
 
     fn kernel_message(&self) -> String {
-        let base = if self.fp16 {
+        let base = if self.fp32 {
+            "MoESR NHWC FP32 (strict IEEE, no TF32)"
+        } else if self.fp16 {
             if self.fused_gate {
                 "MoESR fused NHWC FP16"
             } else {
@@ -755,7 +808,9 @@ impl KernelSession for MoesrSession {
             device_model: self.device_model.clone(),
             model_path: self.model_path.clone(),
             model_digest: self.model_digest,
+            schema: self.schema,
             fp16: self.fp16,
+            fp32: self.fp32,
             accumulate_fp16: self.accumulate_fp16,
             fused_gate: self.fused_gate,
             graph: self.graph,
