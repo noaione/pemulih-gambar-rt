@@ -5,6 +5,8 @@
 ### Added
 
 - **CUDA `fp32` precision for GateRV2 and MoESR** (strict IEEE FP32, no TF32). Every model family now supports `fp32`, `mixed`, and `fp16` on CUDA, HIP, and Vulkan.
+  - **MoESR** defaults to fused Winograd `F(2×2, 3×3)` FP32 kernels (`fused_gate=1`, ~44% lower single-session batch-2 VRAM than cuDNN); pass `fused_gate=0` for cuDNN Winograd.
+  - **GateRV2** uses specialized 32-channel local-gate and vectorized aligned-inception FP32 kernels.
 
 ### Changed
 

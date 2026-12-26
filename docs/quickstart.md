@@ -126,7 +126,7 @@ The options below apply to the **CUDA** backend (`0` or `1` unless a range is sh
 
 | Option | Default | Effect |
 | --- | ---: | --- |
-| `fused_gate` | `1` | `1` uses fused tensor-core/depthwise kernels; `0` falls back to cuDNN. |
+| `fused_gate` | `1` | `1` uses fused kernels (tensor-core in `"mixed"`/`"fp16"`, Winograd in `"fp32"` for ~40% less VRAM); `0` uses cuDNN (slightly faster in `"fp32"` with higher VRAM). |
 | `workspace_mib` | `512` | Max cuDNN tuning workspace in MiB (`0`–`4096`), mainly for `fused_gate=0`. |
 
 ### GFISRv2
