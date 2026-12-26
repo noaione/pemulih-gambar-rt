@@ -194,17 +194,44 @@ fn pack_weights(raw: &[u8], precision: MetalPrecision) -> Result<(Vec<u8>, Packe
         push_conv_weights(&mut bytes, &taps[2], precision)?,
     ];
 
-    // upsampler: 48 -> 12 (3x3), pad cout 12 -> 16.
+    // upsampler: 48 -> 12 (3x3), pad cout 12 -> 16, transform to Winograd F(2x2, 3x3).
     let fu = net.filters[UPSAMPLER];
     let wu = read_f32_slice(raw, fu.weight, fu.elements());
     let mut bu = read_f32_slice(raw, fu.bias, fu.cout as usize);
     let mut wu_pad = vec![0.0f32; 16 * 9 * C];
     wu_pad[..12 * 9 * C].copy_from_slice(&wu);
     bu.resize(16, 0.0);
+    let up_wino = if precision == MetalPrecision::Fp32 {
+        let mut f32_bytes = Vec::with_capacity(wu_pad.len() * 4);
+        for &v in &wu_pad {
+            f32_bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        append_ohwi_winograd_f32(&f32_bytes, 0, C, 16, &mut bytes)?
+    } else {
+        let mut f16_bytes = Vec::with_capacity(wu_pad.len() * 2);
+        let mut ok = true;
+        for &v in &wu_pad {
+            let h = f16::from_f32(v);
+            if v.is_finite() && h.is_infinite() {
+                ok = false;
+                break;
+            }
+            f16_bytes.extend_from_slice(&h.to_le_bytes());
+        }
+        if ok {
+            append_ohwi_winograd_f16(&f16_bytes, 0, C, 16, &mut bytes)?.unwrap_or(-1)
+        } else {
+            -1
+        }
+    };
     let upsampler = FilterOffsets {
-        w: push_conv_weights(&mut bytes, &wu_pad, precision)?,
+        w: if up_wino >= 0 {
+            0
+        } else {
+            push_conv_weights(&mut bytes, &wu_pad, precision)?
+        },
         b: push_conv_bias(&mut bytes, &bu, precision)?,
-        wino: -1,
+        wino: up_wino,
     };
 
     let _ = CONV_CAT;
@@ -310,17 +337,9 @@ fn build_graph(
         push.weights[0] = f.w as i32;
         push.weights[1] = f.b as i32;
         let (kernel, bn, bm, threads) = match (precision, cout) {
-            (MetalPrecision::Fp32, _) => {
-                let groups = (cout as usize).div_ceil(32) * pixels.div_ceil(32);
-                ops.push(DispatchOp {
-                    kernel: "gaterv3_conv_f32",
-                    mode: OpMode::Standard,
-                    push,
-                    groups,
-                    threads: [8, 8, 1],
-                });
-                return;
-            }
+            (MetalPrecision::Fp32, c) if c <= 32 => ("gaterv3_conv3_sg_f32_n32", 32, 64, 64),
+            (MetalPrecision::Fp32, c) if c >= 128 => ("gaterv3_conv3_sg_f32_n128", 128, 64, 256),
+            (MetalPrecision::Fp32, _) => ("gaterv3_conv3_sg_f32_n64", 64, 64, 128),
             (MetalPrecision::Mixed, c) if c <= 32 => ("gaterv3_conv3_sg_n32_mixed", 32, 128, 128),
             (MetalPrecision::Mixed, _) => ("gaterv3_conv3_sg_mixed", 64, 64, 128),
             (MetalPrecision::Fp16, c) if c <= 32 => ("gaterv3_conv3_sg_n32_f16", 32, 128, 128),
@@ -440,8 +459,35 @@ fn build_graph(
         threads: [192, 1, 1],
     });
 
-    // upsampler: 48 -> 16 (12 used) -> state_b
-    push_direct(&mut ops, tmp, FEATURES, state_b, 16, p.upsampler);
+    // upsampler: 48 -> 16 (12 used) -> state_b (Winograd F(2x2, 3x3))
+    if p.upsampler.wino >= 0 {
+        let up_kernel = match precision {
+            MetalPrecision::Fp32 => "span_winograd_up_f32",
+            MetalPrecision::Mixed => "span_winograd_up_mixed",
+            MetalPrecision::Fp16 => "span_winograd_up_f16",
+        };
+        ops.push(DispatchOp {
+            kernel: up_kernel,
+            mode: OpMode::Standard,
+            push: Push {
+                offsets: [tmp, -1, -1, -1],
+                channels: [FEATURES, 0, 0, 0],
+                weights: [p.upsampler.wino, p.upsampler.b as i32, 0, 0],
+                output_offset: state_b,
+                output_channels: 16,
+                h,
+                w,
+                batch: n,
+                kernel_size: 3,
+                mixed,
+                ..Push::default()
+            },
+            groups: wino_groups,
+            threads: [64, 1, 1],
+        });
+    } else {
+        push_direct(&mut ops, tmp, FEATURES, state_b, 16, p.upsampler);
+    }
 
     // ShuffleRgb: [N, h, w, 16] -> 2x RGB
     let out_h = h * SCALE;
@@ -866,6 +912,9 @@ impl KernelSession for MetalSpanSession {
         let shuffle_copy_tiled = Retained::from(self.context.pipeline(copy_name)?);
         let shuffle_planar_tiled = Retained::from(self.context.pipeline(planar_name)?);
 
+        let profile = std::env::var_os("PGRT_METAL_PROFILE").is_some_and(|v| v == "1");
+        let mut profiled = false;
+
         self.tiler.run_fused(
             &mut self.context,
             &plan,
@@ -873,8 +922,148 @@ impl KernelSession for MetalSpanSession {
             &io_refs,
             page.input,
             page.output,
-            |_ctx, _cmd, encoder, model_idx, tiled| {
+            |ctx, _cmd, encoder, model_idx, tiled| {
                 let batch = &model_batches[model_idx];
+                if profile && !profiled && model_idx == 0 {
+                    profiled = true;
+                    let mut by_key: std::collections::BTreeMap<String, (usize, f64)> =
+                        std::collections::BTreeMap::new();
+                    let mut total_ms = 0.0;
+                    for (op, pipeline) in
+                        graphs[model_idx].ops.iter().zip(&graph_pipelines[model_idx])
+                    {
+                        let mut push = op.push;
+                        let ms = ctx.submit_and_time(|pcmd| {
+                            let enc = pcmd.computeCommandEncoder().ok_or_else(|| {
+                                MetalError::Runtime("Failed to create compute encoder".into())
+                            })?;
+                            match op.mode {
+                                OpMode::Standard => unsafe {
+                                    MetalContext::dispatch_with_bytes(
+                                        &enc,
+                                        pipeline,
+                                        &[
+                                            arena.raw(),
+                                            weights_buf.raw(),
+                                            io_buffers[model_idx].raw(),
+                                            io_buffers[model_idx].raw(),
+                                        ],
+                                        &push,
+                                        [op.groups.max(1), 1, 1],
+                                        op.threads,
+                                    );
+                                },
+                                OpMode::PackRgb => {
+                                    push.more[0] = tiled.extract_record;
+                                    unsafe {
+                                        MetalContext::dispatch_with_bytes(
+                                            &enc,
+                                            &pack_tiled,
+                                            &[
+                                                arena.raw(),
+                                                weights_buf.raw(),
+                                                tiled.arena.raw(),
+                                                tiled.args.raw(),
+                                            ],
+                                            &push,
+                                            [op.groups.max(1), 1, 1],
+                                            op.threads,
+                                        );
+                                    }
+                                }
+                                OpMode::ShuffleRgb => {
+                                    push.more[0] = tiled.extract_record;
+                                    let pixels = (push.batch * push.h * push.w) as usize;
+                                    let groups = pixels.div_ceil(64);
+                                    if tiled.skip_copy {
+                                        push.scratch = 0;
+                                        unsafe {
+                                            MetalContext::dispatch_with_bytes(
+                                                &enc,
+                                                &shuffle_copy_tiled,
+                                                &[
+                                                    arena.raw(),
+                                                    weights_buf.raw(),
+                                                    tiled.arena.raw(),
+                                                    tiled.args.raw(),
+                                                ],
+                                                &push,
+                                                [groups.max(1), 1, 1],
+                                                [64, 1, 1],
+                                            );
+                                        }
+                                    } else {
+                                        push.scratch = 1;
+                                        push.output_offset = (batch.output_offset / 4) as i32;
+                                        unsafe {
+                                            enc.setBuffer_offset_atIndex(
+                                                Some(tiled.args.raw()),
+                                                0,
+                                                5,
+                                            );
+                                            MetalContext::dispatch_with_bytes(
+                                                &enc,
+                                                &shuffle_planar_tiled,
+                                                &[
+                                                    arena.raw(),
+                                                    weights_buf.raw(),
+                                                    tiled.arena.raw(),
+                                                    io_buffers[model_idx].raw(),
+                                                ],
+                                                &push,
+                                                [groups.max(1), 1, 1],
+                                                [64, 1, 1],
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                            enc.endEncoding();
+                            Ok(())
+                        })?;
+                        total_ms += ms;
+                        let key = if op.kernel.contains("winograd48") {
+                            format!("{} scratch={}", op.kernel, op.push.scratch)
+                        } else if op.kernel.contains("conv") {
+                            format!(
+                                "{} {}->{} k={}",
+                                op.kernel,
+                                op.push.channels[0],
+                                op.push.output_channels,
+                                op.push.kernel_size
+                            )
+                        } else {
+                            op.kernel.to_string()
+                        };
+                        let e = by_key.entry(key).or_insert((0, 0.0));
+                        e.0 += 1;
+                        e.1 += ms;
+                    }
+                    let mb = |b: usize| b as f64 / (1024.0 * 1024.0);
+                    let io_total: usize = io_buffers.iter().map(Buffer::len).sum();
+                    eprintln!(
+                        "=== SPAN memory ({:?}, ov={}) weights={:.1} MB arena={:.1} MB io={:.1} MB tiler={:.1} MB allocated={:.1} MB ===",
+                        self.precision,
+                        options.overlap,
+                        mb(weights_buf.len()),
+                        mb(arena.len()),
+                        mb(io_total),
+                        mb(tiled.arena.len() + tiled.args.len()),
+                        mb(ctx.current_allocated_size() as usize),
+                    );
+                    eprintln!(
+                        "=== SPAN profile ({:?}, {}x{}x{}) total_gpu={total_ms:.2} ms ===",
+                        self.precision, batch.shape.dimensions[0], batch.tile_h, batch.tile_w
+                    );
+                    let mut rows: Vec<_> = by_key.into_iter().collect();
+                    rows.sort_by(|a, b| b.1.1.total_cmp(&a.1.1));
+                    for (k, (cnt, ms)) in rows {
+                        eprintln!(
+                            "  {k:44} {cnt:3} ops {ms:7.3} ms ({:5.1}%)",
+                            100.0 * ms / total_ms
+                        );
+                    }
+                }
                 encode_graph(
                     encoder,
                     &graph_pipelines[model_idx],
