@@ -150,9 +150,9 @@ fn open_hip(_: &ModelPackage, _: &SessionOptions) -> Result<Box<dyn KernelSessio
 fn open_metal(package: &ModelPackage, options: &SessionOptions) -> Result<Box<dyn KernelSession>> {
     match package.family {
         ModelFamily::GateRV3 => gaterv3::metal::open(package, options),
+        ModelFamily::SMoSR => smosr::metal::open(package, options),
         other => Err(InferError::Unimplemented(match other {
             ModelFamily::GateRV2 => "GateRV2 Metal backend",
-            ModelFamily::SMoSR => "SMoSR Metal backend",
             ModelFamily::FiGSR => "FiGSR Metal backend",
             ModelFamily::MoESR => "MoESR Metal backend",
             ModelFamily::MoSR => "MoSR Metal backend",
@@ -161,7 +161,7 @@ fn open_metal(package: &ModelPackage, options: &SessionOptions) -> Result<Box<dy
             ModelFamily::DAT2 => "DAT2 Metal backend",
             ModelFamily::SPAN => "SPAN Metal backend",
             ModelFamily::FDAT => "FDAT Metal backend",
-            ModelFamily::GateRV3 => unreachable!(),
+            ModelFamily::GateRV3 | ModelFamily::SMoSR => unreachable!(),
         })),
     }
 }

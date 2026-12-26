@@ -20,6 +20,7 @@ const SOURCES: &[&str] = &[
     "shaders/gaterv3/mean.metal",
     "shaders/gaterv3/inception.metal",
     "shaders/gaterv3/attention.metal",
+    "shaders/smosr/ops.metal",
 ];
 
 fn main() {
