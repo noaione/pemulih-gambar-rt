@@ -1193,6 +1193,64 @@ fn hip_device_memory(py: Python<'_>, device_id: i32) -> PyResult<Bound<'_, PyDic
     Ok(dict)
 }
 
+/// Returns current free/used/total device-local memory for one Vulkan device.
+#[cfg(not(feature = "vulkan"))]
+#[pyfunction]
+#[pyo3(signature = (device_id = 0))]
+fn vulkan_device_memory(_py: Python<'_>, device_id: i32) -> PyResult<Bound<'_, PyDict>> {
+    let _ = device_id;
+    Err(PyRuntimeError::new_err(
+        "This build has no Vulkan backend; rebuild with the `vulkan` feature",
+    ))
+}
+
+/// Returns current free/used/total device-local memory for one Vulkan device.
+#[cfg(feature = "vulkan")]
+#[pyfunction]
+#[pyo3(signature = (device_id = 0))]
+fn vulkan_device_memory(py: Python<'_>, device_id: i32) -> PyResult<Bound<'_, PyDict>> {
+    let info = pemulih_gambar_rt::vulkan_device_vram_info(device_id)
+        .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+    let dict = PyDict::new(py);
+    dict.set_item("device_id", device_id)?;
+    dict.set_item("free_bytes", info.free_bytes)?;
+    dict.set_item("total_bytes", info.total_bytes)?;
+    dict.set_item(
+        "used_bytes",
+        info.total_bytes.saturating_sub(info.free_bytes),
+    )?;
+    Ok(dict)
+}
+
+/// Returns current free/used/total memory budget for one Metal device.
+#[cfg(not(all(feature = "metal", target_os = "macos")))]
+#[pyfunction]
+#[pyo3(signature = (device_id = 0))]
+fn metal_device_memory(_py: Python<'_>, device_id: i32) -> PyResult<Bound<'_, PyDict>> {
+    let _ = device_id;
+    Err(PyRuntimeError::new_err(
+        "This build has no Metal backend; rebuild on macOS with the `metal` feature",
+    ))
+}
+
+/// Returns current free/used/total memory budget for one Metal device.
+#[cfg(all(feature = "metal", target_os = "macos"))]
+#[pyfunction]
+#[pyo3(signature = (device_id = 0))]
+fn metal_device_memory(py: Python<'_>, device_id: i32) -> PyResult<Bound<'_, PyDict>> {
+    let info = pemulih_gambar_rt::metal_device_vram_info(device_id)
+        .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+    let dict = PyDict::new(py);
+    dict.set_item("device_id", device_id)?;
+    dict.set_item("free_bytes", info.free_bytes)?;
+    dict.set_item("total_bytes", info.total_bytes)?;
+    dict.set_item(
+        "used_bytes",
+        info.total_bytes.saturating_sub(info.free_bytes),
+    )?;
+    Ok(dict)
+}
+
 /// Lists Metal GPUs in `device_id` order for `backend="metal"` sessions; empty in a
 /// build without the Metal backend or outside macOS.
 #[cfg(not(all(feature = "metal", target_os = "macos")))]
@@ -1260,7 +1318,9 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(peek_model, m)?)?;
     m.add_function(wrap_pyfunction!(whole_page_tile, m)?)?;
     m.add_function(wrap_pyfunction!(vulkan_devices, m)?)?;
+    m.add_function(wrap_pyfunction!(vulkan_device_memory, m)?)?;
     m.add_function(wrap_pyfunction!(metal_devices, m)?)?;
+    m.add_function(wrap_pyfunction!(metal_device_memory, m)?)?;
     m.add_function(wrap_pyfunction!(hip_devices, m)?)?;
     m.add_function(wrap_pyfunction!(hip_device_memory, m)?)?;
     Ok(())

@@ -80,6 +80,13 @@ pub fn preload_loader(directories: &[&Path]) -> Result<()> {
     Ok(())
 }
 
+/// Free and total device-local memory in bytes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VramInfo {
+    pub free_bytes: u64,
+    pub total_bytes: u64,
+}
+
 /// What GateRV3 needs to know about one compute-capable GPU.
 #[derive(Debug, Clone)]
 pub struct AdapterInfo {
@@ -134,6 +141,8 @@ pub struct Context {
     pub instance: ash::Instance,
     pub instance_version: u32,
     device: Option<ash::Device>,
+    physical_device: vk::PhysicalDevice,
+    has_memory_budget: bool,
     pub queue: vk::Queue,
     pub pool: vk::CommandPool,
     pub fence: vk::Fence,
@@ -200,6 +209,8 @@ impl Context {
             instance,
             instance_version,
             device: None,
+            physical_device: vk::PhysicalDevice::null(),
+            has_memory_budget: false,
             queue: vk::Queue::null(),
             pool: vk::CommandPool::null(),
             fence: vk::Fence::null(),
@@ -400,6 +411,7 @@ impl Context {
         cooperative_matrix: bool,
     ) -> Result<()> {
         let instance = &self.instance;
+        self.physical_device = adapter.handle;
         self.memory = unsafe { instance.get_physical_device_memory_properties(adapter.handle) };
         let properties = unsafe { instance.get_physical_device_properties(adapter.handle) };
         self.limits = properties.limits;
@@ -421,6 +433,10 @@ impl Context {
         let mut extensions = Vec::new();
         if has_extension(&available, PORTABILITY_SUBSET) {
             extensions.push(PORTABILITY_SUBSET.as_ptr());
+        }
+        self.has_memory_budget = has_extension(&available, ash::ext::memory_budget::NAME);
+        if self.has_memory_budget {
+            extensions.push(ash::ext::memory_budget::NAME.as_ptr());
         }
         if cooperative_matrix {
             extensions.push(ash::khr::cooperative_matrix::NAME.as_ptr());
@@ -457,6 +473,15 @@ impl Context {
             unsafe { device.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None) }
                 .check("Create Vulkan pipeline cache")?;
         Ok(())
+    }
+
+    /// Free and total device-local memory reported for the open device.
+    /// Uses `VK_EXT_memory_budget` when supported; otherwise reports heap size with `free_bytes = 0`.
+    pub fn vram_info(&self) -> VramInfo {
+        if self.physical_device == vk::PhysicalDevice::null() {
+            return VramInfo::default();
+        }
+        query_vram_info(&self.instance, self.physical_device, self.has_memory_budget)
     }
 
     /// Replaces the (empty) pipeline cache with the one saved in `dir` for this driver and
@@ -667,9 +692,62 @@ impl Drop for Context {
 }
 
 /// Lists the GPUs a session can select by `device_id`, in the same order.
+fn query_vram_info(
+    instance: &ash::Instance,
+    physical_device: vk::PhysicalDevice,
+    has_memory_budget: bool,
+) -> VramInfo {
+    let (memory, budget) = if has_memory_budget {
+        let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+        let mut props = vk::PhysicalDeviceMemoryProperties2::default().push(&mut budget);
+        unsafe { instance.get_physical_device_memory_properties2(physical_device, &mut props) };
+        (props.memory_properties, Some(budget))
+    } else {
+        let memory = unsafe { instance.get_physical_device_memory_properties(physical_device) };
+        (memory, None)
+    };
+    let mut total_bytes = 0u64;
+    let mut free_bytes = 0u64;
+    let count = memory.memory_heap_count as usize;
+    for i in 0..count {
+        let heap = memory.memory_heaps[i];
+        if !heap.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL) {
+            continue;
+        }
+        total_bytes = total_bytes.saturating_add(heap.size);
+        if let Some(ref b) = budget {
+            free_bytes =
+                free_bytes.saturating_add(b.heap_budget[i].saturating_sub(b.heap_usage[i]));
+        }
+    }
+    VramInfo {
+        free_bytes: free_bytes.min(total_bytes),
+        total_bytes,
+    }
+}
+
 pub fn enumerate_adapters() -> Result<Vec<AdapterInfo>> {
     let context = Context::open_instance()?;
     Ok(context.adapters()?.into_iter().map(|a| a.info).collect())
+}
+
+/// Free and total device-local memory for the Vulkan adapter at `device_id`.
+pub fn device_vram_info(device_id: i32) -> Result<VramInfo> {
+    let index = usize::try_from(device_id)
+        .map_err(|_| VulkanError::Unsupported(format!("Invalid Vulkan device_id: {device_id}")))?;
+    let context = Context::open_instance()?;
+    let adapters = context.adapters()?;
+    let adapter = adapters
+        .get(index)
+        .ok_or_else(|| VulkanError::Unsupported(format!("Vulkan device_id {device_id} not found")))?;
+    let available = unsafe {
+        context
+            .instance
+            .enumerate_device_extension_properties(adapter.handle)
+    }
+    .check("Enumerate Vulkan device extensions")?;
+    let has_budget = has_extension(&available, ash::ext::memory_budget::NAME);
+    Ok(query_vram_info(&context.instance, adapter.handle, has_budget))
 }
 
 /// A buffer with its own dedicated allocation, optionally persistently mapped.

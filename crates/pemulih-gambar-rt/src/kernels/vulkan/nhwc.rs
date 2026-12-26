@@ -2233,6 +2233,7 @@ impl KernelSession for NhwcSession {
 
     fn estimate_memory(&self, shape: Shape) -> Result<MemoryInfo> {
         let compiled = self.compile_graph(shape)?;
+        let vram = self.context.vram_info();
         Ok(MemoryInfo {
             buffer_bytes: [
                 self.weights.bytes,
@@ -2240,7 +2241,8 @@ impl KernelSession for NhwcSession {
                 0,
                 (compiled.in_rgb_bytes + compiled.out_rgb_bytes) as u64,
             ],
-            ..Default::default()
+            device_free: vram.free_bytes,
+            device_total: vram.total_bytes,
         })
     }
 

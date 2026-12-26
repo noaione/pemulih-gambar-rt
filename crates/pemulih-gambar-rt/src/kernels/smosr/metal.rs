@@ -646,8 +646,7 @@ impl KernelSession for MetalSmosrSession {
         let graph = build_graph(&self.net, self.precision, dims.n, dims.h, dims.w)?;
         let in_bytes = (dims.n as u64) * 3 * (dims.h as u64) * (dims.w as u64) * 4;
         let out_bytes = in_bytes * (SCALE as u64) * (SCALE as u64);
-        let total = self.context.recommended_max_working_set_size();
-        let used = self.context.current_allocated_size();
+        let vram = self.context.vram_info();
         Ok(MemoryInfo {
             buffer_bytes: [
                 self.weights_buf.len() as u64,
@@ -655,8 +654,8 @@ impl KernelSession for MetalSmosrSession {
                 0,
                 in_bytes + out_bytes,
             ],
-            device_free: total.saturating_sub(used),
-            device_total: total,
+            device_free: vram.free_bytes,
+            device_total: vram.total_bytes,
         })
     }
 

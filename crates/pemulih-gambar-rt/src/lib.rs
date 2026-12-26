@@ -1,13 +1,18 @@
 pub mod error;
 pub mod kernel;
 pub mod kernels;
+#[cfg(all(feature = "metal", target_os = "macos"))]
+mod metal_tiler;
 mod providers;
 pub mod session;
 pub mod tiler;
-#[cfg(any(feature = "cuda", feature = "hip", feature = "vulkan", feature = "metal"))]
+#[cfg(any(
+    feature = "cuda",
+    feature = "hip",
+    feature = "vulkan",
+    feature = "metal"
+))]
 mod tiling;
-#[cfg(all(feature = "metal", target_os = "macos"))]
-mod metal_tiler;
 #[cfg(feature = "vulkan")]
 mod vulkan_tiler;
 
@@ -28,10 +33,10 @@ pub fn load_cuda_libraries(_: &[&std::path::Path], _: bool) -> Result<Vec<std::p
 #[cfg(feature = "hip")]
 pub use pemulih_gambar_hip::{DeviceInfo as HipAdapter, VramInfo as HipVramInfo};
 #[cfg(all(feature = "metal", target_os = "macos"))]
-pub use pemulih_gambar_metal::DeviceInfo as MetalAdapter;
+pub use pemulih_gambar_metal::{DeviceInfo as MetalAdapter, VramInfo as MetalVramInfo};
 #[cfg(feature = "vulkan")]
 pub use pemulih_gambar_vulkan::{
-    AdapterInfo as VulkanAdapter, enumerate_adapters as vulkan_adapters,
+    AdapterInfo as VulkanAdapter, VramInfo as VulkanVramInfo, enumerate_adapters as vulkan_adapters,
 };
 pub use providers::{available_providers, get_providers, preload_dll_libraries};
 
@@ -82,6 +87,17 @@ pub fn hip_device_vram_info(device_id: i32) -> Result<HipVramInfo> {
 pub fn metal_adapters() -> Result<Vec<MetalAdapter>> {
     pemulih_gambar_metal::enumerate_devices().map_err(Into::into)
 }
+
+#[cfg(all(feature = "metal", target_os = "macos"))]
+pub fn metal_device_vram_info(device_id: i32) -> Result<MetalVramInfo> {
+    pemulih_gambar_metal::device_vram_info(device_id).map_err(Into::into)
+}
+
+#[cfg(feature = "vulkan")]
+pub fn vulkan_device_vram_info(device_id: i32) -> Result<VulkanVramInfo> {
+    pemulih_gambar_vulkan::device_vram_info(device_id).map_err(error::vk_err)
+}
+
 pub use session::{
     Backend, CacheStatus, InferenceSession, MemoryInfo, SessionInfo, SessionOptions,
 };

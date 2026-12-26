@@ -39,6 +39,13 @@ pub enum KernelVariant {
     TensorOps,
 }
 
+/// Free and total device memory budget in bytes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VramInfo {
+    pub free_bytes: u64,
+    pub total_bytes: u64,
+}
+
 /// Capabilities and memory budgets reported for one Metal device.
 #[derive(Debug, Clone)]
 pub struct DeviceInfo {
@@ -60,7 +67,7 @@ mod macos {
     use objc2::runtime::ProtocolObject;
     use objc2_metal::{MTLCopyAllDevices, MTLCreateSystemDefaultDevice, MTLDevice, MTLGPUFamily};
 
-    use super::{DeviceInfo, MetalError, Result};
+    use super::{DeviceInfo, MetalError, Result, VramInfo};
 
     fn all_devices() -> Retained<objc2_foundation::NSArray<ProtocolObject<dyn MTLDevice>>> {
         MTLCopyAllDevices()
@@ -91,6 +98,18 @@ mod macos {
             max_buffer_length: device.maxBufferLength() as u64,
             max_threadgroup_memory_length: device.maxThreadgroupMemoryLength() as u64,
         }
+    }
+
+    pub fn device_vram_info(device_id: i32) -> Result<VramInfo> {
+        autoreleasepool(|_| {
+            let device = open_device(device_id)?;
+            let total_bytes = device.recommendedMaxWorkingSetSize();
+            let used_bytes = device.currentAllocatedSize() as u64;
+            Ok(VramInfo {
+                free_bytes: total_bytes.saturating_sub(used_bytes),
+                total_bytes,
+            })
+        })
     }
 
     pub fn enumerate_devices() -> Result<Vec<DeviceInfo>> {
@@ -137,7 +156,14 @@ mod macos {
 #[cfg(target_os = "macos")]
 pub(crate) use macos::device_info;
 #[cfg(target_os = "macos")]
-pub use macos::{enumerate_devices, has_supported_device, open_device};
+pub use macos::{device_vram_info, enumerate_devices, has_supported_device, open_device};
+
+#[cfg(not(target_os = "macos"))]
+pub fn device_vram_info(_device_id: i32) -> Result<VramInfo> {
+    Err(MetalError::Unsupported(
+        "Metal is only available on macOS".into(),
+    ))
+}
 
 #[cfg(not(target_os = "macos"))]
 pub fn enumerate_devices() -> Result<Vec<DeviceInfo>> {

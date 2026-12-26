@@ -118,6 +118,15 @@ impl MetalContext {
         self.device.recommendedMaxWorkingSetSize()
     }
 
+    pub fn vram_info(&self) -> crate::VramInfo {
+        let total_bytes = self.recommended_max_working_set_size();
+        let used_bytes = self.current_allocated_size();
+        crate::VramInfo {
+            free_bytes: total_bytes.saturating_sub(used_bytes),
+            total_bytes,
+        }
+    }
+
     pub fn new_buffer(&self, bytes: usize) -> Result<Buffer> {
         self.new_buffer_mode(bytes, MTLResourceOptions::StorageModeShared)
     }

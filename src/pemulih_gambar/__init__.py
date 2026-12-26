@@ -27,9 +27,11 @@ from ._native import (
     hip_devices,
     load_cuda_libraries,
     load_hip_libraries,
+    metal_device_memory,
     metal_devices,
     peek_model,
     preload_dll_libraries,
+    vulkan_device_memory,
     vulkan_devices,
     whole_page_tile,
 )
@@ -59,9 +61,11 @@ __all__ = [
     "hip_devices",
     "load_cuda_libraries",
     "load_hip_libraries",
+    "metal_device_memory",
     "metal_devices",
     "peek_model",
     "preload_dll_libraries",
+    "vulkan_device_memory",
     "vulkan_devices",
     "whole_page_tile",
 ]

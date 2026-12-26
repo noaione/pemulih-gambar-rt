@@ -7,8 +7,8 @@ use pemulih_gambar_common::{
     ModelInfo, ModelPackage, Precision, Shape, TilingConstraints, TilingOptions,
 };
 use pemulih_gambar_metal::{
-    Buffer, MTLCommandBuffer, MTLCommandEncoder, MTLComputeCommandEncoder,
-    MTLComputePipelineState, MetalContext, MetalError, ProtocolObject, Retained,
+    Buffer, MTLCommandBuffer, MTLCommandEncoder, MTLComputeCommandEncoder, MTLComputePipelineState,
+    MetalContext, MetalError, ProtocolObject, Retained,
 };
 
 use super::network::{GateShape, ModelFile, OpKind, TensorGeom};
@@ -1304,8 +1304,7 @@ impl KernelSession for MetalGaterv3Session {
             self.use_tensor_ops,
         )?;
         let io_bytes = (padded.n as u64) * 3 * (padded.h as u64) * (padded.w as u64) * 4;
-        let total = self.context.recommended_max_working_set_size();
-        let used = self.context.current_allocated_size();
+        let vram = self.context.vram_info();
         Ok(MemoryInfo {
             buffer_bytes: [
                 self.weights_buf.len() as u64,
@@ -1313,8 +1312,8 @@ impl KernelSession for MetalGaterv3Session {
                 graph.scratch_bytes as u64,
                 io_bytes * 2,
             ],
-            device_free: total.saturating_sub(used),
-            device_total: total,
+            device_free: vram.free_bytes,
+            device_total: vram.total_bytes,
         })
     }
 
@@ -1445,9 +1444,7 @@ impl KernelSession for MetalGaterv3Session {
         } else {
             context.submit_and_wait(|cmd| {
                 let encoder = cmd.computeCommandEncoder().ok_or_else(|| {
-                    MetalError::Runtime(
-                        "Failed to create Metal compute encoder for GateRV3".into(),
-                    )
+                    MetalError::Runtime("Failed to create Metal compute encoder for GateRV3".into())
                 })?;
                 encode_graph(
                     &encoder,
