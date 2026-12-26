@@ -269,12 +269,12 @@ Note: `output/` was wiped clean (~1.6 GB reclaimed) on 2026-12-26; source images
 
 ## 7. Next Steps
 
-1. **Build, verify, benchmark, and optimize MoSR Metal** (already written in working tree):
-   - Export `models/4x_umzi_digital_art_mosr_v2.pth`, `models/4x_umzi_digital_art_mosr_l.pth` (`k=17`), and `models/2x_umzi_digital_art_mosr_t.pth` (`dim=48, dys`).
-   - Run Metal vs MoltenVK (`fp32, mixed, fp16`, `tile=512, batch=1, overlap=0` on `samples/4x-test/image_001.jpg` → PNG) and verify PSNR.
-   - Check `mosr_dw_conv` (`k=7, k=17`) and `fc1` (`64→192`) / `fc2` (`96→64`) profile; consider fusing plain `MishGate` into `fc1` like MoESR (`97d5436`) if `gate_split` shows up hot.
-   - Add `shaders/mosr/mpp.metal` if desired.
-2. **Optional FP32 occupancy pass** on older kernels (`winograd_48` `KT=24`, `figsr/winograd` `KT=16/20`).
-3. **Add `shaders/moesr/mpp.metal`** for M5 if testing MoESR on M5.
-4. **Remaining kernels**: `fdat`, `gaterv2`, `gfisrv2`, `dat2`.
-5. **Rebuild M5 test bundle** once ready to benchmark `tensor_ops=1` across `gaterv3`, `smosr`, `figsr`, `span`, `esrgan` (and `moesr`/`mosr`) on Apple10 / M5 hardware.
+1. ~~**Build, verify, benchmark, and optimize MoSR Metal** (done: `e05cf1a`, `0c5a3f5`, MPP `316c467`):~~
+   - ~~Export `models/4x_umzi_digital_art_mosr_v2.pth`, `models/4x_umzi_digital_art_mosr_l.pth` (`k=17`), and `models/2x_umzi_digital_art_mosr_t.pth` (`dim=48, dys`).~~
+   - ~~Run Metal vs MoltenVK (`fp32, mixed, fp16`, `tile=512, batch=1, overlap=0` on `samples/4x-test/image_001.jpg` → PNG) and verify PSNR.~~
+   - ~~Check `mosr_dw_conv` (`k=7, k=17`) and `fc1` (`64→192`) / `fc2` (`96→64`) profile; consider fusing plain `MishGate` into `fc1` like MoESR (`97d5436`) if `gate_split` shows up hot.~~
+   - ~~Add `shaders/mosr/mpp.metal` if desired.~~
+2. **Optional FP32 occupancy pass** on older kernels (`winograd_48` `KT=24`, `span_winograd_up_f32`, `figsr/winograd` `KT=16/20`).
+3. ~~**Add `shaders/moesr/mpp.metal`** for M5 if testing MoESR on M5 (done: `316c467`).~~
+4. ~~**Remaining kernels**: `fdat`, `gaterv2`, `gfisrv2`, `dat2` (done: `c417b00`, `b06d72a`, `b69afbf`, `e0a658e`, `dcff71c`).~~
+5. **Rebuild M5 test bundle** once ready to benchmark `tensor_ops=1` across all 11 models on Apple10 / M5 hardware.
