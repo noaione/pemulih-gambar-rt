@@ -116,6 +116,10 @@ kernel void tiling_extract(
     uint plane = uint(model_h * model_w);
     bool edge_padding = grid.overlap != 0 || grid.context != 0 || grid.replicate != 0;
     uint channels = uint(grid.input_channels);
+    uint local_x = gid.x & 255u;
+    threadgroup float lut[256];
+    lut[local_x] = hdr->table[local_x];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint slot = tg.y; slot < uint(grid.batch); slot += num_tg.y) {
         uint tile = uint(first_column) + uint(min(int(slot), real - 1));
         int left = tile_origin(grid.column + int(tile % uint(grid.columns)), grid.page_columns, grid.width,
@@ -130,11 +134,25 @@ kernel void tiling_extract(
             int sx = page_coordinate(x, grid.width, grid.flush_edges != 0);
             int sy = page_coordinate(y, grid.height, grid.flush_edges != 0);
             bool read_page = edge_padding || (sx == x && sy == y);
-            uint source = uint(hdr->header[0]) + (uint(sy) * uint(grid.width) + uint(sx)) * channels;
             uint target = uint(input_offset) + slot * channels * plane + pixel;
-            for (uint channel = 0; channel < channels; ++channel) {
-                uint value = read_page ? uint(bytes[source + channel]) : uint(grid.background);
-                model[target + channel * plane] = hdr->table[value];
+            if (channels == 3u) {
+                if (read_page) {
+                    uint source = uint(hdr->header[0]) + (uint(sy) * uint(grid.width) + uint(sx)) * 3u;
+                    model[target] = lut[uint(bytes[source])];
+                    model[target + plane] = lut[uint(bytes[source + 1u])];
+                    model[target + 2u * plane] = lut[uint(bytes[source + 2u])];
+                } else {
+                    float bg = lut[uint(grid.background)];
+                    model[target] = bg;
+                    model[target + plane] = bg;
+                    model[target + 2u * plane] = bg;
+                }
+            } else {
+                uint source = uint(hdr->header[0]) + (uint(sy) * uint(grid.width) + uint(sx)) * channels;
+                for (uint channel = 0; channel < channels; ++channel) {
+                    uint value = read_page ? uint(bytes[source + channel]) : uint(grid.background);
+                    model[target + channel * plane] = lut[value];
+                }
             }
         }
     }
@@ -176,8 +194,18 @@ kernel void tiling_copy(
             if (x >= valid_width || y >= valid_height) continue;
             uint source = uint(tiles) + slot * channels * plane + uint(y * stride + x);
             uint target = (uint(top + y) * uint(width) + uint(left + x)) * channels;
-            for (uint channel = 0; channel < channels; ++channel) {
-                store_pixel(hdr, bytes, floats, target + channel, model[source + channel * plane], grid.raw != 0);
+            if (channels == 3u && grid.raw == 0) {
+                uint out_off = uint(hdr->header[3]) + target;
+                float r = clamp(model[source], 0.0f, 1.0f) * 255.0f;
+                float g = clamp(model[source + plane], 0.0f, 1.0f) * 255.0f;
+                float b = clamp(model[source + 2u * plane], 0.0f, 1.0f) * 255.0f;
+                bytes[out_off] = uchar(uint(rint(r)));
+                bytes[out_off + 1u] = uchar(uint(rint(g)));
+                bytes[out_off + 2u] = uchar(uint(rint(b)));
+            } else {
+                for (uint channel = 0; channel < channels; ++channel) {
+                    store_pixel(hdr, bytes, floats, target + channel, model[source + channel * plane], grid.raw != 0);
+                }
             }
         }
     }

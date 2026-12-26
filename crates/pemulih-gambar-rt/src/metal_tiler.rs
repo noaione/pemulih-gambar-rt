@@ -6,7 +6,8 @@
 use pemulih_gambar_common::Shape;
 use pemulih_gambar_common::tiling::TileGroup;
 use pemulih_gambar_metal::{
-    Buffer, MTLCommandBuffer, MTLCommandEncoder, MetalContext, MetalError, ProtocolObject, Retained,
+    Buffer, MTLCommandBuffer, MTLCommandEncoder, MTLComputeCommandEncoder,
+    MTLComputePipelineState, MetalContext, MetalError, ProtocolObject, Retained,
 };
 
 use crate::error::{InferError, Result, narrow};
@@ -182,23 +183,33 @@ fn ensure_buffer<'a>(
     Ok(slot.insert(buffer))
 }
 
-/// Reusable shared-memory buffers for Metal GPU page tiling.
+/// Reusable shared-memory buffers and cached pipelines for Metal GPU page tiling.
 #[derive(Default)]
 pub(crate) struct MetalTiler {
     arena: Option<Buffer>,
     args: Option<Buffer>,
+    pipelines: Option<[Retained<ProtocolObject<dyn MTLComputePipelineState>>; MODES.len()]>,
 }
 
 impl MetalTiler {
-    /// Ensures tiling pipelines are compiled on `context`.
-    pub fn warm(context: &mut MetalContext) -> Result<()> {
-        for name in MODES {
-            context.pipeline(name)?;
+    fn ensure_pipelines(&mut self, context: &mut MetalContext) -> Result<()> {
+        if self.pipelines.is_some() {
+            return Ok(());
         }
+        let pipes = [
+            Retained::from(context.pipeline(MODES[0])?),
+            Retained::from(context.pipeline(MODES[1])?),
+            Retained::from(context.pipeline(MODES[2])?),
+            Retained::from(context.pipeline(MODES[3])?),
+            Retained::from(context.pipeline(MODES[4])?),
+        ];
+        self.pipelines = Some(pipes);
         Ok(())
     }
 
     /// Runs one planned page with a model callback for each unique tile shape.
+    /// Reuses a single `MTLComputeCommandEncoder` across all tiling and model dispatches
+    /// and zeroes overlap buffers on the GPU via blit `fillBuffer`.
     #[allow(clippy::too_many_arguments)]
     pub fn run<F>(
         &mut self,
@@ -214,6 +225,7 @@ impl MetalTiler {
         F: FnMut(
             &MetalContext,
             &ProtocolObject<dyn MTLCommandBuffer>,
+            &ProtocolObject<dyn MTLComputeCommandEncoder>,
             usize,
         ) -> pemulih_gambar_metal::Result<()>,
     {
@@ -222,7 +234,7 @@ impl MetalTiler {
                 "FP16 model I/O on the Metal page tiler",
             ));
         }
-        Self::warm(context)?;
+        self.ensure_pipelines(context)?;
 
         let sums_offset = align(page.source_size);
         let weights_offset = sums_offset + align(page.sum_size);
@@ -267,14 +279,6 @@ impl MetalTiler {
 
         let arena = ensure_buffer(context, &mut self.arena, arena_bytes)?;
         arena.contents_mut()[..page.source_size].copy_from_slice(&input[..page.source_size]);
-        if page.grid.overlap != 0 {
-            arena.contents_mut()[sums_offset..sums_offset + page.sum_size].fill(0);
-            arena.contents_mut()[weights_offset..weights_offset + page.weight_size].fill(0);
-        }
-        if page.ring_strip {
-            let size = page.result_size.next_multiple_of(4);
-            arena.contents_mut()[result_offset..result_offset + size].fill(0);
-        }
 
         let args_bytes = steps.args.len() * 4;
         let args_buf = ensure_buffer(context, &mut self.args, args_bytes)?;
@@ -290,13 +294,22 @@ impl MetalTiler {
 
         let arena = self.arena.as_ref().expect("allocated above");
         let args_buf = self.args.as_ref().expect("allocated above");
-
-    let mut pipelines = Vec::with_capacity(MODES.len());
-    for name in MODES {
-        pipelines.push(Retained::from(context.pipeline(name)?));
-    }
+        let pipelines = self.pipelines.as_ref().expect("initialized above");
 
         context.submit_and_wait(|cmd| {
+            // Zero overlap/ring buffers on the GPU using blit encoder before compute starts.
+            if page.grid.overlap != 0 {
+                MetalContext::fill_zero(cmd, arena, sums_offset, page.sum_size)?;
+                MetalContext::fill_zero(cmd, arena, weights_offset, page.weight_size)?;
+            }
+            if page.ring_strip {
+                let size = page.result_size.next_multiple_of(4);
+                MetalContext::fill_zero(cmd, arena, result_offset, size)?;
+            }
+
+            let encoder = cmd.computeCommandEncoder().ok_or_else(|| {
+                MetalError::Runtime("Failed to create Metal compute encoder for tiling".into())
+            })?;
             for step in &steps.steps {
                 match *step {
                     Step::Dispatch {
@@ -305,11 +318,6 @@ impl MetalTiler {
                         record,
                         model,
                     } => {
-                        let encoder = cmd.computeCommandEncoder().ok_or_else(|| {
-                            MetalError::Runtime(
-                                "Failed to create Metal compute encoder for tiling".into(),
-                            )
-                        })?;
                         // SAFETY: arena, args_buf, and model_io_buffers stay alive until submit_and_wait returns.
                         unsafe {
                             MetalContext::dispatch_with_bytes(
@@ -326,13 +334,13 @@ impl MetalTiler {
                                 [WORKGROUP, 1, 1],
                             );
                         }
-                        encoder.endEncoding();
                     }
                     Step::Model(model) => {
-                        encode_model(context, cmd, model)?;
+                        encode_model(context, cmd, &encoder, model)?;
                     }
                 }
             }
+            encoder.endEncoding();
             Ok(())
         })?;
 
