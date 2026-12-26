@@ -171,9 +171,9 @@ static void mosr_input_stem_norm_impl(
     }
     if (!emit_norm) return;
 
-    s_reduce[lane] = local_sum;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    float mean = (s_reduce[base4] + s_reduce[base4 + 1] + s_reduce[base4 + 2] + s_reduce[base4 + 3]) / float(dim);
+    local_sum += simd_shuffle_xor(local_sum, 1);
+    local_sum += simd_shuffle_xor(local_sum, 2);
+    float mean = local_sum / float(dim);
 
     float local_var = 0.0f;
     if (valid) {
@@ -186,12 +186,13 @@ static void mosr_input_stem_norm_impl(
             }
         }
     }
-    s_reduce[lane] = local_var;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    local_var += simd_shuffle_xor(local_var, 1);
+    local_var += simd_shuffle_xor(local_var, 2);
     if (!valid) return;
 
-    float var = (s_reduce[base4] + s_reduce[base4 + 1] + s_reduce[base4 + 2] + s_reduce[base4 + 3]) / float(dim);
+    float var = local_var / float(dim);
     float inv_std = rsqrt(var + 1e-6f);
+    (void)s_reduce; (void)base4;
     int norm_dst = op.output_offset + p * dim;
     for (int j = 0; j < chunks; ++j) {
         int ch = j * 16 + k * 4;
@@ -510,9 +511,9 @@ static void mosr_norm_impl(
             v[j] = nx;
         }
     }
-    s_reduce[lane] = local_sum;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    float mean = (s_reduce[base4] + s_reduce[base4 + 1] + s_reduce[base4 + 2] + s_reduce[base4 + 3]) / float(dim);
+    local_sum += simd_shuffle_xor(local_sum, 1);
+    local_sum += simd_shuffle_xor(local_sum, 2);
+    float mean = local_sum / float(dim);
 
     float local_var = 0.0f;
     if (valid) {
@@ -525,12 +526,13 @@ static void mosr_norm_impl(
             }
         }
     }
-    s_reduce[lane] = local_var;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    local_var += simd_shuffle_xor(local_var, 1);
+    local_var += simd_shuffle_xor(local_var, 2);
     if (!valid) return;
 
-    float var = (s_reduce[base4] + s_reduce[base4 + 1] + s_reduce[base4 + 2] + s_reduce[base4 + 3]) / float(dim);
+    float var = local_var / float(dim);
     float inv_std = rsqrt(var + 1e-6f);
+    (void)s_reduce; (void)base4;
     int dst = op.output_offset + p * dim;
     for (int j = 0; j < chunks; ++j) {
         int ch = j * 16 + k * 4;
@@ -561,91 +563,356 @@ kernel void mosr_norm_f32(
 }
 
 // ============================================================================
-// GateSplit (kind=0 split, kind=1 merge with optional zero-pad channels.z)
+// Fused MoSR fc1 Winograd F(2x2, 3x3) + GateSplit k0:
+//   Each 8-ch SG holds an interleaved (g0..g3, v0..v3) pair.
+//   - sg_n < plain_exp: writes mish(g)*v -> gate_buf[px * gate_c + (sg_n>>1)]
+//   - sg_n >= plain_exp: writes mish(g) -> br_buf (4-ch planar) and v -> dw_in (4-ch planar)
 // ============================================================================
+static inline float4 mosr_bt_col(float4 d0, float4 d1, float4 d2, float4 d3, int u) {
+    if (u == 0) return d0 - d2;
+    if (u == 1) return d1 + d2;
+    if (u == 2) return d2 - d1;
+    return d1 - d3;
+}
+
+static inline void mosr_accum_row(
+    float m0, float m1, float m2, float m3, int u,
+    thread float& o00, thread float& o01, thread float& o10, thread float& o11
+) {
+    float t0 = m0 + m1 + m2;
+    float t1 = m1 - m2 - m3;
+    if (u == 0) { o00 += t0; o01 += t1; }
+    else if (u == 1) { o00 += t0; o01 += t1; o10 += t0; o11 += t1; }
+    else if (u == 2) { o00 += t0; o01 += t1; o10 -= t0; o11 -= t1; }
+    else { o10 -= t0; o11 -= t1; }
+}
+
 template <typename T>
-static void mosr_gate_split_impl(device T* data, constant Push& op, uint3 tg, uint lane) {
-    int t4 = int(lane) & 3;
-    int p = int(tg.x) * 16 + (int(lane) >> 2);
-    int pixels = op.batch * op.h * op.w;
-    if (p >= pixels) return;
-    int plain = op.weights.x;
-    int dim = op.weights.y;
-    int plain_q = plain >> 2;
-    int dim_q = dim >> 2;
-
-    if (op.kind == 1) {
-        int gate_stride = op.output_channels;
-        int pad_q = (op.channels.z >> 2);
-        int pb = op.offsets.x + p * plain;
-        int db = op.offsets.y;
-        int gb = op.output_offset + p * gate_stride;
-        for (int q = t4; q < plain_q; q += 4) {
-            store4(data, gb + q * 4, mosr_load4(data, pb + q * 4), op.mixed);
-        }
-        for (int q = t4; q < dim_q; q += 4) {
-            int slice = q >> 1;
-            int hi = (q & 1) << 2;
-            store4(data, gb + plain + q * 4, mosr_load4(data, db + (slice * pixels + p) * 8 + hi), op.mixed);
-        }
-        for (int q = t4; q < pad_q; q += 4) {
-            store4(data, gb + plain + dim + q * 4, float4(0.0f), op.mixed);
-        }
-        return;
+static inline void mosr_emit_fc1(
+    device T* data,
+    threadgroup float* sg_stage,
+    int image, int py, int px, int h, int w, int s,
+    bool is_plain, int lc,
+    float b0, float b1, float bv0, float bv1,
+    int gate_buf, int gate_c, int plain_col,
+    int dw_in_buf, int br_buf, int slice, int pixels
+) {
+    if (py >= h || px >= w || lc >= 4) return;
+    float4 g_v = float4(sg_stage[s] + b0, sg_stage[s + 1] + b1, 0.0f, 0.0f);
+    float4 v_v = float4(sg_stage[s + 4] + bv0, sg_stage[s + 5] + bv1, 0.0f, 0.0f);
+    if constexpr (is_same_v<T, half>) {
+        g_v = float4(half4(g_v));
     }
-
-    int fc_c = op.channels.x;
-    int hidden = op.weights.z;
-    int fcb = op.offsets.x + p * fc_c;
-    int pb = op.output_offset + p * plain;
-    int dwi = op.offsets.w;
-    int brb = dwi + dim * pixels;
-    for (int q = t4; q < plain_q; q += 4) {
-        int off = q * 4;
-        store4(data, pb + off, mish4(mosr_load4(data, fcb + off)) * mosr_load4(data, fcb + hidden + off), op.mixed);
-    }
-    for (int q = t4; q < dim_q; q += 4) {
-        int off = q * 4;
-        int slice = q >> 1;
-        int hi = (q & 1) << 2;
-        int po = (slice * pixels + p) * 8 + hi;
-        store4(data, brb + po, mish4(mosr_load4(data, fcb + plain + off)), op.mixed);
-        store4(data, dwi + po, mosr_load4(data, fcb + hidden + plain + off), op.mixed);
+    int px_idx = (image * h + py) * w + px;
+    if (is_plain) {
+        if constexpr (is_same_v<T, half>) {
+            v_v = float4(half4(v_v));
+        }
+        float rx = mish_f(g_v.x) * v_v.x;
+        float ry = mish_f(g_v.y) * v_v.y;
+        int dst = gate_buf + px_idx * gate_c + plain_col + lc;
+        if constexpr (is_same_v<T, half>) {
+            *reinterpret_cast<device half2*>(data + dst) = half2(half(rx), half(ry));
+        } else {
+            *reinterpret_cast<device float2*>(data + dst) = float2(rx, ry);
+        }
+    } else {
+        float gx = mish_f(g_v.x);
+        float gy = mish_f(g_v.y);
+        int po = (slice * pixels + px_idx) * 4 + lc;
+        if constexpr (is_same_v<T, half>) {
+            *reinterpret_cast<device half2*>(data + br_buf + po) = half2(half(gx), half(gy));
+            *reinterpret_cast<device half2*>(data + dw_in_buf + po) = half2(half(v_v.x), half(v_v.y));
+        } else {
+            *reinterpret_cast<device float2*>(data + br_buf + po) = float2(gx, gy);
+            *reinterpret_cast<device float2*>(data + dw_in_buf + po) = float2(v_v.x, v_v.y);
+        }
     }
 }
 
-kernel void mosr_gate_split_f16(
+template <typename T, typename SGMat, bool FloatBias, int KT>
+static void mosr_winograd_fc1_impl(
+    device T* data, device const uint* packed, constant Push& op,
+    uint3 tg, uint tid, uint sg_id, uint lane,
+    threadgroup T* patch_raw, threadgroup T* V_raw
+) {
+    constexpr int MW_TX = 4;
+    constexpr int MW_TY = 4;
+    constexpr int MW_T = 16;
+    constexpr int MW_IN = 10;
+    constexpr int THREADS = 128;
+    int tiles_x = (op.w + 1) / 2;
+    int tiles_y = (op.h + 1) / 2;
+    int bx = (tiles_x + MW_TX - 1) / MW_TX;
+    int by = (tiles_y + MW_TY - 1) / MW_TY;
+    int tile_bx = int(tg.x) % bx;
+    int rem = int(tg.x) / bx;
+    int tile_by = rem % by;
+    int image = rem / by;
+    if (image >= op.batch) return;
+
+    int cout = op.output_channels;
+    int n_base = int(tg.y) * 32;
+    int sg_n = n_base + int(sg_id) * 8;
+    bool sg_valid = (sg_n < cout);
+
+    int origin_x = tile_bx * (2 * MW_TX);
+    int origin_y = tile_by * (2 * MW_TY);
+    int hw = op.h * op.w;
+    int pixels = op.batch * hw;
+    int cin = op.channels.x;
+    int slice_elems = cout * cin;
+    int in_base = op.offsets.x + image * hw * cin;
+
+    threadgroup T (*patch)[MW_IN][KT] = reinterpret_cast<threadgroup T (*)[MW_IN][KT]>(patch_raw);
+    threadgroup T (*V)[MW_T][KT] = reinterpret_cast<threadgroup T (*)[MW_T][KT]>(V_raw);
+    device const T* U_base = reinterpret_cast<device const T*>(packed + (op.weights.x >> 2));
+
+    float o00[2][2] = {{0, 0}, {0, 0}};
+    float o01[2][2] = {{0, 0}, {0, 0}};
+    float o10[2][2] = {{0, 0}, {0, 0}};
+    float o11[2][2] = {{0, 0}, {0, 0}};
+
+    constexpr int V4_PER_PX = KT / 4;
+    constexpr int TOTAL_V4 = MW_IN * MW_IN * V4_PER_PX;
+    constexpr int TX_STRIDE = KT / 4;
+    constexpr int TX_TOTAL = MW_T * TX_STRIDE;
+
+    for (int k0 = 0; k0 < cin; k0 += KT) {
+        for (int i = int(tid); i < TOTAL_V4; i += THREADS) {
+            int c4 = i % V4_PER_PX;
+            int px_idx = i / V4_PER_PX;
+            int lx = px_idx % MW_IN;
+            int ly = px_idx / MW_IN;
+            int y = origin_y + ly - 1;
+            int x = origin_x + lx - 1;
+            vec<T, 4> val = vec<T, 4>(0);
+            int ch = k0 + c4 * 4;
+            if (y >= 0 && y < op.h && x >= 0 && x < op.w) {
+                int addr = in_base + (y * op.w + x) * cin + ch;
+                if constexpr (is_same_v<T, half>) {
+                    device const half2* p = reinterpret_cast<device const half2*>(data + addr);
+                    val = vec<T, 4>(p[0], p[1]);
+                } else {
+                    val = *reinterpret_cast<device const float4*>(data + addr);
+                }
+            }
+            *reinterpret_cast<threadgroup vec<T, 4>*>(&patch[ly][lx][c4 * 4]) = val;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (int u = 0; u < 4; ++u) {
+            if (int(tid) < TX_TOTAL) {
+                int tile_i = int(tid) / TX_STRIDE;
+                int tch = (int(tid) % TX_STRIDE) * 4;
+                int ty_l = (tile_i / MW_TX) * 2;
+                int tx_l = (tile_i % MW_TX) * 2;
+                float4 b[4];
+                for (int ix = 0; ix < 4; ++ix) {
+                    float4 r = float4(*reinterpret_cast<threadgroup vec<T, 4>*>(&patch[ty_l + 0][tx_l + ix][tch]));
+                    float4 s = float4(*reinterpret_cast<threadgroup vec<T, 4>*>(&patch[ty_l + 1][tx_l + ix][tch]));
+                    float4 q = float4(*reinterpret_cast<threadgroup vec<T, 4>*>(&patch[ty_l + 2][tx_l + ix][tch]));
+                    float4 p = float4(*reinterpret_cast<threadgroup vec<T, 4>*>(&patch[ty_l + 3][tx_l + ix][tch]));
+                    b[ix] = mosr_bt_col(r, s, q, p, u);
+                }
+                *reinterpret_cast<threadgroup vec<T, 4>*>(&V[0][tile_i][tch]) = vec<T, 4>(b[0] - b[2]);
+                *reinterpret_cast<threadgroup vec<T, 4>*>(&V[1][tile_i][tch]) = vec<T, 4>(b[1] + b[2]);
+                *reinterpret_cast<threadgroup vec<T, 4>*>(&V[2][tile_i][tch]) = vec<T, 4>(b[2] - b[1]);
+                *reinterpret_cast<threadgroup vec<T, 4>*>(&V[3][tile_i][tch]) = vec<T, 4>(b[1] - b[3]);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            float mv[2][4][2] = {};
+            if (sg_valid) {
+                for (int v = 0; v < 4; ++v) {
+                    simdgroup_float8x8 acc0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+                    simdgroup_float8x8 acc1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+                    device const T* U_slice = U_base + (u * 4 + v) * slice_elems + sg_n * cin + k0;
+                    #pragma clang loop unroll(full)
+                    for (int k = 0; k < KT; k += 8) {
+                        SGMat a0, a1, b;
+                        simdgroup_load(a0, &V[v][0][k], KT, ulong2(0, 0), false);
+                        simdgroup_load(a1, &V[v][8][k], KT, ulong2(0, 0), false);
+                        simdgroup_load(b, U_slice + k, cin, ulong2(0, 0), true);
+                        simdgroup_multiply_accumulate(acc0, a0, b, acc0);
+                        simdgroup_multiply_accumulate(acc1, a1, b, acc1);
+                    }
+                    auto t0 = acc0.thread_elements();
+                    auto t1 = acc1.thread_elements();
+                    mv[0][v][0] = t0[0]; mv[0][v][1] = t0[1];
+                    mv[1][v][0] = t1[0]; mv[1][v][1] = t1[1];
+                }
+                for (int mi = 0; mi < 2; ++mi) {
+                    mosr_accum_row(mv[mi][0][0], mv[mi][1][0], mv[mi][2][0], mv[mi][3][0], u,
+                                   o00[mi][0], o01[mi][0], o10[mi][0], o11[mi][0]);
+                    mosr_accum_row(mv[mi][0][1], mv[mi][1][1], mv[mi][2][1], mv[mi][3][1], u,
+                                   o00[mi][1], o01[mi][1], o10[mi][1], o11[mi][1]);
+                }
+            }
+            if (!(k0 + KT >= cin && u == 3)) {
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (!sg_valid) return;
+    constexpr int STAGE_CORNERS = (MW_IN * MW_IN * KT * int(sizeof(T)) >= 4 * 256 * 4) ? 4 : 2;
+    threadgroup float* sg_stage = reinterpret_cast<threadgroup float*>(patch_raw) + sg_id * (STAGE_CORNERS * 64);
+    int lr = int(lane) / 4;
+    int lc = int(lane % 4) * 2;
+    int st_idx = lr * 8 + lc;
+    int col = sg_n + lc;
+    float b0 = 0.0f, b1 = 0.0f, bv0 = 0.0f, bv1 = 0.0f;
+    if (lc < 4) {
+        b0 = param<FloatBias>(packed, op.weights.y, col);
+        b1 = param<FloatBias>(packed, op.weights.y, col + 1);
+        bv0 = param<FloatBias>(packed, op.weights.y, col + 4);
+        bv1 = param<FloatBias>(packed, op.weights.y, col + 5);
+    }
+
+    int plain_exp = op.channels.z;
+    bool is_plain = (sg_n < plain_exp);
+    int gate_buf = op.offsets.y;
+    int gate_c = op.channels.y;
+    int plain_col = sg_n >> 1;
+    int dw_in_buf = op.offsets.z;
+    int dim = (cout - plain_exp) >> 1;
+    int br_buf = dw_in_buf + dim * pixels;
+    int slice = (sg_n - plain_exp) >> 3;
+
+    for (int mi = 0; mi < 2; ++mi) {
+        int tile = mi * 8 + lr;
+        int py_t = origin_y + (tile / MW_TX) * 2;
+        int px_t = origin_x + (tile % MW_TX) * 2;
+        if constexpr (STAGE_CORNERS == 4) {
+            simdgroup_float8x8 m0, m1, m2, m3;
+            m0.thread_elements()[0] = o00[mi][0]; m0.thread_elements()[1] = o00[mi][1];
+            m1.thread_elements()[0] = o01[mi][0]; m1.thread_elements()[1] = o01[mi][1];
+            m2.thread_elements()[0] = o10[mi][0]; m2.thread_elements()[1] = o10[mi][1];
+            m3.thread_elements()[0] = o11[mi][0]; m3.thread_elements()[1] = o11[mi][1];
+            simdgroup_store(m0, sg_stage +   0, 8, ulong2(0, 0), false);
+            simdgroup_store(m1, sg_stage +  64, 8, ulong2(0, 0), false);
+            simdgroup_store(m2, sg_stage + 128, 8, ulong2(0, 0), false);
+            simdgroup_store(m3, sg_stage + 192, 8, ulong2(0, 0), false);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            for (int corner = 0; corner < 4; ++corner) {
+                mosr_emit_fc1(data, sg_stage, image, py_t + (corner >> 1), px_t + (corner & 1), op.h, op.w,
+                              corner * 64 + st_idx, is_plain, lc, b0, b1, bv0, bv1,
+                              gate_buf, gate_c, plain_col, dw_in_buf, br_buf, slice, pixels);
+            }
+            if (mi == 0) simdgroup_barrier(mem_flags::mem_threadgroup);
+        } else {
+            for (int half_idx = 0; half_idx < 2; ++half_idx) {
+                simdgroup_float8x8 m0, m1;
+                if (half_idx == 0) {
+                    m0.thread_elements()[0] = o00[mi][0]; m0.thread_elements()[1] = o00[mi][1];
+                    m1.thread_elements()[0] = o01[mi][0]; m1.thread_elements()[1] = o01[mi][1];
+                } else {
+                    m0.thread_elements()[0] = o10[mi][0]; m0.thread_elements()[1] = o10[mi][1];
+                    m1.thread_elements()[0] = o11[mi][0]; m1.thread_elements()[1] = o11[mi][1];
+                }
+                simdgroup_store(m0, sg_stage +  0, 8, ulong2(0, 0), false);
+                simdgroup_store(m1, sg_stage + 64, 8, ulong2(0, 0), false);
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+                for (int ci = 0; ci < 2; ++ci) {
+                    int corner = half_idx * 2 + ci;
+                    mosr_emit_fc1(data, sg_stage, image, py_t + (corner >> 1), px_t + (corner & 1), op.h, op.w,
+                                  ci * 64 + st_idx, is_plain, lc, b0, b1, bv0, bv1,
+                                  gate_buf, gate_c, plain_col, dw_in_buf, br_buf, slice, pixels);
+                }
+                if (!(mi == 1 && half_idx == 1)) simdgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
+    }
+}
+
+kernel void mosr_winograd_fc1_k32_f16(
     device half* data [[buffer(0)]], device const uint* packed [[buffer(1)]],
     device const float* rgb_in [[buffer(2)]], device float* rgb_out [[buffer(3)]],
-    constant Push& op [[buffer(4)]], uint3 tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_threadgroup]]
+    constant Push& op [[buffer(4)]], uint3 tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]], uint sg_id [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
 ) {
-    (void)packed; (void)rgb_in; (void)rgb_out;
-    mosr_gate_split_impl<half>(data, op, tg, lane);
+    (void)rgb_in; (void)rgb_out;
+    threadgroup half patch[100 * 32];
+    threadgroup half V[64 * 32];
+    mosr_winograd_fc1_impl<half, simdgroup_half8x8, false, 32>(data, packed, op, tg, tid, sg_id, lane, patch, V);
 }
 
-kernel void mosr_gate_split_f32(
+kernel void mosr_winograd_fc1_k32_mixed(
+    device half* data [[buffer(0)]], device const uint* packed [[buffer(1)]],
+    device const float* rgb_in [[buffer(2)]], device float* rgb_out [[buffer(3)]],
+    constant Push& op [[buffer(4)]], uint3 tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]], uint sg_id [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    (void)rgb_in; (void)rgb_out;
+    threadgroup half patch[100 * 32];
+    threadgroup half V[64 * 32];
+    mosr_winograd_fc1_impl<half, simdgroup_half8x8, true, 32>(data, packed, op, tg, tid, sg_id, lane, patch, V);
+}
+
+kernel void mosr_winograd_fc1_k16_f16(
+    device half* data [[buffer(0)]], device const uint* packed [[buffer(1)]],
+    device const float* rgb_in [[buffer(2)]], device float* rgb_out [[buffer(3)]],
+    constant Push& op [[buffer(4)]], uint3 tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]], uint sg_id [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    (void)rgb_in; (void)rgb_out;
+    threadgroup half patch[100 * 16];
+    threadgroup half V[64 * 16];
+    mosr_winograd_fc1_impl<half, simdgroup_half8x8, false, 16>(data, packed, op, tg, tid, sg_id, lane, patch, V);
+}
+
+kernel void mosr_winograd_fc1_k16_mixed(
+    device half* data [[buffer(0)]], device const uint* packed [[buffer(1)]],
+    device const float* rgb_in [[buffer(2)]], device float* rgb_out [[buffer(3)]],
+    constant Push& op [[buffer(4)]], uint3 tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]], uint sg_id [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    (void)rgb_in; (void)rgb_out;
+    threadgroup half patch[100 * 16];
+    threadgroup half V[64 * 16];
+    mosr_winograd_fc1_impl<half, simdgroup_half8x8, true, 16>(data, packed, op, tg, tid, sg_id, lane, patch, V);
+}
+
+kernel void mosr_winograd_fc1_k16_f32(
     device float* data [[buffer(0)]], device const uint* packed [[buffer(1)]],
     device const float* rgb_in [[buffer(2)]], device float* rgb_out [[buffer(3)]],
-    constant Push& op [[buffer(4)]], uint3 tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_threadgroup]]
+    constant Push& op [[buffer(4)]], uint3 tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]], uint sg_id [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
 ) {
-    (void)packed; (void)rgb_in; (void)rgb_out;
-    mosr_gate_split_impl<float>(data, op, tg, lane);
+    (void)rgb_in; (void)rgb_out;
+    threadgroup float patch[100 * 16];
+    threadgroup float V[64 * 16];
+    mosr_winograd_fc1_impl<float, simdgroup_float8x8, true, 16>(data, packed, op, tg, tid, sg_id, lane, patch, V);
 }
 
 // ============================================================================
-// DwConv: coalesced 8-ch planar depthwise conv fused with * br_mish
+// DwConv: 4-ch planar depthwise conv fused with * br and direct write into
+// gate_buf[px * gate_c + plain + slice*4] (+ optional fc2_pad zeroing).
+//   - k=7  FP16: 32x16 tile, 128 thr (4 rows/thr),  7.1 KB TG mem
+//   - k=17 FP16: 32x16 tile, 128 thr (4 rows/thr), 14.6 KB TG mem (< 16 KB!)
+//   - k=7  FP32: 32x8  tile,  64 thr (4 rows/thr),  8.5 KB TG mem (uniform L1 w)
+//   - k=17 FP32: 16x8  tile,  32 thr (4 rows/thr), 12.3 KB TG mem (uniform L1 w)
 // ============================================================================
-template <int FIXED_K>
+template <int FIXED_K, int THREADS>
 static void mosr_dw_conv_f16_impl(
     device half* data, device const uint* packed, constant Push& op, uint3 tg, uint lane,
-    threadgroup half4 (*s_in)[2], threadgroup half4 (*s_w)[2]
+    threadgroup half2* s_in0, threadgroup half2* s_in1,
+    threadgroup half2* s_w0, threadgroup half2* s_w1
 ) {
     constexpr int TW = 32;
     constexpr int TH = 16;
-    int k = FIXED_K > 0 ? FIXED_K : op.kernel_size;
-    int rad = k >> 1;
+    constexpr int ROWS_PER_THR = (TW * TH) / THREADS; // 2 for 256, 4 for 128
+    constexpr int k = FIXED_K;
+    constexpr int rad = k >> 1;
     int dim = op.channels.y;
-    int slices = dim >> 3;
+    int slices = dim >> 2;
     int plane = op.h * op.w;
     int pixels = op.batch * plane;
 
@@ -661,68 +928,96 @@ static void mosr_dw_conv_f16_impl(
 
     int tx0 = tx_t * TW;
     int ty0 = ty_t * TH;
-    int hw = TW + k - 1;
-    int hh = TH + k - 1;
-    int ht = hw * hh;
-    int sin_b = op.offsets.x + (slice * pixels + n * plane) * 8;
-    for (int idx = int(lane); idx < ht; idx += 256) {
+    constexpr int hw = TW + k - 1;
+    constexpr int hh = TH + k - 1;
+    constexpr int ht = hw * hh;
+    int sin_b = op.offsets.x + (slice * pixels + n * plane) * 4;
+    for (int idx = int(lane); idx < ht; idx += THREADS) {
         int hy = idx / hw;
         int hx = idx - hy * hw;
         int iy = ty0 - rad + hy;
         int ix = tx0 - rad + hx;
-        half4 v0 = half4(0.0h), v1 = half4(0.0h);
+        half2 v0 = half2(0.0h), v1 = half2(0.0h);
         if (iy >= 0 && iy < op.h && ix >= 0 && ix < op.w) {
-            int p = sin_b + (iy * op.w + ix) * 8;
-            device const half2* hp = reinterpret_cast<device const half2*>(data + p);
-            v0 = half4(hp[0], hp[1]);
-            v1 = half4(hp[2], hp[3]);
+            device const half2* hp = reinterpret_cast<device const half2*>(data + sin_b + (iy * op.w + ix) * 4);
+            v0 = hp[0];
+            v1 = hp[1];
         }
-        s_in[idx][0] = v0;
-        s_in[idx][1] = v1;
+        s_in0[idx] = v0;
+        s_in1[idx] = v1;
     }
-    int taps = k * k;
-    int wb = op.weights.x + slice * taps * 16;
-    for (int idx = int(lane); idx < taps; idx += 256) {
-        s_w[idx][0] = half4(param4<false>(packed, wb, idx * 8));
-        s_w[idx][1] = half4(param4<false>(packed, wb, idx * 8 + 4));
+    constexpr int taps = k * k;
+    int wb = op.weights.x + slice * taps * 8;
+    for (int idx = int(lane); idx < taps; idx += THREADS) {
+        float4 wv = param4<false>(packed, wb, idx * 4);
+        s_w0[idx] = half2(half(wv.x), half(wv.y));
+        s_w1[idx] = half2(half(wv.z), half(wv.w));
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     int tx = int(lane) & 31;
     int ty = int(lane) >> 5;
     int x = tx0 + tx;
-    int y0 = ty0 + (ty << 1);
-    int y1 = y0 + 1;
-    half4 a00 = half4(0.0h), a01 = half4(0.0h), a10 = half4(0.0h), a11 = half4(0.0h);
-    int col_base = (ty << 1) * hw + tx;
+    int y0 = ty0 + ty * ROWS_PER_THR;
+    half2 a0[ROWS_PER_THR], a1[ROWS_PER_THR];
+    #pragma clang loop unroll(full)
+    for (int i = 0; i < ROWS_PER_THR; ++i) { a0[i] = half2(0.0h); a1[i] = half2(0.0h); }
+    int col_base = (ty * ROWS_PER_THR) * hw + tx;
     for (int kx = 0; kx < k; ++kx) {
         int col = col_base + kx;
-        half4 c0 = s_in[col][0], c1 = s_in[col][1];
-        int wi = kx;
-        for (int ky = 0; ky < k; ++ky) {
+        half2 p0[ROWS_PER_THR - 1], p1[ROWS_PER_THR - 1];
+        #pragma clang loop unroll(full)
+        for (int i = 0; i < ROWS_PER_THR - 1; ++i) {
+            p0[i] = s_in0[col];
+            p1[i] = s_in1[col];
             col += hw;
-            half4 n0 = s_in[col][0], n1 = s_in[col][1];
-            half4 w0 = s_w[wi][0], w1 = s_w[wi][1];
-            a00 = fma(c0, w0, a00); a01 = fma(c1, w1, a01);
-            a10 = fma(n0, w0, a10); a11 = fma(n1, w1, a11);
-            c0 = n0; c1 = n1;
+        }
+        int wi = kx;
+        #pragma clang loop unroll_count(4)
+        for (int ky = 0; ky < k; ++ky) {
+            half2 n0 = s_in0[col];
+            half2 n1 = s_in1[col];
+            col += hw;
+            half2 w0 = s_w0[wi];
+            half2 w1 = s_w1[wi];
             wi += k;
+            #pragma clang loop unroll(full)
+            for (int i = 0; i < ROWS_PER_THR - 1; ++i) {
+                a0[i] = fma(p0[i], w0, a0[i]);
+                a1[i] = fma(p1[i], w1, a1[i]);
+            }
+            a0[ROWS_PER_THR - 1] = fma(n0, w0, a0[ROWS_PER_THR - 1]);
+            a1[ROWS_PER_THR - 1] = fma(n1, w1, a1[ROWS_PER_THR - 1]);
+            #pragma clang loop unroll(full)
+            for (int i = 0; i < ROWS_PER_THR - 2; ++i) {
+                p0[i] = p0[i + 1];
+                p1[i] = p1[i + 1];
+            }
+            p0[ROWS_PER_THR - 2] = n0;
+            p1[ROWS_PER_THR - 2] = n1;
         }
     }
     if (x < op.w) {
-        float4 b0 = param4<true>(packed, op.weights.y, slice * 8);
-        float4 b1 = param4<true>(packed, op.weights.y, slice * 8 + 4);
-        int brb = op.offsets.x + dim * pixels + (slice * pixels + n * plane) * 8;
-        int outb = op.output_offset + (slice * pixels + n * plane) * 8;
-        if (y0 < op.h) {
-            int p0 = (y0 * op.w + x) * 8;
-            store4(data, outb + p0, (float4(a00) + b0) * mosr_load4(data, brb + p0), op.mixed);
-            store4(data, outb + p0 + 4, (float4(a01) + b1) * mosr_load4(data, brb + p0 + 4), op.mixed);
-        }
-        if (y1 < op.h) {
-            int p1 = (y1 * op.w + x) * 8;
-            store4(data, outb + p1, (float4(a10) + b0) * mosr_load4(data, brb + p1), op.mixed);
-            store4(data, outb + p1 + 4, (float4(a11) + b1) * mosr_load4(data, brb + p1 + 4), op.mixed);
+        float4 bv = param4<true>(packed, op.weights.y, slice * 4);
+        int brb = op.offsets.x + dim * pixels + (slice * pixels + n * plane) * 4;
+        int gate_c = op.channels.z;
+        int plain = op.weights.z;
+        int pad = op.weights.w;
+        int gate_base = op.output_offset + (n * plane) * gate_c + plain + slice * 4;
+        bool emit_pad = (pad > 0 && slice == slices - 1);
+        for (int i = 0; i < ROWS_PER_THR; ++i) {
+            int y = y0 + i;
+            if (y < op.h) {
+                int px = y * op.w + x;
+                int gp = gate_base + px * gate_c;
+                float4 acc = float4(float2(a0[i]), float2(a1[i]));
+                store4(data, gp, (acc + bv) * mosr_load4(data, brb + px * 4), op.mixed);
+                if (emit_pad) {
+                    for (int pc = 0; pc < pad; pc += 4) {
+                        store4(data, gp + 4 + pc, float4(0.0f), op.mixed);
+                    }
+                }
+            }
         }
     }
 }
@@ -733,9 +1028,11 @@ kernel void mosr_dw_conv_k7_f16(
     constant Push& op [[buffer(4)]], uint3 tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_threadgroup]]
 ) {
     (void)rgb_in; (void)rgb_out;
-    threadgroup half4 s_in[836][2];
-    threadgroup half4 s_w[49][2];
-    mosr_dw_conv_f16_impl<7>(data, packed, op, tg, lane, s_in, s_w);
+    threadgroup half2 s_in0[38 * 22];
+    threadgroup half2 s_in1[38 * 22]; // 6,688 B total
+    threadgroup half2 s_w0[49];
+    threadgroup half2 s_w1[49];       //   392 B (total 7,080 B)
+    mosr_dw_conv_f16_impl<7, 256>(data, packed, op, tg, lane, s_in0, s_in1, s_w0, s_w1);
 }
 
 kernel void mosr_dw_conv_k17_f16(
@@ -744,24 +1041,22 @@ kernel void mosr_dw_conv_k17_f16(
     constant Push& op [[buffer(4)]], uint3 tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_threadgroup]]
 ) {
     (void)rgb_in; (void)rgb_out;
-    threadgroup half4 s_in[1536][2];
-    threadgroup half4 s_w[289][2];
-    mosr_dw_conv_f16_impl<17>(data, packed, op, tg, lane, s_in, s_w);
+    threadgroup half2 s_in0[48 * 32];
+    threadgroup half2 s_in1[48 * 32]; // 12,288 B total
+    threadgroup half2 s_w0[289];
+    threadgroup half2 s_w1[289];      //  2,312 B (total 14,600 B < 16 KB!)
+    mosr_dw_conv_f16_impl<17, 128>(data, packed, op, tg, lane, s_in0, s_in1, s_w0, s_w1);
 }
 
-kernel void mosr_dw_conv_f32(
-    device float* data [[buffer(0)]], device const uint* packed [[buffer(1)]],
-    device const float* rgb_in [[buffer(2)]], device float* rgb_out [[buffer(3)]],
-    constant Push& op [[buffer(4)]], uint3 tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_threadgroup]]
+template <int FIXED_K, int TW, int TH, int THREADS>
+static void mosr_dw_conv_f32_impl(
+    device float* data, device const uint* packed, constant Push& op, uint3 tg, uint lane,
+    threadgroup float4* s_in
 ) {
-    (void)rgb_in; (void)rgb_out;
-    constexpr int TW = 16;
-    constexpr int TH = 8;
-    threadgroup float4 s_in[768][2];
-    int k = op.kernel_size;
-    int rad = k >> 1;
+    constexpr int k = FIXED_K;
+    constexpr int rad = k >> 1;
     int dim = op.channels.y;
-    int slices = dim >> 3;
+    int slices = dim >> 2;
     int plane = op.h * op.w;
     int pixels = op.batch * plane;
 
@@ -777,50 +1072,184 @@ kernel void mosr_dw_conv_f32(
 
     int tx0 = tx_t * TW;
     int ty0 = ty_t * TH;
-    int hw = TW + k - 1;
-    int hh = TH + k - 1;
-    int ht = hw * hh;
-    int sin_b = op.offsets.x + (slice * pixels + n * plane) * 8;
+    constexpr int hw = TW + k - 1;
+    constexpr int hh = TH + k - 1;
+    constexpr int ht = hw * hh;
+    int sin_b = op.offsets.x + (slice * pixels + n * plane) * 4;
+    for (int idx = int(lane); idx < ht; idx += THREADS) {
+        int hy = idx / hw;
+        int hx = idx - hy * hw;
+        int iy = ty0 - rad + hy;
+        int ix = tx0 - rad + hx;
+        float4 v = float4(0.0f);
+        if (iy >= 0 && iy < op.h && ix >= 0 && ix < op.w) {
+            v = *reinterpret_cast<device const float4*>(data + sin_b + (iy * op.w + ix) * 4);
+        }
+        s_in[idx] = v;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    int tx = int(lane) & (TW - 1);
+    int ty = int(lane) / TW;
+    int x = tx0 + tx;
+    int y0 = ty0 + (ty << 2);
+    float4 a0 = float4(0.0f), a1 = float4(0.0f), a2 = float4(0.0f), a3 = float4(0.0f);
+    constexpr int taps = k * k;
+    int wb = op.weights.x + slice * taps * 16;
+    int col_base = (ty << 2) * hw + tx;
+    for (int kx = 0; kx < k; ++kx) {
+        int col = col_base + kx;
+        float4 r0 = s_in[col]; col += hw;
+        float4 r1 = s_in[col]; col += hw;
+        float4 r2 = s_in[col]; col += hw;
+        int wi = kx;
+        for (int ky = 0; ky < k; ++ky) {
+            float4 r3 = s_in[col]; col += hw;
+            float4 wv = param4<true>(packed, wb, wi * 4); wi += k;
+            a0 = fma(r0, wv, a0);
+            a1 = fma(r1, wv, a1);
+            a2 = fma(r2, wv, a2);
+            a3 = fma(r3, wv, a3);
+            r0 = r1; r1 = r2; r2 = r3;
+        }
+    }
+    if (x < op.w) {
+        float4 bv = param4<true>(packed, op.weights.y, slice * 4);
+        int brb = op.offsets.x + dim * pixels + (slice * pixels + n * plane) * 4;
+        int gate_c = op.channels.z;
+        int plain = op.weights.z;
+        int pad = op.weights.w;
+        int gate_base = op.output_offset + (n * plane) * gate_c + plain + slice * 4;
+        bool emit_pad = (pad > 0 && slice == slices - 1);
+        for (int i = 0; i < 4; ++i) {
+            int y = y0 + i;
+            if (y < op.h) {
+                float4 acc = (i == 0) ? a0 : ((i == 1) ? a1 : ((i == 2) ? a2 : a3));
+                int px = y * op.w + x;
+                int gp = gate_base + px * gate_c;
+                *reinterpret_cast<device float4*>(data + gp) = (acc + bv) * (*reinterpret_cast<device const float4*>(data + brb + px * 4));
+                if (emit_pad) {
+                    for (int pc = 0; pc < pad; pc += 4) {
+                        *reinterpret_cast<device float4*>(data + gp + 4 + pc) = float4(0.0f);
+                    }
+                }
+            }
+        }
+    }
+}
+
+kernel void mosr_dw_conv_k7_f32(
+    device float* data [[buffer(0)]], device const uint* packed [[buffer(1)]],
+    device const float* rgb_in [[buffer(2)]], device float* rgb_out [[buffer(3)]],
+    constant Push& op [[buffer(4)]], uint3 tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_threadgroup]]
+) {
+    (void)rgb_in; (void)rgb_out;
+    threadgroup float4 s_in[38 * 14]; // 8,512 B (< 16 KB)
+    mosr_dw_conv_f32_impl<7, 32, 8, 64>(data, packed, op, tg, lane, s_in);
+}
+
+kernel void mosr_dw_conv_k17_f32(
+    device float* data [[buffer(0)]], device const uint* packed [[buffer(1)]],
+    device const float* rgb_in [[buffer(2)]], device float* rgb_out [[buffer(3)]],
+    constant Push& op [[buffer(4)]], uint3 tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_threadgroup]]
+) {
+    (void)rgb_in; (void)rgb_out;
+    // 2-ch float2, 32x16 tile, 128 thr (4 SGs, 4 rows/thr), s_w cached: 12,288 + 2,312 = 14,600 B (< 16 KB!)
+    constexpr int TW = 32;
+    constexpr int TH = 16;
+    constexpr int k = 17;
+    constexpr int rad = k >> 1;
+    constexpr int hw = TW + k - 1; // 48
+    constexpr int hh = TH + k - 1; // 32
+    constexpr int ht = hw * hh;    // 1536
+    constexpr int taps = k * k;    // 289
+    threadgroup float2 s_in[ht];   // 12,288 B
+    threadgroup float2 s_w[taps];  //  2,312 B
+
+    int dim = op.channels.y;
+    int slices = dim >> 2;
+    int plane = op.h * op.w;
+    int pixels = op.batch * plane;
+
+    int tx_n = (op.w + TW - 1) / TW;
+    int ty_n = (op.h + TH - 1) / TH;
+    int g = int(tg.x);
+    int half_slice = g & 1;
+    int ch_off = half_slice * 2;
+    int rem = g >> 1;
+    int slice = rem % slices;
+    int t = rem / slices;
+    int tx_t = t % tx_n;
+    int ty_t = (t / tx_n) % ty_n;
+    int n = t / (tx_n * ty_n);
+    if (n >= op.batch) return;
+
+    int tx0 = tx_t * TW;
+    int ty0 = ty_t * TH;
+    int sin_b = op.offsets.x + (slice * pixels + n * plane) * 4 + ch_off;
     for (int idx = int(lane); idx < ht; idx += 128) {
         int hy = idx / hw;
         int hx = idx - hy * hw;
         int iy = ty0 - rad + hy;
         int ix = tx0 - rad + hx;
-        float4 v0 = float4(0.0f), v1 = float4(0.0f);
+        float2 v = float2(0.0f);
         if (iy >= 0 && iy < op.h && ix >= 0 && ix < op.w) {
-            int p = sin_b + (iy * op.w + ix) * 8;
-            v0 = mosr_load4(data, p);
-            v1 = mosr_load4(data, p + 4);
+            v = *reinterpret_cast<device const float2*>(data + sin_b + (iy * op.w + ix) * 4);
         }
-        s_in[idx][0] = v0;
-        s_in[idx][1] = v1;
+        s_in[idx] = v;
+    }
+    int wb = op.weights.x + slice * taps * 16;
+    for (int idx = int(lane); idx < taps; idx += 128) {
+        s_w[idx] = *reinterpret_cast<device const float2*>(packed + (wb >> 2) + idx * 4 + ch_off);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    int tx = int(lane) & 15;
-    int ty = int(lane) >> 4;
+    int tx = int(lane) & 31;
+    int ty = int(lane) >> 5;
     int x = tx0 + tx;
-    int y = ty0 + ty;
-    float4 a0 = param4<true>(packed, op.weights.y, slice * 8);
-    float4 a1 = param4<true>(packed, op.weights.y, slice * 8 + 4);
-    int taps = k * k;
-    int wb = op.weights.x + slice * taps * 32;
-    int rb = ty * hw + tx;
-    for (int ky = 0; ky < k; ++ky) {
-        int row = rb + ky * hw;
-        int tb = ky * k;
-        for (int kx = 0; kx < k; ++kx) {
-            int tap = tb + kx;
-            a0 = fma(s_in[row + kx][0], param4<true>(packed, wb, tap * 8), a0);
-            a1 = fma(s_in[row + kx][1], param4<true>(packed, wb, tap * 8 + 4), a1);
+    int y0 = ty0 + (ty << 2);
+    float2 a0 = float2(0.0f), a1 = float2(0.0f), a2 = float2(0.0f), a3 = float2(0.0f);
+    int col_base = (ty << 2) * hw + tx;
+    for (int kx = 0; kx < k; ++kx) {
+        int col = col_base + kx;
+        float2 r0 = s_in[col]; col += hw;
+        float2 r1 = s_in[col]; col += hw;
+        float2 r2 = s_in[col]; col += hw;
+        int wi = kx;
+        #pragma clang loop unroll_count(4)
+        for (int ky = 0; ky < k; ++ky) {
+            float2 r3 = s_in[col]; col += hw;
+            float2 wv = s_w[wi]; wi += k;
+            a0 = fma(r0, wv, a0);
+            a1 = fma(r1, wv, a1);
+            a2 = fma(r2, wv, a2);
+            a3 = fma(r3, wv, a3);
+            r0 = r1; r1 = r2; r2 = r3;
         }
     }
-    if (x < op.w && y < op.h) {
-        int po = (n * plane + y * op.w + x) * 8 + slice * pixels * 8;
-        int brb = op.offsets.x + dim * pixels + po;
-        int outb = op.output_offset + po;
-        store4(data, outb, a0 * mosr_load4(data, brb), op.mixed);
-        store4(data, outb + 4, a1 * mosr_load4(data, brb + 4), op.mixed);
+    if (x < op.w) {
+        float2 bv = *reinterpret_cast<device const float2*>(packed + (op.weights.y >> 2) + slice * 4 + ch_off);
+        int brb = op.offsets.x + dim * pixels + (slice * pixels + n * plane) * 4 + ch_off;
+        int gate_c = op.channels.z;
+        int plain = op.weights.z;
+        int pad = op.weights.w;
+        int gate_base = op.output_offset + (n * plane) * gate_c + plain + slice * 4 + ch_off;
+        bool emit_pad = (pad > 0 && half_slice == 1 && slice == slices - 1);
+        for (int i = 0; i < 4; ++i) {
+            int y = y0 + i;
+            if (y < op.h) {
+                float2 acc = (i == 0) ? a0 : ((i == 1) ? a1 : ((i == 2) ? a2 : a3));
+                int px = y * op.w + x;
+                int gp = gate_base + px * gate_c;
+                *reinterpret_cast<device float2*>(data + gp) =
+                    (acc + bv) * (*reinterpret_cast<device const float2*>(data + brb + px * 4));
+                if (emit_pad) {
+                    for (int pc = 0; pc < pad; pc += 4) {
+                        *reinterpret_cast<device float4*>(data + gp + 2 + pc) = float4(0.0f);
+                    }
+                }
+            }
+        }
     }
 }
 

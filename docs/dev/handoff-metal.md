@@ -12,7 +12,7 @@ Updated 2026-12-26 on branch `metallurgy` (HEAD `97d5436`). Native Metal compute
 | `span` | Done | Done | Done | `36b8c46` (opt: `757484b`) |
 | `esrgan` | Done | Done | Done | `36b8c46` (opt: `2958358`) |
 | `moesr` | Done | Done | Not yet | `97d5436` |
-| `mosr` | **Written, uncommitted** | Not yet | Not yet | Working tree (not yet built/tested) |
+| `mosr` | Done | Done | Not yet | `e05cf1a` + opt |
 | `fdat` | Not started | — | — | — |
 | `gaterv2` | Not started | — | — | — |
 | `gfisrv2` | Not started | — | — | — |
@@ -26,11 +26,6 @@ Supporting infrastructure committed on `metallurgy`:
 - `d4554c8` — Split Metal 4 MPP shaders into `shaders/<model>/mpp.metal` with shared `shaders/mpp/common.h`.
 - `736a06c` — Auto-stub `pemulih-gambar-cuda` on macOS with `KERNELS_STUBBED` flag (no `PGRT_SKIP_NVRTC` needed).
 - `4a7f952` — Auto-stub `pemulih-gambar-hip` on macOS with `KERNELS_STUBBED` flag (no `PGRT_SKIP_HIP` needed).
-
-### Uncommitted working tree (MoSR Metal port — NOT yet compiled/tested)
-- NEW `crates/pemulih-gambar-metal/shaders/mosr/ops.metal` — covers `mosr_v2` (`k=7, gps`), `mosr_l` (`k=17, gps`), and `mosr_t` (`dim=48, hidden=72, k=7, dys`).
-- NEW `crates/pemulih-gambar-rt/src/kernels/mosr/metal.rs` — reuses `moesr_winograd_{k32,k16}` for all 3×3 convs, `gaterv3_gemm_direct_*` for 1×1 convs, always folds the 8× GPS ensemble into one `3*s*s` conv, pads `mosr_t` `fc2` `72→80` for `KT=16` Winograd.
-- MODIFIED `crates/pemulih-gambar-metal/build.rs`, `crates/pemulih-gambar-rt/src/kernels/mosr/mod.rs`, `crates/pemulih-gambar-rt/src/kernels/mod.rs`.
 
 ## 2. Verified Apple M4 Benchmarks (Metal vs MoltenVK)
 
@@ -112,6 +107,25 @@ Commits `5f62fcb` / `97d5436`:
 - GPU arena (`240×240` FP16): `108.1 MB → 74.7 MB` after fused plain `MishGate` (before slight bump for `176→192` pad).
 - Profile before `176→192` pad (`381.2 ms/tile` FP16): `64→352` `190.16 ms` (`49.9%`), `176→64` `106.06 ms` (`k16`, replaced by `192→64` `k32`), `gate_mish` dropped **`25.85 → 4.55 ms` (`5.68×`)**, `64→192` `18.86 ms`, `96→64` `9.46 ms`, `norm` `8.28 ms`, `64→256` `8.05 ms`, `gate_fused` `4.16 ms`.
 - Effective throughput: ~`1.80 TFLOPS` FP16 / ~`1.50 TFLOPS` FP32.
+
+### MoSR (`mosr_v2`, `mosr_l` k=17, `mosr_t` dim=48 DySample; `image_001.png` `900×1350`, `tile=512, batch=1, ov=0`)
+All 3 variants fold the 8× GPS ensemble into one `3*s*s` conv, fuse `fc1` Winograd + `gate_split k0` via interleaved 4-ch `(g, v)` pairs, fuse `gate_split k1` directly into `mosr_dw_conv` (4-ch `half2` SoA FP16 / 2-ch `float2` `k=17` FP32 with `< 15 KB` TG mem), and use `simd_shuffle_xor` for LayerNorm.
+
+| Model | Precision | MoltenVK | Metal v1 (`e05cf1a`) | Metal opt | Speedup vs VK | Metal PSNR vs VK FP32 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| `mosr_v2` (`k=7, gps`) | FP32 | 13,130.47 ms | 5,661.29 ms | **4,276.28 ms** (`0.28 MPx/s`) | **3.07×** | 98.34 dB (`1.0/255`) |
+| `mosr_v2` (`k=7, gps`) | Mixed | 7,192.24 ms | 3,871.96 ms | **3,332.23 ms** (`0.36 MPx/s`) | **2.16×** | 66.13 dB (`2.0/255`) |
+| `mosr_v2` (`k=7, gps`) | FP16 | 5,706.86 ms | 4,041.06 ms | **3,386.40 ms** (`0.36 MPx/s`, best `3,345 ms`) | **1.68×** | 66.12 dB (`2.0/255`) |
+| `mosr_l` (`k=17, gps`) | FP32 | — | 7,735.51 ms | **4,743.44 ms** (`0.26 MPx/s`) | — | 97.14 dB (`1.0/255`) |
+| `mosr_l` (`k=17, gps`) | Mixed | — | 4,474.04 ms | **3,655.72 ms** (`0.33 MPx/s`) | — | 64.54 dB (`3.0/255`) |
+| `mosr_l` (`k=17, gps`) | FP16 | 6,583.53 ms | 4,534.12 ms | **3,660.93 ms** (`0.33 MPx/s`) | **1.80×** | 64.54 dB (`2.0/255`) |
+| `mosr_t` (`k=7, dys`) | FP32 | 1,881.66 ms | 974.26 ms | **824.51 ms** (`1.47 MPx/s`, best `788 ms`) | **2.28×** | 100.68 dB (`1.0/255`) |
+| `mosr_t` (`k=7, dys`) | Mixed | — | 732.32 ms | **701.94 ms** (`1.73 MPx/s`) | — | 70.57 dB (`1.0/255`) |
+| `mosr_t` (`k=7, dys`) | FP16 | 1,040.20 ms | 731.31 ms | **707.25 ms** (`1.72 MPx/s`, best `689 ms`) | **1.47×** | 70.57 dB (`1.0/255`) |
+
+- Key kernel wins (512×512 tile): `mosr_dw_conv_k17_f32` `517.39 → 143.85 ms` (**3.60×**, `1.62 TFLOPS`), `mosr_dw_conv_k17_f16` `144.95 → 92.57 ms` (**1.57×**, `2.51 TFLOPS`), `mosr_dw_conv_k7_f32` `106.81 → 65.50 ms` (**1.63×**), `mosr_winograd_fc1_k32_f16` `313.95 → 303.46 ms` (scalar `mish_f`), and both `mosr_gate_split` passes (`78 ms/tile` FP16, `157–163 ms/tile` FP32) eliminated completely.
+- `mosr_v2` FP16 profile (`558.11 ms/tile`): `fc1` `303.46 ms` (`54.4%`), `fc2` `142.78 ms` (`25.6%`), `dw_k7` `34.41 ms` (`6.2%`), `norm` `32.22 ms` (`5.8%`, `~95 GB/s` DRAM-bound).
+- Bug fixed in `e05cf1a`: `mosr/metal.rs::push_1x1` now checks exact divisibility (`cout % bn == 0 && m % bm == 0 && cin % 8 == 0`) before dispatching `gaterv3_gemm_direct_*`, falling back to `gaterv3_conv_*` for `mosr_t` `tail2` (`cout=48`) and non-multiple edge tiles.
 
 ## 3. Optimizations Applied (What Worked)
 

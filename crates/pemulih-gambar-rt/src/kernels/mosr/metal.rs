@@ -225,6 +225,50 @@ fn pack_1x1(
     })
 }
 
+fn pack_fc1_fused(
+    dst: &mut Vec<u8>,
+    raw: &[u8],
+    f: Filter,
+    dim: usize,
+    hidden: usize,
+    precision: MetalPrecision,
+) -> Result<ConvOffsets> {
+    let plain = hidden - dim;
+    let taps = f.k * f.k;
+    let cout = 2 * hidden;
+    let mut ohwi = vec![0.0f32; cout * taps * dim];
+    let mut bias = vec![0.0f32; cout];
+    let mut emit_pair = |dst_base: usize, g_src: usize, v_src: usize| {
+        for i in 0..4 {
+            let g_oc = g_src + i;
+            let v_oc = v_src + i;
+            let g_dst = dst_base + i;
+            let v_dst = dst_base + 4 + i;
+            bias[g_dst] = read_f32(raw, f.bias, g_oc);
+            bias[v_dst] = read_f32(raw, f.bias, v_oc);
+            for tap in 0..taps {
+                for ic in 0..dim {
+                    ohwi[(g_dst * taps + tap) * dim + ic] =
+                        read_f32(raw, f.weight, (g_oc * dim + ic) * taps + tap);
+                    ohwi[(v_dst * taps + tap) * dim + ic] =
+                        read_f32(raw, f.weight, (v_oc * dim + ic) * taps + tap);
+                }
+            }
+        }
+    };
+    let mut out_c = 0;
+    for g in (0..plain).step_by(4) {
+        emit_pair(out_c, g, hidden + g);
+        out_c += 8;
+    }
+    for g in (0..dim).step_by(4) {
+        emit_pair(out_c, plain + g, hidden + plain + g);
+        out_c += 8;
+    }
+    debug_assert_eq!(out_c, cout);
+    pack_wino_from_ohwi(dst, &ohwi, &bias, dim, cout, precision)
+}
+
 fn pack_dw(
     dst: &mut Vec<u8>,
     raw: &[u8],
@@ -232,12 +276,12 @@ fn pack_dw(
     precision: MetalPrecision,
 ) -> Result<(usize, usize)> {
     let taps = f.k * f.k;
-    let slices = f.cout / 8;
+    let slices = f.cout / 4;
     let mut vals = Vec::with_capacity(f.cout * taps);
     for slice in 0..slices {
         for tap in 0..taps {
-            for c in 0..8 {
-                vals.push(read_f32(raw, f.weight, (slice * 8 + c) * taps + tap));
+            for c in 0..4 {
+                vals.push(read_f32(raw, f.weight, (slice * 4 + c) * taps + tap));
             }
         }
     }
@@ -263,7 +307,7 @@ fn pack_weights(
     for b in &net.blocks {
         let norm_w = push_f32_vec(&mut dst, raw, b.norm_weight, d);
         let norm_b = push_f32_vec(&mut dst, raw, b.norm_bias, d);
-        let fc1 = pack_wino(&mut dst, raw, b.fc1, d, b.fc1.cout, precision)?;
+        let fc1 = pack_fc1_fused(&mut dst, raw, b.fc1, d, arch.hd(), precision)?;
         let (dw_w, dw_b) = pack_dw(&mut dst, raw, b.dw, precision)?;
         let fc2 = pack_wino(&mut dst, raw, b.fc2, fc2_cin_pad, d, precision)?;
         blocks.push(BlockOffsets {
@@ -451,10 +495,7 @@ fn build_graph(
     let state_a = alloc(pixels, dim)?;
     let state_b = alloc(pixels, dim)?;
     let norm_buf = alloc(pixels, dim)?;
-    let fc1_buf = alloc(pixels, 2 * hidden)?;
-    let plain_buf = alloc(pixels, plain)?;
     let dw_pair = alloc(pixels, 2 * dim)?;
-    let dw_out = alloc(pixels, dim)?;
     let gate_buf = alloc(pixels, fc2_cin_pad)?;
     let sc_buf = alloc(pixels, dim)?;
     let (up_buf, aux_buf) = match &p.upsampler {
@@ -490,26 +531,37 @@ fn build_graph(
     } else {
         "mosr_norm_f16"
     };
-    let split_k = if is_f32 {
-        "mosr_gate_split_f32"
-    } else {
-        "mosr_gate_split_f16"
+    let fc1_k = match precision {
+        MetalPrecision::Fp32 => "mosr_winograd_fc1_k16_f32",
+        MetalPrecision::Mixed if dim % 32 == 0 => "mosr_winograd_fc1_k32_mixed",
+        MetalPrecision::Mixed => "mosr_winograd_fc1_k16_mixed",
+        MetalPrecision::Fp16 if dim % 32 == 0 => "mosr_winograd_fc1_k32_f16",
+        MetalPrecision::Fp16 => "mosr_winograd_fc1_k16_f16",
     };
     let (dw_k, dw_groups, dw_threads) = if is_f32 {
+        if k == 17 {
+            (
+                "mosr_dw_conv_k17_f32",
+                [((dim / 2) * n * ((w + 31) / 32) * ((h + 15) / 16)) as usize, 1, 1],
+                [128, 1, 1],
+            )
+        } else {
+            (
+                "mosr_dw_conv_k7_f32",
+                [((dim / 4) * n * ((w + 31) / 32) * ((h + 7) / 8)) as usize, 1, 1],
+                [64, 1, 1],
+            )
+        }
+    } else if k == 17 {
         (
-            "mosr_dw_conv_f32",
-            [((dim / 8) * n * ((w + 15) / 16) * ((h + 7) / 8)) as usize, 1, 1],
+            "mosr_dw_conv_k17_f16",
+            [((dim / 4) * n * ((w + 31) / 32) * ((h + 15) / 16)) as usize, 1, 1],
             [128, 1, 1],
         )
     } else {
-        let name = if k == 17 {
-            "mosr_dw_conv_k17_f16"
-        } else {
-            "mosr_dw_conv_k7_f16"
-        };
         (
-            name,
-            [((dim / 8) * n * ((w + 31) / 32) * ((h + 15) / 16)) as usize, 1, 1],
+            "mosr_dw_conv_k7_f16",
+            [((dim / 4) * n * ((w + 31) / 32) * ((h + 15) / 16)) as usize, 1, 1],
             [256, 1, 1],
         )
     };
@@ -642,26 +694,25 @@ fn build_graph(
     }
 
     for (bi, b) in p.blocks.iter().enumerate() {
-        push_wino(&mut ops, norm_buf, fc1_buf, b.fc1);
         ops.push(DispatchOp {
-            kernel: split_k,
+            kernel: fc1_k,
             tiled_kernel: None,
             mode: OpMode::Standard,
             push: Push {
-                offsets: [fc1_buf, -1, -1, dw_pair],
-                channels: [2 * hidden, 0, 0, 0],
-                weights: [plain, dim, hidden, 0],
-                output_offset: plain_buf,
-                output_channels: plain,
+                offsets: [norm_buf, gate_buf, dw_pair, -1],
+                channels: [b.fc1.cin, fc2_cin_pad, 2 * plain, 0],
+                weights: [b.fc1.wino, b.fc1.b as i32, 0, 0],
+                output_offset: dw_pair,
+                output_channels: b.fc1.cout,
                 h,
                 w,
                 batch: n,
-                kind: 0,
+                kernel_size: 3,
                 mixed,
                 ..Push::default()
             },
-            groups: norm_g,
-            threads: [64, 1, 1],
+            groups: wino_groups(n, h, w, b.fc1.cout),
+            threads: [128, 1, 1],
         });
         ops.push(DispatchOp {
             kernel: dw_k,
@@ -669,10 +720,10 @@ fn build_graph(
             mode: OpMode::Standard,
             push: Push {
                 offsets: [dw_pair, -1, -1, -1],
-                channels: [2 * dim, dim, 0, 0],
-                weights: [b.dw_w as i32, b.dw_b as i32, 0, 0],
-                output_offset: dw_out,
-                output_channels: dim,
+                channels: [2 * dim, dim, fc2_cin_pad, 0],
+                weights: [b.dw_w as i32, b.dw_b as i32, plain, fc2_pad],
+                output_offset: gate_buf,
+                output_channels: fc2_cin_pad,
                 h,
                 w,
                 batch: n,
@@ -682,26 +733,6 @@ fn build_graph(
             },
             groups: dw_groups,
             threads: dw_threads,
-        });
-        ops.push(DispatchOp {
-            kernel: split_k,
-            tiled_kernel: None,
-            mode: OpMode::Standard,
-            push: Push {
-                offsets: [plain_buf, dw_out, -1, -1],
-                channels: [plain, dim, fc2_pad, 0],
-                weights: [plain, dim, hidden, 0],
-                output_offset: gate_buf,
-                output_channels: fc2_cin_pad,
-                h,
-                w,
-                batch: n,
-                kind: 1,
-                mixed,
-                ..Push::default()
-            },
-            groups: norm_g,
-            threads: [64, 1, 1],
         });
         push_wino(&mut ops, gate_buf, norm_buf, b.fc2);
         let next_x = if x == state_a { state_b } else { state_a };
@@ -759,14 +790,15 @@ fn build_graph(
         };
         [total.div_ceil(64), 1, 1]
     };
-    push_wino(&mut ops, x, fc1_buf, p.tail0);
+    let tail0_buf = dw_pair;
+    push_wino(&mut ops, x, tail0_buf, p.tail0);
     ops.push(DispatchOp {
         kernel: mish_k,
         tiled_kernel: None,
         mode: OpMode::Standard,
         push: Push {
-            offsets: [fc1_buf, -1, -1, -1],
-            output_offset: fc1_buf,
+            offsets: [tail0_buf, -1, -1, -1],
+            output_offset: tail0_buf,
             output_channels: 2 * dim,
             h,
             w,
@@ -777,7 +809,7 @@ fn build_graph(
         groups: mish_groups(2 * dim),
         threads: [64, 1, 1],
     });
-    push_wino(&mut ops, fc1_buf, norm_buf, p.tail1);
+    push_wino(&mut ops, tail0_buf, norm_buf, p.tail1);
     ops.push(DispatchOp {
         kernel: mish_k,
         tiled_kernel: None,
@@ -1364,6 +1396,8 @@ impl KernelSession for MetalMosrSession {
         };
         let out_copy_tiled = Retained::from(self.context.pipeline(copy_name)?);
         let out_planar_tiled = Retained::from(self.context.pipeline(planar_name)?);
+        let profile = std::env::var_os("PGRT_METAL_PROFILE").is_some_and(|v| v == "1");
+        let mut profiled = false;
 
         self.tiler.run_fused(
             &mut self.context,
@@ -1372,8 +1406,136 @@ impl KernelSession for MetalMosrSession {
             &io_refs,
             page.input,
             page.output,
-            |_ctx, _cmd, encoder, model_idx, tiled| {
+            |ctx, _cmd, encoder, model_idx, tiled| {
                 let batch = &model_batches[model_idx];
+                if profile && !profiled && model_idx == 0 {
+                    profiled = true;
+                    let mut by_key: std::collections::BTreeMap<String, (usize, f64)> =
+                        std::collections::BTreeMap::new();
+                    let mut total_ms = 0.0;
+                    for ((op, pipeline), tiled_in) in graphs[model_idx]
+                        .ops
+                        .iter()
+                        .zip(&graph_pipelines[model_idx])
+                        .zip(&graph_tiled_in[model_idx])
+                    {
+                        let mut push = op.push;
+                        let ms = ctx.submit_and_time(|pcmd| {
+                            let enc = pcmd.computeCommandEncoder().ok_or_else(|| {
+                                MetalError::Runtime("Failed to create compute encoder".into())
+                            })?;
+                            match op.mode {
+                                OpMode::Standard => unsafe {
+                                    MetalContext::dispatch_with_bytes(
+                                        &enc,
+                                        pipeline,
+                                        &[
+                                            arena.raw(),
+                                            weights_buf.raw(),
+                                            io_buffers[model_idx].raw(),
+                                            io_buffers[model_idx].raw(),
+                                        ],
+                                        &push,
+                                        op.groups,
+                                        op.threads,
+                                    );
+                                },
+                                OpMode::RgbIn => {
+                                    if let Some(in_pipe) = tiled_in.as_ref() {
+                                        push.more[0] = tiled.extract_record;
+                                        unsafe {
+                                            MetalContext::dispatch_with_bytes(
+                                                &enc,
+                                                in_pipe,
+                                                &[
+                                                    arena.raw(),
+                                                    weights_buf.raw(),
+                                                    tiled.arena.raw(),
+                                                    tiled.args.raw(),
+                                                ],
+                                                &push,
+                                                op.groups,
+                                                op.threads,
+                                            );
+                                        }
+                                    }
+                                }
+                                OpMode::RgbOut => {
+                                    push.more[0] = tiled.extract_record;
+                                    let pixels = (push.batch * push.h * push.w) as usize;
+                                    let groups = [pixels.div_ceil(64), 1, 1];
+                                    if tiled.skip_copy {
+                                        push.scratch = 0;
+                                        unsafe {
+                                            MetalContext::dispatch_with_bytes(
+                                                &enc,
+                                                &out_copy_tiled,
+                                                &[
+                                                    arena.raw(),
+                                                    weights_buf.raw(),
+                                                    tiled.arena.raw(),
+                                                    tiled.args.raw(),
+                                                ],
+                                                &push,
+                                                groups,
+                                                [64, 1, 1],
+                                            );
+                                        }
+                                    } else {
+                                        push.scratch = 1;
+                                        push.output_offset = (batch.output_offset / 4) as i32;
+                                        unsafe {
+                                            enc.setBuffer_offset_atIndex(
+                                                Some(tiled.args.raw()),
+                                                0,
+                                                5,
+                                            );
+                                            MetalContext::dispatch_with_bytes(
+                                                &enc,
+                                                &out_planar_tiled,
+                                                &[
+                                                    arena.raw(),
+                                                    weights_buf.raw(),
+                                                    tiled.arena.raw(),
+                                                    io_buffers[model_idx].raw(),
+                                                ],
+                                                &push,
+                                                groups,
+                                                [64, 1, 1],
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                            enc.endEncoding();
+                            Ok(())
+                        })?;
+                        let key = if op.kernel.contains("winograd")
+                            || op.kernel.contains("gemm_direct")
+                            || op.kernel.contains("conv_")
+                        {
+                            format!(
+                                "{} {}->{}",
+                                op.kernel, op.push.channels[0], op.push.output_channels
+                            )
+                        } else {
+                            op.kernel.to_string()
+                        };
+                        let entry = by_key.entry(key).or_insert((0, 0.0));
+                        entry.0 += 1;
+                        entry.1 += ms;
+                        total_ms += ms;
+                    }
+                    let mut rows: Vec<_> = by_key.into_iter().collect();
+                    rows.sort_by(|a, b| b.1.1.total_cmp(&a.1.1));
+                    eprintln!(
+                        "[mosr profile {}x{} {:?}] tile total={total_ms:.2} ms",
+                        batch.tile_h, batch.tile_w, self.precision
+                    );
+                    for (k, (cnt, ms)) in rows {
+                        eprintln!("  {:44} x{cnt:2}  {ms:7.2} ms  ({:5.1}%)", k, ms / total_ms * 100.0);
+                    }
+                }
                 encode_graph(
                     encoder,
                     &graph_pipelines[model_idx],
