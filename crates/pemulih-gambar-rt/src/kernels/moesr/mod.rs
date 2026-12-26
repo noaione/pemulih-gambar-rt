@@ -7,6 +7,8 @@ mod forward_fp32;
 #[cfg(feature = "hip")]
 pub(super) mod hip;
 mod memory;
+#[cfg(all(feature = "metal", target_os = "macos"))]
+pub(super) mod metal;
 mod network;
 #[cfg(feature = "cuda")]
 mod plan;
