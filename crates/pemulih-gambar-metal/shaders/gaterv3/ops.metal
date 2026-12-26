@@ -66,10 +66,13 @@ static void gaterv3_ops_impl(
             );
             break;
         }
-        case 7: { // GlobalSkip
+        case 7: { // GlobalSkip (optionally fused with Add when op.scratch == 1)
             value = mish4(load4(data, a));
             if (op.offsets.y >= 0) {
                 value = fma(value, param4<FloatWeights>(packed, op.weights.x, c), load4(data, b));
+            }
+            if (op.scratch == 1) {
+                value = stored4<T>(value, op.mixed) + load4(data, op.more[0].x + p * op.output_channels + c);
             }
             break;
         }

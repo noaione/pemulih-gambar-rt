@@ -79,6 +79,11 @@ static inline half finish_wino(float value, bool apply_silu) {
     return half(value);
 }
 
+static inline half finish_wino_span(float value, float b_val) {
+    float x = round_binary16(value);
+    return half((x + b_val) * (sigmoid_f(x) - 0.5f));
+}
+
 static inline void write_out_wino(
     device half* data,
     constant Push& op,
@@ -89,9 +94,31 @@ static inline void write_out_wino(
     float4 first,
     float4 second,
     float bias,
-    bool apply_silu
+    int fuse_mode
 ) {
     if (image >= op.batch) return;
+    if (fuse_mode == 2) {
+        int b_off = op.more[0].x;
+        if (py + 1 < op.h && px + 1 < op.w) {
+            int rel0 = ((image * op.h + py) * op.w + px) * 32 + ch;
+            int rel1 = rel0 + op.w * 32;
+            data[op.output_offset + rel0]      = finish_wino_span((first.x + first.y + first.z) + bias, float(data[b_off + rel0]));
+            data[op.output_offset + rel0 + 32] = finish_wino_span((first.y - first.z - first.w) + bias, float(data[b_off + rel0 + 32]));
+            data[op.output_offset + rel1]      = finish_wino_span((second.x + second.y + second.z) + bias, float(data[b_off + rel1]));
+            data[op.output_offset + rel1 + 32] = finish_wino_span((second.y - second.z - second.w) + bias, float(data[b_off + rel1 + 32]));
+        } else {
+            for (int dy = 0; dy < 2 && py + dy < op.h; ++dy) {
+                float4 row = dy == 0 ? first : second;
+                int rel = ((image * op.h + py + dy) * op.w + px) * 32 + ch;
+                for (int dx = 0; dx < 2 && px + dx < op.w; ++dx) {
+                    float value = (dx == 0 ? row.x + row.y + row.z : row.y - row.z - row.w) + bias;
+                    data[op.output_offset + rel + dx * 32] = finish_wino_span(value, float(data[b_off + rel + dx * 32]));
+                }
+            }
+        }
+        return;
+    }
+    bool apply_silu = fuse_mode == 1;
     if (py + 1 < op.h && px + 1 < op.w) {
         int base0 = op.output_offset + ((image * op.h + py) * op.w + px) * 32 + ch;
         int base1 = base0 + op.w * 32;
@@ -134,30 +161,53 @@ static void winograd_32x32_impl(
     int ty0 = rem0 / tiles_wide;
     int px0 = 2 * tx0;
     int py0 = 2 * ty0;
-    bool apply_silu = op.scratch != 0;
+    int fuse_mode = op.scratch;
 
     bool full_input = img0 < op.batch && tx0 + 3 < tiles_wide && px0 > 0 && px0 + 8 < op.w && py0 > 0 && py0 + 2 < op.h;
     if (full_input) {
-        // Load the overlapping 10x4 strip once instead of 16x4 (37.5% fewer reads).
+        // Stream one row at a time (10 floats instead of 40) to keep register pressure low.
         int r0 = op.offsets.x + ((img0 * op.h + py0 - 1) * op.w + px0 - 1) * 32 + ch;
         int stride = op.w * 32;
-        float row_buf[4][10];
-        for (int ry = 0; ry < 4; ++ry) {
-            int rr = r0 + ry * stride;
-            for (int rx = 0; rx < 10; ++rx) {
-                row_buf[ry][rx] = float(data[rr + rx * 32]);
+        half4 d_prev0[4], d_prev1[4];
+        {
+            float rb[10];
+            for (int rx = 0; rx < 10; ++rx) rb[rx] = float(data[r0 + rx * 32]);
+            for (int t = 0; t < 4; ++t) {
+                int sx = t * 2;
+                d_prev0[t] = half4(transform_input_row(float4(rb[sx], rb[sx + 1], rb[sx + 2], rb[sx + 3])));
             }
         }
-        for (int t = 0; t < TILES; ++t) {
-            int sx = t * 2;
-            float4 d0 = transform_input_row(float4(row_buf[0][sx], row_buf[0][sx + 1], row_buf[0][sx + 2], row_buf[0][sx + 3]));
-            float4 d1 = transform_input_row(float4(row_buf[1][sx], row_buf[1][sx + 1], row_buf[1][sx + 2], row_buf[1][sx + 3]));
-            float4 d2 = transform_input_row(float4(row_buf[2][sx], row_buf[2][sx + 1], row_buf[2][sx + 2], row_buf[2][sx + 3]));
-            float4 d3 = transform_input_row(float4(row_buf[3][sx], row_buf[3][sx + 1], row_buf[3][sx + 2], row_buf[3][sx + 3]));
-            image_tile[t][0][ch] = half4(d0 - d2);
-            image_tile[t][1][ch] = half4(d1 + d2);
-            image_tile[t][2][ch] = half4(d2 - d1);
-            image_tile[t][3][ch] = half4(d1 - d3);
+        {
+            float rb[10];
+            int rr = r0 + stride;
+            for (int rx = 0; rx < 10; ++rx) rb[rx] = float(data[rr + rx * 32]);
+            for (int t = 0; t < 4; ++t) {
+                int sx = t * 2;
+                d_prev1[t] = half4(transform_input_row(float4(rb[sx], rb[sx + 1], rb[sx + 2], rb[sx + 3])));
+            }
+        }
+        half4 d_row2[4];
+        {
+            float rb[10];
+            int rr = r0 + 2 * stride;
+            for (int rx = 0; rx < 10; ++rx) rb[rx] = float(data[rr + rx * 32]);
+            for (int t = 0; t < 4; ++t) {
+                int sx = t * 2;
+                d_row2[t] = half4(transform_input_row(float4(rb[sx], rb[sx + 1], rb[sx + 2], rb[sx + 3])));
+                image_tile[t][0][ch] = d_prev0[t] - d_row2[t];
+                image_tile[t][1][ch] = d_prev1[t] + d_row2[t];
+                image_tile[t][2][ch] = d_row2[t] - d_prev1[t];
+            }
+        }
+        {
+            float rb[10];
+            int rr = r0 + 3 * stride;
+            for (int rx = 0; rx < 10; ++rx) rb[rx] = float(data[rr + rx * 32]);
+            for (int t = 0; t < 4; ++t) {
+                int sx = t * 2;
+                half4 d3 = half4(transform_input_row(float4(rb[sx], rb[sx + 1], rb[sx + 2], rb[sx + 3])));
+                image_tile[t][3][ch] = d_prev1[t] - d3;
+            }
         }
     } else {
         for (int t = 0; t < TILES; ++t) {
@@ -170,7 +220,7 @@ static void winograd_32x32_impl(
     simdgroup_barrier(mem_flags::mem_threadgroup);
 
     device const half4* filters = reinterpret_cast<device const half4*>(packed + (op.weights.x >> 2));
-    float4 sum0[4], sum1[4], sum2[4], sum3[4];
+    half4 sum0[4], sum1[4], sum2[4], sum3[4];
     for (int row = 0; row < 4; ++row) {
         int row_base = row * 1024 + ch;
         half4 pa0 = half4(0.0h), pa1 = half4(0.0h), pa2 = half4(0.0h), pa3 = half4(0.0h);
@@ -189,24 +239,28 @@ static void winograd_32x32_impl(
             pb2 = fma(image_tile[2][row][c], w, pb2);
             pb3 = fma(image_tile[3][row][c], w, pb3);
         }
-        sum0[row] = float4(pa0) + float4(pb0);
-        sum1[row] = float4(pa1) + float4(pb1);
-        sum2[row] = float4(pa2) + float4(pb2);
-        sum3[row] = float4(pa3) + float4(pb3);
+        sum0[row] = pa0 + pb0;
+        sum1[row] = pa1 + pb1;
+        sum2[row] = pa2 + pb2;
+        sum3[row] = pa3 + pb3;
     }
 
-    float4 f0 = sum0[0] + sum0[1] + sum0[2], s0 = sum0[1] - sum0[2] - sum0[3];
-    float4 f1 = sum1[0] + sum1[1] + sum1[2], s1 = sum1[1] - sum1[2] - sum1[3];
-    float4 f2 = sum2[0] + sum2[1] + sum2[2], s2 = sum2[1] - sum2[2] - sum2[3];
-    float4 f3 = sum3[0] + sum3[1] + sum3[2], s3 = sum3[1] - sum3[2] - sum3[3];
+    float4 f0 = float4(sum0[0]) + float4(sum0[1]) + float4(sum0[2]);
+    float4 s0 = float4(sum0[1]) - float4(sum0[2]) - float4(sum0[3]);
+    float4 f1 = float4(sum1[0]) + float4(sum1[1]) + float4(sum1[2]);
+    float4 s1 = float4(sum1[1]) - float4(sum1[2]) - float4(sum1[3]);
+    float4 f2 = float4(sum2[0]) + float4(sum2[1]) + float4(sum2[2]);
+    float4 s2 = float4(sum2[1]) - float4(sum2[2]) - float4(sum2[3]);
+    float4 f3 = float4(sum3[0]) + float4(sum3[1]) + float4(sum3[2]);
+    float4 s3 = float4(sum3[1]) - float4(sum3[2]) - float4(sum3[3]);
 
     float bias = op.weights.y >= 0 ? param<FloatBias>(packed, op.weights.y, ch) : 0.0f;
     bool full_strip = img0 < op.batch && tx0 + 3 < tiles_wide && px0 + 7 < op.w && py0 + 1 < op.h;
     if (full_strip) {
-        write_out_wino(data, op, img0, py0, px0, ch, f0, s0, bias, apply_silu);
-        write_out_wino(data, op, img0, py0, px0 + 2, ch, f1, s1, bias, apply_silu);
-        write_out_wino(data, op, img0, py0, px0 + 4, ch, f2, s2, bias, apply_silu);
-        write_out_wino(data, op, img0, py0, px0 + 6, ch, f3, s3, bias, apply_silu);
+        write_out_wino(data, op, img0, py0, px0, ch, f0, s0, bias, fuse_mode);
+        write_out_wino(data, op, img0, py0, px0 + 2, ch, f1, s1, bias, fuse_mode);
+        write_out_wino(data, op, img0, py0, px0 + 4, ch, f2, s2, bias, fuse_mode);
+        write_out_wino(data, op, img0, py0, px0 + 6, ch, f3, s3, bias, fuse_mode);
     } else {
         for (int t = 0; t < TILES; ++t) {
             int tile = tile0 + t;
@@ -214,7 +268,7 @@ static void winograd_32x32_impl(
             int rem = tile - img * tile_count;
             float4 ff = t == 0 ? f0 : (t == 1 ? f1 : (t == 2 ? f2 : f3));
             float4 ss = t == 0 ? s0 : (t == 1 ? s1 : (t == 2 ? s2 : s3));
-            write_out_wino(data, op, img, 2 * (rem / tiles_wide), 2 * (rem % tiles_wide), ch, ff, ss, bias, apply_silu);
+            write_out_wino(data, op, img, 2 * (rem / tiles_wide), 2 * (rem % tiles_wide), ch, ff, ss, bias, fuse_mode);
         }
     }
 }

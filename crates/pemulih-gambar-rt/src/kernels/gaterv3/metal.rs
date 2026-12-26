@@ -298,12 +298,14 @@ fn allocate_arena(
                 death[id] = death[id].max(idx);
             }
         }
-        // Fused Conv+Silu and Skip+RMS keep inputs live through op idx + 1.
-        if (op.kind == OpKind::Conv
-            && model.ops.get(idx + 1).is_some_and(|n| n.kind == OpKind::Silu))
-            || (matches!(op.kind, OpKind::LocalSkip | OpKind::GlobalSkip)
-                && model.ops.get(idx + 1).is_some_and(|n| n.kind == OpKind::Rms))
-        {
+        // Keep inputs live through fused pairs: Conv+Silu/Span, Skip+RMS/Add, Concat+1x1.
+        let fused_next = model.ops.get(idx + 1).is_some_and(|n| {
+            (op.kind == OpKind::Conv && matches!(n.kind, OpKind::Silu | OpKind::Span))
+                || (matches!(op.kind, OpKind::LocalSkip | OpKind::GlobalSkip)
+                    && matches!(n.kind, OpKind::Rms | OpKind::Add))
+                || (op.kind == OpKind::Concat && n.kind == OpKind::Conv && n.x == 1 && n.y == 0)
+        });
+        if fused_next {
             for &inp in &op.input {
                 if inp > 0 {
                     let id = inp as usize;
@@ -461,16 +463,32 @@ fn build_graph(
                 let wino_off = weights.winograd[i];
                 push.kernel_size = op.x;
                 push.weights[1] = weights.conv_bias[i];
-                // Fuse Conv + Silu when the conv output is only consumed by the next Silu.
+                // Fuse Conv + Silu (or Winograd + Span) when conv output is only consumed by the next op.
                 let fused_silu = ops.get(i + 1).is_some_and(|next| {
                     next.kind == OpKind::Silu
                         && next.input[0] == op.out
                         && uses[op.out as usize] == 1
                 });
+                let fused_span = !fused_silu
+                    && wino_off >= 0
+                    && precision != MetalPrecision::Fp32
+                    && ops.get(i + 1).is_some_and(|next| {
+                        next.kind == OpKind::Span
+                            && next.input[0] == op.out
+                            && next.input[1] >= 0
+                            && next.input[1] != op.out
+                            && uses[op.out as usize] == 1
+                    });
                 if fused_silu {
                     let next = ops[i + 1];
                     push.output_offset = offsets[next.out as usize];
                     push.scratch = 1;
+                    i += 1;
+                } else if fused_span {
+                    let next = ops[i + 1];
+                    push.output_offset = offsets[next.out as usize];
+                    push.scratch = 2;
+                    push.more[0] = offsets[next.input[1] as usize];
                     i += 1;
                 }
                 let use_sg = precision != MetalPrecision::Fp32
@@ -549,9 +567,7 @@ fn build_graph(
                             (MetalPrecision::Mixed, 1, c) if c >= 128 => {
                                 ("gaterv3_gemm_sg_n128_mixed", 128, 64, 256)
                             }
-                            (MetalPrecision::Mixed, 1, _) => {
-                                ("gaterv3_gemm_sg_mixed", 64, 64, 128)
-                            }
+                            (MetalPrecision::Mixed, 1, _) => ("gaterv3_gemm_sg_mixed", 64, 64, 128),
                             (MetalPrecision::Mixed, 3, c) if c <= 32 => {
                                 ("gaterv3_conv3_sg_n32_mixed", 32, 128, 128)
                             }
@@ -727,6 +743,98 @@ fn build_graph(
                     io_offsets: (0, 0),
                 });
             }
+            OpKind::Concat
+                if precision != MetalPrecision::Fp32
+                    && !use_tensor_ops
+                    && uses[op.out as usize] == 1
+                    && op.input.iter().all(|&id| id != 0)
+                    && op.input.iter().filter(|&&id| id >= 0).all(|&id| geoms[id as usize].c % 8 == 0)
+                    && ops.get(i + 1).is_some_and(|next| {
+                        next.kind == OpKind::Conv
+                            && next.x == 1
+                            && next.y == 0
+                            && next.input[0] == op.out
+                            && geoms[next.out as usize].c % 32 == 0
+                            && {
+                                let m = n * geoms[next.out as usize].pixels();
+                                let cout = geoms[next.out as usize].c;
+                                (cout % 128 == 0 && m % 64 == 0)
+                                    || (cout % 64 == 0 && m % 64 == 0)
+                                    || (cout % 32 == 0 && m % 128 == 0)
+                            }
+                    }) =>
+            {
+                let next = ops[i + 1];
+                let conv_out = geoms[next.out as usize];
+                let m = n * conv_out.pixels();
+                push.kind = OpKind::Conv as i32;
+                push.kernel_size = 1;
+                push.output_offset = offsets[next.out as usize];
+                push.output_channels = conv_out.c;
+                push.weights = [
+                    weights.offset(next.weight[0]),
+                    weights.conv_bias[i + 1],
+                    weights.offset(next.weight[2]),
+                    0,
+                ];
+                let (kernel, bn, bm, threads) = if conv_out.c % 128 == 0 && m % 64 == 0 {
+                    let k = match precision {
+                        MetalPrecision::Mixed => "gaterv3_gemm_concat_n128_mixed",
+                        MetalPrecision::Fp16 => "gaterv3_gemm_concat_n128_f16",
+                        MetalPrecision::Fp32 => unreachable!(),
+                    };
+                    (k, 128, 64, 256)
+                } else if conv_out.c % 64 == 0 && m % 64 == 0 {
+                    let k = match precision {
+                        MetalPrecision::Mixed => "gaterv3_gemm_concat_n64_mixed",
+                        MetalPrecision::Fp16 => "gaterv3_gemm_concat_n64_f16",
+                        MetalPrecision::Fp32 => unreachable!(),
+                    };
+                    (k, 64, 64, 128)
+                } else {
+                    let k = match precision {
+                        MetalPrecision::Mixed => "gaterv3_gemm_concat_n32_mixed",
+                        MetalPrecision::Fp16 => "gaterv3_gemm_concat_n32_f16",
+                        MetalPrecision::Fp32 => unreachable!(),
+                    };
+                    (k, 32, 128, 128)
+                };
+                let groups = ceil_div(conv_out.c, bn) * ceil_div(m, bm);
+                dispatches.push(DispatchOp {
+                    kernel,
+                    push,
+                    groups: groups as usize,
+                    threads: [threads, 1, 1],
+                    io_offsets: (0, 0),
+                });
+                i += 1;
+            }
+            OpKind::GlobalSkip
+                if uses[op.out as usize] == 1
+                    && ops.get(i + 1).is_some_and(|next| {
+                        next.kind == OpKind::Add
+                            && (next.input[0] == op.out || next.input[1] == op.out)
+                    }) =>
+            {
+                let next = ops[i + 1];
+                let other = if next.input[0] == op.out {
+                    next.input[1]
+                } else {
+                    next.input[0]
+                };
+                push.output_offset = offsets[next.out as usize];
+                push.scratch = 1;
+                push.more[0] = offsets[other as usize];
+                let items = (n * out.pixels() * (out.c / 4)) as usize;
+                dispatches.push(DispatchOp {
+                    kernel: precision.ops_kernel(),
+                    push,
+                    groups: items.div_ceil(64),
+                    threads: [64, 1, 1],
+                    io_offsets: (0, 0),
+                });
+                i += 1;
+            }
             OpKind::LocalSkip
             | OpKind::GlobalSkip
             | OpKind::Shuffle
@@ -838,7 +946,12 @@ fn encode_graph(
             MetalContext::dispatch_with_bytes(
                 &encoder,
                 pipeline,
-                &[bufs.arena.raw(), bufs.weights.raw(), aux_in.raw(), aux_out.raw()],
+                &[
+                    bufs.arena.raw(),
+                    bufs.weights.raw(),
+                    aux_in.raw(),
+                    aux_out.raw(),
+                ],
                 &push,
                 [op.groups.max(1), 1, 1],
                 op.threads,
@@ -1064,7 +1177,13 @@ impl KernelSession for MetalGaterv3Session {
                 entry.0 += 1;
                 entry.1 += ms;
                 if op.kernel.contains("conv") {
-                    let key = (op.push.h, op.push.w, op.push.channels[0], op.push.output_channels, op.push.kernel_size);
+                    let key = (
+                        op.push.h,
+                        op.push.w,
+                        op.push.channels[0],
+                        op.push.output_channels,
+                        op.push.kernel_size,
+                    );
                     let ce = conv_shapes.entry(key).or_insert((0, 0.0));
                     ce.0 += 1;
                     ce.1 += ms;
@@ -1163,20 +1282,25 @@ impl KernelSession for MetalGaterv3Session {
             }
             let dims = Self::checked_shape(group.shape)?;
             let graph = build_graph(
-            &self.model,
-            &self.packed_weights,
-            self.precision,
-            dims,
-            self.use_tensor_ops,
-        )?;
+                &self.model,
+                &self.packed_weights,
+                self.precision,
+                dims,
+                self.use_tensor_ops,
+            )?;
             let mut pipes = Vec::with_capacity(graph.ops.len());
             for op in &graph.ops {
                 pipes.push(Retained::from(self.context.pipeline(op.kernel)?));
             }
-            let tile_bytes =
-                (graph.padded.n as usize) * 3 * (graph.padded.h as usize) * (graph.padded.w as usize) * 4;
+            let tile_bytes = (graph.padded.n as usize)
+                * 3
+                * (graph.padded.h as usize)
+                * (graph.padded.w as usize)
+                * 4;
             let output_offset = tile_bytes.div_ceil(256) * 256;
-            let io_buf = self.context.new_private_buffer(output_offset + tile_bytes)?;
+            let io_buf = self
+                .context
+                .new_private_buffer(output_offset + tile_bytes)?;
             max_arena = max_arena.max(graph.arena_bytes);
             max_scratch = max_scratch.max(graph.scratch_bytes);
             model_batches.push(MetalModelBatch {
