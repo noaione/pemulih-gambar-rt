@@ -1,15 +1,16 @@
-# Installation and CUDA setup
+# Installation and backend setup
 
 ## Requirements
 
 - **Python:** 3.12+
 - **NVIDIA CUDA:** Compute capability 7.5+ (RTX 20 series / Turing or newer) with CUDA 13 runtime, cuBLASLt 13, and cuDNN 9 (plus cuFFT 12 for **GFISRv2** and **FiGSR**).
 - **AMD HIP (Windows / Linux x64):** Compatible AMD GPU with driver and ROCm 10.2 runtime (plus hipFFT for **GFISRv2** and **FiGSR**).
+- **Apple Metal (macOS 14+ arm64):** Native Apple Silicon backend; no external runtime libraries needed. See [Metal backend](metal.md).
 - **Vulkan:** Any GPU with a Vulkan 1.2 driver; no CUDA/HIP libraries needed. See [Vulkan backend](vulkan.md).
 
 ## Install
 
-Wheels are published for Windows x64, Linux `manylinux_2_34_x86_64` (glibc 2.34+, OpenSSL 3), and macOS 11+ arm64:
+Wheels are published for Windows x64, Linux `manylinux_2_34_x86_64` (glibc 2.34+, OpenSSL 3), and macOS 14+ arm64:
 
 ```powershell
 python -m pip install --extra-index-url https://pypi.serik.at/simple/ pemulih-gambar-rt
@@ -85,14 +86,16 @@ python -m maturin build --release -o dist
 cargo build --release -p pemulih-gambar-cli
 ```
 
-For a Vulkan-only build on macOS or any Vulkan-supported platform, use these commands.
+For a Metal-only or Vulkan-only build on macOS (or Vulkan on any supported platform), use these commands.
 
 ```sh
-python -m maturin build --release -o dist --no-default-features --features vulkan
-cargo build --release -p pemulih-gambar-cli --no-default-features --features vulkan
+python -m maturin build --release -o dist --no-default-features --features metal
+cargo build --release -p pemulih-gambar-cli --no-default-features --features metal
 ```
 
-Replace `vulkan` with any comma-separated combination of `cuda`, `hip`, and `vulkan`. For `pip install .`, pass the same flags in `MATURIN_PEP517_ARGS`. Use `--no-default-features` by itself for inspection and export. Builds without CUDA default to `auto`.
+Replace `metal` with any comma-separated combination of `cuda`, `hip`, `metal`, and `vulkan`. For `pip install .`, pass the same flags in `MATURIN_PEP517_ARGS`. Use `--no-default-features` by itself for inspection and export. Builds without CUDA default to `auto`.
+
+Prebuilt Metal libraries are committed under `crates/pemulih-gambar-metal/metallib/` (no `build.rs`), so normal builds do not need Xcode. If you edit `.metal` shaders, run `python3 scripts/compile_metal_shaders.py` on macOS (see [Metal backend](metal.md#rebuilding-shaders)).
 
 To enable AMD HIP, install the [ROCm 10.2 SDK](https://rocm.docs.amd.com/en/docs-10.2.0/install/rocm.html), set `PGRT_HIP_ROOT`, and include `hip` in the feature list.
 

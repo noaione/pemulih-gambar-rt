@@ -1,13 +1,13 @@
 # pemulih-gambar-rt
 
-Native GPU inference runtime for some image restoration and upscaling models (CUDA, AMD HIP, and Vulkan). Packs checkpoints into `.ummodel` files and runs them through one Python API (`InferenceSession`) or standalone CLI.
+Native GPU inference runtime for some image restoration and upscaling models (CUDA, AMD HIP, Apple Metal, and Vulkan). Packs checkpoints into `.ummodel` files and runs them through one Python API (`InferenceSession`) or standalone CLI.
 
 > **serik.at image toolkit**
 >
 > part of the `serik.at image toolkit`:
 > - [gambaran](https://github.com/noaione/gambaran-python) — image decoding, conversion, resizing, colour management, and HDR mapping
 > - [goresan](https://github.com/noaione/goresan-python) — manga page analysis, filtering, and optional Vulkan acceleration
-> - [pemulih-gambar-rt](https://github.com/noaione/pemulih-gambar-rt) — (*this project*) upscaling and restoration inference with CUDA/HIP/Vulkan backends
+> - [pemulih-gambar-rt](https://github.com/noaione/pemulih-gambar-rt) — (*this project*) upscaling and restoration inference with CUDA/HIP/Metal/Vulkan backends
 > - [lukisan](https://github.com/noaione/lukisan-python) — still-image encoding, optimization, and SSIMULACRA2 scoring
 > - [prasasti-gambar](https://github.com/noaione/prasasti-gambar) — (*experimental*) exiftool-like image metadata reader and writer in pure Rust
 
@@ -27,13 +27,14 @@ Native GPU inference runtime for some image restoration and upscaling models (CU
 | **SPAN** | 2× | `fp32`, `mixed`, `fp16` | SPAN-S |
 | **FDAT** | 2×/4× | `fp32`, `mixed`, `fp16` | FDAT-M and FDAT-XL (`transpose+conv` upsampler) |
 
-Vulkan and HIP run every family in `fp32`, `mixed`, and `fp16`. See [Exporting checkpoints](docs/export.md) for exact topology limits.
+Vulkan, HIP, and Metal run every family in `fp32`, `mixed`, and `fp16`. See [Exporting checkpoints](docs/export.md) for exact topology limits.
 
 ## Install
 
 Requires **Python 3.12+** and one of:
 - **CUDA:** NVIDIA GPU (RTX 20 series / sm_75+), CUDA 13, cuBLASLt 13, and cuDNN 9.
 - **AMD HIP (Windows / Linux x64):** Compatible AMD GPU with ROCm 10.2 runtime.
+- **Apple Metal (macOS 14+ arm64):** Native Apple Silicon backend with no external runtime libraries (see [Metal backend](docs/metal.md)).
 - **Vulkan:** Any GPU with a Vulkan 1.2 driver (macOS needs `vulkan-loader` and `molten-vk`; see [Vulkan setup](docs/vulkan.md#requirements)).
 
 ```powershell
@@ -85,6 +86,7 @@ For full-page GPU tiling (`run_tiled`), session options, and kernel options, see
 - [Python inference quickstart](docs/quickstart.md)
 - [Exporting & inspecting `.ummodel` packages](docs/export.md)
 - [Installation, library loading, and source builds](docs/setup.md)
+- [Metal backend](docs/metal.md)
 - [Vulkan backend](docs/vulkan.md)
 - [Changelog](CHANGELOG.md)
 - Internal design notes, handoffs, and benchmarks live in [`docs/dev/`](docs/dev/).

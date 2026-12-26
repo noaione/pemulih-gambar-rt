@@ -1,6 +1,6 @@
 # Python inference quickstart
 
-`pemulih-gambar-rt` runs packed `.ummodel` models through `InferenceSession` on CUDA, AMD HIP, or [Vulkan](vulkan.md).
+`pemulih-gambar-rt` runs packed `.ummodel` models through `InferenceSession` on CUDA, AMD HIP, [Apple Metal](metal.md), or [Vulkan](vulkan.md).
 
 **Prerequisites:**
 - Python 3.12+ with `pemulih-gambar-rt` installed ([setup](setup.md))
@@ -40,7 +40,7 @@ Image.fromarray(png).save("output/restored-tile.png")
 - **Layout:** Pass a single NumPy array named `"input"` in RGB **NCHW** `(N, 3, H, W)` normalized to `[0, 1]`. Output shape is `(N, 3, scale * H, scale * W)`.
 - **Precision & dtype:**
   - `precision="mixed"` (default) and `"fp32"`: `np.float32` input/output.
-  - `precision="fp16"`: `np.float16` input/output on CUDA and HIP; `np.float32` on Vulkan.
+  - `precision="fp16"`: `np.float16` input/output on CUDA and HIP; `np.float32` on Metal and Vulkan.
 - **Dynamic shapes & cleanup:** Alignment padding and output cropping are automatic. Use `with pg.InferenceSession(...)` or `session.close()` to free VRAM. Call `session.prepare((N, 3, H, W))` to pre-warm a shape before the first `run()`. If a batch hits VRAM limits, `prepare()`/`run()` raises `MemoryError` and you can retry with a smaller batch.
 
 ### Full-page GPU tiling (`run_tiled`)
@@ -81,8 +81,8 @@ Image.fromarray(restored).save("output/restored-page.png")
 | Field | Default | What it does |
 | --- | --- | --- |
 | `precision` | `"mixed"` | `"mixed"`, `"fp16"`, or `"fp32"`. |
-| `backend` | `"cuda"` when available in the build, otherwise `"auto"` | `"cuda"`, `"hip"`, `"vulkan"`, or `"auto"` (tries enabled backends in that order). |
-| `device_id` | `0` | GPU index for the selected backend (`hip_devices()` / `vulkan_devices()` list indices). |
+| `backend` | `"cuda"` when available in the build, otherwise `"auto"` | `"cuda"`, `"hip"`, `"metal"`, `"vulkan"`, or `"auto"` (tries enabled backends in that order). |
+| `device_id` | `0` | GPU index for the selected backend (`hip_devices()` / `metal_devices()` / `vulkan_devices()` list indices). |
 | `cache_dir` | `None` | Directory for saving tuned CUDA plans (`.umplan`) and Vulkan shader pipelines (`.umpipeline`). |
 | `enable_cuda_graph` | `True` | Captures and replays CUDA Graphs to reduce launch overhead. |
 | `kernel_options` | `{}` | `dict[str, int]` of backend/family tuning options (ignored on HIP). |
@@ -102,7 +102,7 @@ auto_opts = pg.SessionOptions(
 
 ## 4. Model-specific `kernel_options`
 
-The options below apply to the **CUDA** backend (`0` or `1` unless a range is shown). Vulkan uses [Vulkan options](vulkan.md#options), and HIP ignores `kernel_options`.
+The options below apply to the **CUDA** backend (`0` or `1` unless a range is shown). Metal uses [Metal options](metal.md#options), Vulkan uses [Vulkan options](vulkan.md#options), and HIP ignores `kernel_options`.
 
 ### GateRV3
 - **Scale & precisions:** 1× · `"fp32"`, `"mixed"`, `"fp16"` (`"fp32"` ignores options below; needs schema 2 package for exact FP32 weights).

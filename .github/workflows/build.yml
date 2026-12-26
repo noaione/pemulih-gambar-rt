@@ -92,6 +92,7 @@ jobs:
           python -m ruff format --check scripts src
           python -m ruff check scripts src
           python scripts/compile_shaders.py --check
+          python scripts/compile_metal_shaders.py --check
 
       - name: Apply pre-release wheel version
         if: needs.prepare.outputs.is_rc_dispatch == 'true'
@@ -374,7 +375,7 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 30
     env:
-      MACOSX_DEPLOYMENT_TARGET: '11.0'
+      MACOSX_DEPLOYMENT_TARGET: '14.0'
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -405,12 +406,12 @@ jobs:
 
       - name: Build arm64 wheel and standalone CLI
         env:
-          MATURIN_PEP517_ARGS: --no-default-features --features vulkan
+          MATURIN_PEP517_ARGS: --no-default-features --features metal,vulkan
         run: |
           set -euo pipefail
           test "$(uname -m)" = arm64
           python -m pip wheel --no-deps --wheel-dir dist .
-          cargo build --release -p pemulih-gambar-cli --no-default-features --features vulkan
+          cargo build --release -p pemulih-gambar-cli --no-default-features --features metal,vulkan
 
           mkdir -p dist/cli
           cp target/release/pemulih-gambar-cli dist/cli/pemulih-gambar-cli-macos-arm64
@@ -423,8 +424,8 @@ jobs:
           set -euo pipefail
           shopt -s nullglob
           wheels=(dist/*.whl)
-          if [ "${#wheels[@]}" -ne 1 ] || [[ "${wheels[0]}" != *-cp312-abi3-macosx_11_0_arm64.whl ]]; then
-            echo "Expected one cp312-abi3-macosx_11_0_arm64 wheel, found: ${wheels[*]}" >&2
+          if [ "${#wheels[@]}" -ne 1 ] || [[ "${wheels[0]}" != *-cp312-abi3-macosx_14_0_arm64.whl ]]; then
+            echo "Expected one cp312-abi3-macosx_14_0_arm64 wheel, found: ${wheels[*]}" >&2
             exit 1
           fi
 
@@ -448,15 +449,17 @@ jobs:
           assert callable(pemulih_gambar.InferenceSession)
           assert callable(pemulih_gambar.export_model)
           assert callable(pemulih_gambar.peek_model)
+          assert callable(pemulih_gambar.metal_devices)
+          assert callable(pemulih_gambar.metal_device_memory)
           assert callable(pemulih_gambar.vulkan_devices)
-          assert pemulih_gambar.get_providers() == ["vulkan"]
+          assert pemulih_gambar.get_providers() == ["metal", "vulkan"]
           assert pemulih_gambar.SessionOptions().backend == "auto"
           try:
               pemulih_gambar.load_cuda_libraries()
           except RuntimeError as exc:
               assert "rebuild with the `cuda` feature" in str(exc)
           else:
-              raise AssertionError("Vulkan-only wheel accepted CUDA library loading")
+              raise AssertionError("macOS wheel accepted CUDA library loading")
           assert not hasattr(pemulih_gambar, "exporter")
           assert pemulih_gambar._native.__file__ is not None
           native_lib = Path(pemulih_gambar._native.__file__)
@@ -468,9 +471,17 @@ jobs:
           PY
 
           ./dist/cli/pemulih-gambar-cli-macos-arm64 --help >/dev/null
-          for cmd in read export run; do
+          for cmd in backends read export run; do
             ./dist/cli/pemulih-gambar-cli-macos-arm64 "$cmd" --help >/dev/null
           done
+          ./dist/cli/pemulih-gambar-cli-macos-arm64 backends || true
+
+          MPP_LIB="crates/pemulih-gambar-metal/metallib/mpp.metallib"
+          if [ -s "$MPP_LIB" ]; then
+            echo "Metal 4 MPP library embedded: $MPP_LIB ($(wc -c < "$MPP_LIB") bytes)"
+          else
+            echo "::warning::Metal 4 MPP library ($MPP_LIB) is empty; M5 TensorOps option will be unavailable in this binary."
+          fi
 
       - name: Upload macOS wheel
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0

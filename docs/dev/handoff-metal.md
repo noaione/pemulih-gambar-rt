@@ -1,6 +1,6 @@
 # Metal backend handoff
 
-Updated 2026-12-26 on branch `metallurgy` (HEAD `97d5436`). Native Metal compute backend (`crates/pemulih-gambar-metal` + `crates/pemulih-gambar-rt`) tested on Apple M4 (`Apple9`, `supports_metal4 = true`, `maxThreadgroupMemoryLength = 32,768 B`).
+Updated 2026-12-26 on branch `metallurgy` (HEAD `0320a11`). Native Metal compute backend (`crates/pemulih-gambar-metal` + `crates/pemulih-gambar-rt`) tested on Apple M4 (`Apple9`, `supports_metal4 = true`, `maxThreadgroupMemoryLength = 32,768 B`).
 
 ## 1. Status Overview
 
@@ -26,6 +26,8 @@ Supporting infrastructure committed on `metallurgy`:
 - `d4554c8` — Split Metal 4 MPP shaders into `shaders/<model>/mpp.metal` with shared `shaders/mpp/common.h`.
 - `736a06c` — Auto-stub `pemulih-gambar-cuda` on macOS with `KERNELS_STUBBED` flag (no `PGRT_SKIP_NVRTC` needed).
 - `4a7f952` — Auto-stub `pemulih-gambar-hip` on macOS with `KERNELS_STUBBED` flag (no `PGRT_SKIP_HIP` needed).
+- `0320a11` — Replaced `build.rs` with `scripts/compile_metal_shaders.py` and committed `metallib/{shaders,mpp}.metallib` + `shaders.rs`.
+- Metal macOS CI folded into `.github/workflows/build.yml` (`build-metal.yml` removed), building `metal,vulkan` with `MACOSX_DEPLOYMENT_TARGET=14.0`.
 
 ## 2. Verified Apple M4 Benchmarks (Metal vs MoltenVK)
 

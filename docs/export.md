@@ -74,4 +74,4 @@ pemulih-gambar-cli run --model model.ummodel --input in.png --output out.png --b
 pemulih-gambar-cli run --model model.ummodel --input in.png --output out.png --tile-size 256 --batch-size 2
 ```
 
-For CUDA/cuDNN lookups in `backends` or `run`, set `CUDA_HOME` / `CUDNN_HOME` or pass `--dll-dir`. For kernel options, see [model-specific `kernel_options`](quickstart.md#4-model-specific-kernel_options) and [Vulkan options](vulkan.md#options). Binary format details are in [the runtime spec](dev/runtime-plan.md).
+For CUDA/cuDNN lookups in `backends` or `run`, set `CUDA_HOME` / `CUDNN_HOME` or pass `--dll-dir`. For kernel options, see [model-specific `kernel_options`](quickstart.md#4-model-specific-kernel_options), [Metal options](metal.md#options), and [Vulkan options](vulkan.md#options). Binary format details are in [the runtime spec](dev/runtime-plan.md).

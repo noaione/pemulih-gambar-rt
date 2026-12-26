@@ -28,7 +28,7 @@ with pg.InferenceSession("model.ummodel", sess_options=options) as session:
     print(session)
 ```
 
-- `backend="auto"` tries CUDA, HIP, then Vulkan (opening Vulkan directly on macOS).
+- `backend="auto"` tries CUDA, HIP, Metal, then Vulkan (on macOS, Metal is tried before Vulkan when enabled in the build).
 - `session.get_backend()` returns the active backend; `get_session_info()["backend_fallback"]` lists errors from skipped backends.
 - Vulkan accepts and returns `np.float32` tensors in `run()` for every precision, including `"fp16"`. `run_tiled()` works as on CUDA.
 
