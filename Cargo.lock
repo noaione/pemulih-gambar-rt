@@ -198,7 +198,7 @@ dependencies = [
  "rand_distr",
  "rayon",
  "safetensors",
- "thiserror 2.0.23",
+ "thiserror 2.0.24",
  "tokenizers",
  "yoke",
  "zerocopy",
@@ -218,7 +218,7 @@ dependencies = [
  "rayon",
  "safetensors",
  "serde",
- "thiserror 2.0.23",
+ "thiserror 2.0.24",
 ]
 
 [[package]]
@@ -1192,7 +1192,7 @@ version = "0.3.0"
 dependencies = [
  "sha2",
  "tempfile",
- "thiserror 2.0.23",
+ "thiserror 2.0.24",
 ]
 
 [[package]]
@@ -1204,7 +1204,7 @@ dependencies = [
  "miniz_oxide 0.9.1",
  "pemulih-gambar-common",
  "sha2",
- "thiserror 2.0.23",
+ "thiserror 2.0.24",
  "windows-sys 0.101.0",
 ]
 
@@ -1218,7 +1218,7 @@ dependencies = [
  "pemulih-gambar-common",
  "sha2",
  "tempfile",
- "thiserror 2.0.23",
+ "thiserror 2.0.24",
  "zip",
 ]
 
@@ -1238,7 +1238,7 @@ dependencies = [
  "objc2",
  "objc2-foundation",
  "objc2-metal",
- "thiserror 2.0.23",
+ "thiserror 2.0.24",
 ]
 
 [[package]]
@@ -1264,7 +1264,7 @@ dependencies = [
  "pemulih-gambar-metal",
  "pemulih-gambar-vulkan",
  "sha2",
- "thiserror 2.0.23",
+ "thiserror 2.0.24",
 ]
 
 [[package]]
@@ -1272,7 +1272,7 @@ name = "pemulih-gambar-vulkan"
 version = "0.3.0"
 dependencies = [
  "ash",
- "thiserror 2.0.23",
+ "thiserror 2.0.24",
 ]
 
 [[package]]
@@ -1789,11 +1789,11 @@ dependencies = [
 
 [[package]]
 name = "thiserror"
-version = "2.0.23"
+version = "2.0.24"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9db61b622b9f55b89547fe01fd3aa62b9a706d134861ddb1756ee1ddab6749e2"
+checksum = "c21300cb2a837045128c2d4c73955e9e85128ad08d789c1b41c24ee1b116d8d6"
 dependencies = [
- "thiserror-impl 2.0.23",
+ "thiserror-impl 2.0.24",
 ]
 
 [[package]]
@@ -1809,9 +1809,9 @@ dependencies = [
 
 [[package]]
 name = "thiserror-impl"
-version = "2.0.23"
+version = "2.0.24"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "647b465dac7ed29b9fc76840e98499e8923b0a8f4c559590c8a5aead4a78422b"
+checksum = "a34eeede7ab47a68da2c8682932c532f95f05d48040854615b1abea0beb3f2a1"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1845,7 +1845,7 @@ dependencies = [
  "serde",
  "serde_json",
  "spm_precompiled",
- "thiserror 2.0.23",
+ "thiserror 2.0.24",
  "unicode-normalization-alignments",
  "unicode-segmentation",
  "unicode_categories",
