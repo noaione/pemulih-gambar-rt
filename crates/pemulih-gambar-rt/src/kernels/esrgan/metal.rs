@@ -17,7 +17,9 @@ use pemulih_gambar_metal::{
 use super::network::{Architecture, Filter, Network, parse_architecture};
 use crate::error::{InferError, Result, narrow};
 use crate::kernel::KernelSession;
-use crate::kernels::metal::winograd::{append_ohwi_winograd_f16, append_ohwi_winograd_f32};
+use crate::kernels::metal::winograd::{
+    append_ohwi_winograd_f16, append_ohwi_winograd_f32, check_tensor_ops, parse_tensor_ops,
+};
 use crate::kernels::metal::{MetalPrecision, Push, ensure_buffer, ensure_private_buffer};
 use crate::metal_tiler::{MetalModelBatch, MetalTiler, TiledIo};
 use crate::session::{CacheStatus, MemoryInfo, SessionInfo, SessionOptions};
@@ -264,6 +266,7 @@ fn build_graph(
     arch: Architecture,
     p: &PackedWeights,
     precision: MetalPrecision,
+    use_tensor_ops: bool,
     n: i32,
     h: i32,
     w: i32,
@@ -298,15 +301,19 @@ fn build_graph(
     let tail_a = alloc(tail_pixels, 64)?;
     let tail_b = alloc(tail_pixels, 64)?;
 
-    let wino32 = match precision {
-        MetalPrecision::Fp32 => "esrgan_winograd_32_f32",
-        MetalPrecision::Mixed => "esrgan_winograd_32_mixed",
-        MetalPrecision::Fp16 => "esrgan_winograd_32_f16",
+    let wino32 = match (precision, use_tensor_ops) {
+        (MetalPrecision::Fp32, _) => "esrgan_winograd_32_f32",
+        (MetalPrecision::Mixed, true) => "esrgan_mpp_winograd_32_mixed",
+        (MetalPrecision::Fp16, true) => "esrgan_mpp_winograd_32_f16",
+        (MetalPrecision::Mixed, false) => "esrgan_winograd_32_mixed",
+        (MetalPrecision::Fp16, false) => "esrgan_winograd_32_f16",
     };
-    let wino64 = match precision {
-        MetalPrecision::Fp32 => "esrgan_winograd_64_f32",
-        MetalPrecision::Mixed => "esrgan_winograd_64_mixed",
-        MetalPrecision::Fp16 => "esrgan_winograd_64_f16",
+    let wino64 = match (precision, use_tensor_ops) {
+        (MetalPrecision::Fp32, _) => "esrgan_winograd_64_f32",
+        (MetalPrecision::Mixed, true) => "esrgan_mpp_winograd_64_mixed",
+        (MetalPrecision::Fp16, true) => "esrgan_mpp_winograd_64_f16",
+        (MetalPrecision::Mixed, false) => "esrgan_winograd_64_mixed",
+        (MetalPrecision::Fp16, false) => "esrgan_winograd_64_f16",
     };
     let (pack_k, near_k, unpack_k) = if precision == MetalPrecision::Fp32 {
         ("esrgan_pack_f32", "esrgan_nearest2x_f32", "esrgan_unpack_rgb_f32")
@@ -740,6 +747,7 @@ pub(in crate::kernels) struct MetalEsrganSession {
     weights: PackedWeights,
     weights_buf: Buffer,
     precision: MetalPrecision,
+    use_tensor_ops: bool,
     active: Option<CompiledGraph>,
     active_pipelines: Vec<Retained<ProtocolObject<dyn MTLComputePipelineState>>>,
     arena: Option<Buffer>,
@@ -759,7 +767,15 @@ impl MetalEsrganSession {
             return Ok(());
         }
         let start = Instant::now();
-        let graph = build_graph(self.arch, &self.weights, self.precision, n, h, w)?;
+        let graph = build_graph(
+            self.arch,
+            &self.weights,
+            self.precision,
+            self.use_tensor_ops,
+            n,
+            h,
+            w,
+        )?;
         let mut pipelines = Vec::with_capacity(graph.ops.len());
         for op in &graph.ops {
             pipelines.push(Retained::from(self.context.pipeline(op.kernel)?));
@@ -824,7 +840,15 @@ impl KernelSession for MetalEsrganSession {
 
     fn estimate_memory(&self, shape: Shape) -> Result<MemoryInfo> {
         let dims = self.arch.checked_shape(shape)?;
-        let graph = build_graph(self.arch, &self.weights, self.precision, dims.n, dims.h, dims.w)?;
+        let graph = build_graph(
+            self.arch,
+            &self.weights,
+            self.precision,
+            self.use_tensor_ops,
+            dims.n,
+            dims.h,
+            dims.w,
+        )?;
         let in_bytes = (dims.n as u64) * 3 * (dims.h as u64) * (dims.w as u64) * 4;
         let s = self.arch.scale as u64;
         let out_bytes = in_bytes * s * s;
@@ -920,7 +944,15 @@ impl KernelSession for MetalEsrganSession {
                 continue;
             }
             let dims = self.arch.checked_shape(group.shape)?;
-            let graph = build_graph(self.arch, &self.weights, self.precision, dims.n, dims.h, dims.w)?;
+            let graph = build_graph(
+            self.arch,
+            &self.weights,
+            self.precision,
+            self.use_tensor_ops,
+            dims.n,
+            dims.h,
+            dims.w,
+        )?;
             let mut pipes = Vec::with_capacity(graph.ops.len());
             for op in &graph.ops {
                 pipes.push(Retained::from(self.context.pipeline(op.kernel)?));
@@ -1170,11 +1202,16 @@ impl KernelSession for MetalEsrganSession {
 
     fn kernel_message(&self) -> String {
         format!(
-            "{} (Metal, {:?}, Apple{:?}, Metal4={})",
+            "{} (Metal, {:?}, Apple{:?}, Metal4={}{})",
             self.context.info.device_name,
             self.precision,
             self.context.info.apple_family,
-            self.context.info.supports_metal4
+            self.context.info.supports_metal4,
+            if self.use_tensor_ops {
+                ", tensor_ops=1"
+            } else {
+                ""
+            }
         )
     }
 }
@@ -1202,8 +1239,10 @@ pub(in crate::kernels) fn open(
         ));
     }
     let precision = MetalPrecision::from_precision(options.precision);
+    let use_tensor_ops = parse_tensor_ops(options)?;
     let (packed, weights) = pack_weights(raw, arch, &net, precision)?;
     let context = MetalContext::open(options.device_id)?;
+    check_tensor_ops(&context, use_tensor_ops)?;
     let weights_buf = context.new_private_buffer_with_data(&packed)?;
     Ok(Box::new(MetalEsrganSession {
         context,
@@ -1211,6 +1250,7 @@ pub(in crate::kernels) fn open(
         weights,
         weights_buf,
         precision,
+        use_tensor_ops,
         active: None,
         active_pipelines: Vec::new(),
         arena: None,
