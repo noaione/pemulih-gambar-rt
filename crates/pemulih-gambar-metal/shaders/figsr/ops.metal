@@ -79,6 +79,36 @@ static void figsr_ops_impl(
         return;
     }
 
+    if (op.kind == 5) { // MulBranchesInPlace: g_buf[80] *= [v_buf(48), inv_norm(8), sq(8), row(8), col(8)]
+        int q4 = int(lane) & 3;
+        int p = int(group) * 16 + (int(lane) >> 2);
+        if (p >= pixels) return;
+        int g_base = op.output_offset + p * 80;
+        int v_base = op.offsets.x + p * 48;
+        int p8 = p * 8;
+        bool pre_silu = (op.scratch != 0);
+        for (int k = 0; k < 5; ++k) {
+            int q = q4 + k * 4;
+            int c4 = q * 4;
+            float4 g_val = load4(data, g_base + c4);
+            if (!pre_silu) g_val *= sigmoid4(g_val);
+            float4 v_val;
+            if (q < 12) {
+                v_val = load4(data, v_base + c4);
+            } else if (q < 14) {
+                v_val = load4(data, op.offsets.y + p8 + (q - 12) * 4);
+            } else if (q < 16) {
+                v_val = load4(data, op.offsets.z + p8 + (q - 14) * 4);
+            } else if (q < 18) {
+                v_val = load4(data, op.offsets.w + p8 + (q - 16) * 4);
+            } else {
+                v_val = load4(data, op.more[0].x + p8 + (q - 18) * 4);
+            }
+            store4(data, g_base + c4, g_val * v_val, op.mixed);
+        }
+        return;
+    }
+
     if (op.kind == 4) { // ShuffleRestoreRgb: [N, ph, pw, 16] -> planar [N, 3, 2*h0, 2*w0]
         int plane = op.h * op.w;
         int i = int(group) * 64 + int(lane);

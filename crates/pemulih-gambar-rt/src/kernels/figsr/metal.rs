@@ -10,8 +10,8 @@ use pemulih_gambar_common::{
     ModelFamily, ModelInfo, ModelPackage, Shape, TilingConstraints, TilingOptions,
 };
 use pemulih_gambar_metal::{
-    Buffer, MTLCommandBuffer, MTLCommandEncoder, MTLComputeCommandEncoder,
-    MTLComputePipelineState, MetalContext, MetalError, ProtocolObject, Retained,
+    Buffer, MTLCommandBuffer, MTLCommandEncoder, MTLComputeCommandEncoder, MTLComputePipelineState,
+    MetalContext, MetalError, ProtocolObject, Retained,
 };
 
 use super::memory::checked_shape;
@@ -19,6 +19,7 @@ use super::network::{Filter, Network};
 use super::{CONFIGURATION, FEATURES, FOURIER, GROUP_BLOCKS, HIDDEN, SCALE};
 use crate::error::{InferError, Result, narrow};
 use crate::kernel::KernelSession;
+use crate::kernels::metal::winograd::append_ohwi_winograd_f16;
 use crate::kernels::metal::{MetalPrecision, Push, ensure_buffer, ensure_private_buffer};
 use crate::metal_tiler::{MetalModelBatch, MetalTiler, TiledIo};
 use crate::session::{CacheStatus, MemoryInfo, SessionInfo, SessionOptions};
@@ -30,6 +31,7 @@ const OP_PACK_BRANCHES: i32 = 1;
 const OP_SILU_GATE: i32 = 2;
 const OP_CONCAT3: i32 = 3;
 const OP_SHUFFLE_RGB: i32 = 4;
+const OP_MUL_BRANCHES: i32 = 5;
 
 const NORM_ONLY: i32 = 0;
 const NORM_RESIDUAL_PAIR: i32 = 1;
@@ -51,6 +53,7 @@ struct BlockOffsets {
     inverse_norm: usize,
     expand_w: usize,
     expand_b: usize,
+    expand_wino: Option<usize>,
     fpe_w: usize,
     fpe_b: usize,
     fdc_w: usize,
@@ -63,6 +66,7 @@ struct BlockOffsets {
     col_b: usize,
     project_w: usize,
     project_b: usize,
+    project_wino: Option<usize>,
 }
 
 struct PackedWeights {
@@ -262,6 +266,91 @@ fn pack_spatial(
     Ok((w_off, b_off))
 }
 
+fn append_ohwi_winograd_f32_kc(
+    src: &[u8],
+    base: usize,
+    cin: usize,
+    cout: usize,
+    out: &mut Vec<u8>,
+) -> Result<i32> {
+    // Store U[uv=16, cin, cout] so outer-product FP32 kernels load float4(cout) uniformly.
+    let start = out.len().div_ceil(16) * 16;
+    let slice_elems = cin * cout;
+    out.resize(start + 16 * slice_elems * 4, 0);
+    let read_f32 = |co: usize, ky: usize, kx: usize, ci: usize| {
+        let idx = base + (((co * 3 + ky) * 3 + kx) * cin + ci) * 4;
+        f32::from_le_bytes([src[idx], src[idx + 1], src[idx + 2], src[idx + 3]])
+    };
+    for co in 0..cout {
+        for ci in 0..cin {
+            let mut t = [[0.0f32; 3]; 4];
+            for x in 0..3 {
+                let (g0, g1, g2) = (
+                    read_f32(co, 0, x, ci),
+                    read_f32(co, 1, x, ci),
+                    read_f32(co, 2, x, ci),
+                );
+                t[0][x] = g0;
+                t[1][x] = 0.5 * (g0 + g1 + g2);
+                t[2][x] = 0.5 * (g0 - g1 + g2);
+                t[3][x] = g2;
+            }
+            for (u, tr) in t.iter().enumerate() {
+                let (t0, t1, t2) = (tr[0], tr[1], tr[2]);
+                let vals = [t0, 0.5 * (t0 + t1 + t2), 0.5 * (t0 - t1 + t2), t2];
+                for (v, &val) in vals.iter().enumerate() {
+                    let uv = u * 4 + v;
+                    let dst = start + (uv * slice_elems + ci * cout + co) * 4;
+                    out[dst..dst + 4].copy_from_slice(&val.to_le_bytes());
+                }
+            }
+        }
+    }
+    narrow(start, "Metal Winograd FP32 weight offset")
+}
+
+fn pack_filter_wino(
+    out: &mut Vec<u8>,
+    raw: &[u8],
+    f: Filter,
+    precision: MetalPrecision,
+) -> Result<(usize, usize, Option<usize>)> {
+    let w_count =
+        (f.cout as usize) * ((f.cin / f.groups) as usize) * (f.kh as usize) * (f.kw as usize);
+    let w_vals = read_f32_slice(raw, f.weight, w_count);
+    let b_vals = read_f32_slice(raw, f.bias, f.cout as usize);
+    let wino_off = if precision == MetalPrecision::Fp32 {
+        Some(
+            append_ohwi_winograd_f32_kc(raw, f.weight, f.cin as usize, f.cout as usize, out)?
+                as usize,
+        )
+    } else {
+        let mut f16_bytes = Vec::with_capacity(w_vals.len() * 2);
+        let mut ok = true;
+        for &v in &w_vals {
+            let h = f16::from_f32(v);
+            if v.is_finite() && h.is_infinite() {
+                ok = false;
+                break;
+            }
+            f16_bytes.extend_from_slice(&h.to_le_bytes());
+        }
+        if ok {
+            append_ohwi_winograd_f16(&f16_bytes, 0, f.cin as usize, f.cout as usize, out)?
+                .map(|off| off as usize)
+        } else {
+            None
+        }
+    };
+    let w_off = if wino_off.is_some() {
+        0
+    } else {
+        push_conv_weights(out, &w_vals, precision)?
+    };
+    let b_off = push_conv_bias(out, &b_vals, precision)?;
+    Ok((w_off, b_off, wino_off))
+}
+
 fn pack_weights(
     net: &Network,
     raw: &[u8],
@@ -285,7 +374,8 @@ fn pack_weights(
             &mut bytes,
             &read_f32_slice(raw, b.inverse_norm, (2 * FOURIER + 2) as usize),
         );
-        let (expand_w, expand_b) = pack_filter(&mut bytes, raw, b.expand, precision)?;
+        let (expand_w, expand_b, expand_wino) =
+            pack_filter_wino(&mut bytes, raw, b.expand, precision)?;
         let (fpe_w, fpe_b) = pack_fpe(&mut bytes, raw, b.fpe, precision)?;
         let fdc_w = push_conv_weights(
             &mut bytes,
@@ -299,13 +389,15 @@ fn pack_weights(
         let (square_w, square_b) = pack_spatial(&mut bytes, raw, b.square, precision)?;
         let (row_w, row_b) = pack_spatial(&mut bytes, raw, b.row, precision)?;
         let (col_w, col_b) = pack_spatial(&mut bytes, raw, b.column, precision)?;
-        let (project_w, project_b) = pack_filter(&mut bytes, raw, b.project, precision)?;
+        let (project_w, project_b, project_wino) =
+            pack_filter_wino(&mut bytes, raw, b.project, precision)?;
         blocks.push(BlockOffsets {
             norm,
             spectral_norm,
             inverse_norm,
             expand_w,
             expand_b,
+            expand_wino,
             fpe_w,
             fpe_b,
             fdc_w,
@@ -318,6 +410,7 @@ fn pack_weights(
             col_b,
             project_w,
             project_b,
+            project_wino,
         });
     }
 
@@ -406,6 +499,22 @@ fn spatial_kernel(p: MetalPrecision) -> &'static str {
     }
 }
 
+fn wino_expand_kernel(p: MetalPrecision) -> (&'static str, usize) {
+    match p {
+        MetalPrecision::Fp32 => ("figsr_winograd_expand_f32", 320),
+        MetalPrecision::Mixed => ("figsr_winograd_expand_mixed", 320),
+        MetalPrecision::Fp16 => ("figsr_winograd_expand_f16", 320),
+    }
+}
+
+fn wino_project_kernel(p: MetalPrecision) -> (&'static str, usize) {
+    match p {
+        MetalPrecision::Fp32 => ("figsr_winograd_project_f32", 128),
+        MetalPrecision::Mixed => ("figsr_winograd_project_mixed", 128),
+        MetalPrecision::Fp16 => ("figsr_winograd_project_f16", 128),
+    }
+}
+
 fn build_graph(
     p: &PackedWeights,
     precision: MetalPrecision,
@@ -417,9 +526,11 @@ fn build_graph(
     let pw = w + 8 + w % 2;
     let bins = pw / 2 + 1;
 
-    let w_factors = factor_stockham(pw).filter(|_| pw <= 264).ok_or(
-        InferError::Unimplemented("FiGSR Metal requires padded width <= 264 with Stockham factors"),
-    )?;
+    let w_factors = factor_stockham(pw)
+        .filter(|_| pw <= 264)
+        .ok_or(InferError::Unimplemented(
+            "FiGSR Metal requires padded width <= 264 with Stockham factors",
+        ))?;
     let h_factors = factor_stockham(ph).ok_or(InferError::Unimplemented(
         "FiGSR Metal requires padded height with Stockham factors",
     ))?;
@@ -446,15 +557,27 @@ fn build_graph(
     let state_b = alloc(FEATURES)?;
     let middle = alloc(FEATURES)?;
     let norm_in = alloc(FEATURES)?;
-    let exp = alloc(2 * HIDDEN)?; // 160ch (also holds 96ch `cat` after blocks finish)
+    let all_exp_wino = p.blocks.iter().all(|b| b.expand_wino.is_some());
+    let all_proj_wino = p.blocks.iter().all(|b| b.project_wino.is_some());
+    let (exp, g_buf, v_buf, b_in, branches, gate) = if all_exp_wino {
+        // g_buf(80) and v_buf(48) are contiguous (128ch >= 96ch for Concat3).
+        let g = alloc(HIDDEN)?;
+        let v = alloc(FEATURES + 16)?; // 48ch
+        let bi = alloc(4 * FOURIER)?; // 4 contiguous 8ch branch inputs
+        (g, g, v, bi, 0, g)
+    } else {
+        let e = alloc(2 * HIDDEN)?; // 160ch (also holds 96ch `cat` after blocks finish)
+        let br = alloc(4 * FOURIER)?;
+        let g = alloc(HIDDEN)?;
+        (e, e, e, 0, br, g)
+    };
     let inv_norm = alloc(FOURIER)?;
     let sq = alloc(FOURIER)?;
     let row = alloc(FOURIER)?;
     let col = alloc(FOURIER)?;
-    let branches = alloc(4 * FOURIER)?;
-    let gate = alloc(HIDDEN)?;
-    let update = alloc(FEATURES)?;
+    let update = if all_proj_wino { 0 } else { alloc(FEATURES)? };
     let tail_buf = sq; // 16ch fits over sq(8) + row(8) once final convs run.
+    let br_stride: i32 = narrow(pad_pixels * (FOURIER as usize), "FiGSR branch stride")?;
 
     // Spectral FP32 ping-pong buffer: two `[N, ph, bins, 16]` float planes.
     let spec_elems = (n as usize) * (ph as usize) * (bins as usize) * (2 * 2 * FOURIER as usize);
@@ -491,9 +614,7 @@ fn build_graph(
         let m = (n * ph * pw) as usize;
         let (kernel, bn, bm, threads) = match (precision, k, cout) {
             (MetalPrecision::Fp32, 3, c) if c <= 32 => ("gaterv3_conv3_sg_f32_n32", 32, 64, 64),
-            (MetalPrecision::Fp32, 3, c) if c >= 128 => {
-                ("gaterv3_conv3_sg_f32_n128", 128, 64, 256)
-            }
+            (MetalPrecision::Fp32, 3, c) if c >= 128 => ("gaterv3_conv3_sg_f32_n128", 128, 64, 256),
             (MetalPrecision::Fp32, 3, _) => ("gaterv3_conv3_sg_f32_n64", 64, 64, 128),
             (MetalPrecision::Fp32, _, _) => {
                 let groups = ceil_div(cout, 32) as usize * m.div_ceil(32);
@@ -506,9 +627,7 @@ fn build_graph(
                 });
                 return;
             }
-            (MetalPrecision::Mixed, 1, c) if c <= 32 => {
-                ("gaterv3_gemm_sg_n32_mixed", 32, 128, 128)
-            }
+            (MetalPrecision::Mixed, 1, c) if c <= 32 => ("gaterv3_gemm_sg_n32_mixed", 32, 128, 128),
             (MetalPrecision::Mixed, 1, c) if c >= 128 => {
                 ("gaterv3_gemm_sg_n128_mixed", 128, 64, 256)
             }
@@ -593,27 +712,84 @@ fn build_graph(
         threads: [64, 1, 1],
     });
 
+    let wino_groups = (n * ceil_div(ceil_div(ph, 2), 4) * ceil_div(ceil_div(pw, 2), 4)) as usize;
     let mut state = stem;
     for (bi, b) in p.blocks.iter().enumerate() {
-        // expand: 32 -> 160
-        push_conv(
-            &mut ops,
-            norm_in,
-            FEATURES,
-            exp,
-            2 * HIDDEN,
-            3,
-            b.expand_w,
-            b.expand_b,
-        );
+        // expand: 32 -> 160 (split into g_buf[80]+v_buf[48]+b_in[4x8] with fused SiLU when all blocks use Winograd)
+        let (fft_in, fft_ch, fft_off, sp_ch, sq_in, sq_off, row_in, row_off, col_in, col_off) =
+            if all_exp_wino {
+                (
+                    b_in,
+                    FOURIER,
+                    0,
+                    FOURIER,
+                    b_in + br_stride,
+                    0,
+                    b_in + 2 * br_stride,
+                    0,
+                    b_in + 3 * br_stride,
+                    0,
+                )
+            } else {
+                (
+                    exp,
+                    2 * HIDDEN,
+                    128,
+                    2 * HIDDEN,
+                    exp,
+                    136,
+                    exp,
+                    144,
+                    exp,
+                    152,
+                )
+            };
+        if let Some(wino_off) = b.expand_wino {
+            let (kernel, threads) = wino_expand_kernel(precision);
+            ops.push(DispatchOp {
+                kernel,
+                mode: OpMode::Standard,
+                push: Push {
+                    offsets: if all_exp_wino {
+                        [norm_in, v_buf, b_in, -1]
+                    } else {
+                        [norm_in, -1, -1, -1]
+                    },
+                    channels: [FEATURES, 0, 0, 0],
+                    weights: [wino_off as i32, b.expand_b as i32, 0, 0],
+                    output_offset: if all_exp_wino { g_buf } else { exp },
+                    output_channels: 2 * HIDDEN,
+                    h: ph,
+                    w: pw,
+                    batch: n,
+                    kernel_size: 3,
+                    mixed,
+                    scratch: i32::from(all_exp_wino),
+                    ..Push::default()
+                },
+                groups: wino_groups,
+                threads: [threads, 1, 1],
+            });
+        } else {
+            push_conv(
+                &mut ops,
+                norm_in,
+                FEATURES,
+                exp,
+                2 * HIDDEN,
+                3,
+                b.expand_w,
+                b.expand_b,
+            );
+        }
 
-        // FFT rows: exp[128..136] -> spec_a
+        // FFT rows: 8 real ch -> spec_a
         ops.push(DispatchOp {
             kernel: fft_kernel(precision),
             mode: OpMode::Spectral,
             push: Push {
-                offsets: [exp, -1, -1, -1],
-                channels: [2 * HIDDEN, 0, 0, 0],
+                offsets: [fft_in, -1, -1, -1],
+                channels: [fft_ch, 0, 0, 0],
                 output_offset: spec_a,
                 output_channels: 2 * 2 * FOURIER,
                 h: ph,
@@ -621,7 +797,7 @@ fn build_graph(
                 batch: n,
                 kind: STOCKHAM_DFT_ROWS,
                 input_w: pw,
-                channel_offset: 128,
+                channel_offset: fft_off,
                 mixed,
                 scratch: w_factors,
                 ..Push::default()
@@ -743,17 +919,46 @@ fn build_graph(
         });
 
         // Spatial branches: square (13x13), row (1x17), column (17x1)
-        for (kind, ch_off, w_off, b_off, out_off, groups) in [
-            (SPATIAL_SQUARE, 136, b.square_w, b.square_b, sq, spatial_sq_groups),
-            (SPATIAL_ROW, 144, b.row_w, b.row_b, row, spatial_row_groups),
-            (SPATIAL_COLUMN, 152, b.col_w, b.col_b, col, spatial16_groups),
+        for (kind, in_off, ch_off, w_off, b_off, out_off, groups) in [
+            (
+                SPATIAL_SQUARE,
+                sq_in,
+                sq_off,
+                b.square_w,
+                b.square_b,
+                sq,
+                spatial_sq_groups,
+            ),
+            (
+                SPATIAL_ROW,
+                row_in,
+                row_off,
+                b.row_w,
+                b.row_b,
+                row,
+                spatial_row_groups,
+            ),
+            (
+                SPATIAL_COLUMN,
+                col_in,
+                col_off,
+                b.col_w,
+                b.col_b,
+                col,
+                spatial16_groups,
+            ),
         ] {
+            let (skernel, sthreads) = if kind == SPATIAL_SQUARE && precision != MetalPrecision::Fp32 {
+                ("figsr_spatial_sq13_sg_f16", [256, 1, 1])
+            } else {
+                (spatial_kernel(precision), [16, 8, 1])
+            };
             ops.push(DispatchOp {
-                kernel: spatial_kernel(precision),
+                kernel: skernel,
                 mode: OpMode::Standard,
                 push: Push {
-                    offsets: [exp, -1, -1, -1],
-                    channels: [2 * HIDDEN, 0, 0, 0],
+                    offsets: [in_off, -1, -1, -1],
+                    channels: [sp_ch, 0, 0, 0],
                     weights: [w_off as i32, b_off as i32, 0, 0],
                     output_offset: out_off,
                     output_channels: FOURIER,
@@ -766,115 +971,189 @@ fn build_graph(
                     ..Push::default()
                 },
                 groups,
-                threads: [16, 8, 1],
+                threads: sthreads,
             });
         }
 
-        // PackBranches: 4x 8ch -> 32ch
-        ops.push(DispatchOp {
-            kernel: ops_kernel(precision),
-            mode: OpMode::Standard,
-            push: Push {
-                offsets: [inv_norm, sq, row, col],
-                channels: [FOURIER; 4],
-                output_offset: branches,
-                output_channels: 4 * FOURIER,
-                h: ph,
-                w: pw,
-                batch: n,
-                kind: OP_PACK_BRANCHES,
-                mixed,
-                ..Push::default()
-            },
-            groups: ceil_div(n * ph * pw, 32) as usize,
-            threads: [64, 1, 1],
-        });
+        if all_exp_wino {
+            // MulBranchesInPlace: g_buf[80] *= [v_buf(48), inv_norm(8), sq(8), row(8), col(8)]
+            ops.push(DispatchOp {
+                kernel: ops_kernel(precision),
+                mode: OpMode::Standard,
+                push: Push {
+                    offsets: [v_buf, inv_norm, sq, row],
+                    channels: [48, FOURIER, FOURIER, FOURIER],
+                    output_offset: g_buf,
+                    output_channels: HIDDEN,
+                    h: ph,
+                    w: pw,
+                    batch: n,
+                    kind: OP_MUL_BRANCHES,
+                    mixed,
+                    scratch: 1,
+                    more: [col, 0, 0, 0, 0, 0, 0, 0],
+                    ..Push::default()
+                },
+                groups: ceil_div(n * ph * pw, 16) as usize,
+                threads: [64, 1, 1],
+            });
+        } else {
+            // PackBranches: 4x 8ch -> 32ch
+            ops.push(DispatchOp {
+                kernel: ops_kernel(precision),
+                mode: OpMode::Standard,
+                push: Push {
+                    offsets: [inv_norm, sq, row, col],
+                    channels: [FOURIER; 4],
+                    output_offset: branches,
+                    output_channels: 4 * FOURIER,
+                    h: ph,
+                    w: pw,
+                    batch: n,
+                    kind: OP_PACK_BRANCHES,
+                    mixed,
+                    ..Push::default()
+                },
+                groups: ceil_div(n * ph * pw, 32) as usize,
+                threads: [64, 1, 1],
+            });
 
-        // SiluGate: (exp[160], branches[32]) -> gate[80]
-        ops.push(DispatchOp {
-            kernel: ops_kernel(precision),
-            mode: OpMode::Standard,
-            push: Push {
-                offsets: [exp, branches, -1, -1],
-                channels: [2 * HIDDEN, 4 * FOURIER, 0, 0],
-                output_offset: gate,
-                output_channels: HIDDEN,
-                h: ph,
-                w: pw,
-                batch: n,
-                kind: OP_SILU_GATE,
-                mixed,
-                ..Push::default()
-            },
-            groups: ceil_div(n * ph * pw, 16) as usize,
-            threads: [64, 1, 1],
-        });
+            // SiluGate: (exp[160], branches[32]) -> gate[80]
+            ops.push(DispatchOp {
+                kernel: ops_kernel(precision),
+                mode: OpMode::Standard,
+                push: Push {
+                    offsets: [exp, branches, -1, -1],
+                    channels: [2 * HIDDEN, 4 * FOURIER, 0, 0],
+                    output_offset: gate,
+                    output_channels: HIDDEN,
+                    h: ph,
+                    w: pw,
+                    batch: n,
+                    kind: OP_SILU_GATE,
+                    mixed,
+                    ..Push::default()
+                },
+                groups: ceil_div(n * ph * pw, 16) as usize,
+                threads: [64, 1, 1],
+            });
+        }
 
-        // project: 80 -> 32 -> update
-        push_conv(
-            &mut ops,
-            gate,
-            HIDDEN,
-            update,
-            FEATURES,
-            3,
-            b.project_w,
-            b.project_b,
-        );
-
-        if bi + 1 < p.blocks.len() {
-            let next_state = if bi + 1 == GROUP_BLOCKS as usize {
+        // project: 80 -> 32 (fused residual add when Winograd is active)
+        let next_state = if bi + 1 < p.blocks.len() {
+            if bi + 1 == GROUP_BLOCKS as usize {
                 middle
             } else if state == state_a {
                 state_b
             } else {
                 state_a
-            };
+            }
+        } else {
+            state_a
+        };
+
+        if let Some(wino_off) = b.project_wino {
+            let (kernel, threads) = wino_project_kernel(precision);
             ops.push(DispatchOp {
-                kernel: norm_kernel(precision),
+                kernel,
                 mode: OpMode::Standard,
                 push: Push {
-                    offsets: [state, update, -1, next_state],
-                    channels: [FEATURES, FEATURES, 0, 0],
-                    weights: [p.blocks[bi + 1].norm as i32, 0, 0, 0],
-                    output_offset: norm_in,
+                    offsets: [gate, state, -1, -1],
+                    channels: [HIDDEN, FEATURES, 0, 0],
+                    weights: [wino_off as i32, b.project_b as i32, 0, 0],
+                    output_offset: next_state,
                     output_channels: FEATURES,
                     h: ph,
                     w: pw,
                     batch: n,
-                    kind: NORM_RESIDUAL_PAIR,
+                    kernel_size: 3,
                     mixed,
                     ..Push::default()
                 },
-                groups: norm_groups,
-                threads: [64, 1, 1],
+                groups: wino_groups,
+                threads: [threads, 1, 1],
             });
+            if bi + 1 < p.blocks.len() {
+                ops.push(DispatchOp {
+                    kernel: norm_kernel(precision),
+                    mode: OpMode::Standard,
+                    push: Push {
+                        offsets: [next_state, -1, -1, -1],
+                        channels: [FEATURES, 0, 0, 0],
+                        weights: [p.blocks[bi + 1].norm as i32, 0, 0, 0],
+                        output_offset: norm_in,
+                        output_channels: FEATURES,
+                        h: ph,
+                        w: pw,
+                        batch: n,
+                        kind: NORM_ONLY,
+                        mixed,
+                        ..Push::default()
+                    },
+                    groups: norm_groups,
+                    threads: [64, 1, 1],
+                });
+            }
             state = next_state;
         } else {
-            ops.push(DispatchOp {
-                kernel: norm_kernel(precision),
-                mode: OpMode::Standard,
-                push: Push {
-                    offsets: [state, update, -1, -1],
-                    channels: [FEATURES, FEATURES, 0, 0],
-                    output_offset: state_a,
-                    output_channels: FEATURES,
-                    h: ph,
-                    w: pw,
-                    batch: n,
-                    kind: NORM_RESIDUAL_ONLY,
-                    mixed,
-                    ..Push::default()
-                },
-                groups: norm_groups,
-                threads: [64, 1, 1],
-            });
-            state = state_a;
+            push_conv(
+                &mut ops,
+                gate,
+                HIDDEN,
+                update,
+                FEATURES,
+                3,
+                b.project_w,
+                b.project_b,
+            );
+            if bi + 1 < p.blocks.len() {
+                ops.push(DispatchOp {
+                    kernel: norm_kernel(precision),
+                    mode: OpMode::Standard,
+                    push: Push {
+                        offsets: [state, update, -1, next_state],
+                        channels: [FEATURES, FEATURES, 0, 0],
+                        weights: [p.blocks[bi + 1].norm as i32, 0, 0, 0],
+                        output_offset: norm_in,
+                        output_channels: FEATURES,
+                        h: ph,
+                        w: pw,
+                        batch: n,
+                        kind: NORM_RESIDUAL_PAIR,
+                        mixed,
+                        ..Push::default()
+                    },
+                    groups: norm_groups,
+                    threads: [64, 1, 1],
+                });
+            } else {
+                ops.push(DispatchOp {
+                    kernel: norm_kernel(precision),
+                    mode: OpMode::Standard,
+                    push: Push {
+                        offsets: [state, update, -1, -1],
+                        channels: [FEATURES, FEATURES, 0, 0],
+                        output_offset: state_a,
+                        output_channels: FEATURES,
+                        h: ph,
+                        w: pw,
+                        batch: n,
+                        kind: NORM_RESIDUAL_ONLY,
+                        mixed,
+                        ..Push::default()
+                    },
+                    groups: norm_groups,
+                    threads: [64, 1, 1],
+                });
+            }
+            state = next_state;
         }
     }
 
     // end: 32 -> 32 -> norm_in
-    push_conv(&mut ops, state, FEATURES, norm_in, FEATURES, 3, p.end_w, p.end_b);
+    push_conv(
+        &mut ops, state, FEATURES, norm_in, FEATURES, 3, p.end_w, p.end_b,
+    );
 
     // Concat3(end, stem, middle) -> exp (first 96ch of 160ch slot)
     ops.push(DispatchOp {
@@ -909,7 +1188,9 @@ fn build_graph(
     );
 
     // tail: 32 -> 16 -> tail_buf
-    push_conv(&mut ops, state_b, FEATURES, tail_buf, 16, 3, p.tail_w, p.tail_b);
+    push_conv(
+        &mut ops, state_b, FEATURES, tail_buf, 16, 3, p.tail_w, p.tail_b,
+    );
 
     // ShuffleRestoreRgb: [N, ph, pw, 16] -> planar FP32 RGB 2x (or fused uint8 page for ov=0)
     let out_h = h * SCALE;
@@ -1317,8 +1598,7 @@ impl KernelSession for MetalFigsrSession {
             let io_buf = if options.overlap == 0 && !plan.raw && plan.grid.context == 0 {
                 self.context.new_private_buffer(16)?
             } else {
-                self.context
-                    .new_private_buffer(output_offset + out_bytes)?
+                self.context.new_private_buffer(output_offset + out_bytes)?
             };
             max_arena = max_arena.max(graph.arena_bytes);
             max_spectral = max_spectral.max(graph.spectral_bytes);
@@ -1359,6 +1639,8 @@ impl KernelSession for MetalFigsrSession {
         let pack_tiled = Retained::from(self.context.pipeline(pack_tiled_name)?);
         let shuffle_copy_tiled = Retained::from(self.context.pipeline(shuffle_copy_name)?);
         let shuffle_planar_tiled = Retained::from(self.context.pipeline(shuffle_planar_name)?);
+        let profile = std::env::var_os("PGRT_METAL_PROFILE").is_some_and(|v| v == "1");
+        let mut profiled = false;
 
         self.tiler.run_fused(
             &mut self.context,
@@ -1367,8 +1649,167 @@ impl KernelSession for MetalFigsrSession {
             &io_refs,
             page.input,
             page.output,
-            |_ctx, _cmd, encoder, model_idx, tiled| {
+            |ctx, _cmd, encoder, model_idx, tiled| {
                 let batch = &model_batches[model_idx];
+                if profile && !profiled && model_idx == 0 {
+                    profiled = true;
+                    let mut by_key: std::collections::BTreeMap<String, (usize, f64)> =
+                        std::collections::BTreeMap::new();
+                    let mut total_ms = 0.0;
+                    for (op, pipeline) in
+                        graphs[model_idx].ops.iter().zip(&graph_pipelines[model_idx])
+                    {
+                        let mut push = op.push;
+                        let ms = ctx.submit_and_time(|pcmd| {
+                            let enc = pcmd.computeCommandEncoder().ok_or_else(|| {
+                                MetalError::Runtime("Failed to create compute encoder".into())
+                            })?;
+                            match op.mode {
+                                OpMode::Standard => unsafe {
+                                    MetalContext::dispatch_with_bytes(
+                                        &enc,
+                                        pipeline,
+                                        &[
+                                            arena.raw(),
+                                            weights_buf.raw(),
+                                            io_buffers[model_idx].raw(),
+                                            io_buffers[model_idx].raw(),
+                                        ],
+                                        &push,
+                                        [op.groups.max(1), 1, 1],
+                                        op.threads,
+                                    );
+                                },
+                                OpMode::Spectral => unsafe {
+                                    MetalContext::dispatch_with_bytes(
+                                        &enc,
+                                        pipeline,
+                                        &[
+                                            arena.raw(),
+                                            weights_buf.raw(),
+                                            spectral.raw(),
+                                            spectral.raw(),
+                                        ],
+                                        &push,
+                                        [op.groups.max(1), 1, 1],
+                                        op.threads,
+                                    );
+                                },
+                                OpMode::PackRgb => {
+                                    push.more[0] = tiled.extract_record;
+                                    unsafe {
+                                        MetalContext::dispatch_with_bytes(
+                                            &enc,
+                                            &pack_tiled,
+                                            &[
+                                                arena.raw(),
+                                                weights_buf.raw(),
+                                                tiled.arena.raw(),
+                                                tiled.args.raw(),
+                                            ],
+                                            &push,
+                                            [op.groups.max(1), 1, 1],
+                                            op.threads,
+                                        );
+                                    }
+                                }
+                                OpMode::ShuffleRgb => {
+                                    push.more[0] = tiled.extract_record;
+                                    let pixels = (push.batch * push.h * push.w) as usize;
+                                    let groups = pixels.div_ceil(64);
+                                    if tiled.skip_copy {
+                                        push.scratch = 0;
+                                        unsafe {
+                                            MetalContext::dispatch_with_bytes(
+                                                &enc,
+                                                &shuffle_copy_tiled,
+                                                &[
+                                                    arena.raw(),
+                                                    weights_buf.raw(),
+                                                    tiled.arena.raw(),
+                                                    tiled.args.raw(),
+                                                ],
+                                                &push,
+                                                [groups.max(1), 1, 1],
+                                                [64, 1, 1],
+                                            );
+                                        }
+                                    } else {
+                                        push.scratch = 1;
+                                        push.output_offset = (batch.output_offset / 4) as i32;
+                                        unsafe {
+                                            enc.setBuffer_offset_atIndex(
+                                                Some(tiled.args.raw()),
+                                                0,
+                                                5,
+                                            );
+                                            MetalContext::dispatch_with_bytes(
+                                                &enc,
+                                                &shuffle_planar_tiled,
+                                                &[
+                                                    arena.raw(),
+                                                    weights_buf.raw(),
+                                                    tiled.arena.raw(),
+                                                    io_buffers[model_idx].raw(),
+                                                ],
+                                                &push,
+                                                [groups.max(1), 1, 1],
+                                                [64, 1, 1],
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                            enc.endEncoding();
+                            Ok(())
+                        })?;
+                        total_ms += ms;
+                        let key = if op.kernel.contains("conv3_sg")
+                            || op.kernel.contains("gemm_sg")
+                            || op.kernel.contains("conv_f32")
+                        {
+                            format!(
+                                "{} {}->{} k={}",
+                                op.kernel, op.push.channels[0], op.push.output_channels, op.push.kernel_size
+                            )
+                        } else if op.kernel.contains("fft_stockham")
+                            || op.kernel.contains("spatial_conv")
+                            || op.kernel.contains("ops_")
+                        {
+                            format!("{} kind={}", op.kernel, op.push.kind)
+                        } else {
+                            op.kernel.to_string()
+                        };
+                        let e = by_key.entry(key).or_insert((0, 0.0));
+                        e.0 += 1;
+                        e.1 += ms;
+                    }
+                    let mb = |b: usize| b as f64 / (1024.0 * 1024.0);
+                    let io_total: usize = io_buffers.iter().map(Buffer::len).sum();
+                    eprintln!(
+                        "=== FiGSR memory ({:?}, ov={}) weights={:.1} MB arena={:.1} MB spectral={:.1} MB io={:.1} MB tiler={:.1} MB allocated={:.1} MB ===",
+                        self.precision,
+                        options.overlap,
+                        mb(weights_buf.len()),
+                        mb(arena.len()),
+                        mb(spectral.len()),
+                        mb(io_total),
+                        mb(tiled.arena.len() + tiled.args.len()),
+                        mb(ctx.current_allocated_size() as usize),
+                    );
+                    eprintln!(
+                        "=== FiGSR profile ({:?}, {}x{}x{}) total_gpu={total_ms:.2} ms ===",
+                        self.precision, batch.shape.dimensions[0], batch.tile_h, batch.tile_w
+                    );
+                    let mut rows: Vec<_> = by_key.into_iter().collect();
+                    rows.sort_by(|a, b| b.1.1.total_cmp(&a.1.1));
+                    for (k, (cnt, ms)) in rows {
+                        eprintln!(
+                            "  {k:44} {cnt:3} ops {ms:7.3} ms ({:5.1}%)",
+                            100.0 * ms / total_ms
+                        );
+                    }
+                }
                 encode_graph(
                     encoder,
                     &graph_pipelines[model_idx],

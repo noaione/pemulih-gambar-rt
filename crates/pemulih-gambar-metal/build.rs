@@ -27,6 +27,7 @@ const SOURCES: &[&str] = &[
     "shaders/figsr/norm.metal",
     "shaders/figsr/spectral.metal",
     "shaders/figsr/spatial_conv.metal",
+    "shaders/figsr/winograd.metal",
 ];
 
 const MPP_HEADERS: &[&str] = &["shaders/mpp/common.h"];
