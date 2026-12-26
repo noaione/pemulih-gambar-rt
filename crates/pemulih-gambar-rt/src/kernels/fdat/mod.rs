@@ -6,6 +6,8 @@ mod forward;
 pub(super) mod hip;
 #[cfg(any(feature = "cuda", feature = "hip"))]
 mod layout;
+#[cfg(all(feature = "metal", target_os = "macos"))]
+pub(super) mod metal;
 #[cfg(feature = "cuda")]
 mod plan;
 #[cfg(feature = "vulkan")]
@@ -134,7 +136,7 @@ impl FdatShape {
     pub const fn tokens(self) -> usize {
         (self.n as usize) * self.area()
     }
-    #[cfg(any(feature = "cuda", feature = "hip"))]
+    #[cfg(any(feature = "cuda", feature = "hip", feature = "metal"))]
     pub const fn pixels(self) -> usize {
         (self.n as usize) * (self.h as usize) * (self.w as usize)
     }

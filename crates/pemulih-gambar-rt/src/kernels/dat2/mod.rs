@@ -5,6 +5,8 @@ mod forward;
 #[cfg(feature = "hip")]
 pub(super) mod hip;
 mod layout;
+#[cfg(all(feature = "metal", target_os = "macos"))]
+pub(super) mod metal;
 #[cfg(feature = "cuda")]
 mod plan;
 #[cfg(feature = "vulkan")]
@@ -229,13 +231,13 @@ impl Dat2Shape {
             .map_err(|_| InferError::InvalidArgument("DAT2 width is too large".into()))?;
         Ok(Self { n, h, w })
     }
-    #[cfg(any(feature = "cuda", feature = "hip"))]
-    pub const fn area(self) -> usize {
-        (self.h as usize) * (self.w as usize)
-    }
-    #[cfg(any(feature = "cuda", feature = "hip"))]
+    #[cfg(any(feature = "cuda", feature = "hip", feature = "metal"))]
     pub const fn tokens(self) -> usize {
         (self.n as usize) * self.area()
+    }
+    #[cfg(any(feature = "cuda", feature = "hip", feature = "metal"))]
+    pub const fn area(self) -> usize {
+        (self.h as usize) * (self.w as usize)
     }
     #[cfg(any(feature = "cuda", feature = "hip"))]
     /// Rows of an upsampler strip at twice the input height, without and with its halo.
