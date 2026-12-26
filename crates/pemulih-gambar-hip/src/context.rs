@@ -185,6 +185,9 @@ pub fn device_count() -> Result<usize> {
 
 /// Checks whether a HIP device can load the embedded kernels, preserving the current device.
 pub fn has_supported_device() -> Result<bool> {
+    if KERNELS_STUBBED {
+        return Ok(false);
+    }
     let count = device_count()?;
     if count == 0 || GATERV3_IMAGES.is_empty() {
         return Ok(false);

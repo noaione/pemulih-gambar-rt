@@ -196,6 +196,11 @@ fn load_cached<T>(
 /// Preload the HIP runtime and optionally hipFFT from directories in search order.
 /// Returns the paths used by this process, including libraries already loaded.
 pub fn load_hip_libraries(directories: &[&Path], include_hipfft: bool) -> Result<Vec<PathBuf>> {
+    if crate::KERNELS_STUBBED {
+        return Err(Error::Load(
+            "HIP kernels are stubbed in this build; skipping library loading".into(),
+        ));
+    }
     if directories.is_empty() {
         return Err(Error::Load(
             "Supply at least one HIP library directory".into(),
@@ -254,6 +259,14 @@ pub struct HipRuntime;
 impl HipRuntime {
     /// Attempts to load HIP and hipFFT and reports each result.
     pub fn preload(directories: &[&Path]) -> [(&'static str, Result<()>); 2] {
+        if crate::KERNELS_STUBBED {
+            let err = || {
+                Err(Error::Load(
+                    "HIP kernels are stubbed in this build; skipping library loading".into(),
+                ))
+            };
+            return [(RUNTIME_NAMES[0], err()), (HIPFFT_NAMES[0], err())];
+        }
         [
             (
                 RUNTIME_NAMES[0],

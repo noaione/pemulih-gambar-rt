@@ -11,8 +11,8 @@ mod context;
 mod memory;
 
 pub use context::{
-    Device, DeviceInfo, Event, GraphExec, Kernel, KernelHandle, Module, Stream, device_count,
-    enumerate_devices, has_supported_device,
+    Device, DeviceInfo, Event, GraphExec, KERNELS_STUBBED, Kernel, KernelHandle, Module, Stream,
+    device_count, enumerate_devices, has_supported_device,
 };
 pub use error::{Error, Result};
 pub use fft::FftPlan;

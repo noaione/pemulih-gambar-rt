@@ -126,7 +126,7 @@ fn safe_file_name(arch: &str) -> String {
 }
 
 fn emit_stub(out_file: &Path) {
-    let mut stub = String::new();
+    let mut stub = String::from("pub const KERNELS_STUBBED: bool = true;\n");
     for (_, static_name) in FAMILIES.iter().chain(&SHARED_MODULES) {
         stub.push_str(&format!(
             "pub(crate) static {static_name}: &[KernelImage] = &[];\n"
@@ -317,7 +317,8 @@ fn main() {
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("Cargo OUT_DIR"));
     let embedded_rs = out_dir.join("embedded_kernels.rs");
     let arches = parse_arches();
-    let skip = build_setting("SKIP_HIP").is_some_and(|value| value == "1");
+    let skip = env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos")
+        || build_setting("SKIP_HIP").is_some_and(|value| value == "1");
     if skip || arches.is_empty() {
         emit_stub(&embedded_rs);
         return;
@@ -383,7 +384,7 @@ fn main() {
     };
     run_jobs(&builder, &jobs);
 
-    let mut generated = String::new();
+    let mut generated = String::from("pub const KERNELS_STUBBED: bool = false;\n");
     for (_, static_name) in FAMILIES.iter().chain(&SHARED_MODULES) {
         generated.push_str(&format!(
             "pub(crate) static {static_name}: &[KernelImage] = &[\n"

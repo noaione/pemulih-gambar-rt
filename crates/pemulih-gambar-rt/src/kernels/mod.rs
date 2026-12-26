@@ -131,6 +131,11 @@ fn open_cuda(_: &ModelPackage, _: &SessionOptions) -> Result<Box<dyn KernelSessi
 
 #[cfg(feature = "hip")]
 fn open_hip(package: &ModelPackage, options: &SessionOptions) -> Result<Box<dyn KernelSession>> {
+    if pemulih_gambar_hip::KERNELS_STUBBED {
+        return Err(InferError::InvalidArgument(
+            "HIP kernels are stubbed in this build; HIP backend is unavailable".into(),
+        ));
+    }
     match package.family {
         ModelFamily::GateRV3 => gaterv3::hip::open(package, options),
         ModelFamily::SPAN => span::hip::open(package, options),
