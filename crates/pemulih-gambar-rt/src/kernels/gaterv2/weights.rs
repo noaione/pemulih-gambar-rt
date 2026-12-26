@@ -84,6 +84,7 @@ impl Gaterv2Session {
         net: &Network,
         data: &[u8],
         package_offsets: &[usize],
+        fp32: bool,
     ) -> Result<UploadedWeights> {
         let mut values = vec![0f32; data.len() / 4];
         for (value, chunk) in values.iter_mut().zip(data.as_chunks::<4>().0) {
@@ -141,41 +142,48 @@ impl Gaterv2Session {
             pack_local_weights(&mut values, level);
         }
 
-        // Only the QKV projection reads the last third of a latent fc1, so it takes that part in.
+        // Only the QKV projection reads the last third of a latent fc1, so it takes that part in
+        // for FP16/mixed. FP32 keeps the original matmul order for closer parity with Torch.
         let mut counts = net.counts.clone();
-        let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
-        for block in &net.latent {
-            let at = |index: usize| package_offsets[index] / 4;
-            let dim = net.counts[block.scale] as usize;
-            let rows = net.counts[block.qkv_b] as usize;
-            let tail_w = values[at(block.fc1_w) + 2 * dim * dim..][..dim * dim].to_vec();
-            let tail_b = values[at(block.fc1_b) + 2 * dim..][..dim].to_vec();
-            for r in 0..rows {
-                let row = &values[at(block.qkv_w) + r * dim..][..dim];
-                let bias: f32 = row.iter().zip(&tail_b).map(|(q, b)| q * b).sum();
-                values[at(block.qkv_b) + r] += bias;
-            }
-            let qkv = &mut values[at(block.qkv_w)..][..rows * dim];
-            std::thread::scope(|scope| {
-                for part in qkv.chunks_mut(rows.div_ceil(threads) * dim) {
-                    scope.spawn(|| {
-                        for row in part.chunks_exact_mut(dim) {
-                            let mut folded = vec![0f32; dim];
-                            for (&q, tail) in row.iter().zip(tail_w.chunks_exact(dim)) {
-                                for (sum, &w) in folded.iter_mut().zip(tail) {
-                                    *sum += q * w;
-                                }
-                            }
-                            row.copy_from_slice(&folded);
-                        }
-                    });
+        if !fp32 {
+            let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+            for block in &net.latent {
+                let at = |index: usize| package_offsets[index] / 4;
+                let dim = net.counts[block.scale] as usize;
+                let rows = net.counts[block.qkv_b] as usize;
+                let tail_w = values[at(block.fc1_w) + 2 * dim * dim..][..dim * dim].to_vec();
+                let tail_b = values[at(block.fc1_b) + 2 * dim..][..dim].to_vec();
+                for r in 0..rows {
+                    let row = &values[at(block.qkv_w) + r * dim..][..dim];
+                    let bias: f32 = row.iter().zip(&tail_b).map(|(q, b)| q * b).sum();
+                    values[at(block.qkv_b) + r] += bias;
                 }
-            });
-            counts[block.fc1_w] = (2 * dim * dim) as u64;
-            counts[block.fc1_b] = 2 * dim as u64;
+                let qkv = &mut values[at(block.qkv_w)..][..rows * dim];
+                std::thread::scope(|scope| {
+                    for part in qkv.chunks_mut(rows.div_ceil(threads) * dim) {
+                        scope.spawn(|| {
+                            for row in part.chunks_exact_mut(dim) {
+                                let mut folded = vec![0f32; dim];
+                                for (&q, tail) in row.iter().zip(tail_w.chunks_exact(dim)) {
+                                    for (sum, &w) in folded.iter_mut().zip(tail) {
+                                        *sum += q * w;
+                                    }
+                                }
+                                row.copy_from_slice(&folded);
+                            }
+                        });
+                    }
+                });
+                counts[block.fc1_w] = (2 * dim * dim) as u64;
+                counts[block.fc1_b] = 2 * dim as u64;
+            }
         }
 
-        let use_mask = Self::parameter_use(net);
+        let use_mask = if fp32 {
+            vec![1u8; net.counts.len()]
+        } else {
+            Self::parameter_use(net)
+        };
         let mut offsets32 = vec![MISSING; net.counts.len()];
         let mut offsets16 = vec![MISSING; net.counts.len()];
         let mut packed32: Vec<u8> = Vec::new();
@@ -207,8 +215,13 @@ impl Gaterv2Session {
         let w16_bytes = packed16.len();
         let dev32 = DeviceBuffer::alloc(ctx, dev, w32_bytes.max(256), "GateRV2 FP32 weights")?;
         dev32.upload(&packed32)?;
-        let dev16 = DeviceBuffer::alloc(ctx, dev, w16_bytes.max(256), "GateRV2 FP16 weights")?;
-        dev16.upload(&packed16)?;
+        let dev16 = if fp32 {
+            DeviceBuffer::empty(ctx)
+        } else {
+            let buf = DeviceBuffer::alloc(ctx, dev, w16_bytes.max(256), "GateRV2 FP16 weights")?;
+            buf.upload(&packed16)?;
+            buf
+        };
         Ok(UploadedWeights {
             weights32: dev32,
             weights16: dev16,

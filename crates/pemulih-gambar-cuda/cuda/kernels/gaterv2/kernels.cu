@@ -815,3 +815,5 @@ extern "C" __global__ void NAME(half* x, half* norm, const half* a, const half* 
 PIXEL_NORM_FULL(pixel_mish32, 2, false)
 PIXEL_NORM_FULL(pixel_norm_mish32, 2, true)
 PIXEL_NORM_FULL(pixel_norm_scaled32, 3, true)
+
+#include "fp32.cuh"

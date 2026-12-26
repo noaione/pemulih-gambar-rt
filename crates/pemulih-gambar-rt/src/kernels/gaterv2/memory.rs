@@ -13,6 +13,10 @@ impl Gaterv2Session {
         if self.fp16 { 2 } else { 4 }
     }
 
+    pub(super) const fn feat_element(&self) -> u64 {
+        if self.fp32 { 4 } else { 2 }
+    }
+
     pub(super) fn checked(&self, shape: Shape) -> Result<GaterShape> {
         if shape.rank != 4 || shape.dimensions[1] != 3 {
             return Err(InferError::InvalidArgument(
@@ -87,8 +91,9 @@ impl Gaterv2Session {
         let pixels = (s.h as u64) * (s.w as u64);
         let levels = self.arch.levels;
         let aligned = |b: u64| (b + 255) & !255;
+        let elem = self.feat_element();
         let features =
-            |level: usize| n * (self.arch.dim(level) as u64) * (pixels >> (2 * level)) * 2;
+            |level: usize| n * (self.arch.dim(level) as u64) * (pixels >> (2 * level)) * elem;
         let mut prefix = 0u64;
         let mut skip_ends = [0u64; MAX_LEVELS + 1];
         for (level, slot) in skip_ends.iter_mut().enumerate().take(levels + 1) {
@@ -141,8 +146,9 @@ impl Gaterv2Session {
         let pixels = (s.h as u64) * (s.w as u64);
         let levels = self.arch.levels;
         let aligned = |b: u64| (b + 255) & !255;
+        let elem = self.feat_element();
         let features =
-            |level: usize| n * (self.arch.dim(level) as u64) * (pixels >> (2 * level)) * 2;
+            |level: usize| n * (self.arch.dim(level) as u64) * (pixels >> (2 * level)) * elem;
         let mut prefix = 0u64;
         let mut skip_offsets = [0u64; MAX_LEVELS + 1];
         let mut skip_ends = [0u64; MAX_LEVELS + 1];
@@ -169,7 +175,7 @@ impl Gaterv2Session {
         let key_part_offset = reserve(if c > 1 { n * c * k * 4 } else { 0 });
         let value_part_offset = reserve(if c > 1 { n * c * l * 4 } else { 0 });
         let matrix_part_offset = reserve(if c > 1 { n * c * k * l * 4 } else { 0 });
-        projection_sizes[levels] = aligned(2 * features(levels));
+        projection_sizes[levels] = aligned((if self.fp32 { 3 } else { 2 }) * features(levels));
         let mut projection_end = prefix + projection_sizes[levels];
         for level in 0..levels {
             let size = features(level);
@@ -229,8 +235,10 @@ impl Gaterv2Session {
     pub(super) fn release_shape(&mut self) {
         self.executable = None;
         self.convolutions.clear();
+        self.fp32_variants.clear();
+        self.fp32_convs.clear();
         self.gemms.clear();
-        self.plan_cache = CudaPlanCache::new(ModelFamily::GateRV2.id(), PLAN_SCHEMA, false);
+        self.plan_cache = CudaPlanCache::new(ModelFamily::GateRV2.id(), PLAN_SCHEMA, self.fp32);
         let ctx = self.shared.primary.context;
         self.arena = DeviceBuffer::empty(ctx).into();
         self.local_part = DeviceBuffer::empty(ctx).into();

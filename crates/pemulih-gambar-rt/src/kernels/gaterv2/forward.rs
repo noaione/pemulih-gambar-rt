@@ -93,7 +93,7 @@ impl Gaterv2Session {
         self.bind_stream(stream_raw)?;
         self.input_rgb = self.stage_in.as_ptr();
         self.output_rgb = self.stage_out.as_ptr();
-        self.forward(stream_raw)?;
+        self.run_forward(stream_raw)?;
         self.stream.synchronize()?;
         self.startup_used[2] = device_used_bytes()?;
         let plan_key = self.plan_key;
@@ -103,14 +103,14 @@ impl Gaterv2Session {
         self.setup_ms[1] = t1.elapsed().as_secs_f64() * 1000.0;
 
         let t2 = Instant::now();
-        self.forward(stream_raw)?;
+        self.run_forward(stream_raw)?;
         self.stream.synchronize()?;
         self.setup_ms[2] = t2.elapsed().as_secs_f64() * 1000.0;
 
         let t3 = Instant::now();
         if self.use_graph {
             let exec = CudaGraphExec::capture(ctx, stream_raw, || {
-                self.forward(stream_raw)
+                self.run_forward(stream_raw)
                     .map_err(|e| CudaError::Unsupported(e.to_string()))
             })?;
             self.executable = Some(exec);
@@ -137,7 +137,7 @@ impl Gaterv2Session {
             let stream_raw = self.stream.raw();
             self.bind_stream(stream_raw)?;
             let exec = CudaGraphExec::capture(self.shared.primary.context, stream_raw, || {
-                self.forward(stream_raw)
+                self.run_forward(stream_raw)
                     .map_err(|e| CudaError::Unsupported(e.to_string()))
             })?;
             self.executable = Some(exec);
@@ -882,6 +882,14 @@ impl Gaterv2Session {
         )
     }
 
+    fn run_forward(&mut self, stream: CUstream) -> Result<()> {
+        if self.fp32 {
+            self.forward_fp32(stream)
+        } else {
+            self.forward(stream)
+        }
+    }
+
     pub(super) fn enqueue_shape(
         &mut self,
         shape: GaterShape,
@@ -907,6 +915,6 @@ impl Gaterv2Session {
         self.input_rgb = input;
         self.output_rgb = output;
         self.bind_stream(stream)?;
-        self.forward(stream)
+        self.run_forward(stream)
     }
 }

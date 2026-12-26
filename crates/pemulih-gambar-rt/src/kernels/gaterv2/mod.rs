@@ -2,6 +2,8 @@
 
 #[cfg(feature = "cuda")]
 mod forward;
+#[cfg(feature = "cuda")]
+mod fp32;
 #[cfg(feature = "hip")]
 pub(super) mod hip;
 #[cfg(feature = "hip")]
@@ -19,7 +21,7 @@ mod plan;
 mod weights;
 
 #[cfg(feature = "cuda")]
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 #[cfg(feature = "cuda")]
 use std::path::PathBuf;
 #[cfg(feature = "cuda")]
@@ -38,8 +40,8 @@ use pemulih_gambar_cuda::sys::cuda::{CUdeviceptr, CUfunction, CUstream};
 #[cfg(feature = "cuda")]
 use pemulih_gambar_cuda::{
     CublasLtGemmPlan, CublasLtHandleGuard, CudaEvent, CudaGraphExec, CudaModule, CudaPlanCache,
-    CudaStream, CudnnHandleGuard, CudnnLegacyConv, DeviceBuffer, PlanCacheStatus, PlanShape,
-    PrimaryContext, SharedBuffers, device_vram_info,
+    CudaStream, CudnnBackendPlan, CudnnDescriptor, CudnnHandleGuard, CudnnLegacyConv, DeviceBuffer,
+    PlanCacheStatus, PlanShape, PrimaryContext, SharedBuffers, device_vram_info,
 };
 
 #[cfg(feature = "cuda")]
@@ -60,7 +62,7 @@ const MAX_LEVELS: usize = 4;
 #[cfg(feature = "cuda")]
 const BAD_TIMING: f32 = 1e30;
 #[cfg(feature = "cuda")]
-const PLAN_SCHEMA: u32 = 2;
+const PLAN_SCHEMA: u32 = 3;
 
 #[cfg(feature = "cuda")]
 /// Diagnostic byte counts saturate instead of wrapping.
@@ -103,10 +105,20 @@ enum KernelFn {
     AttentionReduce,
     AttentionGate,
     ShuffleConcat,
+    InputF32ToF32,
+    OutputF32ToF32,
+    NormCopyFp32,
+    NormUnshuffleFp32,
+    NormMishFp32,
+    NormScaledFp32,
+    LocalGateFp32,
+    InceptionGateFp32,
+    AttentionGateFp32,
+    ShuffleConcatFp32,
 }
 
 #[cfg(feature = "cuda")]
-const KERNEL_NAMES: [&str; 21] = [
+const KERNEL_NAMES: [&str; 31] = [
     "input_conv_f32",
     "input_conv_f16",
     "output_conv_f32",
@@ -128,10 +140,20 @@ const KERNEL_NAMES: [&str; 21] = [
     "attention_reduce",
     "attention_gate",
     "shuffle_concat",
+    "input_conv_fp32",
+    "output_conv_fp32",
+    "pixel_norm_fp32_0",
+    "pixel_norm_fp32_1",
+    "pixel_norm_fp32_2",
+    "pixel_norm_fp32_3",
+    "local_gate_fp32",
+    "inception_gate_fp32",
+    "attention_gate_fp32",
+    "shuffle_concat_fp32",
 ];
 
 #[cfg(feature = "cuda")]
-const _: () = assert!(KernelFn::ShuffleConcat as usize + 1 == KERNEL_NAMES.len());
+const _: () = assert!(KernelFn::ShuffleConcatFp32 as usize + 1 == KERNEL_NAMES.len());
 
 #[cfg(feature = "cuda")]
 struct SharedResources {
@@ -171,10 +193,13 @@ pub struct Gaterv2Session {
     workspace_limit: u64,
     use_graph: bool,
     fp16: bool,
+    fp32: bool,
     pending: bool,
     prepared: GaterShape,
     request: GaterShape,
     convolutions: BTreeMap<PlanShape, CudnnLegacyConv>,
+    fp32_convs: BTreeMap<PlanShape, CudnnBackendPlan>,
+    fp32_variants: HashMap<[CUdeviceptr; 4], CudnnDescriptor>,
     gemms: BTreeMap<PlanShape, CublasLtGemmPlan>,
     arena: Arc<DeviceBuffer>,
     local_part: Arc<DeviceBuffer>,
@@ -222,12 +247,16 @@ impl Gaterv2Session {
                 "Unsupported GateRV2 model payload version".into(),
             ));
         }
-        if !matches!(options.precision, Precision::Mixed | Precision::Fp16) {
+        if !matches!(
+            options.precision,
+            Precision::Mixed | Precision::Fp16 | Precision::Fp32
+        ) {
             return Err(InferError::InvalidArgument(
                 "Unsupported GateRV2 session precision".into(),
             ));
         }
         let fp16 = options.precision == Precision::Fp16;
+        let fp32 = options.precision == Precision::Fp32;
         let (tune_plans, workspace_limit) = Self::parse_options(options)?;
         let arch = parse_architecture(package.section(1))?;
         let network = Network::build(arch);
@@ -263,6 +292,7 @@ impl Gaterv2Session {
             &network,
             data,
             &package_offsets,
+            fp32,
         )?;
         let w32_ptr = weights32.as_ptr();
         let w16_ptr = weights16.as_ptr();
@@ -275,6 +305,7 @@ impl Gaterv2Session {
                 image,
                 primary.device,
                 fp16,
+                fp32,
                 tune_plans,
                 workspace_limit,
             ) {
@@ -316,10 +347,13 @@ impl Gaterv2Session {
             workspace_limit,
             use_graph: options.enable_cuda_graph,
             fp16,
+            fp32,
             pending: false,
             prepared: GaterShape::default(),
             request: GaterShape::default(),
             convolutions: BTreeMap::new(),
+            fp32_convs: BTreeMap::new(),
+            fp32_variants: HashMap::new(),
             gemms: BTreeMap::new(),
             arena: DeviceBuffer::empty(ctx).into(),
             local_part: DeviceBuffer::empty(ctx).into(),
@@ -358,7 +392,7 @@ impl Gaterv2Session {
             cache_environment,
             plan_key: [0u8; 32],
             cache_environment_error,
-            plan_cache: CudaPlanCache::new(ModelFamily::GateRV2.id(), PLAN_SCHEMA, false),
+            plan_cache: CudaPlanCache::new(ModelFamily::GateRV2.id(), PLAN_SCHEMA, fp32),
             warnings: Vec::new(),
         })
     }
@@ -601,7 +635,9 @@ impl KernelSession for Gaterv2Session {
     }
 
     fn kernel_message(&self) -> String {
-        let base = if self.fp16 {
+        let base = if self.fp32 {
+            "GateRV2 FP32 (strict IEEE, no TF32)"
+        } else if self.fp16 {
             "GateRV2 FP16 with FP32 attention"
         } else {
             "GateRV2 mixed precision with FP32 attention"
@@ -656,10 +692,13 @@ impl KernelSession for Gaterv2Session {
             workspace_limit: self.workspace_limit,
             use_graph: self.use_graph,
             fp16: self.fp16,
+            fp32: self.fp32,
             pending: false,
             prepared: GaterShape::default(),
             request: GaterShape::default(),
             convolutions: BTreeMap::new(),
+            fp32_convs: BTreeMap::new(),
+            fp32_variants: HashMap::new(),
             gemms: BTreeMap::new(),
             arena: DeviceBuffer::empty(ctx).into(),
             local_part: DeviceBuffer::empty(ctx).into(),
@@ -695,7 +734,7 @@ impl KernelSession for Gaterv2Session {
             cache_environment: self.cache_environment,
             plan_key: [0u8; 32],
             cache_environment_error: self.cache_environment_error.clone(),
-            plan_cache: CudaPlanCache::new(ModelFamily::GateRV2.id(), PLAN_SCHEMA, false),
+            plan_cache: CudaPlanCache::new(ModelFamily::GateRV2.id(), PLAN_SCHEMA, self.fp32),
             warnings: self.warnings.clone(),
         }))
     }

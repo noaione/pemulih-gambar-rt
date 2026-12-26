@@ -14,6 +14,7 @@ impl Gaterv2Session {
         image: &KernelImage,
         device: i32,
         fp16: bool,
+        fp32: bool,
         tune_plans: bool,
         workspace_limit: u64,
     ) -> Result<Digest> {
@@ -30,6 +31,7 @@ impl Gaterv2Session {
         .u64(algo_size)
         .u64(blas_ver)
         .flag(fp16)
+        .flag(fp32)
         .flag(tune_plans)
         .u64(workspace_limit)
         .finish())
