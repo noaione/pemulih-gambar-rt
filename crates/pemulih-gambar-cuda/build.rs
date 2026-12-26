@@ -466,7 +466,7 @@ fn run_jobs(builder: &Builder, jobs: &[Job]) {
 }
 
 fn emit_stub_table(out_file: &Path, ptx_targets: &[(String, i32)]) {
-    let mut code = String::new();
+    let mut code = String::from("pub const KERNELS_STUBBED: bool = true;\n");
     let ptx_stubs: String = ptx_targets
         .iter()
         .map(|(_, cap)| format!("KernelImage {{ capability: {cap}, data: &[] }}"))
@@ -537,7 +537,9 @@ fn main() {
 
     let ptx_targets = parse_targets("CUDA_PTXES", &DEFAULT_PTX_TARGETS, "compute_");
 
-    if build_setting("SKIP_NVRTC").is_some_and(|v| v == "1") {
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos")
+        || build_setting("SKIP_NVRTC").is_some_and(|v| v == "1")
+    {
         emit_stub_table(&embedded_rs, &ptx_targets);
         return;
     }
@@ -609,7 +611,7 @@ fn main() {
         .collect();
     sources.push(("tiling", native_dir.join("tiling"), false));
 
-    let mut generated = String::new();
+    let mut generated = String::from("pub const KERNELS_STUBBED: bool = false;\n");
     let mut jobs = Vec::new();
     for (family, source_dir, fast_math) in &sources {
         let upper = family.to_ascii_uppercase();

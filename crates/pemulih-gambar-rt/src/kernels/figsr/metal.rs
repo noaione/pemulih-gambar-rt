@@ -1860,6 +1860,19 @@ impl KernelSession for MetalFigsrSession {
         )
     }
 
+    #[cfg(feature = "cuda")]
+    fn enqueue_device(
+        &mut self,
+        _: Shape,
+        _: u64,
+        _: u64,
+        _: pemulih_gambar_cuda::sys::cuda::CUstream,
+    ) -> Result<()> {
+        Err(InferError::Unimplemented(
+            "CUDA device pointers on a Metal session; use host input",
+        ))
+    }
+
     fn session_info(&self) -> SessionInfo {
         SessionInfo {
             cache_status: CacheStatus::Disabled,

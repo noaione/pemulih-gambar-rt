@@ -216,6 +216,11 @@ fn load_from_search_path(name: &str, directories: &[&Path]) -> Result<(Library, 
 /// Explicitly preload cuBLASLt 13, cuDNN 9 (plus component engines with graph first), and optionally cuFFT 12
 /// from the supplied directories without mutating `PATH` or `LD_LIBRARY_PATH`.
 pub fn load_cuda_libraries(directories: &[&Path], include_cufft: bool) -> Result<Vec<PathBuf>> {
+    if crate::kernels::KERNELS_STUBBED {
+        return Err(CudaError::Load(
+            "CUDA kernels are stubbed in this build; skipping library loading".into(),
+        ));
+    }
     if directories.is_empty() {
         return Err(CudaError::Load(
             "Supply at least one directory containing cuBLASLt 13 or cuDNN 9".into(),
@@ -315,6 +320,19 @@ pub struct CudaRuntime;
 impl CudaRuntime {
     /// Attempts each inference dependency independently and reports its name and result.
     pub fn preload(directories: &[&Path]) -> [(&'static str, Result<()>); 4] {
+        if crate::kernels::KERNELS_STUBBED {
+            let err = || {
+                Err(CudaError::Load(
+                    "CUDA kernels are stubbed in this build; skipping library loading".into(),
+                ))
+            };
+            return [
+                (DRIVER_LIB, err()),
+                (CUBLASLT_LIB, err()),
+                (CUDNN_LIB, err()),
+                (CUFFT_LIB, err()),
+            ];
+        }
         [
             (DRIVER_LIB, Self::driver_from(directories).map(|_| ())),
             (CUBLASLT_LIB, Self::cublaslt_from(directories).map(|_| ())),

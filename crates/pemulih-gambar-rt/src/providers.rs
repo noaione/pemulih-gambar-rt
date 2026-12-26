@@ -84,6 +84,9 @@ fn cuda_available() -> Result<bool> {
         CublasLtHandleGuard, CudaRuntime, CudnnHandleGuard, PrimaryContext, check_cuda,
     };
 
+    if pemulih_gambar_cuda::kernels::KERNELS_STUBBED {
+        return Ok(false);
+    }
     let (cubins, ptx) = pemulih_gambar_cuda::kernels::kernel_images(crate::ModelFamily::GateRV3);
     if !cubins.iter().chain(ptx).any(|image| !image.data.is_empty()) {
         return Ok(false);

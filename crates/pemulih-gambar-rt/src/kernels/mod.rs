@@ -100,6 +100,11 @@ pub(crate) fn open_auto<T>(
 
 #[cfg(feature = "cuda")]
 fn open_cuda(package: &ModelPackage, options: &SessionOptions) -> Result<Box<dyn KernelSession>> {
+    if pemulih_gambar_cuda::kernels::KERNELS_STUBBED {
+        return Err(InferError::InvalidArgument(
+            "CUDA kernels are stubbed in this build; CUDA backend is unavailable".into(),
+        ));
+    }
     if !options.dll_dirs.is_empty() {
         let dirs: Vec<&Path> = options.dll_dirs.iter().map(PathBuf::as_path).collect();
         load_cuda_libraries(&dirs, package.family.requires_cufft())?;
