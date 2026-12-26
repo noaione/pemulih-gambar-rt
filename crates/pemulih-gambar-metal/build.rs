@@ -2,7 +2,11 @@ use std::env;
 use std::path::PathBuf;
 use std::process::Command;
 
-const HEADERS: &[&str] = &["shaders/common/math.h", "shaders/gaterv3/common.h"];
+const HEADERS: &[&str] = &[
+    "shaders/common/math.h",
+    "shaders/common/tiling_helpers.h",
+    "shaders/gaterv3/common.h",
+];
 
 const SOURCES: &[&str] = &[
     "shaders/tiling.metal",

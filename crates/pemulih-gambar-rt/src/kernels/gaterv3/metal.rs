@@ -14,7 +14,7 @@ use pemulih_gambar_metal::{
 use super::network::{GateShape, ModelFile, OpKind, TensorGeom};
 use crate::error::{InferError, Result, narrow};
 use crate::kernel::KernelSession;
-use crate::metal_tiler::{MetalModelBatch, MetalTiler};
+use crate::metal_tiler::{MetalModelBatch, MetalTiler, TiledIo};
 use crate::session::{CacheStatus, MemoryInfo, SessionInfo, SessionOptions};
 use crate::tiler::PageBuffers;
 use crate::tiling::plan_page;
@@ -1075,6 +1075,10 @@ struct GraphBuffers<'a> {
     scratch: &'a Buffer,
     input_offset: usize,
     output_offset: usize,
+    tiled: Option<TiledIo<'a>>,
+    pack_tiled: Option<&'a ProtocolObject<dyn MTLComputePipelineState>>,
+    rgb_copy_tiled: Option<&'a ProtocolObject<dyn MTLComputePipelineState>>,
+    rgb_planar_tiled: Option<&'a ProtocolObject<dyn MTLComputePipelineState>>,
 }
 
 fn encode_graph(
@@ -1085,6 +1089,81 @@ fn encode_graph(
 ) {
     for (op, pipeline) in graph.ops.iter().zip(pipelines) {
         let mut push = op.push;
+        if let Some(tiled) = bufs.tiled
+            && tiled.extract_record >= 0
+            && op.push.kind == OpKind::Pack as i32
+            && let Some(pack_pipe) = bufs.pack_tiled
+        {
+            push.more[0] = tiled.extract_record;
+            let groups = ((push.batch * push.h * push.w) as usize).div_ceil(64);
+            // SAFETY: all buffers remain alive until submit_and_wait finishes.
+            unsafe {
+                MetalContext::dispatch_with_bytes(
+                    encoder,
+                    pack_pipe,
+                    &[
+                        bufs.arena.raw(),
+                        tiled.args.raw(),
+                        tiled.arena.raw(),
+                        bufs.output.raw(),
+                    ],
+                    &push,
+                    [groups.max(1), 1, 1],
+                    [64, 1, 1],
+                );
+            }
+            continue;
+        }
+        if let Some(tiled) = bufs.tiled
+            && tiled.extract_record >= 0
+            && op.push.kind == OpKind::Rgb as i32
+        {
+            push.more[0] = tiled.extract_record;
+            let groups = ((push.batch * push.h * push.w) as usize).div_ceil(64);
+            if tiled.skip_copy
+                && let Some(rgb_pipe) = bufs.rgb_copy_tiled
+            {
+                push.scratch = 0;
+                // SAFETY: all buffers remain alive until submit_and_wait finishes.
+                unsafe {
+                    MetalContext::dispatch_with_bytes(
+                        encoder,
+                        rgb_pipe,
+                        &[
+                            bufs.arena.raw(),
+                            bufs.weights.raw(),
+                            tiled.arena.raw(),
+                            tiled.args.raw(),
+                        ],
+                        &push,
+                        [groups.max(1), 1, 1],
+                        [64, 1, 1],
+                    );
+                }
+                continue;
+            } else if let Some(rgb_pipe) = bufs.rgb_planar_tiled {
+                push.scratch = 1;
+                push.output_offset = (bufs.output_offset / 4) as i32;
+                // SAFETY: all buffers remain alive until submit_and_wait finishes.
+                unsafe {
+                    encoder.setBuffer_offset_atIndex(Some(tiled.args.raw()), 0, 5);
+                    MetalContext::dispatch_with_bytes(
+                        encoder,
+                        rgb_pipe,
+                        &[
+                            bufs.arena.raw(),
+                            bufs.weights.raw(),
+                            tiled.arena.raw(),
+                            bufs.output.raw(),
+                        ],
+                        &push,
+                        [groups.max(1), 1, 1],
+                        [64, 1, 1],
+                    );
+                }
+                continue;
+            }
+        }
         // Pack reads input; Rgb reads input and writes output; MeanProject uses scratch.
         let (aux_in, aux_out) =
             if op.push.kind == OpKind::MeanProject as i32 && op.kernel.contains("mean") {
@@ -1381,6 +1460,10 @@ impl KernelSession for MetalGaterv3Session {
                         scratch,
                         input_offset: 0,
                         output_offset: 0,
+                        tiled: None,
+                        pack_tiled: None,
+                        rgb_copy_tiled: None,
+                        rgb_planar_tiled: None,
                     },
                     graph,
                 );
@@ -1461,9 +1544,12 @@ impl KernelSession for MetalGaterv3Session {
                 * (graph.padded.w as usize)
                 * 4;
             let output_offset = tile_bytes.div_ceil(256) * 256;
-            let io_buf = self
-                .context
-                .new_private_buffer(output_offset + tile_bytes)?;
+            let io_buf = if options.overlap == 0 && !plan.raw && plan.grid.context == 0 {
+                self.context.new_private_buffer(16)?
+            } else {
+                self.context
+                    .new_private_buffer(output_offset + tile_bytes)?
+            };
             max_arena = max_arena.max(graph.arena_bytes);
             max_scratch = max_scratch.max(graph.scratch_bytes);
             model_batches.push(MetalModelBatch {
@@ -1486,16 +1572,35 @@ impl KernelSession for MetalGaterv3Session {
         let weights_buf = &self.weights_buf;
         let io_refs: Vec<&Buffer> = io_buffers.iter().collect();
 
+        let pack_tiled_name = if self.precision == MetalPrecision::Fp32 {
+            "gaterv3_pack_tiled_f32"
+        } else {
+            "gaterv3_pack_tiled_f16"
+        };
+        let rgb_copy_name = if self.precision == MetalPrecision::Fp32 {
+            "gaterv3_rgb_copy_tiled_f32"
+        } else {
+            "gaterv3_rgb_copy_tiled_f16"
+        };
+        let rgb_planar_name = if self.precision == MetalPrecision::Fp32 {
+            "gaterv3_rgb_planar_tiled_f32"
+        } else {
+            "gaterv3_rgb_planar_tiled_f16"
+        };
+        let pack_tiled = Retained::from(self.context.pipeline(pack_tiled_name)?);
+        let rgb_copy_tiled = Retained::from(self.context.pipeline(rgb_copy_name)?);
+        let rgb_planar_tiled = Retained::from(self.context.pipeline(rgb_planar_name)?);
+
         let mut profiled = false;
         let profile = std::env::var_os("PGRT_METAL_PROFILE").is_some_and(|v| v == "1");
-        self.tiler.run(
+        self.tiler.run_fused(
             &mut self.context,
             &plan,
             &model_batches,
             &io_refs,
             page.input,
             page.output,
-            |ctx, _cmd, encoder, model_idx| {
+            |ctx, _cmd, encoder, model_idx, tiled| {
                 let batch = &model_batches[model_idx];
                 if profile && !profiled && model_idx == 0 {
                     profiled = true;
@@ -1547,6 +1652,20 @@ impl KernelSession for MetalGaterv3Session {
                         }
                     }
                     let d = graphs[model_idx].padded;
+                    let mb = |b: usize| b as f64 / (1024.0 * 1024.0);
+                    let io_total: usize = io_buffers.iter().map(Buffer::len).sum();
+                    eprintln!(
+                        "=== Metal memory ({:?}, ov={}) weights={:.1} MB arena={:.1} MB scratch={:.1} MB io={:.1} MB tiler={:.1} MB allocated={:.1} MB max_ws={:.1} MB ===",
+                        self.precision,
+                        options.overlap,
+                        mb(weights_buf.len()),
+                        mb(arena.len()),
+                        mb(scratch.len()),
+                        mb(io_total),
+                        mb(tiled.arena.len() + tiled.args.len()),
+                        mb(ctx.current_allocated_size() as usize),
+                        mb(ctx.recommended_max_working_set_size() as usize),
+                    );
                     eprintln!("=== Batch GPU profile ({:?}, {}x{}x{}) total_gpu={total_ms:.2} ms ===", self.precision, d.n, d.h, d.w);
                     for (k, (cnt, ms)) in &by_kernel {
                         eprintln!("  {k:28}  {cnt:3} ops  {ms:8.3} ms  ({:5.1}%)", 100.0 * ms / total_ms);
@@ -1568,6 +1687,10 @@ impl KernelSession for MetalGaterv3Session {
                         scratch,
                         input_offset: batch.input_offset as usize,
                         output_offset: batch.output_offset as usize,
+                        tiled: Some(tiled),
+                        pack_tiled: Some(&pack_tiled),
+                        rgb_copy_tiled: Some(&rgb_copy_tiled),
+                        rgb_planar_tiled: Some(&rgb_planar_tiled),
                     },
                     &graphs[model_idx],
                 );
@@ -1617,7 +1740,7 @@ pub(in crate::kernels) fn open(
     };
     let model = ModelFile::parse(package)?;
     let precision = MetalPrecision::from_precision(options.precision);
-    let packed_weights = pack_weights(&model, package, precision)?;
+    let mut packed_weights = pack_weights(&model, package, precision)?;
     let context = MetalContext::open(options.device_id)?;
     if use_tensor_ops && !context.supports_tensor_ops() {
         return Err(InferError::InvalidArgument(format!(
@@ -1626,6 +1749,8 @@ pub(in crate::kernels) fn open(
         )));
     }
     let weights_buf = context.new_private_buffer_with_data(&packed_weights.bytes)?;
+    // Free the CPU copy once uploaded to GPU private memory; only offset tables remain needed.
+    packed_weights.bytes = Vec::new();
     let alignment = model.padded(GateShape { n: 1, h: 1, w: 1 }).h;
     Ok(Box::new(MetalGaterv3Session {
         context,

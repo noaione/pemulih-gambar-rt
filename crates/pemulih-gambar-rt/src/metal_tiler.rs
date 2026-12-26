@@ -183,6 +183,15 @@ fn ensure_buffer<'a>(
     Ok(slot.insert(buffer))
 }
 
+/// Passed to models that fuse tiling extract/copy directly into their input/output kernels.
+#[derive(Clone, Copy)]
+pub(crate) struct TiledIo<'a> {
+    pub args: &'a Buffer,
+    pub arena: &'a Buffer,
+    pub extract_record: i32,
+    pub skip_copy: bool,
+}
+
 /// Reusable shared-memory buffers and cached pipelines for Metal GPU page tiling.
 #[derive(Default)]
 pub(crate) struct MetalTiler {
@@ -227,6 +236,73 @@ impl MetalTiler {
             &ProtocolObject<dyn MTLCommandBuffer>,
             &ProtocolObject<dyn MTLComputeCommandEncoder>,
             usize,
+        ) -> pemulih_gambar_metal::Result<()>,
+    {
+        self.run_inner(
+            context,
+            page,
+            models,
+            model_io_buffers,
+            input,
+            output,
+            false,
+            |ctx, cmd, enc, model_idx, _| encode_model(ctx, cmd, enc, model_idx),
+        )
+    }
+
+    /// Variant of [`Self::run`] for models that fuse `tiling_extract` (and `tiling_copy`
+    /// when `skip_copy` is true) directly into their own Pack/Rgb kernels.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_fused<F>(
+        &mut self,
+        context: &mut MetalContext,
+        page: &PagePlan,
+        models: &[MetalModelBatch],
+        model_io_buffers: &[&Buffer],
+        input: &[u8],
+        output: &mut [u8],
+        encode_model: F,
+    ) -> Result<()>
+    where
+        F: FnMut(
+            &MetalContext,
+            &ProtocolObject<dyn MTLCommandBuffer>,
+            &ProtocolObject<dyn MTLComputeCommandEncoder>,
+            usize,
+            TiledIo<'_>,
+        ) -> pemulih_gambar_metal::Result<()>,
+    {
+        self.run_inner(
+            context,
+            page,
+            models,
+            model_io_buffers,
+            input,
+            output,
+            true,
+            encode_model,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_inner<F>(
+        &mut self,
+        context: &mut MetalContext,
+        page: &PagePlan,
+        models: &[MetalModelBatch],
+        model_io_buffers: &[&Buffer],
+        input: &[u8],
+        output: &mut [u8],
+        fuse_io: bool,
+        mut encode_model: F,
+    ) -> Result<()>
+    where
+        F: FnMut(
+            &MetalContext,
+            &ProtocolObject<dyn MTLCommandBuffer>,
+            &ProtocolObject<dyn MTLComputeCommandEncoder>,
+            usize,
+            TiledIo<'_>,
         ) -> pemulih_gambar_metal::Result<()>,
     {
         if page.grid.input_half != 0 || page.grid.output_half != 0 {
@@ -310,8 +386,37 @@ impl MetalTiler {
             let encoder = cmd.computeCommandEncoder().ok_or_else(|| {
                 MetalError::Runtime("Failed to create Metal compute encoder for tiling".into())
             })?;
-            for step in &steps.steps {
-                match *step {
+            let step_list = &steps.steps;
+            let mut idx = 0usize;
+            while idx < step_list.len() {
+                if fuse_io
+                    && let Step::Dispatch {
+                        mode: EXTRACT,
+                        record: ext_rec,
+                        ..
+                    } = step_list[idx]
+                    && let Some(&Step::Model(model)) = step_list.get(idx + 1)
+                {
+                    let skip_copy = matches!(
+                        step_list.get(idx + 2),
+                        Some(Step::Dispatch { mode: COPY, .. })
+                    ) && !page.raw;
+                    encode_model(
+                        context,
+                        cmd,
+                        &encoder,
+                        model,
+                        TiledIo {
+                            args: args_buf,
+                            arena,
+                            extract_record: ext_rec,
+                            skip_copy,
+                        },
+                    )?;
+                    idx += if skip_copy { 3 } else { 2 };
+                    continue;
+                }
+                match step_list[idx] {
                     Step::Dispatch {
                         mode,
                         groups,
@@ -336,9 +441,21 @@ impl MetalTiler {
                         }
                     }
                     Step::Model(model) => {
-                        encode_model(context, cmd, &encoder, model)?;
+                        encode_model(
+                            context,
+                            cmd,
+                            &encoder,
+                            model,
+                            TiledIo {
+                                args: args_buf,
+                                arena,
+                                extract_record: -1,
+                                skip_copy: false,
+                            },
+                        )?;
                     }
                 }
+                idx += 1;
             }
             encoder.endEncoding();
             Ok(())
