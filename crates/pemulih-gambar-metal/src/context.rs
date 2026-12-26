@@ -13,12 +13,8 @@ use objc2_metal::{
     MTLResourceOptions, MTLSize,
 };
 
+use crate::shaders::{METALLIB, MPP_METALLIB};
 use crate::{DeviceInfo, MetalError, Result, device_info, open_device};
-
-/// Embedded AOT-compiled Metal IR library for baseline (MSL 3.1) kernels.
-pub const METALLIB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shaders.metallib"));
-/// Embedded separate Metal 4 MPP TensorOps library (may be empty if SDK lacks MSL 4.0).
-pub const MPP_METALLIB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/mpp.metallib"));
 
 /// A retained Metal buffer allocated in shared memory on Apple Silicon.
 pub struct Buffer {

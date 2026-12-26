@@ -5,10 +5,17 @@
 use thiserror::Error;
 
 #[cfg(target_os = "macos")]
+pub mod shaders {
+    include!("../metallib/shaders.rs");
+}
+
+#[cfg(target_os = "macos")]
 mod context;
 
 #[cfg(target_os = "macos")]
-pub use context::{Buffer, METALLIB, MetalContext};
+pub use context::{Buffer, MetalContext};
+#[cfg(target_os = "macos")]
+pub use shaders::{METALLIB, MPP_METALLIB};
 #[cfg(target_os = "macos")]
 pub use objc2::rc::Retained;
 #[cfg(target_os = "macos")]
