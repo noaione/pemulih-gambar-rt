@@ -8,6 +8,8 @@ mod fp32;
 pub(super) mod hip;
 #[cfg(feature = "hip")]
 mod hip_weights;
+#[cfg(all(feature = "metal", target_os = "macos"))]
+pub(super) mod metal;
 #[cfg(feature = "cuda")]
 mod layers;
 #[cfg(feature = "cuda")]

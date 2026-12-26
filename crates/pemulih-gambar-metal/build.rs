@@ -34,6 +34,7 @@ const SOURCES: &[&str] = &[
     "shaders/moesr/ops.metal",
     "shaders/moesr/winograd.metal",
     "shaders/mosr/ops.metal",
+    "shaders/gaterv2/ops.metal",
 ];
 
 const MPP_HEADERS: &[&str] = &["shaders/mpp/common.h"];
