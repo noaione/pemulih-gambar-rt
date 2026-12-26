@@ -185,26 +185,81 @@ fn transform_winograd_32x32(src: &[u8], base: usize, out: &mut Vec<u8>) {
     }
 }
 
+fn transform_winograd_32x32_f32(src: &[u8], base: usize, out: &mut Vec<u8>) {
+    // src holds [Cout=32, ky=3, kx=3, Cin=32] f32 weights in little-endian.
+    let read = |co: usize, ky: usize, kx: usize, ci: usize| -> f32 {
+        let idx = base + (((co * 3 + ky) * 3 + kx) * 32 + ci) * 4;
+        f32::from_le_bytes([src[idx], src[idx + 1], src[idx + 2], src[idx + 3]])
+    };
+    let start = out.len();
+    out.resize(start + 4 * 32 * 32 * 4 * 4, 0);
+    for co in 0..32 {
+        for ci in 0..32 {
+            let g = |y: usize, x: usize| read(co, y, x, ci);
+            let mut t = [[0.0f32; 3]; 4];
+            for x in 0..3 {
+                let (g0, g1, g2) = (g(0, x), g(1, x), g(2, x));
+                t[0][x] = g0;
+                t[1][x] = 0.5 * (g0 + g1 + g2);
+                t[2][x] = 0.5 * (g0 - g1 + g2);
+                t[3][x] = g2;
+            }
+            for (row, tr) in t.iter().enumerate() {
+                let (t0, t1, t2) = (tr[0], tr[1], tr[2]);
+                let u = [t0, 0.5 * (t0 + t1 + t2), 0.5 * (t0 - t1 + t2), t2];
+                let dst = start + (((row * 32 + ci) * 32 + co) * 4) * 4;
+                for (col, &val) in u.iter().enumerate() {
+                    let b = val.to_le_bytes();
+                    out[dst + col * 4..dst + col * 4 + 4].copy_from_slice(&b);
+                }
+            }
+        }
+    }
+}
+
 fn pack_weights(
     model: &ModelFile,
     package: &ModelPackage,
     precision: MetalPrecision,
 ) -> Result<PackedWeights> {
     if precision == MetalPrecision::Fp32 {
-        let packed = PackedWeights {
-            bytes: model.weights_fp32(package).into_owned(),
-            scale: 2,
-            conv_bias: Vec::new(),
-            winograd: vec![-1; model.ops.len()],
-        };
-        let conv_bias = model
-            .ops
-            .iter()
-            .map(|op| packed.offset(op.weight[1]))
-            .collect();
+        let mut bytes = model.weights_fp32(package).into_owned();
+        let has_wino = model.ops.iter().any(|op| {
+            op.kind == OpKind::Conv
+                && op.x == 3
+                && op.y == 0
+                && model.channels(op.input[0]) == 32
+                && model.channels(op.out) == 32
+        });
+        let w_src = has_wino.then(|| bytes.clone());
+        let mut conv_bias = Vec::with_capacity(model.ops.len());
+        let mut winograd = vec![-1i32; model.ops.len()];
+        for (idx, op) in model.ops.iter().enumerate() {
+            if op.kind == OpKind::Conv && op.x == 3 && op.y == 0 {
+                let cin = model.channels(op.input[0]);
+                let cout = model.channels(op.out);
+                if cin == 32 && cout == 32 && op.weight[0] >= 0 {
+                    let start = bytes.len().div_ceil(16) * 16;
+                    bytes.resize(start, 0);
+                    transform_winograd_32x32_f32(
+                        w_src.as_deref().expect("checked above"),
+                        (op.weight[0] * 2) as usize,
+                        &mut bytes,
+                    );
+                    winograd[idx] = narrow(start, "GateRV3 Metal FP32 Winograd weights")?;
+                }
+            }
+            conv_bias.push(if op.weight[1] < 0 {
+                -1
+            } else {
+                op.weight[1] * 2
+            });
+        }
         return Ok(PackedWeights {
+            bytes,
+            scale: 2,
             conv_bias,
-            ..packed
+            winograd,
         });
     }
     let mut bytes = model.weights_fp16(package).into_owned();
@@ -471,7 +526,6 @@ fn build_graph(
                 });
                 let fused_span = !fused_silu
                     && wino_off >= 0
-                    && precision != MetalPrecision::Fp32
                     && ops.get(i + 1).is_some_and(|next| {
                         next.kind == OpKind::Span
                             && next.input[0] == op.out
@@ -491,16 +545,13 @@ fn build_graph(
                     push.more[0] = offsets[next.input[1] as usize];
                     i += 1;
                 }
-                let use_sg = precision != MetalPrecision::Fp32
-                    && (op.x == 1 || op.x == 3)
-                    && cin % 4 == 0
-                    && out.c % 4 == 0;
-                if wino_off >= 0 && precision != MetalPrecision::Fp32 {
+                let use_sg = (op.x == 1 || op.x == 3) && cin % 4 == 0 && out.c % 4 == 0;
+                if wino_off >= 0 {
                     push.weights[0] = wino_off;
                     let kernel = match precision {
                         MetalPrecision::Mixed => "gaterv3_winograd_mixed",
                         MetalPrecision::Fp16 => "gaterv3_winograd_f16",
-                        MetalPrecision::Fp32 => unreachable!(),
+                        MetalPrecision::Fp32 => "gaterv3_winograd_f32",
                     };
                     let tiles_wide = ceil_div(out.w, 2);
                     let tiles_high = ceil_div(out.h, 2);
@@ -512,39 +563,101 @@ fn build_graph(
                         threads: [32, 1, 1],
                         io_offsets: (0, 0),
                     });
+                } else if use_sg && precision == MetalPrecision::Fp32 {
+                    let m = n * out.pixels();
+                    let can_direct = op.x == 1 && cin % 8 == 0;
+                    let (kernel, bn, bm, threads) = if can_direct && out.c % 128 == 0 && m % 64 == 0
+                    {
+                        ("gaterv3_gemm_direct_f32_n128", 128, 64, 256)
+                    } else if can_direct && out.c % 64 == 0 && m % 64 == 0 {
+                        ("gaterv3_gemm_direct_f32_n64", 64, 64, 128)
+                    } else if can_direct && out.c % 32 == 0 && m % 64 == 0 {
+                        ("gaterv3_gemm_direct_f32_n32", 32, 64, 64)
+                    } else if op.x == 3 && out.c <= 32 {
+                        ("gaterv3_conv3_sg_f32_n32", 32, 64, 64)
+                    } else if op.x == 3 && out.c >= 128 {
+                        ("gaterv3_conv3_sg_f32_n128", 128, 64, 256)
+                    } else if op.x == 3 {
+                        ("gaterv3_conv3_sg_f32_n64", 64, 64, 128)
+                    } else {
+                        let output_blocks = ceil_div(out.c, 32);
+                        let pixel_blocks = ceil_div(m, 32);
+                        dispatches.push(DispatchOp {
+                            kernel: precision.conv_kernel(),
+                            push,
+                            groups: (output_blocks * pixel_blocks) as usize,
+                            threads: [8, 8, 1],
+                            io_offsets: (0, 0),
+                        });
+                        i += 1;
+                        continue;
+                    };
+                    let output_blocks = ceil_div(out.c, bn);
+                    let pixel_blocks = ceil_div(m, bm);
+                    dispatches.push(DispatchOp {
+                        kernel,
+                        push,
+                        groups: (output_blocks * pixel_blocks) as usize,
+                        threads: [threads, 1, 1],
+                        io_offsets: (0, 0),
+                    });
                 } else if use_sg {
                     let m = n * out.pixels();
                     let can_direct = op.x == 1 && cin % 8 == 0;
-                    let (kernel, bn, bm, threads) = if use_tensor_ops && can_direct {
-                        if out.c % 128 == 0 {
+                    let (kernel, bn, bm, threads) =
+                        if use_tensor_ops && can_direct && m % 64 == 0 && out.c % 32 == 0 {
+                            if m % 128 == 0 && out.c % 128 == 0 {
+                                let k = match precision {
+                                    MetalPrecision::Mixed => "gaterv3_mpp_gemm_128x128_mixed",
+                                    MetalPrecision::Fp16 => "gaterv3_mpp_gemm_128x128_f16",
+                                    MetalPrecision::Fp32 => unreachable!(),
+                                };
+                                (k, 128, 128, 256)
+                            } else if out.c % 128 == 0 {
+                                let k = match precision {
+                                    MetalPrecision::Mixed => "gaterv3_mpp_gemm_64x128_mixed",
+                                    MetalPrecision::Fp16 => "gaterv3_mpp_gemm_64x128_f16",
+                                    MetalPrecision::Fp32 => unreachable!(),
+                                };
+                                (k, 128, 64, 128)
+                            } else if out.c % 64 == 0 {
+                                let k = match precision {
+                                    MetalPrecision::Mixed => "gaterv3_mpp_gemm_64x64_mixed",
+                                    MetalPrecision::Fp16 => "gaterv3_mpp_gemm_64x64_f16",
+                                    MetalPrecision::Fp32 => unreachable!(),
+                                };
+                                (k, 64, 64, 128)
+                            } else {
+                                let k = match precision {
+                                    MetalPrecision::Mixed => "gaterv3_mpp_gemm_64x32_mixed",
+                                    MetalPrecision::Fp16 => "gaterv3_mpp_gemm_64x32_f16",
+                                    MetalPrecision::Fp32 => unreachable!(),
+                                };
+                                (k, 32, 64, 128)
+                            }
+                        } else if can_direct && out.c % 128 == 0 && m % 64 == 0 {
+                        let h16_mode = std::env::var("PGRT_METAL_H16ALU").unwrap_or_default();
+                        if h16_mode == "1" && cin % 16 == 0 {
                             let k = match precision {
-                                MetalPrecision::Mixed => "gaterv3_mpp_gemm_64x128_mixed",
-                                MetalPrecision::Fp16 => "gaterv3_mpp_gemm_64x128_f16",
+                                MetalPrecision::Mixed => "gaterv3_gemm_h16alu_n128_mixed",
+                                MetalPrecision::Fp16 => "gaterv3_gemm_h16alu_n128_f16",
                                 MetalPrecision::Fp32 => unreachable!(),
                             };
                             (k, 128, 64, 128)
-                        } else if out.c % 64 == 0 {
-                            let k = match precision {
-                                MetalPrecision::Mixed => "gaterv3_mpp_gemm_64x64_mixed",
-                                MetalPrecision::Fp16 => "gaterv3_mpp_gemm_64x64_f16",
-                                MetalPrecision::Fp32 => unreachable!(),
-                            };
-                            (k, 64, 64, 128)
+                        } else if h16_mode == "2" && cin % 16 == 0 && precision == MetalPrecision::Fp16 {
+                            ("gaterv3_gemm_h16alu_n128_v2_f16", 128, 64, 128)
+                        } else if h16_mode == "3" && cin % 16 == 0 && precision == MetalPrecision::Fp16 {
+                            ("gaterv3_gemm_h16alu_n64_f16", 64, 64, 128)
+                        } else if h16_mode == "4" && cin % 16 == 0 && precision == MetalPrecision::Fp16 {
+                            ("gaterv3_gemm_h16alu_n128_db_f16", 128, 64, 128)
                         } else {
                             let k = match precision {
-                                MetalPrecision::Mixed => "gaterv3_mpp_gemm_64x32_mixed",
-                                MetalPrecision::Fp16 => "gaterv3_mpp_gemm_64x32_f16",
+                                MetalPrecision::Mixed => "gaterv3_gemm_direct_n128_mixed",
+                                MetalPrecision::Fp16 => "gaterv3_gemm_direct_n128_f16",
                                 MetalPrecision::Fp32 => unreachable!(),
                             };
-                            (k, 32, 64, 128)
+                            (k, 128, 64, 256)
                         }
-                    } else if can_direct && out.c % 128 == 0 && m % 64 == 0 {
-                        let k = match precision {
-                            MetalPrecision::Mixed => "gaterv3_gemm_direct_n128_mixed",
-                            MetalPrecision::Fp16 => "gaterv3_gemm_direct_n128_f16",
-                            MetalPrecision::Fp32 => unreachable!(),
-                        };
-                        (k, 128, 64, 256)
                     } else if can_direct && out.c % 64 == 0 && m % 64 == 0 {
                         let k = match precision {
                             MetalPrecision::Mixed => "gaterv3_gemm_direct_n64_mixed",
@@ -744,11 +857,20 @@ fn build_graph(
                 });
             }
             OpKind::Concat
-                if precision != MetalPrecision::Fp32
-                    && !use_tensor_ops
-                    && uses[op.out as usize] == 1
+                if uses[op.out as usize] == 1
                     && op.input.iter().all(|&id| id != 0)
-                    && op.input.iter().filter(|&&id| id >= 0).all(|&id| geoms[id as usize].c % 8 == 0)
+                    && op
+                        .input
+                        .iter()
+                        .filter(|&&id| id >= 0)
+                        .all(|&id| {
+                            let c = geoms[id as usize].c;
+                            if use_tensor_ops && precision != MetalPrecision::Fp32 {
+                                c % 32 == 0
+                            } else {
+                                c % 8 == 0
+                            }
+                        })
                     && ops.get(i + 1).is_some_and(|next| {
                         next.kind == OpKind::Conv
                             && next.x == 1
@@ -760,7 +882,10 @@ fn build_graph(
                                 let cout = geoms[next.out as usize].c;
                                 (cout % 128 == 0 && m % 64 == 0)
                                     || (cout % 64 == 0 && m % 64 == 0)
-                                    || (cout % 32 == 0 && m % 128 == 0)
+                                    || (cout % 32 == 0
+                                        && ((use_tensor_ops || precision == MetalPrecision::Fp32)
+                                            && m % 64 == 0
+                                            || m % 128 == 0))
                             }
                     }) =>
             {
@@ -777,27 +902,56 @@ fn build_graph(
                     weights.offset(next.weight[2]),
                     0,
                 ];
-                let (kernel, bn, bm, threads) = if conv_out.c % 128 == 0 && m % 64 == 0 {
+                let (kernel, bn, bm, threads) = if use_tensor_ops
+                    && precision != MetalPrecision::Fp32
+                {
+                    if conv_out.c % 128 == 0 {
+                        let k = match precision {
+                            MetalPrecision::Mixed => "gaterv3_mpp_gemm_concat_64x128_mixed",
+                            MetalPrecision::Fp16 => "gaterv3_mpp_gemm_concat_64x128_f16",
+                            MetalPrecision::Fp32 => unreachable!(),
+                        };
+                        (k, 128, 64, 128)
+                    } else if conv_out.c % 64 == 0 {
+                        let k = match precision {
+                            MetalPrecision::Mixed => "gaterv3_mpp_gemm_concat_64x64_mixed",
+                            MetalPrecision::Fp16 => "gaterv3_mpp_gemm_concat_64x64_f16",
+                            MetalPrecision::Fp32 => unreachable!(),
+                        };
+                        (k, 64, 64, 128)
+                    } else {
+                        let k = match precision {
+                            MetalPrecision::Mixed => "gaterv3_mpp_gemm_concat_64x32_mixed",
+                            MetalPrecision::Fp16 => "gaterv3_mpp_gemm_concat_64x32_f16",
+                            MetalPrecision::Fp32 => unreachable!(),
+                        };
+                        (k, 32, 64, 128)
+                    }
+                } else if conv_out.c % 128 == 0 && m % 64 == 0 {
                     let k = match precision {
                         MetalPrecision::Mixed => "gaterv3_gemm_concat_n128_mixed",
                         MetalPrecision::Fp16 => "gaterv3_gemm_concat_n128_f16",
-                        MetalPrecision::Fp32 => unreachable!(),
+                        MetalPrecision::Fp32 => "gaterv3_gemm_concat_f32_n128",
                     };
                     (k, 128, 64, 256)
                 } else if conv_out.c % 64 == 0 && m % 64 == 0 {
                     let k = match precision {
                         MetalPrecision::Mixed => "gaterv3_gemm_concat_n64_mixed",
                         MetalPrecision::Fp16 => "gaterv3_gemm_concat_n64_f16",
-                        MetalPrecision::Fp32 => unreachable!(),
+                        MetalPrecision::Fp32 => "gaterv3_gemm_concat_f32_n64",
                     };
                     (k, 64, 64, 128)
                 } else {
                     let k = match precision {
                         MetalPrecision::Mixed => "gaterv3_gemm_concat_n32_mixed",
                         MetalPrecision::Fp16 => "gaterv3_gemm_concat_n32_f16",
-                        MetalPrecision::Fp32 => unreachable!(),
+                        MetalPrecision::Fp32 => "gaterv3_gemm_concat_f32_n32",
                     };
-                    (k, 32, 128, 128)
+                    if precision == MetalPrecision::Fp32 {
+                        (k, 32, 64, 64)
+                    } else {
+                        (k, 32, 128, 128)
+                    }
                 };
                 let groups = ceil_div(conv_out.c, bn) * ceil_div(m, bm);
                 dispatches.push(DispatchOp {

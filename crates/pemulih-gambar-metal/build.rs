@@ -8,6 +8,7 @@ const SOURCES: &[&str] = &[
     "shaders/tiling.metal",
     "shaders/common/conv.metal",
     "shaders/common/conv_sg.metal",
+    "shaders/common/conv_sg_f32.metal",
     "shaders/common/conv_winograd.metal",
     "shaders/gaterv3/ops.metal",
     "shaders/gaterv3/norm.metal",
