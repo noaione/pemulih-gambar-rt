@@ -456,6 +456,7 @@ impl Builder {
         narrow(off, "GateRV2 Metal FP32 arena offset")
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn push_conv(
         &mut self,
         x_off: i32,
@@ -546,6 +547,7 @@ impl Builder {
         });
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build_blocks(
         &mut self,
         mut x: i32,

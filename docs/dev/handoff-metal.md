@@ -13,9 +13,9 @@ Updated 2026-12-26 on branch `metallurgy` (HEAD `97d5436`). Native Metal compute
 | `esrgan` | Done | Done | Done | `36b8c46` (opt: `2958358`) |
 | `moesr` | Done | Done | Done | `97d5436` + MPP |
 | `mosr` | Done | Done | Done | `0c5a3f5` + MPP |
+| `gaterv2` | Done | Done | Not yet | `c417b00` |
+| `gfisrv2` | Done | Done | Not yet | pending commit |
 | `fdat` | Not started | — | — | — |
-| `gaterv2` | Not started | — | — | — |
-| `gfisrv2` | Not started | — | — | — |
 | `dat2` | Not started | — | — | — |
 
 Supporting infrastructure committed on `metallurgy`:
@@ -129,6 +129,28 @@ All 3 variants fold the 8× GPS ensemble into one `3*s*s` conv, fuse `fc1` Winog
 - Key kernel wins (512×512 tile): `mosr_dw_conv_k17_f32` `517.39 → 143.85 ms` (**3.60×**, `1.62 TFLOPS`), `mosr_dw_conv_k17_f16` `144.95 → 92.57 ms` (**1.57×**, `2.51 TFLOPS`), `mosr_dw_conv_k7_f32` `106.81 → 65.50 ms` (**1.63×**), `mosr_winograd_fc1_k32_f16` `313.95 → 303.46 ms` (scalar `mish_f`), and both `mosr_gate_split` passes (`78 ms/tile` FP16, `157–163 ms/tile` FP32) eliminated completely.
 - `mosr_v2` FP16 profile (`558.11 ms/tile`): `fc1` `303.46 ms` (`54.4%`), `fc2` `142.78 ms` (`25.6%`), `dw_k7` `34.41 ms` (`6.2%`), `norm` `32.22 ms` (`5.8%`, `~95 GB/s` DRAM-bound).
 - Bug fixed in `e05cf1a`: `mosr/metal.rs::push_1x1` now checks exact divisibility (`cout % bn == 0 && m % bm == 0 && cin % 8 == 0`) before dispatching `gaterv3_gemm_direct_*`, falling back to `gaterv3_conv_*` for `mosr_t` `tail2` (`cout=48`) and non-multiple edge tiles.
+
+### GateRV2 (`gater2_smooth` / `gater2_sharp`, `page-001.jpg` `1404×2000`, `tile=512, batch=1, ov=0`)
+Commit `c417b00`: reuses `gaterv3_gemm_direct_*` for 1×1 convs, `moesr_winograd_*` for all 8 `3×3` `scale_w` convs (`89.67 → 10.45 ms/tile` FP16, **8.58×**), dedicated FP32 pool/attention buffer, and coalesced 8-SG `gaterv2_pool_project` (`22.17 → <5 ms/tile`).
+
+| Precision | MoltenVK | Metal v1 | Metal opt (`c417b00`) | Speedup vs VK | Metal PSNR vs VK FP32 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| FP32 | 2,585.47 ms (`1.09 MPx/s`) | 3,200.29 ms | **2,276.49 ms** (`1.23 MPx/s`) | **1.14×** | 93.34 dB (`1.0/255`) |
+| Mixed | — | 2,391.89 ms | **1,380.79 ms** (`2.03 MPx/s`) | — | 64.51 dB (`1.0/255`) |
+| FP16 | 1,690.28 ms (`1.66 MPx/s`, `62.99 dB`) | 2,403.19 ms | **1,390.16 ms** (`2.02 MPx/s`) | **1.22×** | 64.59 dB (`1.0/255`) |
+
+- `ov=16, tile=256` FP16 vs VK FP32: `64.72 dB` (`1.0/255`). `gater2_sharp` FP16 vs VK FP32: `64.65 dB` (`1.0/255`).
+
+### GFISRv2 (`4x_wtp_MangaScale_GfisrV2.pth`, `image_001.png` `900×1350 → 3600×5400`, `tile=256, batch=1, ov=0`)
+Reuses `fft_run_stockham` (with `packed_inverse` boundary parity), `moesr_winograd_*` for all 3×3 convs, and splits `gfisrv2_spectral` (`245.91 ms/tile`, `30.4 KB` TG mem, uncached inner-loop `param4`) into `gfisrv2_spec_norm` (`simd_shuffle_xor`) + `gfisrv2_spec_dw_gemm` (`simdgroup_float8x8`, `16 KB` TG mem, `6.26 ms/tile`).
+
+| Precision | MoltenVK | Metal v1 | Metal opt | Speedup vs VK | Metal PSNR vs VK FP32 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| FP32 | 10,652.25 ms (`0.11 MPx/s`) | 10,606.18 ms | **5,274.12 ms** (`0.23 MPx/s`) | **2.02×** | 77.80 dB (`6.0/255`, `mean 0.0011`) |
+| Mixed | — | 9,970.13 ms | **4,602.74 ms** (`0.26 MPx/s`) | — | 43.14 dB (`mean 0.2756`) |
+| FP16 | 6,798.88 ms (`0.18 MPx/s`, `42.18 dB`) | 10,129.54 ms | **4,596.93 ms** (`0.26 MPx/s`) | **1.48×** | 43.13 dB (`mean 0.2760`) |
+
+- FP16 profile (`198.42 ms/tile`): `48→256` Winograd `94.78 ms` (`47.8%`), `128→48` Winograd `39.88 ms` (`20.1%`), `gfisrv2_gate_f16` `20.96 ms` (`10.6%`), `gfisrv2_spec_dw_gemm` `6.26 ms` (`3.2%`).
 
 ## 3. Optimizations Applied (What Worked)
 

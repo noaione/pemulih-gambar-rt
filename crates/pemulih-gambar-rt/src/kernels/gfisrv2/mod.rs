@@ -917,5 +917,7 @@ impl KernelSession for Gfisrv2Session {
 
 #[cfg(feature = "hip")]
 pub(super) mod hip;
+#[cfg(all(feature = "metal", target_os = "macos"))]
+pub(super) mod metal;
 #[cfg(feature = "vulkan")]
 pub(super) mod vulkan;

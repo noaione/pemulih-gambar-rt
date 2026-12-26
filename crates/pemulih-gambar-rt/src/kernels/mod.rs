@@ -10,7 +10,7 @@ pub mod figsr;
 pub mod gaterv2;
 #[cfg(any(feature = "cuda", feature = "hip", feature = "vulkan", feature = "metal"))]
 pub mod gaterv3;
-#[cfg(any(feature = "cuda", feature = "hip", feature = "vulkan"))]
+#[cfg(any(feature = "cuda", feature = "hip", feature = "vulkan", feature = "metal"))]
 pub mod gfisrv2;
 #[cfg(feature = "hip")]
 pub(crate) mod hip_common;
@@ -169,8 +169,8 @@ fn open_metal(package: &ModelPackage, options: &SessionOptions) -> Result<Box<dy
         ModelFamily::MoESR => moesr::metal::open(package, options),
         ModelFamily::MoSR => mosr::metal::open(package, options),
         ModelFamily::GateRV2 => gaterv2::metal::open(package, options),
+        ModelFamily::GFISRv2 => gfisrv2::metal::open(package, options),
         other => Err(InferError::Unimplemented(match other {
-            ModelFamily::GFISRv2 => "GFISRv2 Metal backend",
             ModelFamily::DAT2 => "DAT2 Metal backend",
             ModelFamily::FDAT => "FDAT Metal backend",
             ModelFamily::GateRV3
@@ -180,7 +180,8 @@ fn open_metal(package: &ModelPackage, options: &SessionOptions) -> Result<Box<dy
             | ModelFamily::ESRGAN
             | ModelFamily::MoESR
             | ModelFamily::MoSR
-            | ModelFamily::GateRV2 => unreachable!(),
+            | ModelFamily::GateRV2
+            | ModelFamily::GFISRv2 => unreachable!(),
         })),
     }
 }
