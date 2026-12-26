@@ -5,6 +5,7 @@ use std::process::Command;
 const HEADERS: &[&str] = &[
     "shaders/common/math.h",
     "shaders/common/tiling_helpers.h",
+    "shaders/common/fft_stockham.h",
     "shaders/gaterv3/common.h",
 ];
 
@@ -22,6 +23,10 @@ const SOURCES: &[&str] = &[
     "shaders/gaterv3/inception.metal",
     "shaders/gaterv3/attention.metal",
     "shaders/smosr/ops.metal",
+    "shaders/figsr/ops.metal",
+    "shaders/figsr/norm.metal",
+    "shaders/figsr/spectral.metal",
+    "shaders/figsr/spatial_conv.metal",
 ];
 
 const MPP_HEADERS: &[&str] = &["shaders/mpp/common.h"];

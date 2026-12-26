@@ -4,6 +4,8 @@
 mod forward;
 #[cfg(feature = "hip")]
 pub(super) mod hip;
+#[cfg(all(feature = "metal", target_os = "macos"))]
+pub(super) mod metal;
 mod memory;
 mod network;
 #[cfg(feature = "cuda")]
