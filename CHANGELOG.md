@@ -2,15 +2,32 @@
 
 ## [Unreleased]
 
+Nothing yet!
+
+## [0.4.0] - 2026-12-26
+
 ### Added
 
-- **CUDA `fp32` precision for GateRV2 and MoESR** (strict IEEE FP32, no TF32). Every model family now supports `fp32`, `mixed`, and `fp16` on CUDA, HIP, and Vulkan.
+- **Apple Metal backend** (`backend="metal"`) on macOS 14+ Apple Silicon with no external runtime libraries (no MoltenVK required).
+  - Supports all 11 model families in `fp32`, `mixed`, and `fp16` with GPU page tiling (`run_tiled()`).
+  - Opt-in Metal 4 MPP TensorOps (`tensor_ops=1`) for M5+ (`apple_family >= 10`) on macOS 26+.
+  - Added `metal_devices()` and `metal_device_memory()`; see [Metal backend](docs/metal.md).
+- **`vulkan_device_memory()`** queries free/total VRAM for a Vulkan device, matching `hip_device_memory()` and `metal_device_memory()`.
+- **CUDA `fp32` precision for GateRV2 and MoESR** (strict IEEE FP32, no TF32). Every model family now supports `fp32`, `mixed`, and `fp16` on CUDA, HIP, Metal, and Vulkan.
   - **MoESR** defaults to fused Winograd `F(2×2, 3×3)` FP32 kernels (`fused_gate=1`, ~44% lower single-session batch-2 VRAM than cuDNN); pass `fused_gate=0` for cuDNN Winograd.
   - **GateRV2** uses specialized 32-channel local-gate and vectorized aligned-inception FP32 kernels.
 
 ### Changed
 
-- **MoESR packages are now schema 2** and store dense convolution weights in FP32 (converted to FP16 at load for `fp16`/`mixed`, no duplicate weights). Schema 1 packages still load in every precision; re-export the checkpoint for exact `fp32` output on CUDA, HIP, and Vulkan.
+- **MoESR packages are now schema 2** and store dense convolution weights in FP32 (converted to FP16 at load for `fp16`/`mixed`, no duplicate weights). Schema 1 packages still load in every precision; re-export the checkpoint for exact `fp32` output on CUDA, HIP, Metal, and Vulkan.
+- `backend="auto"` now tries `cuda`, `hip`, `metal`, then `vulkan` (so macOS builds with both backends prefer native Metal over MoltenVK).
+
+### Build
+
+- Added `scripts/compile_metal_shaders.py` (`--check` supported) and committed prebuilt Metal libraries under `crates/pemulih-gambar-metal/metallib/` (`shaders.metallib`, `mpp.metallib`, `shaders.rs`), removing `pemulih-gambar-metal/build.rs`.
+- `pemulih-gambar-cuda` and `pemulih-gambar-hip` automatically build stubs on macOS (`KERNELS_STUBBED = true`) without needing `PGRT_SKIP_NVRTC` or `PGRT_SKIP_HIP`.
+- macOS arm64 CI in `.github/workflows/build.yml` now runs on `macos-26` with `MACOSX_DEPLOYMENT_TARGET=14.0` and builds both `metal` and `vulkan` backends (`cp312-abi3-macosx_14_0_arm64.whl`).
+- Bump `thiserror` (`2.0.24`).
 
 ## [0.3.0] - 2026-12-23
 
