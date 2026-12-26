@@ -13,8 +13,8 @@ Updated 2026-12-26 on branch `metallurgy` (HEAD `97d5436`). Native Metal compute
 | `esrgan` | Done | Done | Done | `36b8c46` (opt: `2958358`) |
 | `moesr` | Done | Done | Done | `97d5436` + MPP |
 | `mosr` | Done | Done | Done | `0c5a3f5` + MPP |
-| `gaterv2` | Done | Done | Not yet | `c417b00` |
-| `gfisrv2` | Done | Done | Not yet | pending commit |
+| `gaterv2` | Done | Done | Done | `c417b00` + opt/MPP |
+| `gfisrv2` | Done | Done | Done | `b06d72a` + MPP |
 | `fdat` | Not started | — | — | — |
 | `dat2` | Not started | — | — | — |
 
@@ -131,26 +131,31 @@ All 3 variants fold the 8× GPS ensemble into one `3*s*s` conv, fuse `fc1` Winog
 - Bug fixed in `e05cf1a`: `mosr/metal.rs::push_1x1` now checks exact divisibility (`cout % bn == 0 && m % bm == 0 && cin % 8 == 0`) before dispatching `gaterv3_gemm_direct_*`, falling back to `gaterv3_conv_*` for `mosr_t` `tail2` (`cout=48`) and non-multiple edge tiles.
 
 ### GateRV2 (`gater2_smooth` / `gater2_sharp`, `page-001.jpg` `1404×2000`, `tile=512, batch=1, ov=0`)
-Commit `c417b00`: reuses `gaterv3_gemm_direct_*` for 1×1 convs, `moesr_winograd_*` for all 8 `3×3` `scale_w` convs (`89.67 → 10.45 ms/tile` FP16, **8.58×**), dedicated FP32 pool/attention buffer, and coalesced 8-SG `gaterv2_pool_project` (`22.17 → <5 ms/tile`).
+Commit `c417b00` + opt/MPP: reuses `gaterv3_gemm_direct_*` for 1×1 convs, `moesr_winograd_*` for all 8 `3×3` `scale_w` convs (`89.67 → 10.45 ms/tile` FP16, **8.58×**), dedicated FP32 pool/attention buffer, coalesced 8-SG `gaterv2_pool_project` (`22.17 → <5.3 ms/tile`), register-reduced `gaterv2_local_gate` (`12.07 → 7.41 ms/tile` FP16, **1.63×**), branchless unrolled `gaterv2_inception` (`19.28 → 19.08 ms/tile`), and `gaterv2_gemm_slice_f32_out_f16` (`6.28 → 2.46 ms/tile`, **2.55×**).
 
-| Precision | MoltenVK | Metal v1 | Metal opt (`c417b00`) | Speedup vs VK | Metal PSNR vs VK FP32 |
+| Precision | MoltenVK | Metal v1 | Metal opt | Speedup vs VK | Metal PSNR vs VK FP32 |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| FP32 | 2,585.47 ms (`1.09 MPx/s`) | 3,200.29 ms | **2,276.49 ms** (`1.23 MPx/s`) | **1.14×** | 93.34 dB (`1.0/255`) |
-| Mixed | 1,819.25 ms (`1.54 MPx/s`, `64.53 dB`) | 2,391.89 ms | **1,380.79 ms** (`2.03 MPx/s`) | **1.32×** | 64.51 dB (`1.0/255`) |
-| FP16 | 1,690.28 ms (`1.66 MPx/s`, `62.99 dB`) | 2,403.19 ms | **1,390.16 ms** (`2.02 MPx/s`) | **1.22×** | 64.59 dB (`1.0/255`) |
+| FP32 | 2,585.47 ms (`1.09 MPx/s`) | 3,200.29 ms | **2,280.61 ms** (`1.23 MPx/s`; `c417b00`: `2,276.49 ms`) | **1.13×** | 93.34 dB (`1.0/255`) |
+| Mixed | 1,819.25 ms (`1.54 MPx/s`, `64.53 dB`) | 2,391.89 ms | **1,295.69 ms** (`2.17 MPx/s`; `c417b00`: `1,380.79 ms`) | **1.40×** | 64.51 dB (`1.0/255`) |
+| FP16 | 1,690.28 ms (`1.66 MPx/s`, `62.99 dB`) | 2,403.19 ms | **1,289.21 ms** (`2.18 MPx/s`; `c417b00`: `1,390.16 ms`) | **1.31×** | 64.59 dB (`1.0/255`) |
+| MPP (`tensor_ops=1`) | — | — | Mixed: 1,406.03 ms / FP16: 1,406.55 ms (`2.00 MPx/s`) | — | 64.50 / 64.59 dB (`1.0/255`) |
 
 - `ov=16, tile=256` FP16 vs VK FP32: `64.72 dB` (`1.0/255`). `gater2_sharp` FP16 vs VK FP32: `64.65 dB` (`1.0/255`).
+- FP16 profile (`120.0 → 108.60 ms/tile`): `inception` `19.08 ms` (`17.6%`), `moesr_winograd_k32` `10.34 ms` (`9.5%`), `local_gate` `7.41 ms` (`6.8%`), `norm k1` `6.51 ms` (`6.0%`), `512→1536` `6.18 ms` (`5.7%`), `pool_project` `5.26 ms` (`4.8%`), `gemm_slice_f32_out` `2.46 ms` (`2.3%`).
+- MPP reuses `moesr_mpp_winograd_{k32,k16}_{f16,mixed}` (3×3) and `gaterv3_mpp_gemm_{64x128,64x64,64x32}_{f16,mixed}` (1×1) — zero new `.metal` files.
 
 ### GFISRv2 (`4x_wtp_MangaScale_GfisrV2.pth`, `image_001.png` `900×1350 → 3600×5400`, `tile=256, batch=1, ov=0`)
-Reuses `fft_run_stockham` (with `packed_inverse` boundary parity), `moesr_winograd_*` for all 3×3 convs, and splits `gfisrv2_spectral` (`245.91 ms/tile`, `30.4 KB` TG mem, uncached inner-loop `param4`) into `gfisrv2_spec_norm` (`simd_shuffle_xor`) + `gfisrv2_spec_dw_gemm` (`simdgroup_float8x8`, `16 KB` TG mem, `6.26 ms/tile`).
+Commit `b06d72a` + MPP: reuses `fft_run_stockham` (with `packed_inverse` boundary parity), `moesr_winograd_*` for all 3×3 convs, and splits `gfisrv2_spectral` (`245.91 ms/tile`, `30.4 KB` TG mem, uncached inner-loop `param4`) into `gfisrv2_spec_norm` (`simd_shuffle_xor`) + `gfisrv2_spec_dw_gemm` (`simdgroup_float8x8`, `16 KB` TG mem, `6.26 ms/tile`).
 
 | Precision | MoltenVK | Metal v1 | Metal opt | Speedup vs VK | Metal PSNR vs VK FP32 |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | FP32 | 10,652.25 ms (`0.11 MPx/s`) | 10,606.18 ms | **5,274.12 ms** (`0.23 MPx/s`) | **2.02×** | 77.80 dB (`6.0/255`, `mean 0.0011`) |
 | Mixed | 7,547.51 ms (`0.16 MPx/s`, `43.21 dB`) | 9,970.13 ms | **4,602.74 ms** (`0.26 MPx/s`) | **1.64×** | 43.14 dB (`mean 0.2756`) |
 | FP16 | 6,798.88 ms (`0.18 MPx/s`, `42.18 dB`) | 10,129.54 ms | **4,596.93 ms** (`0.26 MPx/s`) | **1.48×** | 43.13 dB (`mean 0.2760`) |
+| MPP (`tensor_ops=1`) | — | — | Mixed: 6,980.96 ms / FP16: 7,044.94 ms (`0.17 MPx/s`) | — | 42.95 / 43.10 dB (`mean 0.2791 / 0.2769`) |
 
 - FP16 profile (`198.42 ms/tile`): `48→256` Winograd `94.78 ms` (`47.8%`), `128→48` Winograd `39.88 ms` (`20.1%`), `gfisrv2_gate_f16` `20.96 ms` (`10.6%`), `gfisrv2_spec_dw_gemm` `6.26 ms` (`3.2%`).
+- MPP reuses `moesr_mpp_winograd_{k32,k16}_{f16,mixed}` for all 3×3 convs — zero new `.metal` files.
 
 ## 3. Optimizations Applied (What Worked)
 

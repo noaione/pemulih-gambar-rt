@@ -526,41 +526,36 @@ static void gv2_local_gate_impl(
     int y0 = ty * GATE_ROWS;
     int stride = 2 * channels;
 
-    float4 w0[9], w1[9];
-    #pragma clang loop unroll(full)
-    for (int t = 0; t < 9; ++t) {
-        w0[t] = param4<true>(packed, op.weights.x, t * 2 * channels + 4 * p);
-        w1[t] = param4<true>(packed, op.weights.x, (9 + t) * 2 * channels + 4 * p);
-    }
-
     float2 a1[GATE_ROWS], a2[GATE_ROWS];
     #pragma clang loop unroll(full)
     for (int r = 0; r < GATE_ROWS; ++r) { a1[r] = float2(0.0f); a2[r] = float2(0.0f); }
 
+    // Load weights per tap (uniform across rows & columns) instead of holding 18 float4s in regs.
     int img_b = op.offsets.x + n * op.h * op.w * stride + 2 * p;
     if (x < op.w) {
-        for (int i = 0; i < GATE_ROWS + 2; ++i) {
-            int yy = y0 + i - 1;
-            if (yy < 0 || yy >= op.h) continue;
+        for (int ky = 0; ky < 3; ++ky) {
             for (int kx = 0; kx < 3; ++kx) {
                 int xx = x + kx - 1;
                 if (xx < 0 || xx >= op.w) continue;
-                int at = img_b + (yy * op.w + xx) * stride;
-                float2 a, b;
-                if constexpr (is_same_v<T, half>) {
-                    a = float2(*reinterpret_cast<device const half2*>(data + at));
-                    b = float2(*reinterpret_cast<device const half2*>(data + at + channels));
-                } else {
-                    a = float2(data[at], data[at + 1]);
-                    b = float2(data[at + channels], data[at + channels + 1]);
-                }
+                int tap = ky * 3 + kx;
+                float4 w0 = param4<true>(packed, op.weights.x, tap * 2 * channels + 4 * p);
+                float4 w1 = param4<true>(packed, op.weights.x, (9 + tap) * 2 * channels + 4 * p);
                 #pragma clang loop unroll(full)
-                for (int ky = 0; ky < 3; ++ky) {
-                    int r = i - ky;
-                    if (r < 0 || r >= GATE_ROWS) continue;
-                    int tap = ky * 3 + kx;
-                    a1[r] = fma(w1[tap].xy, float2(a.y), fma(w0[tap].xy, float2(a.x), a1[r]));
-                    a2[r] = fma(w1[tap].zw, float2(b.y), fma(w0[tap].zw, float2(b.x), a2[r]));
+                for (int r = 0; r < GATE_ROWS; ++r) {
+                    int yy = y0 + r + ky - 1;
+                    if (yy >= 0 && yy < op.h) {
+                        int at = img_b + (yy * op.w + xx) * stride;
+                        float2 a, b;
+                        if constexpr (is_same_v<T, half>) {
+                            a = float2(*reinterpret_cast<device const half2*>(data + at));
+                            b = float2(*reinterpret_cast<device const half2*>(data + at + channels));
+                        } else {
+                            a = float2(data[at], data[at + 1]);
+                            b = float2(data[at + channels], data[at + channels + 1]);
+                        }
+                        a1[r] = fma(w1.xy, float2(a.y), fma(w0.xy, float2(a.x), a1[r]));
+                        a2[r] = fma(w1.zw, float2(b.y), fma(w0.zw, float2(b.x), a2[r]));
+                    }
                 }
             }
         }
@@ -790,25 +785,25 @@ static void gv2_inception_impl(
     int x = x0 + tx, y = y0 + ty;
     if (x >= op.w || y >= op.h) return;
     int p = image + y * op.w + x;
+    // `staged` is already zero-padded outside [0, h) x [0, w), so inner loops are branchless.
     float4 val = param4<true>(packed, op.weights.y, part * band + b);
     if (part == 0) {
-        for (int dy = -1; dy <= 1; ++dy) {
-            if (y + dy < 0 || y + dy >= op.h) continue;
-            for (int dx = -1; dx <= 1; ++dx) {
-                if (x + dx < 0 || x + dx >= op.w) continue;
-                int tap = (dy + 1) * 3 + dx + 1;
-                val = fma(float4(staged[(ty + dy + 1) * 18 + tx + dx + 1]), branch_w[tap], val);
+        #pragma clang loop unroll(full)
+        for (int dy = 0; dy < 3; ++dy) {
+            #pragma clang loop unroll(full)
+            for (int dx = 0; dx < 3; ++dx) {
+                val = fma(float4(staged[(ty + dy) * 18 + tx + dx]), branch_w[dy * 3 + dx], val);
             }
         }
     } else if (part == 1) {
-        for (int dx = -5; dx <= 5; ++dx) {
-            if (x + dx < 0 || x + dx >= op.w) continue;
-            val = fma(float4(staged[ty * 26 + tx + dx + 5]), branch_w[dx + 5], val);
+        #pragma clang loop unroll(full)
+        for (int dx = 0; dx < 11; ++dx) {
+            val = fma(float4(staged[ty * 26 + tx + dx]), branch_w[dx], val);
         }
     } else {
-        for (int dy = -5; dy <= 5; ++dy) {
-            if (y + dy < 0 || y + dy >= op.h) continue;
-            val = fma(float4(staged[(ty + dy + 5) * 16 + tx]), branch_w[dy + 5], val);
+        #pragma clang loop unroll(full)
+        for (int dy = 0; dy < 11; ++dy) {
+            val = fma(float4(staged[(ty + dy) * 16 + tx]), branch_w[dy], val);
         }
     }
     float4 gate = gv2_load4(data, op.offsets.x + p * op.channels.x + c);
@@ -912,6 +907,69 @@ kernel void gaterv2_conv_slice_f32_out_f32(
     threadgroup float inputs[32][16];
     threadgroup float filters[16][32];
     gv2_conv_slice_f32_out_impl<float, true>(data, packed, fp32_buf, op, tg, lid.xy, tid, inputs, filters);
+}
+
+// Fast zero-barrier direct-from-device 1x1 GEMM reading half slice (stride = op.channels.x,
+// start = op.channel_offset) and writing FP32 to fp32_buf. Requires M % 64 == 0, N % 64 == 0, K % 8 == 0.
+kernel void gaterv2_gemm_slice_f32_out_f16(
+    device const half* data [[buffer(0)]], device const uint* packed [[buffer(1)]],
+    device const float* rgb_in [[buffer(2)]], device float* fp32_buf [[buffer(3)]],
+    constant Push& op [[buffer(4)]], uint3 tg [[threadgroup_position_in_grid]],
+    uint sg_id [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    (void)rgb_in;
+    constexpr int BM = 64, BN = 64, SG_COLS = 2;
+    threadgroup float sg_out[4][64];
+
+    int out_blocks = op.output_channels / BN;
+    int base_m = (int(tg.x) / out_blocks) * BM;
+    int base_n = (int(tg.x) % out_blocks) * BN;
+    int a_stride = op.channels.x;
+    int cin = a_stride - op.channel_offset;
+    int cout = op.output_channels;
+    int sg_m = int(sg_id / SG_COLS) * 32;
+    int sg_n = int(sg_id % SG_COLS) * 32;
+
+    simdgroup_float8x8 acc[4][4];
+    #pragma clang loop unroll(full)
+    for (int mi = 0; mi < 4; ++mi) {
+        #pragma clang loop unroll(full)
+        for (int ni = 0; ni < 4; ++ni) acc[mi][ni] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    }
+
+    device const half* A = data + op.offsets.x + (base_m + sg_m) * a_stride + op.channel_offset;
+    device const half* B = reinterpret_cast<device const half*>(packed + (op.weights.x >> 2)) + (base_n + sg_n) * cin;
+    for (int k = 0; k < cin; k += 8, A += 8, B += 8) {
+        simdgroup_half8x8 a[4], b[4];
+        #pragma clang loop unroll(full)
+        for (int mi = 0; mi < 4; ++mi) simdgroup_load(a[mi], A + mi * 8 * a_stride, ulong(a_stride), ulong2(0, 0), false);
+        #pragma clang loop unroll(full)
+        for (int ni = 0; ni < 4; ++ni) simdgroup_load(b[ni], B + ni * 8 * cin, ulong(cin), ulong2(0, 0), true);
+        #pragma clang loop unroll(full)
+        for (int mi = 0; mi < 4; ++mi) {
+            #pragma clang loop unroll(full)
+            for (int ni = 0; ni < 4; ++ni) simdgroup_multiply_accumulate(acc[mi][ni], a[mi], b[ni], acc[mi][ni]);
+        }
+    }
+
+    threadgroup float* st = sg_out[sg_id];
+    int lr = int(lane) / 4;
+    int lc = int(lane % 4) * 2;
+    int si = lr * 8 + lc;
+    for (int ni = 0; ni < 4; ++ni) {
+        int col = base_n + sg_n + ni * 8 + lc;
+        float b0 = op.weights.y >= 0 ? param_f32(packed, op.weights.y, col) : 0.0f;
+        float b1 = op.weights.y >= 0 ? param_f32(packed, op.weights.y, col + 1) : 0.0f;
+        for (int mi = 0; mi < 4; ++mi) {
+            simdgroup_store(acc[mi][ni], st, 8, ulong2(0, 0), false);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            int row = base_m + sg_m + mi * 8 + lr;
+            *reinterpret_cast<device float2*>(fp32_buf + op.output_offset + row * cout + col) =
+                float2(st[si] + b0, st[si + 1] + b1);
+            if (!(ni == 3 && mi == 3)) simdgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
 }
 
 // ============================================================================

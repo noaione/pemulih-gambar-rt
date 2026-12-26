@@ -21,7 +21,9 @@ use super::network::{Architecture, Meta, Network, parse_architecture};
 use super::parameter_offsets;
 use crate::error::{InferError, Result, narrow};
 use crate::kernel::KernelSession;
-use crate::kernels::metal::winograd::{append_ohwi_winograd_f16, append_ohwi_winograd_f32};
+use crate::kernels::metal::winograd::{
+    append_ohwi_winograd_f16, append_ohwi_winograd_f32, check_tensor_ops, parse_tensor_ops,
+};
 use crate::kernels::metal::{MetalPrecision, Push, ensure_buffer, ensure_private_buffer};
 use crate::metal_tiler::{MetalModelBatch, MetalTiler, TiledIo};
 use crate::session::{CacheStatus, MemoryInfo, SessionInfo, SessionOptions};
@@ -435,6 +437,7 @@ fn first_norm(level: &LevelOffsets) -> Option<(usize, usize)> {
 
 struct Builder {
     precision: MetalPrecision,
+    use_tensor_ops: bool,
     n: i32,
     arena_elems: usize,
     fp32_elems: usize,
@@ -471,14 +474,18 @@ impl Builder {
     ) {
         let m = (self.n as usize) * (h as usize) * (w as usize);
         let is_f32 = self.precision == MetalPrecision::Fp32;
-        let bm32 = if is_f32 { 64 } else { 128 };
+        let bm32 = if is_f32 || self.use_tensor_ops { 64 } else { 128 };
         let (kernel, groups, threads) = if ksize == 3 {
-            let k = match self.precision {
-                MetalPrecision::Fp32 => "moesr_winograd_k16_f32",
-                MetalPrecision::Mixed if cin % 32 == 0 => "moesr_winograd_k32_mixed",
-                MetalPrecision::Mixed => "moesr_winograd_k16_mixed",
-                MetalPrecision::Fp16 if cin % 32 == 0 => "moesr_winograd_k32_f16",
-                MetalPrecision::Fp16 => "moesr_winograd_k16_f16",
+            let k = match (self.precision, self.use_tensor_ops) {
+                (MetalPrecision::Fp32, _) => "moesr_winograd_k16_f32",
+                (MetalPrecision::Mixed, true) if cin % 32 == 0 => "moesr_mpp_winograd_k32_mixed",
+                (MetalPrecision::Mixed, true) => "moesr_mpp_winograd_k16_mixed",
+                (MetalPrecision::Mixed, false) if cin % 32 == 0 => "moesr_winograd_k32_mixed",
+                (MetalPrecision::Mixed, false) => "moesr_winograd_k16_mixed",
+                (MetalPrecision::Fp16, true) if cin % 32 == 0 => "moesr_mpp_winograd_k32_f16",
+                (MetalPrecision::Fp16, true) => "moesr_mpp_winograd_k16_f16",
+                (MetalPrecision::Fp16, false) if cin % 32 == 0 => "moesr_winograd_k32_f16",
+                (MetalPrecision::Fp16, false) => "moesr_winograd_k16_f16",
             };
             let tx = ((w + 1) / 2 + 3) / 4;
             let ty = ((h + 1) / 2 + 3) / 4;
@@ -488,14 +495,29 @@ impl Builder {
                 [128, 1, 1],
             )
         } else if ksize == 1
-            && (cout as usize).is_multiple_of(64)
+            && self.use_tensor_ops
+            && !is_f32
+            && (cout as usize).is_multiple_of(128)
             && m.is_multiple_of(64)
             && (cin as usize).is_multiple_of(8)
         {
             let k = match self.precision {
-                MetalPrecision::Fp32 => "gaterv3_gemm_direct_f32_n64",
-                MetalPrecision::Mixed => "gaterv3_gemm_direct_n64_mixed",
-                MetalPrecision::Fp16 => "gaterv3_gemm_direct_n64_f16",
+                MetalPrecision::Mixed => "gaterv3_mpp_gemm_64x128_mixed",
+                MetalPrecision::Fp16 => "gaterv3_mpp_gemm_64x128_f16",
+                MetalPrecision::Fp32 => unreachable!(),
+            };
+            (k, [((cout as usize) / 128) * (m / 64), 1, 1], [128, 1, 1])
+        } else if ksize == 1
+            && (cout as usize).is_multiple_of(64)
+            && m.is_multiple_of(64)
+            && (cin as usize).is_multiple_of(8)
+        {
+            let k = match (self.precision, self.use_tensor_ops) {
+                (MetalPrecision::Fp32, _) => "gaterv3_gemm_direct_f32_n64",
+                (MetalPrecision::Mixed, true) => "gaterv3_mpp_gemm_64x64_mixed",
+                (MetalPrecision::Mixed, false) => "gaterv3_gemm_direct_n64_mixed",
+                (MetalPrecision::Fp16, true) => "gaterv3_mpp_gemm_64x64_f16",
+                (MetalPrecision::Fp16, false) => "gaterv3_gemm_direct_n64_f16",
             };
             (k, [((cout as usize) / 64) * (m / 64), 1, 1], [128, 1, 1])
         } else if ksize == 1
@@ -503,10 +525,12 @@ impl Builder {
             && m.is_multiple_of(bm32)
             && (cin as usize).is_multiple_of(8)
         {
-            let (k, th) = match self.precision {
-                MetalPrecision::Fp32 => ("gaterv3_gemm_direct_f32_n32", 64),
-                MetalPrecision::Mixed => ("gaterv3_gemm_direct_n32_mixed", 128),
-                MetalPrecision::Fp16 => ("gaterv3_gemm_direct_n32_f16", 128),
+            let (k, th) = match (self.precision, self.use_tensor_ops) {
+                (MetalPrecision::Fp32, _) => ("gaterv3_gemm_direct_f32_n32", 64),
+                (MetalPrecision::Mixed, true) => ("gaterv3_mpp_gemm_64x32_mixed", 128),
+                (MetalPrecision::Mixed, false) => ("gaterv3_gemm_direct_n32_mixed", 128),
+                (MetalPrecision::Fp16, true) => ("gaterv3_mpp_gemm_64x32_f16", 128),
+                (MetalPrecision::Fp16, false) => ("gaterv3_gemm_direct_n32_f16", 128),
             };
             (k, [((cout as usize) / 32) * (m / bm32), 1, 1], [th, 1, 1])
         } else {
@@ -791,6 +815,7 @@ impl Builder {
 fn build_graph(
     p: &PackedWeights,
     precision: MetalPrecision,
+    use_tensor_ops: bool,
     n: i32,
     h0: i32,
     w0: i32,
@@ -807,6 +832,7 @@ fn build_graph(
 
     let mut b = Builder {
         precision,
+        use_tensor_ops,
         n,
         arena_elems: 0,
         fp32_elems: 0,
@@ -1039,8 +1065,27 @@ fn build_graph(
             lb.fc1_w,
             Some(lb.fc1_b),
         );
+        let qkv_m = (n * lat_tokens) as usize;
+        let qkv_cout = (2 * lat_k + lat_c) as usize;
+        let (qk_k, qk_g, qk_t) = if !is_f32
+            && qkv_m.is_multiple_of(64)
+            && qkv_cout.is_multiple_of(64)
+            && (lat_c as usize).is_multiple_of(8)
+        {
+            (
+                "gaterv2_gemm_slice_f32_out_f16",
+                [(qkv_cout / 64) * (qkv_m / 64), 1, 1],
+                [128, 1, 1],
+            )
+        } else {
+            (
+                qkv_k,
+                [qkv_m.div_ceil(32) * qkv_cout.div_ceil(32), 1, 1],
+                [8, 8, 1],
+            )
+        };
         b.ops.push(DispatchOp {
-            kernel: qkv_k,
+            kernel: qk_k,
             mode: OpMode::Standard,
             push: Push {
                 offsets: [scratch_exp, -1, -1, -1],
@@ -1056,13 +1101,8 @@ fn build_graph(
                 mixed,
                 ..Push::default()
             },
-            groups: [
-                ((n * lat_tokens) as usize).div_ceil(32)
-                    * ((2 * lat_k + lat_c) as usize).div_ceil(32),
-                1,
-                1,
-            ],
-            threads: [8, 8, 1],
+            groups: qk_g,
+            threads: qk_t,
         });
         b.ops.push(DispatchOp {
             kernel: "gaterv2_attn_prepare",
@@ -1459,6 +1499,7 @@ pub(in crate::kernels) struct MetalGaterv2Session {
     weights: PackedWeights,
     weights_buf: Buffer,
     precision: MetalPrecision,
+    use_tensor_ops: bool,
     active: Option<CompiledGraph>,
     active_pipelines: Vec<Retained<ProtocolObject<dyn MTLComputePipelineState>>>,
     arena: Option<Buffer>,
@@ -1479,7 +1520,7 @@ impl MetalGaterv2Session {
             return Ok(());
         }
         let start = Instant::now();
-        let graph = build_graph(&self.weights, self.precision, n, h, w)?;
+        let graph = build_graph(&self.weights, self.precision, self.use_tensor_ops, n, h, w)?;
         let mut pipelines = Vec::with_capacity(graph.ops.len());
         for op in &graph.ops {
             pipelines.push(Retained::from(self.context.pipeline(op.kernel)?));
@@ -1526,7 +1567,7 @@ impl KernelSession for MetalGaterv2Session {
 
     fn estimate_memory(&self, shape: Shape) -> Result<MemoryInfo> {
         let (n, h, w) = checked_shape(shape, self.arch)?;
-        let graph = build_graph(&self.weights, self.precision, n, h, w)?;
+        let graph = build_graph(&self.weights, self.precision, self.use_tensor_ops, n, h, w)?;
         let bytes = (n as u64) * 3 * (h as u64) * (w as u64) * 4;
         let vram = self.context.vram_info();
         Ok(MemoryInfo {
@@ -1619,7 +1660,7 @@ impl KernelSession for MetalGaterv2Session {
                 continue;
             }
             let (n, h, w) = checked_shape(group.shape, self.arch)?;
-            let graph = build_graph(&self.weights, self.precision, n, h, w)?;
+            let graph = build_graph(&self.weights, self.precision, self.use_tensor_ops, n, h, w)?;
             let mut pipes = Vec::with_capacity(graph.ops.len());
             for op in &graph.ops {
                 pipes.push(Retained::from(self.context.pipeline(op.kernel)?));
@@ -1866,9 +1907,14 @@ impl KernelSession for MetalGaterv2Session {
 
     fn kernel_message(&self) -> String {
         format!(
-            "{} (Metal, {:?}, Apple{:?}, Metal4={})",
+            "{} (Metal, {:?}{}, Apple{:?}, Metal4={})",
             self.context.info.device_name,
             self.precision,
+            if self.use_tensor_ops {
+                ", tensor_ops=1"
+            } else {
+                ""
+            },
             self.context.info.apple_family,
             self.context.info.supports_metal4
         )
@@ -1887,9 +1933,11 @@ pub(in crate::kernels) fn open(
     let arch = parse_architecture(package.section(1))?;
     let net = Network::build(arch);
     let offsets = parameter_offsets(package, &net)?;
+    let use_tensor_ops = parse_tensor_ops(options)?;
     let precision = MetalPrecision::from_precision(options.precision);
     let (packed, weights) = pack_weights(arch, &net, package.section(3), &offsets, precision)?;
     let context = MetalContext::open(options.device_id)?;
+    check_tensor_ops(&context, use_tensor_ops)?;
     let weights_buf = context.new_private_buffer_with_data(&packed)?;
     Ok(Box::new(MetalGaterv2Session {
         context,
@@ -1897,6 +1945,7 @@ pub(in crate::kernels) fn open(
         weights,
         weights_buf,
         precision,
+        use_tensor_ops,
         active: None,
         active_pipelines: Vec::new(),
         arena: None,
